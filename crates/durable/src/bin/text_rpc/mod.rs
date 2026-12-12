@@ -1,17 +1,20 @@
 //! Companion implementation of the line-delimited Pi RPC protocol.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use pi_rs_core::{CancellationToken, Message};
+use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::runtime::{
-    AdmissionError, AdmissionOptions, Conversation, ConversationStatusView, Error, InputMode,
-    OnAbort, QueueMode, Scheduler, Status, Submission,
+    AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, SubmissionKind,
+    ToolAttempt,
 };
+use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,9 +22,15 @@ use uuid::Uuid;
 use super::{RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+// This RPC loop emits user events and reads snapshots serially. A watermark
+// lets the terminal distinguish identical inputs across the snapshot boundary.
+static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ASSISTANT_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Turn {
     submission: Uuid,
+    emitting_answer_id: Option<Uuid>,
+    emitting_message_id: Option<Uuid>,
     users: Vec<Value>,
     partial: String,
     attempt: Option<Uuid>,
@@ -35,6 +44,8 @@ impl Turn {
         emit(&json!({"type":"agent_start"}))?;
         let mut turn = Self {
             submission: input.id,
+            emitting_answer_id: None,
+            emitting_message_id: None,
             users: Vec::new(),
             partial: String::new(),
             attempt: None,
@@ -47,12 +58,14 @@ impl Turn {
     }
 
     fn emit_user(&mut self, input: &Submission) -> io::Result<()> {
-        let user = input.input_blocks.as_ref().map_or_else(
-            || text_message("user", &input.content),
-            |value| user_message(&value.blocks),
-        );
-        emit(&json!({"type":"message_start","message":user}))?;
-        emit(&json!({"type":"message_end","message":user}))?;
+        let user = submission_message(input);
+        let sequence = USER_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            &json!({"type":"message_start","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
+        emit(
+            &json!({"type":"message_end","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
         self.users.push(user);
         Ok(())
     }
@@ -133,8 +146,18 @@ impl Turn {
     }
 
     fn end_attempt(&mut self, text: &str, failure: Option<&str>) -> io::Result<Value> {
+        let message = self.finish_attempt(text, failure, text_message("assistant", text))?;
+        emit_turn_end(&message, &[])?;
+        Ok(message)
+    }
+
+    fn finish_attempt(
+        &mut self,
+        text: &str,
+        failure: Option<&str>,
+        mut message: Value,
+    ) -> io::Result<Value> {
         self.update(text)?;
-        let mut message = text_message("assistant", text);
         if !text.is_empty() {
             message_update(
                 message.clone(),
@@ -142,6 +165,11 @@ impl Turn {
                     "type":"text_end", "contentIndex":0, "content":text
                 }),
             )?;
+        }
+        if failure.is_none()
+            && let Some(id) = self.emitting_message_id
+        {
+            message["durableMessageId"] = json!(id);
         }
         if let Some(reason) = failure {
             message["stopReason"] = json!(if reason == "aborted" {
@@ -151,8 +179,10 @@ impl Turn {
             });
             message["errorMessage"] = json!(reason);
         }
-        emit(&json!({"type":"message_end","message":message}))?;
-        emit(&json!({"type":"turn_end","message":message,"toolResults":[]}))?;
+        let sequence = ASSISTANT_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none(),"durableAssistantEventSequence":sequence,"durableAnswerId":if failure.is_none() { self.emitting_answer_id } else { None }}),
+        )?;
         self.partial.clear();
         self.assistant_open = false;
         self.attempt = None;
@@ -186,7 +216,12 @@ impl Turn {
         }))
     }
 
-    fn settle(&mut self, state: &Conversation, failure: Option<String>) -> io::Result<()> {
+    fn settle(
+        &mut self,
+        scheduler: &Scheduler,
+        state: &Conversation,
+        failure: Option<String>,
+    ) -> io::Result<()> {
         self.update_foreground_subagents(Vec::new())?;
         self.emit_retried_attempts(state)?;
         let status = state
@@ -195,7 +230,12 @@ impl Turn {
             .find(|input| input.id == self.submission)
             .map(|input| &input.status);
         match status {
-            Some(Status::Done { answer }) => self.end(answer, None),
+            Some(Status::Done { answer }) => {
+                self.emitting_answer_id = state.answer_id(self.submission);
+                self.emitting_message_id =
+                    answer_occurrence_id(scheduler, state.id, self.submission, answer)?;
+                self.end(answer, None)
+            }
             Some(Status::Unanswered { reason }) => {
                 if let Some(partial) =
                     state.aborted_generations.iter().rev().find(|partial| {
@@ -214,6 +254,61 @@ impl Turn {
             ),
         }
     }
+}
+
+// The terminal answer can have entered the transcript before the submission
+// settles, and a later run may already have produced equal text by the time we
+// poll. Resolve at the first committed Done boundary for this submission.
+fn answer_occurrence_id(
+    scheduler: &Scheduler,
+    conversation: Uuid,
+    submission: Uuid,
+    answer: &str,
+) -> io::Result<Option<Uuid>> {
+    let mut cursor = scheduler
+        .committed_view_head(conversation)
+        .map_err(io::Error::other)?;
+    let mut earliest = None;
+    while cursor.position > 0 {
+        let submissions = scheduler
+            .committed_view_submissions(&cursor)
+            .map_err(io::Error::other)?;
+        let is_done = submissions.iter().any(|input| {
+            input.id == submission
+                && matches!(&input.status, Status::Done { answer: value } if value == answer)
+        });
+        if !is_done {
+            break;
+        }
+        earliest = Some(cursor.clone());
+        cursor.position -= 1;
+    }
+    let Some(cursor) = earliest else {
+        return Ok(None);
+    };
+    let frame = scheduler
+        .committed_view_at(&cursor)
+        .map_err(io::Error::other)?;
+    let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+    let Some((index, Message::Assistant { content, .. })) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| matches!(message, Message::Assistant { .. }))
+    else {
+        return Ok(None);
+    };
+    // A tool round may itself terminate the run, making the assistant
+    // message containing those calls the committed final answer.
+    if content != answer {
+        return Ok(None);
+    }
+    Ok(scheduler
+        .committed_message_render_ids(&frame)
+        .map_err(io::Error::other)?
+        .get(index)
+        .copied()
+        .flatten())
 }
 
 pub(super) async fn run(
@@ -236,6 +331,11 @@ pub(super) async fn run(
             Turn::start(input)
         })
         .transpose()?;
+    let mut tools = if model.has_coding_tools {
+        Some(ToolEvents::new(scheduler, id, &state)?)
+    } else {
+        None
+    };
     let mut watching = state.has_runnable_input();
     if watching {
         scheduler.schedule(id);
@@ -255,13 +355,13 @@ pub(super) async fn run(
             received = input.recv(), if input_open => {
                 match received {
                     Some(request) => {
-                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, request).await?;
+                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, request).await?;
                     }
                     None => input_open = false,
                 }
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &mut active, &mut seen).await?;
+                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools).await?;
             }
         }
     }
@@ -300,6 +400,7 @@ fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {
     receiver
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn respond(
     scheduler: &mut Scheduler,
     id: Uuid,
@@ -307,6 +408,7 @@ async fn respond(
     has_image_adapter: bool,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
+    tools: &mut Option<ToolEvents>,
     request: Result<Value, String>,
 ) -> io::Result<bool> {
     let request = match request {
@@ -323,7 +425,7 @@ async fn respond(
         "prompt" | "steer" | "follow_up" => {
             let state = prepare_input_adapter(scheduler, id, has_image_adapter)
                 .map_err(io::Error::other)?;
-            publish_turns(&state, active, seen, None, true, None)?;
+            publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
             let idle_queue = command != "prompt" && !state.input_run_active();
             let mut result = submit_input(scheduler, &state, command, &request, false).await;
             if matches!(result, Err(Error::Admission(AdmissionError::Idle)))
@@ -334,7 +436,7 @@ async fn respond(
                 // before admission can clear its persisted failure record.
                 let settled = prepare_input_adapter(scheduler, id, has_image_adapter)
                     .map_err(io::Error::other)?;
-                publish_turns(&settled, active, seen, None, true, None)?;
+                publish_turns(scheduler, &settled, active, seen, tools, None, true, None)?;
                 result = submit_input(scheduler, &settled, command, &request, true)
                     .await.map(|(id, _)| (id, false));
             }
@@ -351,12 +453,17 @@ async fn respond(
         },
         "clear_queue" => scheduler.clear_input_queue(id).map(|withdrawn| {
             let (mut steering, mut follow_up) = (Vec::new(), Vec::new());
+            let mut inputs = Vec::new();
+            let include_content = request["includeContent"] == true;
             for input in withdrawn {
                 seen.insert(input.submission.id);
                 let queue = match input.mode {
                     InputMode::Steer => &mut steering,
                     InputMode::FollowUp => &mut follow_up,
                 };
+                if include_content {
+                    inputs.push(submission_message(&input.submission));
+                }
                 let text = input.submission.input_blocks.as_ref()
                     .and_then(|value| value.blocks.first())
                     .and_then(|block| block["text"].as_str())
@@ -364,7 +471,11 @@ async fn respond(
                     .unwrap_or(input.submission.content);
                 queue.push(text);
             }
-            Some(json!({"steering": steering, "followUp": follow_up}))
+            let mut result = json!({"steering": steering, "followUp": follow_up});
+            if include_content {
+                result["inputs"] = json!(inputs);
+            }
+            Some(result)
         }).map_err(|error| error.to_string()),
         "set_steering_mode" | "set_follow_up_mode" => {
             set_queue_mode(scheduler, id, command, &request)
@@ -374,15 +485,22 @@ async fn respond(
                 let settled = scheduler.wait(id).await;
                 let state = scheduler.conversation(id).map_err(io::Error::other)?;
                 publish_turns(
-                    &state, active, seen, None, false,
+                    scheduler, &state, active, seen, tools, None, false,
                     settled.as_ref().err().map(ToString::to_string),
                 )?;
                 settled.map(|_| None).map_err(|error| error.to_string())
             }
             Err(error) => Err(error.to_string()),
         },
+        "set_session_name" => match request["name"].as_str().map(pi_rs_core::sanitize_session_name) {
+            Some(name) if !name.is_empty() => scheduler
+                .set_session_name(id, &name)
+                .map(|_| None)
+                .map_err(|error| error.to_string()),
+            _ => Err("Session name cannot be empty".into()),
+        },
         "get_state" => scheduler.conversation(id).map(|state| {
-            Some(json!({
+            let mut data = json!({
                 "sessionId": id,
                 "model": {"id": model, "provider":"openai", "api":"openai-responses"},
                 "isStreaming": state.input_run_active(),
@@ -391,15 +509,38 @@ async fn respond(
                 "followUpMode": state.queue_modes.follow_up_mode,
                 "messageCount": messages(&state).len(),
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
-            }))
+            });
+            if let Some(name) = state.session_name() {
+                data["sessionName"] = json!(name);
+            }
+            Some(data)
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
-        "get_messages" => scheduler.conversation(id).map(|state| {
-            let mut data = json!({"messages":messages(&state)});
+        "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
+            // The last partial was already emitted on this RPC stream. Check that
+            // its request still owns the active attempt before returning it.
+            let live = active.as_ref()
+                .filter(|turn| turn.assistant_open && turn.attempt.is_some()
+                    && state.copyable_model_request_id(turn.submission) == turn.attempt)
+                .map(|turn| pi_rs_core::trim_ecmascript_whitespace(&turn.partial))
+                .filter(|text| !text.is_empty());
+            Some(live.or_else(|| state.latest_proven_interrupted_text())
+                .or_else(|| last_assistant_text(&state.messages))
+                .map_or_else(|| json!({}), |text| json!({"text": text})))
+        }).map_err(|error| error.to_string()),
+        "get_messages" => scheduler.conversation(id).and_then(|state| {
+            let ids = scheduler.message_render_ids(&state)?;
+            let pending_visible_inputs: Vec<_> = state.submissions.iter()
+                .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
+                .map(|input| input.id).collect();
+            let pending_visible_answers: HashSet<_> = state.submissions.iter()
+                .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
+                .filter_map(|input| state.answer_id(input.id)).collect();
+            let mut data = json!({"messages":messages_at(&state, state.context_generation(), &ids), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durableAssistantEventWatermark": ASSISTANT_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
-            Some(data)
+            Ok(Some(data))
         }).map_err(|error| error.to_string()),
         _ => Err("unsupported durable RPC command".into()),
     };
@@ -579,6 +720,7 @@ async fn advance(
     id: Uuid,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
+    tools: &mut Option<ToolEvents>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let running = scheduler
         .worker_activity()
@@ -594,15 +736,49 @@ async fn advance(
             .err()
             .map(|error| error.to_string())
     };
-    let view = scheduler.view_status(id)?;
-    publish_turns(&view.state, active, seen, Some(&view), running, failure)?;
+    let mut view = scheduler.view_status(id)?;
+    let tool_attempt = view.state.tool_attempt();
+    let state = if tools.is_some() {
+        let state = scheduler.conversation(id)?;
+        let model_request = |state: &Conversation| {
+            state
+                .submissions
+                .iter()
+                .find_map(|input| state.model_request_id(input.id))
+        };
+        if model_request(&state) != model_request(&view.state) {
+            view.live = None;
+        }
+        if state.tool_attempt() != view.state.tool_attempt() {
+            view.foreground_subagents.clear();
+        }
+        state
+    } else {
+        view.state.clone()
+    };
+    publish_turns(
+        scheduler,
+        &state,
+        active,
+        seen,
+        tools,
+        Some(&view),
+        running,
+        failure,
+    )?;
+    if let Some(tools) = tools {
+        tools.publish_progress(&state, tool_attempt, view.tool_progress.as_ref())?;
+    }
     Ok(running)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_turns(
+    scheduler: &Scheduler,
     state: &Conversation,
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
+    tools: &mut Option<ToolEvents>,
     view: Option<&ConversationStatusView>,
     running: bool,
     failure: Option<String>,
@@ -641,6 +817,9 @@ fn publish_turns(
             .ok_or_else(|| io::Error::other("active RPC input disappeared"))?
             .status;
         turn.emit_joined_inputs(state, seen, status)?;
+        if let Some(tools) = tools {
+            tools.publish(scheduler, state, turn)?;
+        }
         if running && !matches!(status, Status::Done { .. } | Status::Unanswered { .. }) {
             if let Some(view) = view {
                 turn.update_foreground_subagents(view.foreground_subagents.clone())?;
@@ -655,7 +834,10 @@ fn publish_turns(
             }
             return Ok(());
         }
-        turn.settle(state, failure.clone())?;
+        if let Some(tools) = tools {
+            tools.finish_pending_turn()?;
+        }
+        turn.settle(scheduler, state, failure.clone())?;
         *active = None;
     }
 }
@@ -669,7 +851,328 @@ fn message_update(message: Value, mut event: Value) -> io::Result<()> {
     }))
 }
 
+fn emit_committed_message(message: &Value) -> io::Result<()> {
+    emit(&json!({"type":"message_start","message":message}))?;
+    emit(&json!({"type":"message_end","message":message}))
+}
+
+fn emit_turn_end(message: &Value, results: &[Value]) -> io::Result<()> {
+    emit(&json!({"type":"turn_end", "message":message, "toolResults":results}))
+}
+
+struct PendingToolTurn {
+    assistant: Value,
+    results: Vec<Value>,
+    remaining: usize,
+}
+
+struct ToolEvents {
+    delivered: usize,
+    cursor: CommittedViewCursor,
+    previous_messages: Vec<Message>,
+    previous_projection: Value,
+    generation: Option<Uuid>,
+    answered_submission: Option<Uuid>,
+    partial: Option<(ToolAttempt, Value)>,
+    pending_turn: Option<PendingToolTurn>,
+}
+
+impl ToolEvents {
+    fn new(scheduler: &Scheduler, id: Uuid, state: &Conversation) -> io::Result<Self> {
+        // RPC startup has not scheduled the paused conversation yet. The
+        // saved state and cursor therefore describe the same initial boundary.
+        let cursor = scheduler
+            .committed_view_head(id)
+            .map_err(io::Error::other)?;
+        let generation = state.context_generation();
+        Ok(Self {
+            delivered: messages_at(state, generation, &[]).len(),
+            cursor,
+            previous_projection: projection_key(state, generation),
+            previous_messages: state.messages.clone(),
+            generation,
+            answered_submission: None,
+            partial: None,
+            pending_turn: None,
+        })
+    }
+
+    fn finish_pending_turn(&mut self) -> io::Result<()> {
+        if let Some(turn) = self.pending_turn.take() {
+            emit_turn_end(&turn.assistant, &turn.results)?;
+        }
+        Ok(())
+    }
+
+    fn publish_progress(
+        &mut self,
+        state: &Conversation,
+        observed_attempt: Option<ToolAttempt>,
+        progress: Option<&tool_progress::State>,
+    ) -> io::Result<()> {
+        let (Some(attempt), Some(call), Some(tool_progress::State::Running(Some(partial)))) =
+            (state.tool_attempt(), state.active_tool_call(), progress)
+        else {
+            self.partial = None;
+            return Ok(());
+        };
+        if Some(attempt) != observed_attempt
+            || self
+                .partial
+                .as_ref()
+                .is_some_and(|(previous, result)| *previous == attempt && result == partial)
+        {
+            return Ok(());
+        }
+        emit(&json!({
+            "type":"tool_execution_update",
+            "toolCallId":call.id,
+            "toolName":call.name,
+            "args":serde_json::from_str::<Value>(&call.arguments).ok(),
+            "partialResult":partial
+        }))?;
+        self.partial = Some((attempt, partial.clone()));
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        scheduler: &Scheduler,
+        state: &Conversation,
+        turn: &mut Turn,
+    ) -> io::Result<()> {
+        if self.answered_submission == Some(turn.submission) {
+            return Ok(());
+        }
+        let target = projection_key(state, state.context_generation());
+        if self.previous_projection == target {
+            return Ok(());
+        }
+        while let Some(frame) = scheduler
+            .next_committed_view(&self.cursor)
+            .map_err(io::Error::other)?
+        {
+            let (snapshot, generation) = projected_snapshot(state, &frame.value)?;
+            let projection = projection_key(&snapshot, generation);
+            if snapshot.messages != self.previous_messages || generation != self.generation {
+                let ids = scheduler
+                    .committed_message_render_ids(&frame)
+                    .map_err(io::Error::other)?;
+                if generation != self.generation
+                    && !snapshot.messages.starts_with(&self.previous_messages)
+                {
+                    if self.pending_turn.is_some() {
+                        return Err(io::Error::other(
+                            "context changed during an unfinished tool turn",
+                        ));
+                    }
+                    // All earlier observations were consumed in commit order. The
+                    // replacement contains retained messages and a summary, not a
+                    // new tool turn; later observations begin after this boundary.
+                    self.delivered = messages_at(&snapshot, generation, &ids).len();
+                } else {
+                    self.publish_snapshot(&snapshot, generation, &ids, turn)?;
+                }
+            }
+            self.previous_messages = snapshot.messages;
+            self.previous_projection = projection.clone();
+            self.generation = generation;
+            self.cursor = frame.cursor;
+            if projection == target || self.answered_submission == Some(turn.submission) {
+                break;
+            }
+        }
+        if self.previous_projection != target && self.answered_submission != Some(turn.submission) {
+            return Err(io::Error::other(
+                "current conversation has no matching committed observation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        state: &Conversation,
+        generation: Option<Uuid>,
+        ids: &[Option<Uuid>],
+        turn: &mut Turn,
+    ) -> io::Result<()> {
+        let history = messages_at(state, generation, ids);
+        for (index, message) in history.iter().enumerate().skip(self.delivered) {
+            self.delivered = index + 1;
+            if let Some(invocations) = message["durableInvocations"].as_array() {
+                self.finish_pending_turn()?;
+                let text = message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !turn.assistant_open || !text.starts_with(&turn.partial) {
+                    turn.begin_attempt(None)?;
+                }
+                let assistant = turn.finish_attempt(&text, None, message.clone())?;
+                turn.users.push(assistant.clone());
+                self.pending_turn = Some(PendingToolTurn {
+                    assistant,
+                    results: Vec::with_capacity(invocations.len()),
+                    remaining: invocations.len(),
+                });
+                for invocation in invocations {
+                    let call = &invocation["call"];
+                    let args = call["arguments"]
+                        .as_str()
+                        .and_then(|args| serde_json::from_str::<Value>(args).ok());
+                    emit(&json!({
+                        "type":"tool_execution_start",
+                        "toolCallId":call["id"],
+                        "toolName":call["name"],
+                        "args":args,
+                        "durableInvocation":invocation
+                    }))?;
+                }
+            } else if message["role"] == "toolResult" {
+                emit(&json!({
+                    "type":"tool_execution_end",
+                    "toolCallId":message["toolCallId"],
+                    "toolName":message["toolName"],
+                    "result":{"content":message["content"],"details":message["details"]},
+                    "isError":message["isError"],
+                    "durableInvocation":message["durableInvocation"],
+                    "durableOutcome":message["durableOutcome"]
+                }))?;
+                emit_committed_message(message)?;
+                turn.users.push(message.clone());
+                if let Some(pending) = &mut self.pending_turn {
+                    pending.results.push(message.clone());
+                    pending.remaining -= 1;
+                    if pending.remaining == 0 {
+                        self.finish_pending_turn()?;
+                    }
+                }
+            } else if message["role"] == "assistant" {
+                self.finish_pending_turn()?;
+                // The terminal assistant message belongs to this submission.
+                // Leave later tool frames for the next queued run if both
+                // runs completed between two polling ticks.
+                self.answered_submission = Some(turn.submission);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn projected_snapshot(
+    current: &Conversation,
+    value: &Value,
+) -> io::Result<(Conversation, Option<Uuid>)> {
+    let mut snapshot = current.clone();
+    snapshot.messages = serde_json::from_value(value["messages"].clone())?;
+    snapshot.content_blocks = match value.get("content_blocks") {
+        Some(blocks) => serde_json::from_value(blocks.clone())?,
+        None => Default::default(),
+    };
+    snapshot.tool_results = serde_json::from_value(value["tool_results"].clone())?;
+    snapshot.submissions = serde_json::from_value(value["submissions"].clone())?;
+    let generation = match value.get("context_generation") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => current.context_generation(),
+    };
+    Ok((snapshot, generation))
+}
+
+fn projection_key(state: &Conversation, generation: Option<Uuid>) -> Value {
+    json!({
+        "messages": state.messages,
+        "content_blocks": state.content_blocks,
+        "tool_results": state.tool_results,
+        "submissions": state.submissions,
+        "context_generation": generation,
+    })
+}
+
+fn projected_call_id(
+    occurrence: Option<Uuid>,
+    generation: Option<Uuid>,
+    index: usize,
+    ordinal: usize,
+) -> Uuid {
+    if let Some(occurrence) = occurrence {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"pi-rs durable RPC stable invocation\0");
+        digest.update(occurrence.as_bytes());
+        digest.update((ordinal as u64).to_be_bytes());
+        let bytes = digest.finalize();
+        return Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"));
+    }
+    let Some(generation) = generation else {
+        return Uuid::from_u128(((index as u128) << 64) | (ordinal as u128 + 1));
+    };
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"pi-rs durable RPC invocation\0");
+    digest.update(generation.as_bytes());
+    digest.update((index as u64).to_be_bytes());
+    digest.update((ordinal as u64).to_be_bytes());
+    let bytes = digest.finalize();
+    Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"))
+}
+
+fn last_assistant_text(messages: &[Message]) -> Option<&str> {
+    let content = messages.iter().rev().find_map(|message| match message {
+        Message::Assistant { content, calls, .. }
+            if calls.is_empty() || !pi_rs_core::trim_ecmascript_whitespace(content).is_empty() =>
+        {
+            Some(content.as_str())
+        }
+        _ => None,
+    })?;
+    let text = pi_rs_core::trim_ecmascript_whitespace(content);
+    (!text.is_empty()).then_some(text)
+}
+
 fn messages(state: &Conversation) -> Vec<Value> {
+    messages_at(state, state.context_generation(), &[])
+}
+
+fn messages_at(state: &Conversation, generation: Option<Uuid>, ids: &[Option<Uuid>]) -> Vec<Value> {
+    let mut pending: HashMap<&str, VecDeque<Invocation>> = HashMap::new();
+    let mut metadata_by_block = HashMap::new();
+    let mut legacy_metadata: HashMap<&str, VecDeque<Option<_>>> = HashMap::new();
+    let mut visible_text_results: HashMap<&str, usize> = HashMap::new();
+    for (index, message) in state.messages.iter().enumerate() {
+        if let Message::Tool { call_id, .. } = message
+            && !state.content_blocks.contains_key(&index)
+        {
+            *visible_text_results.entry(call_id).or_default() += 1;
+        }
+    }
+    for result in &state.tool_results {
+        if let Some(id) = result.content_block_id {
+            metadata_by_block.insert(id, result);
+        } else {
+            legacy_metadata
+                .entry(&result.call_id)
+                .or_default()
+                .push_back(Some(result));
+        }
+    }
+    // Compaction keeps a suffix of complete turns while result metadata also
+    // retains older operations. Align repeated provider call IDs to the visible
+    // suffix, and leave older legacy results without metadata unassociated.
+    for (id, metadata) in &mut legacy_metadata {
+        let visible = visible_text_results.get(id).copied().unwrap_or(0);
+        while metadata.len() > visible {
+            let _ = metadata.pop_front();
+        }
+        while metadata.len() < visible {
+            metadata.push_front(None);
+        }
+    }
     state
         .messages
         .iter()
@@ -679,10 +1182,110 @@ fn messages(state: &Conversation) -> Vec<Value> {
                 || text_message("user", content),
                 |value| user_message(&value.blocks),
             )),
-            Message::Assistant { content, .. } => Some(text_message("assistant", content)),
+            Message::Assistant { content, calls, .. } => {
+                let mut message = text_message("assistant", content);
+                if let Some(Some(id)) = ids.get(index) {
+                    message["durableMessageId"] = json!(id);
+                }
+                if !calls.is_empty() {
+                    let invocations: Vec<_> = calls
+                        .iter()
+                        .enumerate()
+                        .map(|(ordinal, call)| {
+                            // A transcript-occurrence identity for rendering. Provider
+                            // call IDs may repeat in one conversation.
+                            let invocation = Invocation {
+                                operation_id: projected_call_id(
+                                    ids.get(index).copied().flatten(),
+                                    generation,
+                                    index,
+                                    ordinal,
+                                ),
+                                call: call.clone(),
+                            };
+                            pending
+                                .entry(&call.id)
+                                .or_default()
+                                .push_back(invocation.clone());
+                            invocation
+                        })
+                        .collect();
+                    let blocks = message["content"].as_array_mut().unwrap();
+                    blocks.extend(calls.iter().map(tool_call_block));
+                    message["stopReason"] = json!("toolUse");
+                    message["durableInvocations"] = json!(invocations);
+                }
+                Some(message)
+            }
+            Message::Tool {
+                call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let invocation = pending.get_mut(call_id.as_str())?.pop_front()?;
+                let blocks = state.content_blocks.get(&index);
+                let result = match blocks {
+                    Some(blocks) => metadata_by_block
+                        .get(&blocks.message_id)
+                        .copied()
+                        .filter(|result| result.call_id == *call_id),
+                    None => legacy_metadata
+                        .get_mut(call_id.as_str())
+                        .and_then(VecDeque::pop_front)
+                        .flatten(),
+                };
+                let is_error = result.map_or(*is_error, |result| result.is_error);
+                let details = result.and_then(|result| result.details.clone());
+                let mut message = text_message("toolResult", content);
+                let outcome = if let Some(blocks) = blocks {
+                    message["content"] = json!(blocks.blocks);
+                    let data = json!({"content":blocks.blocks, "isError":is_error});
+                    let attachments = result
+                        .map(|value| value.attachments.clone())
+                        .unwrap_or_default();
+                    match details.clone() {
+                        Some(details) => Outcome::StructuredWithDetails {
+                            data,
+                            attachments,
+                            details,
+                        },
+                        None => Outcome::Structured { data, attachments },
+                    }
+                } else {
+                    Outcome::TextResult {
+                        output: content.clone(),
+                        details: details.clone(),
+                        is_error,
+                    }
+                };
+                message["toolCallId"] = json!(call_id);
+                message["toolName"] = json!(invocation.call.name);
+                message["isError"] = json!(is_error);
+                message["details"] = json!(details);
+                message["durableInvocation"] = json!(invocation);
+                message["durableOutcome"] = json!(outcome);
+                Some(message)
+            }
             _ => None,
         })
         .collect()
+}
+
+fn tool_call_block(call: &ToolCall) -> Value {
+    json!({
+        "type":"toolCall",
+        "id":call.id,
+        "name":call.name,
+        "arguments":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null)
+    })
+}
+
+fn submission_message(input: &Submission) -> Value {
+    input.input_blocks.as_ref().map_or_else(
+        || text_message("user", &input.content),
+        |value| user_message(&value.blocks),
+    )
 }
 
 fn user_message(blocks: &[Value]) -> Value {
@@ -695,4 +1298,210 @@ fn text_message(role: &str, text: &str) -> Value {
         message["stopReason"] = json!("stop");
     }
     message
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    use super::*;
+
+    // The public CLI currently does not expose custom keyed tools.
+    #[tokio::test]
+    async fn answer_occurrence_resolves_terminating_and_normal_tool_rounds() {
+        use futures_util::{StreamExt, stream};
+        use pi_rs_core::{
+            CancellationToken, ExtensionState, Model, ModelEvent, ModelRequest, ModelStream,
+            Outcome, ToolCall, ToolContext, ToolReply, ToolSpec,
+        };
+        use pi_rs_durable::{
+            keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
+            recovery::{ReplayPolicy, UncertainPolicy},
+            reset::ToolControl,
+            runtime::{Config, Harness, Options},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct ToolModel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Model for ToolModel {
+            async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                Ok(stream::iter(vec![
+                    Ok(ModelEvent::Text("answer before tool".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                            vec![ToolCall {
+                                id: "call".into(),
+                                name: "stop".into(),
+                                arguments: "{}".into(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        usage: None,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+        struct StopTool(bool);
+        #[async_trait::async_trait]
+        impl KeyedTool for StopTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "stop".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            async fn invoke(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                _: KeyedHost,
+            ) -> ToolReply {
+                unreachable!()
+            }
+            async fn invoke_controlled(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                _: KeyedHost,
+            ) -> (ToolReply, ToolControl) {
+                (
+                    Outcome::Succeeded("ok".into()).into(),
+                    ToolControl {
+                        terminate: self.0,
+                        ..Default::default()
+                    },
+                )
+            }
+        }
+        for terminate in [false, true] {
+            let options = || Options {
+                model: Arc::new(ToolModel(AtomicUsize::new(0))),
+                tools: vec![
+                    Arc::new(KeyedToolAdapter::new(StopTool(terminate)))
+                        .register(ReplayPolicy::Safe),
+                ],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let mut harness = Harness::open_paused(&db, options()).unwrap();
+            let id = harness
+                .create_conversation(Config {
+                    model: "test".into(),
+                    system_prompt: String::new(),
+                    max_output_tokens: 32,
+                })
+                .unwrap();
+            let submission = harness
+                .submit_and_run(id, None, "prompt".into(), &CancellationToken::new())
+                .await
+                .unwrap();
+            let state = harness.conversation(id).unwrap();
+            assert!(state.submissions.iter().any(|input| input.id == submission
+            && matches!(&input.status, Status::Done { answer } if answer == "answer before tool")));
+            let ids = harness.message_render_ids(&state).unwrap();
+            let assistants: Vec<_> = state
+                .messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, message)| match message {
+                    Message::Assistant { content, calls, .. }
+                        if content == "answer before tool" =>
+                    {
+                        Some((ids[index].unwrap(), calls.is_empty()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(assistants.len(), if terminate { 1 } else { 2 });
+            assert!(!assistants[0].1);
+            if !terminate {
+                assert!(assistants[1].1);
+                assert_ne!(assistants[0].0, assistants[1].0);
+            }
+            let actual_id = assistants.last().unwrap().0;
+            drop(harness);
+            let scheduler = Scheduler::open_paused(&db, options()).unwrap();
+            assert_eq!(
+                answer_occurrence_id(&scheduler, id, submission, "answer before tool").unwrap(),
+                Some(actual_id),
+                "terminal occurrence for terminate={terminate}"
+            );
+            assert_eq!(
+                answer_occurrence_id(&scheduler, id, submission, "different text").unwrap(),
+                None
+            );
+            scheduler.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn tool_identity_follows_occurrence_across_compaction() {
+        let occurrence = Uuid::new_v4();
+        let before = projected_call_id(Some(occurrence), Some(Uuid::new_v4()), 12, 0);
+        let after = projected_call_id(Some(occurrence), Some(Uuid::new_v4()), 2, 0);
+        assert_eq!(before, after);
+        assert_ne!(before, projected_call_id(Some(occurrence), None, 2, 1));
+        assert_ne!(before, projected_call_id(Some(Uuid::new_v4()), None, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod last_assistant_text_tests {
+    use super::*;
+
+    fn assistant(content: &str, with_call: bool) -> Message {
+        Message::Assistant {
+            content: content.into(),
+            calls: if with_call {
+                vec![ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+            replay: None,
+        }
+    }
+
+    #[test]
+    fn skips_textless_tool_calls_but_not_empty_final_replies() {
+        assert_eq!(last_assistant_text(&[]), None);
+        let prior = assistant("  earlier answer \n", false);
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant(" next ", true)]),
+            Some("next")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", false)]),
+            None
+        );
+        assert_eq!(last_assistant_text(&[assistant("\u{feff}", false)]), None);
+        assert_eq!(
+            last_assistant_text(&[assistant("\u{0085}", false)]),
+            Some("\u{0085}")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("\u{feff}", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior, assistant("\u{0085}", true)]),
+            Some("\u{0085}")
+        );
+    }
 }

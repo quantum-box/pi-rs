@@ -400,6 +400,14 @@ fn latest_conversation_documents_fork_current_values_without_retaining_payload_h
     );
 
     let child = harness.fork_at(root, cut).unwrap();
+    let ancestry = harness.fork_parent(child).unwrap().unwrap();
+    assert_eq!(ancestry.conversation, root);
+    assert_eq!(ancestry.source, root);
+    assert_eq!(ancestry.source_observation, cut.0);
+    assert_eq!(
+        ancestry.boundary,
+        pi_rs_durable::runtime::ForkBoundary::Observation
+    );
     let copied = harness
         .session_transaction(child, |tx| {
             assert!(tx.read_latest_document(&initial, "")?.is_none());
@@ -437,6 +445,330 @@ fn latest_conversation_documents_fork_current_values_without_retaining_payload_h
                 .edit_latest_document(&current, "", |_| Ok(())))
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn unified_history_resumes_latest_document_invalidations_after_reopen() {
+    use pi_rs_durable::document::{
+        ConversationDocument, DefinedDocumentFork, LatestConversationDocument, LatestDocumentFork,
+    };
+    use std::{
+        num::{NonZeroU32, NonZeroUsize},
+        time::Duration,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let conversation = harness.create_conversation(config()).unwrap();
+    let unrelated = harness.create_conversation(config()).unwrap();
+    let latest = LatestConversationDocument {
+        kind: "latest".into(),
+        version: NonZeroU32::MIN,
+        initial: object(1),
+        fork: LatestDocumentFork::Current,
+    };
+    let historical = ConversationDocument {
+        kind: "historical".into(),
+        version: NonZeroU32::MIN,
+        initial: object(1),
+        fork: DefinedDocumentFork::AsOf,
+    };
+    let expected = Address {
+        scope: conversation.to_string(),
+        name: latest.kind.clone(),
+        key: "left".into(),
+    };
+    let cursor = harness.unified_history_from_now(conversation).unwrap();
+    harness
+        .session_transaction(conversation, |tx| {
+            tx.edit_latest_document(&latest, "left", |_| Ok(()))?;
+            tx.edit_defined_document(&historical, "", |_| Ok(()))
+        })
+        .unwrap();
+    let interval = Duration::from_millis(5);
+    let limit = NonZeroUsize::MIN;
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.watch_unified_history(&cursor, limit, interval),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        first.commits[0].latest_document_changes,
+        std::slice::from_ref(&expected)
+    );
+    assert_eq!(first.commits[0].documents.len(), 1);
+    let resume = serde_json::to_vec(&first.next).unwrap();
+
+    harness
+        .session_transaction(unrelated, |tx| {
+            tx.edit_latest_document(&latest, "unrelated", |_| Ok(()))
+        })
+        .unwrap();
+    harness
+        .session_transaction(conversation, |tx| {
+            tx.edit_latest_document(&latest, "left", |value| {
+                *value = object(2);
+                Ok(())
+            })?;
+            tx.edit_latest_document(&latest, "right", |_| Ok(()))
+        })
+        .unwrap();
+    harness
+        .session_transaction(conversation, |tx| {
+            tx.retire_latest_document(&latest, "left")
+        })
+        .unwrap();
+    drop(harness);
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let cursor = serde_json::from_slice(&resume).unwrap();
+    let watch = async |cursor: &pi_rs_durable::runtime::UnifiedHistoryCursor| {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            harness.watch_unified_history(cursor, limit, interval),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let updated = watch(&cursor).await;
+    let right = Address {
+        key: "right".into(),
+        ..expected.clone()
+    };
+    assert!(updated.has_more);
+    assert_eq!(
+        updated.commits[0].latest_document_changes,
+        [expected.clone(), right]
+    );
+    assert!(updated.commits[0].documents.is_empty());
+    let retired = watch(&updated.next).await;
+    assert_eq!(retired.commits[0].latest_document_changes, [expected]);
+    assert!(retired.commits[0].sequence > updated.commits[0].sequence);
+    assert!(
+        harness
+            .session_transaction(conversation, |tx| {
+                tx.read_latest_document(&latest, "left")
+            })
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn unified_history_scopes_shared_documents_to_the_current_membership() {
+    use pi_rs_durable::{document::SessionDocument, session_membership::SessionMembership};
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let reader = harness.create_conversation(config()).unwrap();
+    let peer = harness.create_conversation(config()).unwrap();
+    let store = Store::open(&path).unwrap();
+    let members = SessionMembership::new(&store);
+    let session = members.create().unwrap();
+    members.enroll(session, peer).unwrap();
+    let shared = SessionDocument {
+        kind: "shared".into(),
+        version: NonZeroU32::MIN,
+        initial: object(1),
+    };
+    let limit = NonZeroUsize::new(16).unwrap();
+    let changes = |harness: &Harness| {
+        let cursor = harness.unified_history_start(reader, false).unwrap();
+        let page = harness.unified_history(&cursor, limit).unwrap();
+        assert!(!page.has_more);
+        page.commits
+            .into_iter()
+            .flat_map(|commit| commit.session_document_changes)
+            .collect::<Vec<_>>()
+    };
+    harness
+        .session_transaction(peer, |tx| {
+            tx.edit_session_document(&shared, "before", |_| Ok(()))
+        })
+        .unwrap();
+    members.enroll(session, reader).unwrap();
+    harness
+        .session_transaction(peer, |tx| {
+            tx.edit_session_document(&shared, "first", |_| Ok(()))
+        })
+        .unwrap();
+    let first = Address {
+        scope: session.to_string(),
+        name: shared.kind.clone(),
+        key: "first".into(),
+    };
+    assert_eq!(changes(&harness), std::slice::from_ref(&first));
+
+    members.revoke(session, reader).unwrap();
+    assert!(changes(&harness).is_empty());
+    harness
+        .session_transaction(peer, |tx| {
+            tx.edit_session_document(&shared, "while absent", |_| Ok(()))
+        })
+        .unwrap();
+    members.enroll(session, reader).unwrap();
+    assert!(changes(&harness).is_empty());
+    harness
+        .session_transaction(peer, |tx| tx.retire_session_document(&shared, "first"))
+        .unwrap();
+    assert_eq!(changes(&harness), [first]);
+}
+
+#[test]
+fn oversized_current_document_frames_do_not_block_earlier_history_pages() {
+    use pi_rs_durable::{
+        document::{LatestConversationDocument, LatestDocumentFork, SessionDocument},
+        session_membership::SessionMembership,
+    };
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let store = Store::open(&path).unwrap();
+    let members = SessionMembership::new(&store);
+    let latest = LatestConversationDocument {
+        kind: "latest".into(),
+        version: NonZeroU32::MIN,
+        initial: object(1),
+        fork: LatestDocumentFork::Current,
+    };
+    let shared = SessionDocument {
+        kind: "shared".into(),
+        version: NonZeroU32::MIN,
+        initial: object(1),
+    };
+    for shared_only in [false, true] {
+        let conversation = harness.create_conversation(config()).unwrap();
+        let session = members.create().unwrap();
+        members.enroll(session, conversation).unwrap();
+        harness
+            .session_transaction(conversation, |tx| {
+                for index in 0..257 {
+                    let key = index.to_string();
+                    if shared_only {
+                        tx.edit_session_document(&shared, &key, |_| Ok(()))?;
+                    } else {
+                        tx.edit_latest_document(&latest, &key, |_| Ok(()))?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let cursor = harness.unified_history_start(conversation, false).unwrap();
+        let page = harness.unified_history(&cursor, NonZeroUsize::MIN).unwrap();
+        assert!(page.has_more);
+        assert!(!page.commits[0].snapshots.is_empty());
+        assert!(page.commits[0].latest_document_changes.is_empty());
+        assert!(page.commits[0].session_document_changes.is_empty());
+        let result = harness.unified_history(&page.next, NonZeroUsize::MIN);
+        assert!(matches!(
+            result,
+            Err(Error::Storage(durable_store::Error::DocumentFrameTooLarge)
+                | Error::Document(DocumentError::Store(
+                    durable_store::Error::DocumentFrameTooLarge
+                )))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn latest_conversation_watch_tracks_its_address_and_delivers_replacements() {
+    use pi_rs_durable::{
+        document::{LatestConversationDocument, LatestDocumentFork},
+        runtime::ViewWatchEnd,
+    };
+    use std::{num::NonZeroU32, time::Duration};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut harness = Harness::open_paused(&path, options()).unwrap();
+        let parent = harness.create_conversation(config()).unwrap();
+        let definition = LatestConversationDocument {
+            kind: "live".into(),
+            version: NonZeroU32::MIN,
+            initial: object(0),
+            fork: LatestDocumentFork::Current,
+        };
+        let cancel = pi_rs_core::CancellationToken::new();
+        // With a long poll interval, local commits update via notifications.
+        let interval = Duration::from_secs(60);
+        assert!(
+            harness
+                .watch_latest_document(parent, &definition, "", interval, cancel.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            harness
+                .watch_latest_document(Uuid::new_v4(), &definition, "", interval, cancel.clone())
+                .is_err()
+        );
+        harness
+            .session_transaction(parent, |tx| {
+                tx.edit_latest_document(&definition, "", |_| Ok(()))
+            })
+            .unwrap();
+        let mut watch = harness
+            .watch_latest_document(parent, &definition, "", interval, cancel.clone())
+            .unwrap()
+            .unwrap();
+        let initial = watch.value().clone();
+        let child = harness.fork(parent).unwrap();
+        harness
+            .session_transaction(child, |tx| {
+                tx.edit_latest_document(&definition, "", |doc| {
+                    *doc = object(99);
+                    Ok(())
+                })
+            })
+            .unwrap();
+
+        let update = async {
+            tokio::task::yield_now().await;
+            harness
+                .session_transaction(parent, |tx| {
+                    tx.edit_latest_document(&definition, "", |doc| {
+                        *doc = object(1);
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        };
+        let (frame, ()) = tokio::join!(watch.next(), update);
+        let frame = frame.unwrap().unwrap();
+        assert_eq!(frame.value.value, object(1));
+        assert!(!frame.retired);
+        assert_eq!(frame.operations, vec![json!(["r", {"n": 1}])]);
+        assert_eq!(initial.value, object(0));
+
+        harness
+            .session_transaction(parent, |tx| tx.retire_latest_document(&definition, ""))
+            .unwrap();
+        let retired = watch.next().await.unwrap().unwrap();
+        assert!(retired.retired);
+        assert_eq!(retired.value.incarnation, initial.incarnation);
+        assert!(retired.operations.is_empty());
+        harness
+            .session_transaction(parent, |tx| {
+                tx.edit_latest_document(&definition, "", |_| Ok(()))
+            })
+            .unwrap();
+        let recreated = watch.next().await.unwrap().unwrap();
+        assert_ne!(recreated.value.incarnation, initial.incarnation);
+        assert_eq!(recreated.operations, vec![json!(["r", {"n": 0}])]);
+        cancel.cancel();
+        assert!(watch.next().await.unwrap().is_none());
+        assert_eq!(watch.end_reason(), Some(&ViewWatchEnd::Aborted));
+    })
+    .await
+    .expect("local commits should wake current document watches");
 }
 
 #[test]

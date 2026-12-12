@@ -8975,6 +8975,7 @@ mod tests {
     #[tokio::test]
     async fn shell_timeout_retains_partial_output_and_rejects_invalid_values() {
         let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
         let tool = CodingTool {
             root: root.path().to_path_buf(),
             unrestricted: false,
@@ -8985,22 +8986,43 @@ mod tests {
                 Kind::Bash
             },
         };
-        let (command, timeout) = if cfg!(windows) {
-            ("Write-Output before; Start-Sleep -Seconds 20", 5.0)
+        let command = if cfg!(windows) {
+            "Write-Output before; Set-Content -Path ready -Value ready; Start-Sleep -Seconds 300"
         } else {
-            ("printf before; sleep 5", 0.05)
+            "printf before; printf ready > ready; sleep 300"
         };
-        let Outcome::Failed(error) = tool
-            .bash(
-                &json!({"command":command, "timeout":timeout}),
-                &pi_rs::CancellationToken::new(),
-            )
+        let cancellation = pi_rs::CancellationToken::new();
+        let _cleanup = cancellation.clone().drop_guard();
+        let mut task = tokio::spawn(async move {
+            tool.bash(&json!({"command":command, "timeout":120}), &cancellation)
+                .await
+        });
+
+        // The child uses wall time. Wait until it has written stdout before
+        // advancing Tokio's clock so shell startup cannot consume the deadline.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ready.exists() {
+                tokio::select! {
+                    outcome = &mut task => panic!("shell ended before readiness: {outcome:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .expect("shell readiness timed out");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut task)
             .await
-        else {
-            panic!("expected a timeout")
+            .expect("shell did not finish after advancing the clock")
+            .expect("shell task panicked");
+        let Outcome::Failed(error) = outcome else {
+            panic!("expected a timeout, got {outcome:?}")
         };
-        assert!(error.contains("before"));
-        assert!(error.contains(&format!("timed out after {timeout}")));
+        assert!(error.contains("timed out after 120 seconds"), "{error}");
+        assert!(error.contains("before"), "{error}");
         assert_eq!(shell_timeout(&json!({}), false).unwrap(), None);
         for value in [json!(0), json!(-1), json!(null), json!("1"), json!(2147484)] {
             assert!(shell_timeout(&json!({"timeout":value}), false).is_err());
@@ -9036,52 +9058,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn shell_timeout_can_advance_after_process_readiness() {
-        let root = tempfile::tempdir().unwrap();
-        let ready = root.path().join("ready");
-        let tool = CodingTool {
-            root: root.path().to_path_buf(),
-            unrestricted: false,
-            shell: ShellConfig::default(),
-            kind: Kind::Bash,
-        };
-        let cancellation = pi_rs::CancellationToken::new();
-        let _cleanup = cancellation.clone().drop_guard();
-        let mut task = tokio::spawn(async move {
-            tool.shell(
-                &json!({"command":"printf ready > ready; sleep 300", "timeout":120}),
-                &cancellation,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !ready.exists() {
-                tokio::select! {
-                    result = &mut task => panic!("shell ended before readiness: {}", match result {
-                        Ok(Ok(_)) => "unexpected success".into(),
-                        Ok(Err(error)) => error.to_string(),
-                        Err(error) => error.to_string(),
-                    }),
-                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-            }
-        })
-        .await
-        .expect("shell readiness timed out");
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(121)).await;
-        tokio::time::resume();
-        let result = tokio::time::timeout(Duration::from_secs(10), &mut task)
-            .await
-            .expect("shell did not finish after advancing the clock")
-            .expect("shell task panicked");
-        assert!(
-            matches!(result, Err(Error::Config(message)) if message.contains("timed out after 120 seconds"))
-        );
     }
 
     #[cfg(unix)]

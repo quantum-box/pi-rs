@@ -271,7 +271,16 @@ impl Broker {
         id: Uuid,
         context: ChromeRenderContext,
     ) -> Option<impl Future<Output = Option<RenderedExtensionRows>> + Send + use<>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let budget = Duration::from_millis(500);
+        #[cfg(all(test, unix))]
+        let budget = if matches!(context, ChromeRenderContext::Widget { .. })
+            && terminal_fixture_deadline_mode().is_some()
+        {
+            Duration::from_secs(60)
+        } else {
+            budget
+        };
+        let deadline = tokio::time::Instant::now() + budget;
         let (renderer, cancellation, slot, widget_guard) =
             if let ChromeRenderContext::Widget { key, .. } = &context {
                 let widgets = self.widgets.lock().expect("extension widgets");
@@ -798,6 +807,13 @@ impl ExtensionUi for Broker {
         }
         Ok(value)
     }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn terminal_fixture_deadline_mode() -> Option<String> {
+    std::env::var("PI_RS_TEST_TERMINAL_DEADLINES")
+        .ok()
+        .filter(|mode| matches!(mode.as_str(), "success" | "apply-timeout"))
 }
 
 #[cfg(test)]

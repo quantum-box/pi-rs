@@ -48,6 +48,7 @@ mod meta_auth;
 mod model_auth;
 mod model_listing;
 mod model_profiles;
+mod model_sampling;
 mod model_selection;
 mod model_thinking_levels;
 mod models_json;
@@ -94,7 +95,7 @@ type RpcModelImages = std::sync::Arc<std::sync::Mutex<rpc::ModelImageCache>>;
     version,
     about,
     args_override_self = true,
-    after_help = "Pi aliases: -v (--version), -nt (--no-tools), -nbt (--no-builtin-tools), -xt (--exclude-tools), -ne (--no-extensions), -ns (--no-skills), -np (--no-prompt-templates), -nc (--no-context-files), -na (--no-approve).\nUse pi-rs --durable --help for the experimental durable text CLI."
+    after_help = "Pi aliases: -v (--version), -nt (--no-tools), -nbt (--no-builtin-tools), -xt (--exclude-tools), -ne (--no-extensions), -ns (--no-skills), -np (--no-prompt-templates), -nc (--no-context-files), -na (--no-approve).\nUse pi-rs --durable --help for the experimental Durable CLI, or pi-rs --durable --tui for its terminal interface."
 )]
 struct Cli {
     /// Config directory for settings, authentication, and resources.
@@ -114,6 +115,8 @@ struct Cli {
     selection_discovery_pending: bool,
     #[arg(skip)]
     discovered_models: Vec<(String, String)>,
+    #[arg(skip)]
+    llama_chat_catalog: Option<std::sync::Arc<operation_models::LlamaChatCatalog>>,
     #[arg(skip)]
     rpc_model_images: RpcModelImages,
     #[arg(skip)]
@@ -489,6 +492,40 @@ impl Cli {
             )
     }
 
+    fn llama_chat_model(&self) -> Option<&operation_models::LlamaChatModel> {
+        let endpoint = self.model_endpoint_for(&self.provider, Some(&self.model));
+        let catalog = self.llama_chat_catalog.as_ref()?;
+        catalog
+            .matches(self, &self.provider, endpoint)
+            .then(|| catalog.models.get(&self.model))
+            .flatten()
+    }
+
+    async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
+        let Some(provider) = self.model_profiles.provider("llama.cpp") else {
+            return;
+        };
+        let selected = provider == self.provider && !self.model.is_empty();
+        let endpoint = if selected {
+            self.model_endpoint_for(&provider, Some(&self.model))
+        } else {
+            self.endpoint_for(&provider)
+        };
+        if self.llama_chat_catalog.as_ref().is_some_and(|catalog| {
+            catalog.matches(self, &provider, endpoint)
+                && (!selected || catalog.models.contains_key(&self.model))
+        }) {
+            return;
+        }
+        let probe = selected && self.allow_model_probes();
+        if let Some(catalog) =
+            operation_models::llama_chat_models(self, &provider, endpoint, probe, cache_policy)
+                .await
+        {
+            self.llama_chat_catalog = Some(catalog);
+        }
+    }
+
     fn effective_context_window(&self) -> Option<u32> {
         self.context_window.or_else(|| {
             self.model_profiles
@@ -501,6 +538,7 @@ impl Cli {
         self.model_profiles
             .model(&self.provider, &self.model)
             .and_then(|model| model.max_tokens)
+            .or_else(|| self.llama_chat_model().map(|model| model.context_window))
             .map_or(self.max_output_tokens, |max| {
                 self.max_output_tokens.min(max)
             })
@@ -614,8 +652,20 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
-        self.model_keys
-            .credential(provider, endpoint)
+        let saved = self.model_keys.credential(provider, endpoint);
+        if provider.id() == "llama.cpp"
+            && let Some(expected) = profiles.llama_router(endpoint)
+        {
+            // A generated route has no models.json authorization for an unbound key.
+            return saved.cloned().or_else(|| {
+                let (root, key) =
+                    operation_models::configured_llama_chat_router(&self.model_keys, |name| {
+                        std::env::var(name).ok()
+                    })?;
+                (root == *expected).then_some(key).flatten()
+            });
+        }
+        saved
             .or_else(|| {
                 self.model_keys
                     .custom_credential(provider, endpoint, profiles)
@@ -743,36 +793,41 @@ impl Cli {
         direct: bool,
     ) -> Result<providers::Client> {
         let endpoint = self.model_endpoint_for(provider, model);
+        let llama_router = (provider.id() == "llama.cpp")
+            .then(|| self.model_profiles.llama_router(endpoint))
+            .flatten();
+        let direct = direct || llama_router.is_some_and(operation_models::plain_http_loopback);
         let adapter = model.map_or_else(
             || provider.adapter(),
             |model| self.model_profiles.model_adapter(provider, model),
         );
         let (credential, settings) =
             self.model_request_authorization(&self.model_profiles, provider, endpoint, model);
-        if model.is_some_and(str::is_empty)
+        let client = if model.is_some_and(str::is_empty)
             || settings.has_command()
             || credential
                 .as_ref()
                 .is_some_and(model_auth::Credential::requires_resolution)
         {
-            return providers::Client::deferred(
-                provider.clone(),
-                adapter,
-                endpoint,
-                credential,
-                settings,
-            )
-            .with_http_settings_for_route(&self.settings, None, direct);
-        }
-        let token = credential
-            .as_ref()
-            .and_then(model_auth::Credential::literal)
-            .map(str::to_owned);
-        let headers = settings.static_headers(provider, token.as_deref())?;
-        provider
-            .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
-            .with_headers(headers)
-            .with_http_settings_for_route(&self.settings, settings.environment(), direct)
+            providers::Client::deferred(provider.clone(), adapter, endpoint, credential, settings)
+                .with_http_settings_for_route(&self.settings, None, direct)?
+        } else {
+            let token = credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal)
+                .map(str::to_owned);
+            let headers = settings.static_headers(provider, token.as_deref())?;
+            provider
+                .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
+                .with_headers(headers)
+                .with_http_settings_for_route(&self.settings, settings.environment(), direct)?
+        };
+        // A llama.cpp router does not serve Ollama's native capability endpoints.
+        Ok(if llama_router.is_some() {
+            client.with_context_probes(false)
+        } else {
+            client
+        })
     }
 
     fn activate_provider(&mut self, provider: Provider, model: Option<&str>) -> Result<()> {
@@ -1721,6 +1776,12 @@ impl Cli {
             }
         }
         self.selection_workspace = Some(self.workspace.clone());
+        if let Some(catalog) = catalogs
+            .iter()
+            .find_map(|catalog| catalog.llama_chat.clone())
+        {
+            self.llama_chat_catalog = Some(catalog);
+        }
         self.discovered_models = catalogs
             .iter()
             .flat_map(|catalog| {
@@ -2030,15 +2091,21 @@ fn startup_ready(ready: &mut Option<tokio::sync::oneshot::Sender<()>>) {
 }
 
 fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
-    let mut arguments = argv.iter().skip(1);
-    if arguments.next().map(std::ffi::OsString::as_os_str)
-        != Some(std::ffi::OsStr::new("--durable"))
-    {
+    let mut arguments = argv.iter().skip(1).cloned().peekable();
+    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--durable")) {
         return None;
     }
+    let tui = arguments.next_if(|arg| arg == "--tui").is_some();
+    let arguments: Vec<_> = arguments.collect();
+    let help = arguments.iter().any(|arg| arg == "--help" || arg == "-h");
     let result = std::env::current_exe().and_then(|executable| {
         let companion =
             executable.with_file_name(format!("pi-rs-durable{}", std::env::consts::EXE_SUFFIX));
+        if tui && !help {
+            return interactive::run_durable(&companion, &arguments)
+                .map(|()| 0)
+                .map_err(std::io::Error::other);
+        }
         let mut command = std::process::Command::new(companion);
         command.args(arguments);
         #[cfg(unix)]
@@ -2062,111 +2129,6 @@ fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
             1
         }
     })
-}
-
-fn main() {
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new("--internal-edit-preview"))
-    {
-        let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
-            use std::io::{BufRead, Read};
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let mut input = std::io::BufReader::new(std::io::stdin());
-                let mut request = String::new();
-                if input.read_line(&mut request).is_ok() && sender.send(request).is_ok() {
-                    let mut buffer = [0; 1];
-                    while matches!(input.read(&mut buffer), Ok(n) if n != 0) {}
-                }
-                #[cfg(unix)]
-                unsafe {
-                    libc::_exit(1)
-                }
-                #[cfg(not(unix))]
-                std::process::exit(1);
-            });
-            #[cfg(target_os = "macos")]
-            std::thread::spawn(|| {
-                loop {
-                    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-                    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-                        unsafe { libc::_exit(1) }
-                    }
-                    let usage = unsafe { usage.assume_init() };
-                    if usage.ru_maxrss > 256 * 1024 * 1024 {
-                        unsafe { libc::_exit(1) }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            });
-            let request = receiver.recv()?;
-            let (workspace, args): (PathBuf, Value) = serde_json::from_str(&request)?;
-            let result = pi_rs_workbench::coding::preview_local_edit(&workspace, &args);
-            serde_json::to_writer(std::io::stdout().lock(), &result)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
-    let resume_token = std::env::var_os(program_resume::TOKEN_ENV);
-    if resume_token.is_some() {
-        // This is the binary entry point, before the runtime, other threads,
-        // or any child process starts. The token must never reach a child.
-        unsafe { std::env::remove_var(program_resume::TOKEN_ENV) };
-    }
-    let resume_token = resume_token.and_then(|token| token.into_string().ok());
-    let (argv, agent_dir) = match agent_dir_arg::take(std::env::args_os().collect()) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            std::process::exit(1);
-        }
-    };
-    if let Some(path) = &agent_dir {
-        // Before the runtime or any worker threads start, make the explicit
-        // choice authoritative for native code and inherited child processes.
-        unsafe {
-            std::env::set_var("PI_RS_HOME", path);
-            std::env::set_var("PI_CODING_AGENT_DIR", path);
-        }
-    }
-    let resume_agent_dir = match agent_dir {
-        Some(path) => Ok(Some(path)),
-        None if std::env::var_os("PI_RS_HOME").is_some()
-            || std::env::var_os("PI_CODING_AGENT_DIR").is_some() =>
-        {
-            agent_dir_arg::resolve_existing_profile(&pi_rs_workbench::agent_dir())
-                .map(Some)
-                .map_err(|error| error.kind())
-        }
-        None => Ok(None),
-    };
-    if let Some(code) = run_durable_cli(&argv) {
-        std::process::exit(code);
-    }
-    #[cfg(windows)]
-    let code = {
-        // Windows executables start with a smaller stack than Unix binaries.
-        std::thread::Builder::new()
-            .name("pi".into())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(move || run_cli(resume_token, argv, resume_agent_dir))
-            .expect("start Pi runtime thread")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    };
-    #[cfg(not(windows))]
-    let code = run_cli(resume_token, argv, resume_agent_dir);
-    // Detached discovery threads may still be finishing. Wait for any token
-    // rotation and prevent another one from starting before process exit.
-    let _refreshes = process::stop_new_refreshes();
-    pi_rs_workbench::mcp_refresh::finish_refreshes();
-    mcp_model_content::cleanup_output_files();
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    std::process::exit(code);
 }
 
 const RPC_FILE_ARGUMENT_ERROR: &str = "Error: @file arguments are not supported in RPC mode";
@@ -2858,6 +2820,9 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
+    args.llama_chat_catalog = catalogs
+        .iter()
+        .find_map(|catalog| catalog.llama_chat.clone());
     args.discovered_models = catalogs
         .iter()
         .flat_map(|catalog| {
@@ -3006,6 +2971,8 @@ async fn execute(
             args.model_explicit = model_explicit;
             args.thinking_explicit = thinking_explicit;
         }
+        args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {
@@ -3148,7 +3115,7 @@ async fn execute(
     let mut skip_initial_prompt = false;
     if args.command.is_none() {
         let interactive = !args.print
-            && args.mode.is_none()
+            && matches!(args.mode, None | Some(OutputMode::Text))
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal();
         let mut arguments = std::mem::take(&mut args.prompt);
@@ -3425,6 +3392,8 @@ async fn execute(
         _ => {}
     }
     args.restore_session_model(&session)?;
+    args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     if !args.model.is_empty() {
         thinking::adjust(&mut args);
         args.record_automatic_model_selection(&mut session)?;
@@ -3477,6 +3446,9 @@ async fn execute(
                 args.verify_default_provider_route()?;
                 let catalog = model_selection::catalog(&args, args.provider.clone(), args.allow_endpoint_probes(args.endpoint_for(&args.provider))).await?;
                 args.model = model_selection::default_for_provider(&args.provider, &catalog.models).cloned().ok_or_else(|| Error::Config("no model is available for the selected provider; pass --model".into()))?;
+                if let Some(catalog) = catalog.llama_chat {
+                    args.llama_chat_catalog = Some(catalog);
+                }
                 args.bind_initial_model_endpoint();
                 if !args.thinking_explicit { args.apply_model_thinking_defaults(); }
                 thinking::adjust(&mut args);

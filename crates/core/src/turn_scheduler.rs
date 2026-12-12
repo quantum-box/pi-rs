@@ -2505,8 +2505,13 @@ impl Agent<'_> {
         } else {
             None
         };
+        let mut advertised = scope.advertised.clone();
+        if scope.depth == 0 {
+            // The current registry may have demoted a tool since the model saw it.
+            advertised.retain(|name| self.registry.tool_is_model_declarable(name));
+        }
         if let Some(decision) = turn_decision.as_deref() {
-            turn_preflight_decision_calls(self.registry, scope.advertised, invocations, decision)?;
+            turn_preflight_decision_calls(self.registry, &advertised, invocations, decision)?;
         }
         let observe_tools = self.registry.extensions.iter().any(|extension| {
             extension.handles_lifecycle() && extension.handles_tool_execution_lifecycle()
@@ -2537,6 +2542,18 @@ impl Agent<'_> {
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
         let all_tools: HashSet<String> = self.registry.tools.keys().cloned().collect();
         let specs = Arc::new(self.registry.tool_specs());
+        let script_output_schemas = Arc::new(
+            self.registry
+                .tools
+                .iter()
+                .filter_map(|(name, registered)| {
+                    registered
+                        .tool
+                        .script_output_schema()
+                        .map(|schema| (name.clone(), schema))
+                })
+                .collect::<BTreeMap<_, _>>(),
+        );
         let mut first_error = None;
         let mut error_origin = None;
         for invocation in invocations {
@@ -2697,7 +2714,7 @@ impl Agent<'_> {
                     let registry = self.registry.clone();
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
-                        scope.advertised.clone()
+                        advertised.clone()
                     } else {
                         all_tools.clone()
                     };
@@ -3133,7 +3150,7 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;

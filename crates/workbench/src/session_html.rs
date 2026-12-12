@@ -49,6 +49,15 @@ pub fn render(session: &Session) -> String {
     let mut html = format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\"><title>{title}</title><style>body{{max-width:960px;margin:40px auto;padding:0 20px;font:16px system-ui;background:#16181d;color:#e4e6eb}}article,details{{padding:16px;margin:12px 0;border-radius:8px;background:#252932}}.user{{background:#243448}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:14px ui-monospace,monospace}}summary{{cursor:pointer}}.thinking{{color:#a5abb6}}h1{{font-size:24px}}</style><h1>{title}</h1>"
     );
+    let stats = session.branch_statistics();
+    let tokens = stats.tokens;
+    let cost = stats
+        .cost
+        .map_or_else(|| "Unknown".to_owned(), |cost| format!("${cost:.3}"));
+    html.push_str(&format!(
+        "<p><b>Branch usage</b> · Input: {} · Output: {} · Cache read: {} · Cache write: {} · Cost: {cost}</p>",
+        tokens.input, tokens.output, tokens.cache_read, tokens.cache_write
+    ));
     let mut imported_assistant = None;
     let mut has_system_prompt = false;
     for record in session.branch() {

@@ -265,6 +265,7 @@ struct Chain<'a, F> {
     registry: &'a Registry,
     fallback: F,
     remaining: usize,
+    callback_timeout: std::time::Duration,
 }
 
 impl<F, Fut> Chain<'_, F>
@@ -282,7 +283,7 @@ where
         let future =
             std::panic::AssertUnwindSafe(self.registry.autocomplete_callback(provider, call))
                 .catch_unwind();
-        crate::runtime::time::timeout(std::time::Duration::from_millis(300), future)
+        crate::runtime::time::timeout(self.callback_timeout, future)
             .await
             .ok()?
             .ok()?
@@ -446,6 +447,27 @@ impl Registry {
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
     {
+        self.autocomplete_resolution_with_timeout(
+            providers,
+            call,
+            fallback,
+            std::time::Duration::from_millis(300),
+        )
+        .await
+    }
+
+    /// Resolve autocomplete with a caller-supplied deadline for each callback.
+    pub async fn autocomplete_resolution_with_timeout<F, Fut>(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: F,
+        callback_timeout: std::time::Duration,
+    ) -> Option<AutocompleteResolution>
+    where
+        F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    {
         if !call.valid_input() || providers.len() > 32 {
             return None;
         }
@@ -453,6 +475,7 @@ impl Registry {
             registry: self,
             fallback,
             remaining: MAX_STEPS,
+            callback_timeout,
         }
         .run(providers, call, false)
         .await
@@ -462,6 +485,106 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_autocomplete_yields_to_the_next_provider_at_the_deadline() {
+        struct Providers {
+            fallback_at: std::sync::OnceLock<tokio::time::Instant>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Extension for Providers {
+            fn id(&self) -> &str {
+                "deadline-fixture"
+            }
+
+            fn handles_autocomplete(&self) -> bool {
+                true
+            }
+
+            async fn autocomplete(
+                &self,
+                key: &str,
+                call: &AutocompleteCall,
+            ) -> ExtensionResult<Option<AutocompleteReply>> {
+                if key == "stalled" {
+                    std::future::pending().await
+                } else {
+                    assert_eq!(key, "next");
+                    self.fallback_at.set(tokio::time::Instant::now()).unwrap();
+                    Ok(Some(match call {
+                        AutocompleteCall::GetSuggestions { .. } => AutocompleteReply::Empty,
+                        AutocompleteCall::ApplyCompletion { .. } => AutocompleteReply::Edit {
+                            start: 0,
+                            end: 1,
+                            text: "#right".into(),
+                            cursor: 6,
+                        },
+                        _ => panic!("unexpected callback"),
+                    }))
+                }
+            }
+        }
+
+        for call in [
+            AutocompleteCall::GetSuggestions {
+                draft: AutocompleteDraft {
+                    text: "#".into(),
+                    cursor: 1,
+                },
+                force: false,
+            },
+            AutocompleteCall::ApplyCompletion {
+                draft: AutocompleteDraft {
+                    text: "#".into(),
+                    cursor: 1,
+                },
+                prefix: "#".into(),
+                item: UiAutocompleteItem {
+                    value: "#right".into(),
+                    label: None,
+                    description: None,
+                },
+            },
+        ] {
+            let fixture = std::sync::Arc::new(Providers {
+                fallback_at: std::sync::OnceLock::new(),
+            });
+            let mut registry = Registry::default();
+            registry.register(fixture.clone()).unwrap();
+            let providers = ["next", "stalled"].map(|key| AutocompleteCallback {
+                key: key.into(),
+                extension: "deadline-fixture".into(),
+                triggers: vec![],
+            });
+            let suggestion_call = matches!(call, AutocompleteCall::GetSuggestions { .. });
+            let expected = if suggestion_call {
+                AutocompleteReply::Empty
+            } else {
+                AutocompleteReply::Edit {
+                    start: 0,
+                    end: 1,
+                    text: "#right".into(),
+                    cursor: 6,
+                }
+            };
+            // Let Tokio advance to the pending deadlines so the next provider
+            // observes when the previous provider actually timed out.
+            let started = tokio::time::Instant::now();
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_millis(301),
+                registry.autocomplete_chain(&providers, &call, None),
+            )
+            .await
+            .expect("the stalled callback kept the chain open");
+            assert_eq!(reply, Some(expected));
+            assert_eq!(
+                *fixture.fallback_at.get().expect("next provider was called") - started,
+                std::time::Duration::from_millis(300),
+                "fallback must run at the callback deadline"
+            );
+        }
+    }
 
     #[test]
     fn native_autocomplete_edits_validate_utf8_cursor_and_right_side_offsets() {

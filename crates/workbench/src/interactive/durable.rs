@@ -1,0 +1,1675 @@
+//! The terminal view over the Durable companion's line-delimited RPC.
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    ffi::OsString,
+    io::{BufRead, BufReader, Read},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+
+use clap::Parser;
+use uuid::Uuid;
+
+use super::*;
+use crate::ui::input::{InputEvent, Reader};
+
+// The companion counts the whole UTF-8 RPC line, including its newline.
+const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+struct Companion {
+    child: Child,
+    input: Option<ChildStdin>,
+    events: Receiver<Result<Value>>,
+}
+
+impl Companion {
+    fn spawn(executable: &Path, arguments: &[OsString]) -> Result<Self> {
+        let mut child = Command::new(executable)
+            .args(arguments)
+            .arg("--rpc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take().expect("piped Durable stdin");
+        let stdout = child.stdout.take().expect("piped Durable stdout");
+        let stderr = child.stderr.take().expect("piped Durable stderr");
+        let (sender, events) = mpsc::sync_channel(32);
+        let errors = sender.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let event = line
+                    .map_err(Error::from)
+                    .and_then(|line| serde_json::from_str(&line).map_err(Error::from));
+                let stop = event.is_err();
+                if sender.send(event).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let mut stream = BufReader::new(stderr);
+            let mut captured = Vec::new();
+            if stream
+                .by_ref()
+                .take(8192)
+                .read_to_end(&mut captured)
+                .is_ok()
+            {
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+            }
+            if !captured.is_empty() {
+                let message = String::from_utf8_lossy(&captured);
+                let _ = errors.send(Err(Error::Config(message.trim().to_owned())));
+            }
+        });
+        Ok(Self {
+            child,
+            input: Some(input),
+            events,
+        })
+    }
+
+    fn send(&mut self, request: Value) -> Result<()> {
+        self.send_json(&serde_json::to_vec(&request)?)
+    }
+
+    fn send_json(&mut self, request: &[u8]) -> Result<()> {
+        let input = self
+            .input
+            .as_mut()
+            .ok_or_else(|| Error::Config("Durable companion input is closed".into()))?;
+        input.write_all(request)?;
+        writeln!(input)?;
+        input.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct Conversation {
+    active: bool,
+    submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
+    keybindings_warning: Option<String>,
+    awaiting_history: bool,
+    pending_events: Vec<Value>,
+    history_pending_inputs: HashSet<Uuid>,
+    history_pending_answers: HashSet<Uuid>,
+    history_assistant_messages: HashSet<Uuid>,
+    history_tool_invocations: HashSet<Uuid>,
+}
+
+impl Conversation {
+    fn busy(&self) -> bool {
+        self.active || !self.submissions.is_empty()
+    }
+
+    fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
+        if self.awaiting_history
+            && matches!(
+                event["type"].as_str(),
+                Some(
+                    "message_start"
+                        | "message_update"
+                        | "message_end"
+                        | "tool_execution_start"
+                        | "tool_execution_update"
+                        | "tool_execution_end"
+                )
+            )
+        {
+            self.pending_events.push(event);
+            return;
+        }
+        if event["type"] == "message_start"
+            && event["message"]["role"] == "user"
+            && let Some(id) = event["durableSubmissionId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_pending_inputs.remove(&id)
+        {
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && let Some(id) = event["durableAnswerId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_pending_answers.remove(&id)
+        {
+            view.clear_streaming_markdown_cache();
+            view.streaming.clear();
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && event["durableCommitted"] == true
+            && let Some(id) = event["message"]["durableMessageId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            && self.history_assistant_messages.remove(&id)
+        {
+            view.clear_streaming_markdown_cache();
+            view.streaming.clear();
+            return;
+        }
+        if event["type"] == "message_end"
+            && event["message"]["role"] == "assistant"
+            && event["durableCommitted"] == true
+            && let Some(invocations) = event["message"]["durableInvocations"].as_array()
+            && !invocations.is_empty()
+            && invocations.iter().all(|item| {
+                item["operation_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_some_and(|id| self.history_tool_invocations.contains(&id))
+            })
+        {
+            view.clear_streaming_markdown_cache();
+            view.streaming.clear();
+            return;
+        }
+        match event["type"].as_str() {
+            Some("response") => {
+                let pending = event["id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .and_then(|id| self.submissions.remove(&id));
+                if event["success"] != true {
+                    if event["command"] == "get_messages" {
+                        self.finish_history(view, args, None, None);
+                    }
+                    if let Some(pending) = pending {
+                        restore_draft(view, pending);
+                    }
+                    view.append(event["error"].as_str().unwrap_or("Durable request failed"));
+                    return;
+                }
+                match event["command"].as_str() {
+                    Some("get_state") => {
+                        self.active = event["data"]["isStreaming"] == true;
+                        if let Some(model) = event["data"]["model"]["id"].as_str() {
+                            args.model = model.to_owned();
+                        }
+                        if let Some(session) = event["data"]["sessionId"].as_str()
+                            && view.session_name.as_deref() != Some(session)
+                        {
+                            view.clear_streaming_markdown_cache();
+                            view.session_name = Some(session.to_owned());
+                            append_session_reference(view);
+                        }
+                    }
+                    Some("get_messages") => {
+                        if let Some(messages) = event["data"]["messages"].as_array() {
+                            self.history_pending_inputs =
+                                event["data"]["durablePendingVisibleInputIds"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|id| {
+                                        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                                    })
+                                    .collect();
+                            self.history_pending_answers =
+                                event["data"]["durablePendingVisibleAnswerIds"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|id| {
+                                        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                                    })
+                                    .collect();
+                            self.history_assistant_messages = messages
+                                .iter()
+                                .filter(|message| message["role"] == "assistant")
+                                .filter_map(|message| message["durableMessageId"].as_str())
+                                .filter_map(|id| Uuid::parse_str(id).ok())
+                                .collect();
+                            self.history_tool_invocations = messages
+                                .iter()
+                                .flat_map(|message| {
+                                    message["durableInvocations"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                })
+                                .filter_map(|item| {
+                                    item["operation_id"]
+                                        .as_str()
+                                        .and_then(|id| Uuid::parse_str(id).ok())
+                                })
+                                .collect();
+                            // Already committed regular-screen lines are part of the
+                            // terminal scrollback. Append the restored history after
+                            // them instead of clearing and repainting that scrollback.
+                            let preserve_scrollback = args.tui_mode == Some(TuiMode::Regular)
+                                && view.regular.committed > 0;
+                            if !preserve_scrollback {
+                                view.lines.clear();
+                                append_session_reference(view);
+                            }
+                            for message in messages {
+                                append_message(view, message);
+                            }
+                            if !preserve_scrollback && let Some(warning) = &self.keybindings_warning
+                            {
+                                view.append(&format!("Warning: {warning}"));
+                            }
+                            self.finish_history(
+                                view,
+                                args,
+                                event["data"]["durableUserEventWatermark"].as_u64(),
+                                event["data"]["durableAssistantEventWatermark"].as_u64(),
+                            );
+                        } else {
+                            self.finish_history(view, args, None, None);
+                        }
+                    }
+                    Some("prompt") if event["data"]["disposition"] == "started" => {
+                        self.active = true;
+                    }
+                    Some("clear_queue") => restore_queue(view, &event["data"]),
+                    _ => {}
+                }
+            }
+            Some("agent_start") => self.active = true,
+            Some("agent_end") => self.active = false,
+            Some("tool_execution_start") => {
+                show_tool(view, &event["durableInvocation"], &Value::Null);
+            }
+            Some("tool_execution_update") => view.update_tool_progress(&event),
+            Some("tool_execution_end") => {
+                show_tool(view, &event["durableInvocation"], &event["durableOutcome"]);
+            }
+            Some("message_start") if event["message"]["role"] == "user" => {
+                append_message(view, &event["message"]);
+                view.viewport.follow();
+            }
+            Some("message_start") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
+            }
+            Some("message_update") if event["message"]["role"] == "assistant" => {
+                let text = message_text(&event["message"]);
+                if !text.starts_with(&view.streaming) {
+                    view.assistant_markdown_cache.get_mut().clear();
+                }
+                view.streaming = text;
+            }
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
+                view.streaming.clear();
+                append_message(view, &event["message"]);
+                if let Some(error) = event["message"]["errorMessage"].as_str() {
+                    view.append(error);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_history(
+        &mut self,
+        view: &mut View,
+        args: &mut Cli,
+        user_watermark: Option<u64>,
+        assistant_watermark: Option<u64>,
+    ) {
+        self.awaiting_history = false;
+        for event in std::mem::take(&mut self.pending_events) {
+            if event["type"] == "message_start"
+                && event["message"]["role"] == "user"
+                && let (Some(sequence), Some(watermark)) =
+                    (event["durableUserEventSequence"].as_u64(), user_watermark)
+                && sequence <= watermark
+            {
+                continue;
+            }
+            if event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["durableCommitted"] == true
+                && let (Some(sequence), Some(watermark)) = (
+                    event["durableAssistantEventSequence"].as_u64(),
+                    assistant_watermark,
+                )
+                && sequence <= watermark
+            {
+                view.clear_streaming_markdown_cache();
+                view.streaming.clear();
+                continue;
+            }
+            // Legacy frames lack a reliable history boundary. Keep them rather
+            // than discard a distinct message with the same contents.
+            self.event(view, args, event);
+        }
+    }
+
+    fn submit(
+        &mut self,
+        view: &mut View,
+        follow_up: bool,
+        send: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if view.clipboard.is_some() {
+            return Ok(());
+        }
+        let text = &view.editor.text;
+        if text.trim().is_empty() && view.draft_images.is_empty() {
+            return Ok(());
+        }
+        let busy = self.busy();
+        let id = Uuid::new_v4();
+        let images: Vec<_> = view
+            .draft_images
+            .iter()
+            .map(|image| json!({"type":"image", "mimeType":image.mime_type, "data":image.data}))
+            .collect();
+        let mut request = json!({"type":"prompt", "id":id, "message":text, "images":images});
+        if busy {
+            request["streamingBehavior"] = json!(if follow_up { "followUp" } else { "steer" });
+        }
+        let encoded = serde_json::to_vec(&request)?;
+        if encoded.len() >= MAX_RPC_REQUEST_BYTES {
+            view.append("Durable request exceeds 4 MiB. Shorten the draft or remove an image.");
+            return Ok(());
+        }
+        send(&encoded)?;
+        let input = view.draft_message(text);
+        view.editor.take();
+        view.history_index = None;
+        view.draft_images.clear();
+        self.submissions.insert(id, input);
+        Ok(())
+    }
+}
+
+fn append_session_reference(view: &mut View) {
+    if let Some(session) = &view.session_name {
+        view.append(&format!("Durable session ID {session}"));
+    }
+}
+
+fn message_text(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn append_message(view: &mut View, message: &Value) {
+    let text = message_text(message);
+    match message["role"].as_str() {
+        Some("user") => {
+            view.remember_prompt(&text);
+            view.append_entry(Entry::User(text.into()));
+            let attachments = message_images(message);
+            if !attachments.is_empty() {
+                view.append(&format!("{} attached image(s)", attachments.len()));
+                view.add_images(&attachments);
+            }
+        }
+        Some("assistant") => {
+            if !text.is_empty() {
+                view.append_entry(Entry::Assistant(text.into()));
+            }
+            if let Some(invocations) = message["durableInvocations"].as_array() {
+                for invocation in invocations {
+                    show_tool(view, invocation, &Value::Null);
+                }
+            }
+        }
+        Some("toolResult") => {
+            show_tool(
+                view,
+                &message["durableInvocation"],
+                &message["durableOutcome"],
+            );
+        }
+        _ => {}
+    }
+}
+
+fn show_tool(view: &mut View, invocation: &Value, outcome: &Value) {
+    let Ok(invocation) = serde_json::from_value::<pi_rs::Invocation>(invocation.clone()) else {
+        return;
+    };
+    let operation = invocation.operation_id.to_string();
+    if !view
+        .lines
+        .iter()
+        .rev()
+        .any(|row| matches!(row, Entry::Tool { id, .. } if id == &operation))
+    {
+        view.add_tool(&invocation, None);
+    }
+    if let Ok(outcome) = serde_json::from_value::<pi_rs::Outcome>(outcome.clone()) {
+        view.finish_tool(&operation, &outcome, None);
+    }
+}
+
+fn message_images(message: &Value) -> Vec<pi_rs::ImageContent> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "image")
+        .filter_map(|block| serde_json::from_value(block.clone()).ok())
+        .collect()
+}
+
+fn restore_queue(view: &mut View, data: &Value) {
+    let mut draft = view.draft_message("");
+    draft.images.clear();
+    let text = if let Some(inputs) = data["inputs"].as_array() {
+        draft.images = inputs.iter().flat_map(message_images).collect();
+        inputs.iter().map(message_text).collect::<Vec<_>>()
+    } else {
+        [&data["steering"], &data["followUp"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    if !text.is_empty() {
+        draft.input.content = text.join("\n\n");
+        restore_draft(view, draft);
+    }
+}
+
+fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
+    let existing = view.editor.take();
+    let content = [input.input.content, existing]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    view.editor.replace(content);
+    input.images.append(&mut view.draft_images);
+    view.draft_images = input.images;
+}
+
+#[cfg(any(unix, windows))]
+fn apply_color_snapshot(
+    snapshot: Option<crate::ui::terminal_color_batch::ColorSnapshot>,
+    args: &Cli,
+    view: &mut View,
+    theme: &mut Theme,
+) -> bool {
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let (changed, redraw) = apply_terminal_color_snapshot(snapshot, theme);
+    if changed {
+        refresh_terminal_theme_selection(args, view, theme);
+    }
+    changed || redraw
+}
+
+#[cfg(any(unix, windows))]
+fn terminal_color_reply(
+    event: InputEvent,
+    colors: &mut ColorQueries,
+    args: &Cli,
+    view: &mut View,
+    theme: &mut Theme,
+    output: &mut dyn Write,
+) -> Result<bool> {
+    let end_of_batch = matches!(event, InputEvent::PrimaryDeviceAttributes);
+    let snapshot = match event {
+        InputEvent::PrimaryDeviceAttributes => colors.receive_color_marker(output)?,
+        InputEvent::TerminalColorInvalid { target } => {
+            colors.record_invalid_color(target, output)?
+        }
+        InputEvent::TerminalPalette {
+            index,
+            red,
+            green,
+            blue,
+        } => colors.record_color(index, [red, green, blue], output)?,
+        InputEvent::TerminalColor {
+            foreground,
+            red,
+            green,
+            blue,
+        } => colors.record_color(if foreground { 16 } else { 17 }, [red, green, blue], output)?,
+        _ => return Ok(false),
+    };
+    let mut dirty = apply_color_snapshot(snapshot, args, view, theme);
+    if end_of_batch && !colors.color_requery && colors.color_queries.is_empty() {
+        dirty |= finish_initial_terminal_colors(theme);
+    } else {
+        dirty |= settle_complete_colors(colors, theme);
+    }
+    Ok(dirty)
+}
+
+fn durable_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+}
+
+fn viewport_action(keys: &Keys, key: KeyEvent, mode: Option<TuiMode>) -> Option<&'static str> {
+    (mode != Some(TuiMode::Regular))
+        .then(|| keys.viewport_action(key))
+        .flatten()
+}
+
+fn copy_selection_if_requested(
+    view: &mut View,
+    args: &Cli,
+    keys: &Keys,
+    key: KeyEvent,
+    copy: impl FnOnce(&mut View, &str),
+) -> bool {
+    if let Some(text) = view.keyboard_selection_text(args, keys, key) {
+        copy(view, &text);
+        true
+    } else {
+        false
+    }
+}
+
+fn prepare_view(args: &mut Cli) -> Result<View> {
+    args.theme_paths = crate::resources::Resources::load(args)?.themes;
+    Ok(View {
+        graphics: Renderer::new(args.settings.terminal_image_override()),
+        ..View::default()
+    })
+}
+
+fn finish_terminal(view: &mut View, mode: Option<TuiMode>) -> Result<()> {
+    if mode == Some(TuiMode::Regular) {
+        view.finish_regular()?;
+    }
+    Ok(())
+}
+
+fn poll_theme(watcher: &mut ThemeWatcher, theme: &mut Theme, view: &mut View) -> bool {
+    match watcher.poll(theme) {
+        Ok(changed) => changed,
+        Err(error) => {
+            view.append(&format!("Theme reload: {error}"));
+            true
+        }
+    }
+}
+
+pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(Error::Config(
+            "the Durable terminal interface requires a terminal".into(),
+        ));
+    }
+    let mut args = Cli::try_parse_from(["pi", "--no-session"])
+        .map_err(|error| Error::Config(error.to_string()))?;
+    args.workspace = std::env::current_dir()?;
+    args.provider = Provider::Custom {
+        id: "openai".into(),
+        adapter: crate::providers::Adapter::OpenAiResponses,
+    };
+    args.settings = crate::config::Settings::load(&args.workspace, false)?;
+    args.tui_mode = if args.settings.string("tuiMode") == Some("regular") {
+        Some(TuiMode::Regular)
+    } else {
+        Some(TuiMode::Fullscreen)
+    };
+    let runtime = durable_runtime()?;
+    let _runtime_guard = runtime.enter();
+    let mut worker = Companion::spawn(executable, options)?;
+    worker.send(json!({"type":"get_state"}))?;
+    worker.send(json!({"type":"get_messages"}))?;
+    let mut view = prepare_view(&mut args)?;
+    let mut conversation = Conversation {
+        awaiting_history: true,
+        ..Default::default()
+    };
+    #[cfg(any(unix, windows))]
+    let _pending_colors = crate::ui::theme::PendingTerminalColors::new();
+    let mut theme = load_resolved_theme(
+        args.theme_setting().unwrap_or("system"),
+        &args.theme_paths,
+        &args.workspace,
+        false,
+    )
+    .unwrap_or_else(|_| Theme::system());
+    let (keys, keybindings_warning) = Keys::load_with_warning()?;
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+        conversation.keybindings_warning = Some(warning);
+    }
+    let mut watcher = ThemeWatcher::new(&theme);
+    let mut terminal = Terminal::enter(
+        args.tui_mode,
+        view.graphics.cleanup(),
+        #[cfg(any(unix, windows))]
+        None,
+        #[cfg(any(unix, windows))]
+        follows_terminal_appearance(args.theme_setting()),
+    )?;
+    let mut input = Reader::new()?;
+    if view.graphics.enabled() {
+        images::query_cell_size()?;
+    }
+    // Draw the first regular frame with the resolved palette. Repainting an
+    // already committed provisional frame would clear the terminal scrollback.
+    #[cfg(any(unix, windows))]
+    let wait_for_initial_colors = args.tui_mode == Some(TuiMode::Regular)
+        && terminal.colors.initial_started.is_some()
+        && (theme.uses_terminal_colors() || follows_terminal_appearance(args.theme_setting()));
+    #[cfg(not(any(unix, windows)))]
+    let wait_for_initial_colors = false;
+    let mut deferred_input = VecDeque::new();
+    let mut dirty = true;
+    let mut last_theme_check = Instant::now();
+    let outcome = (|| -> Result<()> {
+        loop {
+            loop {
+                match worker.events.try_recv() {
+                    Ok(event) => conversation.event(&mut view, &mut args, event?),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let status = worker.child.wait()?;
+                        return Err(Error::Config(format!(
+                            "Durable companion exited ({status})"
+                        )));
+                    }
+                }
+                dirty = true;
+            }
+            dirty |= view.poll_clipboard();
+            if last_theme_check.elapsed() >= Duration::from_millis(500) {
+                dirty |= poll_theme(&mut watcher, &mut theme, &mut view);
+                last_theme_check = Instant::now();
+            }
+            #[cfg(any(unix, windows))]
+            {
+                terminal.colors.poll_color_timeout()?;
+                dirty |= apply_color_snapshot(
+                    terminal.colors.timeout_color_batch(Instant::now()),
+                    &args,
+                    &mut view,
+                    &mut theme,
+                );
+                dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
+            }
+            terminal.update_progress(args.settings.terminal_progress() && conversation.busy())?;
+            let waiting_for_first_frame =
+                wait_for_initial_colors && crate::ui::theme::terminal_colors_pending();
+            if !waiting_for_first_frame
+                && (dirty || wait_for_initial_colors && !view.regular.started)
+            {
+                view.draw(&args, &theme, conversation.busy(), &keys)?;
+            }
+            let event = if !waiting_for_first_frame && !deferred_input.is_empty() {
+                deferred_input.pop_front()
+            } else {
+                input.next(Duration::from_millis(32))?
+            };
+            dirty = true;
+            match event {
+                Some(event @ InputEvent::Event(_)) if waiting_for_first_frame => {
+                    deferred_input.push_back(event);
+                }
+                Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
+                        view.viewport.navigate(action);
+                        view.scrollbar_activity = Some(Instant::now());
+                        continue;
+                    }
+                    if copy_selection_if_requested(&mut view, &args, &keys, key, |view, text| {
+                        view.copy_selected_text(text)
+                    }) {
+                        continue;
+                    }
+                    view.mouse.clear();
+                    let action = keys
+                        .action(
+                            key,
+                            view.editor.text.is_empty() && view.draft_images.is_empty(),
+                        )
+                        .unwrap_or("");
+                    if view.editor.jump_key(action, key)
+                        || view.editor.action(action)
+                        || view.editor_vertical_action(action)
+                    {
+                        continue;
+                    }
+                    match action {
+                        "app.exit" => return Ok(()),
+                        "app.clear" => {
+                            view.editor.take();
+                            view.draft_images.clear();
+                        }
+                        "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
+                        "app.clipboard.pasteImage" => view.paste_clipboard(&args),
+                        "app.message.dequeue" => {
+                            worker.send(json!({"type":"clear_queue","includeContent":true}))?
+                        }
+                        "app.interrupt" if conversation.busy() => {
+                            worker.send(json!({"type":"clear_queue","includeContent":true}))?;
+                            worker.send(json!({"type":"abort"}))?;
+                        }
+                        "tui.input.submit" if view.editor.continued_line() => {}
+                        "tui.input.submit" | "app.message.followUp" => {
+                            conversation.submit(
+                                &mut view,
+                                action == "app.message.followUp",
+                                |request| worker.send_json(request),
+                            )?;
+                        }
+                        _ => {
+                            if let KeyCode::Char(character) = key.code
+                                && !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                                )
+                            {
+                                view.editor.type_character(character);
+                            }
+                        }
+                    }
+                }
+                Some(InputEvent::Event(Event::Mouse(mouse)))
+                    if args.tui_mode != Some(TuiMode::Regular) =>
+                {
+                    dirty = view.fullscreen_mouse(mouse, &args);
+                }
+                Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
+                Some(InputEvent::Event(Event::Resize(_, _))) => {
+                    view.mouse.clear();
+                    if view.graphics.enabled() {
+                        images::query_cell_size()?;
+                    }
+                    finish_terminal(&mut view, args.tui_mode)?;
+                }
+                #[cfg(any(unix, windows))]
+                Some(InputEvent::CellSize { width, height }) => {
+                    images::set_cell_dimensions(width, height);
+                }
+                #[cfg(unix)]
+                Some(InputEvent::KeyboardEnhancementFlags(_)) => {
+                    terminal.keyboard_reply(true)?;
+                }
+                #[cfg(any(unix, windows))]
+                Some(
+                    event @ (InputEvent::PrimaryDeviceAttributes
+                    | InputEvent::TerminalColorInvalid { .. }
+                    | InputEvent::TerminalPalette { .. }
+                    | InputEvent::TerminalColor { .. }),
+                ) => {
+                    #[cfg(unix)]
+                    let keyboard_marker = matches!(event, InputEvent::PrimaryDeviceAttributes);
+                    dirty = terminal_color_reply(
+                        event,
+                        &mut terminal.colors,
+                        &args,
+                        &mut view,
+                        &mut theme,
+                        &mut std::io::stdout(),
+                    )?;
+                    #[cfg(unix)]
+                    if keyboard_marker {
+                        terminal.keyboard_reply(false)?;
+                    }
+                }
+                #[cfg(any(unix, windows))]
+                Some(InputEvent::Appearance { dark }) if terminal.appearance_notifications => {
+                    let (changed, _) = handle_terminal_appearance(
+                        &mut terminal.colors,
+                        &mut theme,
+                        dark,
+                        &mut std::io::stdout(),
+                    )?;
+                    if changed {
+                        refresh_terminal_theme_selection(&args, &mut view, &mut theme);
+                    }
+                }
+                _ => dirty = false,
+            }
+        }
+    })();
+    let finish = finish_terminal(&mut view, args.tui_mode);
+    outcome.and(finish)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_identical_history_and_live_input_are_both_retained() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":message}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message]}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn assistant_after_snapshot_is_retained_even_if_frame_arrives_first() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}));
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[],"durableUserEventWatermark":0,"durableAssistantEventWatermark":0}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_tool_call_suppresses_later_assistant_by_operation_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let invocation = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            call: pi_rs::ToolCall {
+                id: "call".into(),
+                name: "edit".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableInvocations":[invocation]});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0}}));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        let distinct = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            ..invocation
+        };
+        let other = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableInvocations":[distinct]});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":other,"durableCommitted":true}),
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Tool { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn snapshot_answer_suppresses_later_event_by_answer_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"timestamp":0,"stopReason":"stop"});
+        let covered = Uuid::new_v4();
+        let distinct = Uuid::new_v4();
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleAnswerIds":[covered]}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":covered}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAnswerId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn snapshot_occurrence_suppresses_late_committed_answer_but_not_distinct_equal_answer() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableMessageId":id});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableAssistantEventWatermark":0}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}));
+        let distinct = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"durableMessageId":other});
+        conversation.event(&mut view, &mut args, json!({"type":"message_end","message":distinct,"durableCommitted":true,"durableAssistantEventSequence":2}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn transient_assistant_is_not_deduplicated_against_equal_history() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"same"}],"timestamp":0,"stopReason":"error"});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":false}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durableAssistantEventWatermark":1}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn committed_assistant_is_not_replayed_after_history() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message = json!({"role":"assistant","content":[{"type":"text","text":"done"}],"timestamp":0,"stopReason":"stop"});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":message,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durableAssistantEventWatermark":1}}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::Assistant(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_input_suppresses_later_event_by_submission_identity() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        let covered = Uuid::new_v4();
+        let distinct = Uuid::new_v4();
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[message],"durableUserEventWatermark":0,"durablePendingVisibleInputIds":[covered]}}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_start","message":message,"durableUserEventSequence":1,"durableSubmissionId":covered}));
+        conversation.event(&mut view, &mut args, json!({"type":"message_start","message":message,"durableUserEventSequence":2,"durableSubmissionId":distinct}));
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|row| matches!(row, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn history_overlap_preserves_user_assistant_user_order() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let first = json!({"role":"user","content":[{"type":"text","text":"first"}],"timestamp":0});
+        let answer = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        let last = json!({"role":"user","content":[{"type":"text","text":"last"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":first,"durableUserEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":answer,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":last,"durableUserEventSequence":2}),
+        );
+        let later = json!({"role":"user","content":[{"type":"text","text":"later"}],"timestamp":0});
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[first,answer,last,later],"durableUserEventWatermark":2,"durableAssistantEventWatermark":1}}));
+        assert_eq!(view.lines.len(), 4);
+        assert!(matches!(view.lines[0], Entry::User(_)));
+        assert!(matches!(view.lines[1], Entry::Assistant(_)));
+        assert!(matches!(view.lines[2], Entry::User(_)));
+    }
+
+    #[test]
+    fn history_overlap_includes_watermarked_user_after_assistant() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let assistant = json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"timestamp":0,"stopReason":"stop"});
+        let user = json!({"role":"user","content":[{"type":"text","text":"next"}],"timestamp":0});
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_end","message":assistant,"durableCommitted":true,"durableAssistantEventSequence":1}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"message_start","message":user,"durableUserEventSequence":1}),
+        );
+        conversation.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[assistant,{"role":"toolResult"},user],"durableUserEventWatermark":1,"durableAssistantEventWatermark":1}}));
+        assert_eq!(view.lines.len(), 2);
+    }
+
+    #[test]
+    fn history_watermark_distinguishes_identical_user_messages() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        let message =
+            json!({"role":"user","content":[{"type":"text","text":"same"}],"timestamp":0});
+        for sequence in [1, 2] {
+            conversation.event(&mut view, &mut args, json!({"type":"message_start", "message":message, "durableUserEventSequence":sequence}));
+        }
+        assert!(view.lines.is_empty());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response", "command":"get_messages", "success":true,
+            "data":{"messages":[message],"durableUserEventWatermark":1}}),
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn keybinding_warning_survives_history_loading() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            keybindings_warning: Some("Invalid keybindings file fixture".into()),
+            ..Default::default()
+        };
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"sessionId":"00000000-0000-0000-0000-000000000001"}
+            }),
+        );
+        view.append("Warning: Invalid keybindings file fixture");
+        assert_eq!(view.lines.len(), 2); // session and warning are visible before history
+        // Simulate an earlier regular-screen draw before the delayed history reply.
+        view.regular.started = true;
+        view.regular.committed = view.lines.len();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_messages", "success":true,
+                "data":{"messages":[
+                    {"role":"user","content":[{"type":"text","text":"first saved message"}]},
+                    {"role":"user","content":[{"type":"text","text":"second saved message"}]},
+                    {"role":"user","content":[{"type":"text","text":"third saved message"}]}
+                ]}
+            }),
+        );
+        assert_eq!(view.regular.committed, 2);
+        assert!(!view.regular.redraw);
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(_)))
+                .count(),
+            3
+        );
+        assert_eq!(
+            view.lines
+                .iter()
+                .filter(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Warning: Invalid keybindings file fixture")))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn runtime_drives_spawned_terminal_tasks() {
+        let runtime = durable_runtime().unwrap();
+        let _guard = runtime.enter();
+        let (send, receive) = std::sync::mpsc::channel();
+        tokio::spawn(async move { send.send(()).unwrap() });
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn regular_paging_reaches_the_editor_and_exit_finishes_its_region() {
+        let keys = Keys::default();
+        for code in [KeyCode::PageUp, KeyCode::PageDown] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(viewport_action(&keys, key, Some(TuiMode::Regular)).is_none());
+            assert!(viewport_action(&keys, key, Some(TuiMode::Fullscreen)).is_some());
+            assert!(
+                keys.action(key, false)
+                    .unwrap()
+                    .starts_with("tui.editor.page")
+            );
+        }
+        let mut view = View::default();
+        view.regular.started = true;
+        view.regular.region_height = 3;
+        view.regular.cursor_row = 0;
+        finish_terminal(&mut view, Some(TuiMode::Regular)).unwrap();
+        assert!(!view.regular.started);
+    }
+
+    #[test]
+    fn copy_shortcuts_keep_the_current_draft_and_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        std::fs::write(&settings, r#"{"fullscreenCopyOnSelect":false}"#).unwrap();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings).unwrap();
+        let keys = Keys::default();
+        let mut view = View::default();
+        view.editor.replace("draft".into());
+        view.draft_images.push(
+            serde_json::from_value(json!({
+                "type":"image", "mimeType":"image/png", "data":"aW1hZ2U="
+            }))
+            .unwrap(),
+        );
+        view.mouse.update(
+            &[Line::plain("selected text", crossterm::style::Color::Reset)],
+            0,
+            0..1,
+        );
+        view.mouse.press(0, 0, Instant::now());
+        assert!(view.mouse.release(7, 0));
+        for action in ["tui.input.copy", "app.message.copy"] {
+            let key = keys.first_binding(action).unwrap();
+            let mut copied = None;
+            assert!(copy_selection_if_requested(
+                &mut view,
+                &args,
+                &keys,
+                key,
+                |_, text| {
+                    copied = Some(text.to_owned());
+                }
+            ));
+            assert_eq!(copied.as_deref(), Some("selected"));
+            assert_eq!(view.editor.text, "draft");
+            assert_eq!(view.draft_images.len(), 1);
+        }
+    }
+
+    #[test]
+    fn configured_theme_and_image_protocol_are_used() {
+        const CHILD: &str = "PI_DURABLE_THEME_IMAGE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let agent = root.path().join("agent");
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir_all(agent.join("themes")).unwrap();
+            std::fs::create_dir_all(&workspace).unwrap();
+            let mut theme: Value =
+                serde_json::from_str(include_str!("../../assets/themes/dark.json")).unwrap();
+            theme["name"] = json!("durable-fixture");
+            std::fs::write(agent.join("themes/custom.json"), theme.to_string()).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::durable::tests::configured_theme_and_image_protocol_are_used",
+                ])
+                .env(CHILD, "1")
+                .env("PI_RS_HOME", &agent)
+                .current_dir(&workspace)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let workspace = std::env::current_dir().unwrap();
+        let settings_path = crate::config::agent_dir().join("settings.json");
+        for (value, expected) in [
+            (json!(false), None),
+            (json!("kitty"), Some(images::Protocol::Kitty)),
+            (json!("iterm2"), Some(images::Protocol::Iterm2)),
+        ] {
+            std::fs::write(
+                &settings_path,
+                json!({"theme":"durable-fixture", "terminal":{"images":value}}).to_string(),
+            )
+            .unwrap();
+            let mut args = Cli::try_parse_from(["pi", "--no-session"]).unwrap();
+            args.workspace = workspace.clone();
+            args.settings = crate::config::Settings::load(&workspace, false).unwrap();
+            let view = prepare_view(&mut args).unwrap();
+            assert_eq!(view.graphics.protocol(), expected);
+            let theme = load_resolved_theme(
+                args.theme_setting().unwrap_or("system"),
+                &args.theme_paths,
+                &args.workspace,
+                false,
+            )
+            .unwrap();
+            assert_eq!(theme.name, "durable-fixture");
+        }
+    }
+
+    #[test]
+    fn invalid_theme_reload_keeps_the_draft_and_last_valid_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.json");
+        let mut value: Value =
+            serde_json::from_str(include_str!("../../assets/themes/dark.json")).unwrap();
+        value["name"] = json!("before");
+        std::fs::write(&path, value.to_string()).unwrap();
+        let mut theme = Theme::parse(&value.to_string(), Some(path.clone())).unwrap();
+        let mut watcher = ThemeWatcher::new(&theme);
+        let mut view = View::default();
+        view.editor.text = "unsent draft".into();
+        std::fs::write(&path, "{invalid json").unwrap();
+        assert!(poll_theme(&mut watcher, &mut theme, &mut view));
+        assert_eq!(theme.name, "before");
+        assert_eq!(view.editor.text, "unsent draft");
+        assert!(
+            view.lines.iter().any(
+                |entry| matches!(entry, Entry::Notice(text) if text.contains("Theme reload:"))
+            )
+        );
+        value["name"] = json!("after");
+        std::fs::write(&path, value.to_string()).unwrap();
+        assert!(poll_theme(&mut watcher, &mut theme, &mut view));
+        assert_eq!(theme.name, "after");
+        assert_eq!(view.editor.text, "unsent draft");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn durable_terminal_applies_palette_and_accepts_a_new_query_after_da1() {
+        const CHILD: &str = "PI_DURABLE_TERMINAL_COLOR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::durable::tests::durable_terminal_applies_palette_and_accepts_a_new_query_after_da1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        crate::ui::theme::reset_terminal_background();
+        let _pending = crate::ui::theme::PendingTerminalColors::new();
+        let mut theme = Theme::system();
+        let args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut colors = ColorQueries::default();
+        let mut output = Vec::new();
+        colors.query_terminal_colors(&mut output).unwrap();
+        let inputs = [
+            InputEvent::TerminalColor {
+                foreground: false,
+                red: 0,
+                green: 0,
+                blue: 0,
+            },
+            InputEvent::TerminalColor {
+                foreground: true,
+                red: 255,
+                green: 255,
+                blue: 255,
+            },
+        ]
+        .into_iter()
+        .chain((0..16).map(|index| InputEvent::TerminalPalette {
+            index,
+            red: 10 + index,
+            green: 40 + index,
+            blue: 70 + index,
+        }))
+        .chain([InputEvent::PrimaryDeviceAttributes]);
+        let mut redraw = false;
+        for event in inputs {
+            redraw |= terminal_color_reply(
+                event,
+                &mut colors,
+                &args,
+                &mut view,
+                &mut theme,
+                &mut output,
+            )
+            .unwrap();
+        }
+        assert!(redraw);
+        assert!(matches!(
+            theme.color("accent"),
+            crossterm::style::Color::Rgb { .. }
+        ));
+        assert!(colors.color_queries.is_empty());
+
+        let bytes = output.len();
+        colors.query_terminal_colors(&mut output).unwrap();
+        assert!(output.len() > bytes);
+        terminal_color_reply(
+            InputEvent::PrimaryDeviceAttributes,
+            &mut colors,
+            &args,
+            &mut view,
+            &mut theme,
+            &mut output,
+        )
+        .unwrap();
+        assert!(colors.color_queries.is_empty());
+    }
+
+    #[test]
+    fn oversized_prompt_preserves_the_entire_draft_and_never_writes_to_rpc() {
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        // JSON escaping doubles these bytes even though the editor text fits.
+        let text = "\\".repeat(MAX_RPC_REQUEST_BYTES / 2);
+        let image = pi_rs::ImageContent {
+            data: "YQ==".into(),
+            mime_type: "image/png".into(),
+        };
+        view.editor.replace(text.clone());
+        view.editor.cursor = 2;
+        view.draft_images.push(image.clone());
+        conversation
+            .submit(&mut view, false, |_| panic!("oversized prompt was sent"))
+            .unwrap();
+        assert_eq!(view.editor.text, text);
+        assert_eq!(view.editor.cursor, 2);
+        assert_eq!(view.draft_images, [image]);
+        assert!(conversation.submissions.is_empty());
+        assert!(matches!(&view.lines[..], [Entry::Notice(text)] if text.contains("4 MiB")));
+
+        view.editor.replace("shortened".into());
+        conversation
+            .submit(&mut view, false, |request| {
+                let request: Value = serde_json::from_slice(request)?;
+                assert_eq!(request["message"], "shortened");
+                assert_eq!(request["images"][0]["data"], "YQ==");
+                Ok(())
+            })
+            .unwrap();
+        assert!(view.editor.text.is_empty());
+        assert!(view.draft_images.is_empty());
+        assert_eq!(conversation.submissions.len(), 1);
+    }
+
+    #[test]
+    fn prompt_limit_counts_the_wire_newline() {
+        let mut view = View::default();
+        let prefix_bytes = serde_json::to_vec(
+            &json!({"type":"prompt", "id":Uuid::nil(), "message":"", "images":[]}),
+        )
+        .unwrap()
+        .len();
+        let mut conversation = Conversation::default();
+        view.editor
+            .replace("a".repeat(MAX_RPC_REQUEST_BYTES - prefix_bytes));
+        conversation
+            .submit(&mut view, false, |_| panic!("oversized prompt was sent"))
+            .unwrap();
+        assert!(conversation.submissions.is_empty());
+
+        view.editor
+            .replace("a".repeat(MAX_RPC_REQUEST_BYTES - prefix_bytes - 1));
+        conversation
+            .submit(&mut view, false, |request| {
+                assert_eq!(request.len() + 1, MAX_RPC_REQUEST_BYTES);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(conversation.submissions.len(), 1);
+    }
+
+    #[test]
+    fn durable_session_id_survives_history_loading_with_the_header_hidden() {
+        let session = Uuid::new_v4().to_string();
+        let settings_dir = tempfile::tempdir().unwrap();
+        let path = settings_dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"quietStartup":true}"#).unwrap();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Regular);
+        args.settings =
+            crate::config::Settings::load_from_paths(settings_dir.path(), false, &path).unwrap();
+        assert!(!show_startup_header(&args));
+
+        let mut conversation = Conversation::default();
+        let mut view = View::default();
+        let state = json!({
+            "type":"response","command":"get_state","success":true,
+            "data":{"sessionId":session}
+        });
+        conversation.event(&mut view, &mut args, state.clone());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_messages","success":true,"data":{"messages":[
+                    {"role":"user","content":[{"type":"text","text":"saved"}]}
+                ]}
+            }),
+        );
+        conversation.event(&mut view, &mut args, state);
+        assert!(matches!(
+            &view.lines[..],
+            [Entry::Notice(text), Entry::User(_)] if text == &format!("Durable session ID {session}")
+        ));
+    }
+
+    #[test]
+    fn durable_tool_cards_use_the_native_result_renderer_without_duplicates() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let invocation = pi_rs::Invocation {
+            operation_id: Uuid::new_v4(),
+            call: pi_rs::ToolCall {
+                id: "call".into(),
+                name: "edit".into(),
+                arguments: r#"{"path":"file"}"#.into(),
+            },
+        };
+        let outcome = pi_rs::Outcome::StructuredWithDetails {
+            data: json!({"content":[{"type":"text","text":"edited"}], "isError":false}),
+            attachments: Vec::new(),
+            details: json!({"diff":"- old\n+ new"}),
+        };
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"message_end",
+                "message":{"role":"assistant","content":[], "durableInvocations":[invocation]}
+            }),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"tool_execution_start","durableInvocation":invocation
+            }),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"tool_execution_update","toolCallId":"call","toolName":"edit",
+                "partialResult":{"content":[{"type":"text","text":"working"}]}
+            }),
+        );
+        assert!(
+            matches!(&view.lines[..], [Entry::Tool {output, finished: false, ..}] if output == "working")
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"tool_execution_end","durableInvocation":invocation,"durableOutcome":outcome
+            }),
+        );
+        assert!(
+            matches!(&view.lines[..], [Entry::Tool {output, numbered_diff: true, finished: true, ..}] if output == "- old\n+ new")
+        );
+    }
+
+    #[test]
+    fn durable_messages_share_the_native_transcript_and_restore_rejected_input() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"message_start",
+                "message":{"role":"user","content":[{"type":"text","text":"first"}]}
+            }),
+        );
+        assert!(matches!(&view.lines[..], [Entry::User(_)]));
+        view.editor_width = 80;
+        assert!(view.editor_vertical_action("tui.editor.cursorUp"));
+        assert_eq!(view.editor.text, "first");
+        assert!(view.editor_vertical_action("tui.editor.cursorDown"));
+        assert!(view.editor.text.is_empty());
+
+        view.editor.replace("first line\nsecond line".into());
+        let last_row_cursor = view.editor.cursor;
+        assert!(view.editor_vertical_action("tui.editor.cursorUp"));
+        assert!(view.editor.cursor < "first line\n".len());
+        assert!(view.editor_vertical_action("tui.editor.cursorDown"));
+        assert_eq!(view.editor.cursor, last_row_cursor);
+        view.editor.take();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"message_update",
+                "message":{"role":"assistant","content":[{"type":"text","text":"live"}]}
+            }),
+        );
+        assert_eq!(view.streaming, "live");
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"message_end",
+                "message":{"role":"assistant","content":[{"type":"text","text":"final"}]}
+            }),
+        );
+        assert!(view.streaming.is_empty());
+        assert!(matches!(
+            &view.lines[..],
+            [Entry::User(_), Entry::Assistant(_)]
+        ));
+        let id = Uuid::new_v4();
+        conversation
+            .submissions
+            .insert(id, view.draft_message("rejected"));
+        view.editor.replace("later".into());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"prompt","id":id,"success":false,"error":"unavailable"
+            }),
+        );
+        assert_eq!(view.editor.take(), "rejected\n\nlater");
+        assert!(conversation.submissions.is_empty());
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text == "unavailable"));
+    }
+}

@@ -1,7 +1,8 @@
 //! Styled, terminal-safe transcript rendering shared by all themes.
+use std::borrow::Cow;
 use std::io::Write;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crossterm::{
     queue,
@@ -15,10 +16,20 @@ use syntect::{
     highlighting::{Color as SyntaxColor, StyleModifier, Theme as SyntaxTheme, ThemeItem},
     parsing::SyntaxSet,
 };
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
-use super::{color::ColorMode, theme::Theme};
+use crate::backend::TranscriptMarkdownKind;
+
+use super::{
+    cell_width::{grapheme_width, text_width},
+    color::ColorMode,
+    theme::Theme,
+};
+
+mod streaming_markdown;
+pub(crate) use streaming_markdown::StreamingMarkdownCache;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -35,7 +46,18 @@ pub struct Span {
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
-    pub hyperlink: Option<String>,
+    blink: bool,
+    hidden: bool,
+    pub(super) ansi_fg: bool,
+    pub(super) ansi_bg: bool,
+    pub hyperlink: Option<Arc<str>>,
+    osc8: Option<Arc<Osc8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Osc8 {
+    params: String,
+    terminator: &'static str,
 }
 impl Span {
     pub(super) fn new(text: impl Into<String>, color: Color) -> Self {
@@ -54,7 +76,12 @@ impl Span {
             underline: false,
             inverse: false,
             strikethrough: false,
+            blink: false,
+            hidden: false,
+            ansi_fg: false,
+            ansi_bg: false,
             hyperlink: None,
+            osc8: None,
         }
     }
     pub(super) fn searchable(&self) -> &str {
@@ -70,9 +97,12 @@ impl Span {
             if target == self.text.len() {
                 return raw.len();
             }
+            if target == 0 {
+                return 0;
+            }
             let mut visible = 0;
             for (offset, character) in raw.char_indices() {
-                if visible == target {
+                if visible == target && character != '\u{85}' {
                     return offset;
                 }
                 if character != '\u{85}' {
@@ -84,6 +114,29 @@ impl Span {
         let result = &raw[boundary(range.start)..boundary(range.end)];
         result.contains('\u{85}').then(|| result.to_owned())
     }
+    fn fragment(&self, text: String, search_text: Option<String>) -> Self {
+        Self {
+            text,
+            search_text,
+            base_text: self.base_text,
+            thinking_link: self.thinking_link,
+            color: self.color,
+            background: self.background,
+            bold: self.bold,
+            dim: self.dim,
+            italic: self.italic,
+            underline: self.underline,
+            inverse: self.inverse,
+            strikethrough: self.strikethrough,
+            blink: self.blink,
+            hidden: self.hidden,
+            ansi_fg: self.ansi_fg,
+            ansi_bg: self.ansi_bg,
+            hyperlink: self.hyperlink.clone(),
+            osc8: self.osc8.clone(),
+        }
+    }
+
     pub(super) fn themed(text: impl Into<String>, theme: &Theme, role: &str) -> Self {
         let mut span = Self::new(text, theme.color(role));
         span.base_text = role == "text";
@@ -96,6 +149,8 @@ pub struct Line {
     pub spans: Vec<Span>,
     pub background: Option<Color>,
     pub image: Option<super::images::Placement>,
+    // Carried only by live preview rows until the frontend flushes their frame.
+    pub(crate) edit_preview_frame: Option<uuid::Uuid>,
 }
 impl Line {
     pub fn plain(text: &str, color: Color) -> Self {
@@ -103,6 +158,7 @@ impl Line {
             spans: vec![Span::new(text, color)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn themed(text: &str, theme: &Theme, role: &str) -> Self {
@@ -110,6 +166,7 @@ impl Line {
             spans: vec![Span::themed(text, theme, role)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn style_bytes(&mut self, bytes: Range<usize>, style: impl Fn(&mut Span)) {
@@ -148,19 +205,10 @@ impl Line {
 
     pub fn mark_cursor(&mut self, column: usize) {
         let mut used = 0;
-        let mut offset = 0;
-        let mut cursor = None;
-        'spans: for span in &self.spans {
-            for (start, grapheme) in span.text.grapheme_indices(true) {
-                let size = UnicodeWidthStr::width(grapheme);
-                if column < used + size {
-                    cursor = Some(offset + start..offset + start + grapheme.len());
-                    break 'spans;
-                }
-                used += size;
-            }
-            offset += span.text.len();
-        }
+        let cursor = DisplayGraphemes::new(&self.spans).find_map(|(bytes, cells)| {
+            used += cells;
+            (column < used).then_some(bytes)
+        });
         if let Some(bytes) = cursor {
             self.style_bytes(bytes, |span| span.inverse = !span.inverse);
         } else {
@@ -175,6 +223,43 @@ impl Line {
         }
     }
 
+    pub(crate) fn link_ranges(&self, width: usize) -> Vec<(Range<usize>, Arc<str>)> {
+        if !self.spans.iter().any(|span| span.hyperlink.is_some()) {
+            return Vec::new();
+        }
+        let mut glyphs = StyledGraphemes::new(&self.spans);
+        let mut links: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+        let mut columns = 0..0;
+        for span in &self.spans {
+            for (_, cells) in glyphs.pieces(&span.text) {
+                if let Some(cells) = cells {
+                    columns = columns.end..columns.end + cells;
+                    if columns.end > width {
+                        return links;
+                    }
+                }
+                let Some(url) = span.hyperlink.as_ref().filter(|url| !url.starts_with('-')) else {
+                    continue;
+                };
+                if columns.is_empty() {
+                    continue;
+                }
+                if let Some((range, previous)) = links.last_mut() {
+                    // A split glyph can occupy only one target range.
+                    if range.end > columns.start {
+                        continue;
+                    }
+                    if range.end == columns.start && previous == url {
+                        range.end = columns.end;
+                        continue;
+                    }
+                }
+                links.push((columns.clone(), url.clone()));
+            }
+        }
+        links
+    }
+
     pub fn draw(&self, out: &mut impl Write, width: usize, mode: ColorMode) -> std::io::Result<()> {
         let background = mode.encode(self.background.unwrap_or(Color::Reset));
         queue!(
@@ -183,17 +268,56 @@ impl Line {
             SetBackgroundColor(background)
         )?;
         let mut used = 0;
+        let mut end = 0;
+        for (bytes, cells) in DisplayGraphemes::new(&self.spans) {
+            if used + cells > width {
+                break;
+            }
+            used += cells;
+            end = bytes.end;
+        }
+        let mut remaining = end;
+        let mut active_link: Option<(&Arc<str>, Option<&Arc<Osc8>>)> = None;
         for span in &self.spans {
-            if let Some(url) = &span.hyperlink {
-                queue!(out, Print(format!("\x1b]8;;{url}\x1b\\")))?;
+            if remaining == 0 && !span.text.is_empty() {
+                break;
+            }
+            let len = remaining.min(span.text.len());
+            remaining -= len;
+            let link = span.hyperlink.as_ref().map(|url| (url, span.osc8.as_ref()));
+            if link != active_link {
+                if let Some((_, metadata)) = active_link {
+                    let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+                    queue!(out, Print("\x1b]8;;"), Print(terminator))?;
+                }
+                if let Some((url, metadata)) = link {
+                    let params = metadata.map_or("", |meta| meta.params.as_str());
+                    let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+                    queue!(
+                        out,
+                        Print("\x1b]8;"),
+                        Print(params),
+                        Print(";"),
+                        Print(url),
+                        Print(terminator)
+                    )?;
+                }
+                active_link = link;
             }
             queue!(
                 out,
-                SetForegroundColor(mode.encode(span.color)),
-                SetBackgroundColor(
-                    span.background
-                        .map_or(background, |color| mode.encode(color))
-                ),
+                SetForegroundColor(if span.ansi_fg {
+                    span.color
+                } else {
+                    mode.encode(span.color)
+                }),
+                SetBackgroundColor(span.background.map_or(background, |color| {
+                    if span.ansi_bg {
+                        color
+                    } else {
+                        mode.encode(color)
+                    }
+                })),
                 SetAttribute(Attribute::NormalIntensity),
                 SetAttribute(if span.bold {
                     Attribute::Bold
@@ -228,17 +352,23 @@ impl Line {
                     Attribute::NotCrossedOut
                 })
             )?;
-            for grapheme in span.text.graphemes(true) {
-                let size = UnicodeWidthStr::width(grapheme);
-                if used + size > width {
-                    break;
-                }
-                queue!(out, Print(grapheme))?;
-                used += size;
+            if span.blink {
+                queue!(out, SetAttribute(Attribute::SlowBlink))?;
             }
-            if span.hyperlink.is_some() {
-                queue!(out, Print("\x1b]8;;\x1b\\"))?;
+            if span.hidden {
+                queue!(out, SetAttribute(Attribute::Hidden))?;
             }
+            queue!(out, Print(&span.text[..len]))?;
+            if span.blink {
+                queue!(out, SetAttribute(Attribute::NoBlink))?;
+            }
+            if span.hidden {
+                queue!(out, SetAttribute(Attribute::NoHidden))?;
+            }
+        }
+        if let Some((_, metadata)) = active_link {
+            let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+            queue!(out, Print("\x1b]8;;"), Print(terminator))?;
         }
         queue!(
             out,
@@ -259,6 +389,7 @@ pub enum ToolPart {
         text: String,
         is_error: bool,
         omitted: bool,
+        awaiting_frame: Option<uuid::Uuid>,
     },
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
@@ -345,7 +476,7 @@ pub enum Entry {
     CustomMessage {
         id: u64,
         custom_type: String,
-        text: String,
+        text: TranscriptMarkdown,
         images: Vec<std::sync::Arc<super::images::InlineAttachment>>,
         rendered: Option<pi_rs::RenderedCustomMessage>,
     },
@@ -433,8 +564,8 @@ impl Entry {
     pub fn markdown(
         &self,
         show_thinking: bool,
-    ) -> Option<(pi_rs::MarkdownMessageType, &TranscriptMarkdown)> {
-        use pi_rs::MarkdownMessageType::{Assistant, AssistantThinking, User};
+    ) -> Option<(TranscriptMarkdownKind, &TranscriptMarkdown)> {
+        use TranscriptMarkdownKind::{Assistant, AssistantThinking, Custom, User};
         match self {
             Self::User(text) => Some((User, text)),
             Self::Skill {
@@ -444,13 +575,21 @@ impl Entry {
             Self::Thinking { text, expanded } if expanded.unwrap_or(show_thinking) => {
                 Some((AssistantThinking, text))
             }
+            Self::CustomMessage {
+                text,
+                rendered: None,
+                ..
+            } => Some((Custom, text)),
             _ => None,
         }
     }
 
     pub fn markdown_mut(&mut self) -> Option<&mut TranscriptMarkdown> {
         match self {
-            Self::User(text) | Self::Assistant(text) | Self::Thinking { text, .. } => Some(text),
+            Self::User(text)
+            | Self::Assistant(text)
+            | Self::Thinking { text, .. }
+            | Self::CustomMessage { text, .. } => Some(text),
             Self::Skill { user, .. } => user.as_mut(),
             _ => None,
         }
@@ -463,6 +602,29 @@ impl Entry {
         expand_tools: bool,
         show_thinking: bool,
         options: TranscriptOptions<'_>,
+    ) -> Vec<Line> {
+        self.render_with_markdown_cache(theme, width, expand_tools, show_thinking, options, None)
+    }
+
+    pub(crate) fn render_streaming(
+        &self,
+        theme: &Theme,
+        width: usize,
+        show_thinking: bool,
+        options: TranscriptOptions<'_>,
+        cache: &mut StreamingMarkdownCache,
+    ) -> Vec<Line> {
+        self.render_with_markdown_cache(theme, width, false, show_thinking, options, Some(cache))
+    }
+
+    fn render_with_markdown_cache(
+        &self,
+        theme: &Theme,
+        width: usize,
+        expand_tools: bool,
+        show_thinking: bool,
+        options: TranscriptOptions<'_>,
+        cache: Option<&mut StreamingMarkdownCache>,
     ) -> Vec<Line> {
         let padding = options.padding.min(width.saturating_sub(1) / 2);
         let inner = width.saturating_sub(2 * padding).max(1);
@@ -585,8 +747,7 @@ impl Entry {
                 lines
             }
             Self::Assistant(text) => {
-                let mut lines =
-                    transcript_markdown(text.at_width(inner), theme, inner, options, false);
+                let mut lines = message_markdown(text, theme, inner, options, cache);
                 lines.push(Line::default());
                 lines
             }
@@ -615,7 +776,8 @@ impl Entry {
                     label.bold = true;
                     lines.extend(wrap(&[label], inner));
                     lines.push(Line::default());
-                    let mut body = transcript_markdown(text, theme, inner, options, false);
+                    let mut body =
+                        transcript_markdown(text.at_width(inner), theme, inner, options, false);
                     custom_message_base_style(&mut body, theme);
                     lines.extend(body);
                     lines.push(Line::default());
@@ -705,9 +867,15 @@ impl Entry {
                     .trim_matches(crate::resources::is_prompt_space)
                     .is_empty()
                 {
+                    if let Some(cache) = cache {
+                        cache.clear();
+                    }
                     return vec![];
                 }
                 let mut lines = if !expanded.unwrap_or(show_thinking) {
+                    if let Some(cache) = cache {
+                        cache.clear();
+                    }
                     let label = options.hidden_thinking_label.unwrap_or("Thinking...");
                     if label
                         .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
@@ -722,15 +890,15 @@ impl Entry {
                     // Pi renders thinking as Markdown, but deliberately excludes it
                     // from the Mermaid transformer. Only default text inherits the
                     // thinking style; explicit Markdown roles keep their colors.
-                    let mut lines = transcript_markdown(
-                        text.at_width(inner),
+                    let mut lines = message_markdown(
+                        text,
                         theme,
                         inner,
                         TranscriptOptions {
                             mermaid: super::mermaid::Mermaid::Off,
                             ..options
                         },
-                        false,
+                        cache,
                     );
                     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
                         if span.base_text {
@@ -768,10 +936,11 @@ impl Entry {
                         text,
                         is_error,
                         omitted,
-                    } => Some((text, *is_error, *omitted)),
+                        awaiting_frame,
+                    } => Some((text, *is_error, *omitted, *awaiting_frame)),
                     _ => None,
                 });
-                let role = if let Some((_, is_error, omitted)) = preview.filter(|_| !*finished) {
+                let role = if let Some((_, is_error, omitted, _)) = preview.filter(|_| !*finished) {
                     if omitted {
                         "toolPendingBg"
                     } else if is_error {
@@ -829,18 +998,26 @@ impl Entry {
                 let custom_result = rendered
                     .as_ref()
                     .and_then(|rendered| rendered.result.as_ref());
-                if let Some((text, is_error, omitted)) = preview
-                    && (omitted
+                if let Some((text, is_error, omitted, awaiting_frame)) = preview
+                    && (!*finished
+                        || omitted
+                        || (is_error && custom_result.is_none())
                         || rendered
                             .as_ref()
                             .is_none_or(|rendered| rendered.call.is_none()))
                 {
+                    let first = lines.len();
                     if omitted {
                         lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
                     } else if is_error {
                         lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
                     } else {
                         lines.extend(super::diff::render_numbered(text, theme, inner));
+                    }
+                    if !*finished && awaiting_frame.is_some() {
+                        for line in &mut lines[first..] {
+                            line.edit_preview_frame = awaiting_frame;
+                        }
                     }
                     lines.push(Line::default());
                 }
@@ -1148,85 +1325,253 @@ pub fn wrap(spans: &[Span], width: usize) -> Vec<Line> {
     wrap_bounded(spans, width, usize::MAX)
 }
 
+fn display_text(spans: &[Span]) -> Cow<'_, str> {
+    match spans {
+        [] => Cow::Borrowed(""),
+        [span] => Cow::Borrowed(&span.text),
+        _ => Cow::Owned(spans.iter().map(|span| span.text.as_str()).collect()),
+    }
+}
+
+/// Segment a contiguous prefix, extending it only when its last grapheme needs
+/// more input. Keeping the prefix contiguous lets the cursor see all Unicode
+/// context without treating a style boundary as a grapheme boundary.
+struct DisplayGraphemes<'a> {
+    cursor: GraphemeCursor,
+    prefix: Cow<'a, str>,
+    spans: std::slice::Iter<'a, Span>,
+    tail: &'a str,
+}
+
+impl<'a> DisplayGraphemes<'a> {
+    fn new(spans: &'a [Span]) -> Self {
+        let length = spans.iter().map(|span| span.text.len()).sum();
+        let mut spans = spans.iter();
+        let first = spans
+            .find(|span| !span.text.is_empty())
+            .map_or("", |span| span.text.as_str());
+        Self {
+            cursor: GraphemeCursor::new(0, length, true),
+            prefix: Cow::Borrowed(first),
+            spans,
+            tail: "",
+        }
+    }
+
+    fn extend_prefix(&mut self) {
+        if self.tail.is_empty() {
+            self.tail = &self
+                .spans
+                .find(|span| !span.text.is_empty())
+                .expect("incomplete cursor has more display text")
+                .text;
+        }
+        // Bound lookahead into the next span. The cursor retains its progress
+        // even if a single cluster needs many such extensions.
+        let mut length = self.tail.len().min(128);
+        while !self.tail.is_char_boundary(length) {
+            length -= 1;
+        }
+        let (part, rest) = self.tail.split_at(length);
+        match &mut self.prefix {
+            Cow::Borrowed(prefix) => {
+                let mut text = String::with_capacity(prefix.len() + length);
+                text.push_str(prefix);
+                text.push_str(part);
+                self.prefix = Cow::Owned(text);
+            }
+            Cow::Owned(prefix) => prefix.push_str(part),
+        }
+        self.tail = rest;
+    }
+}
+
+impl Iterator for DisplayGraphemes<'_> {
+    type Item = (Range<usize>, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.cursor.cur_cursor();
+        loop {
+            match self.cursor.next_boundary(&self.prefix, 0) {
+                Ok(Some(end)) => {
+                    return Some((start..end, grapheme_width(&self.prefix[start..end])));
+                }
+                Ok(None) => return None,
+                Err(GraphemeIncomplete::NextChunk) => self.extend_prefix(),
+                Err(_) => unreachable!("display prefix always starts at byte zero"),
+            }
+        }
+    }
+}
+
+/// Project a displayed grapheme back into its original styled pieces. Only
+/// the first piece advances the terminal column.
+struct StyledGraphemes<'a> {
+    glyphs: DisplayGraphemes<'a>,
+    offset: usize,
+    glyph_end: usize,
+}
+
+impl<'a> StyledGraphemes<'a> {
+    fn new(spans: &'a [Span]) -> Self {
+        Self {
+            glyphs: DisplayGraphemes::new(spans),
+            offset: 0,
+            glyph_end: 0,
+        }
+    }
+
+    fn pieces(&mut self, text: &'a str) -> impl Iterator<Item = (&'a str, Option<usize>)> + '_ {
+        let span_start = self.offset;
+        let span_end = span_start + text.len();
+        std::iter::from_fn(move || {
+            if self.offset == span_end {
+                return None;
+            }
+            let cells = if self.offset == self.glyph_end {
+                let (bytes, cells) = self.glyphs.next().expect("span is in the display text");
+                self.glyph_end = bytes.end;
+                Some(cells)
+            } else {
+                None
+            };
+            let end = span_end.min(self.glyph_end);
+            let piece = &text[self.offset - span_start..end - span_start];
+            self.offset = end;
+            Some((piece, cells))
+        })
+    }
+}
+
 fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     let width = width.max(1);
     let mut lines = vec![Line::default()];
     let mut used = 0;
-    let mut full = false;
+    let mut glyphs = StyledGraphemes::new(spans);
+    let mut show_glyph = false;
     for span in spans {
-        let mut fragment = span.clone();
-        fragment.text.clear();
-        fragment.search_text = span.search_text.as_ref().map(|_| String::new());
-        search_graphemes(span.searchable(), |range, grapheme| {
-            if full {
-                return;
-            }
-            let size = UnicodeWidthStr::width(grapheme);
-            let source = &span.searchable()[range];
-            let (before_newline, after_newline) = if grapheme == "\n" {
-                source.split_once('\n').unwrap_or(("", ""))
-            } else {
-                ("", "")
-            };
-            if let Some(raw) = &mut fragment.search_text {
-                raw.push_str(before_newline);
-            }
-            if grapheme == "\n" || (used + size > width && used > 0) {
-                lines.last_mut().unwrap().spans.push(fragment.clone());
-                if lines.len() == limit {
-                    full = true;
-                    return;
-                }
-                fragment.text.clear();
-                if let Some(raw) = &mut fragment.search_text {
-                    raw.clear();
-                }
-                lines.push(Line::default());
-                used = 0;
-                if grapheme == "\n" {
-                    if let Some(raw) = &mut fragment.search_text {
-                        raw.push_str(after_newline);
+        if span.text.is_empty() && span.search_text.is_some() {
+            lines.last_mut().unwrap().spans.push(span.clone());
+            continue;
+        }
+        let mut fragment = span.fragment(
+            String::new(),
+            span.search_text.as_ref().map(|_| String::new()),
+        );
+        let mut cursor = SearchCursor::new(span);
+        let mut offset = 0;
+        for (piece, cells) in glyphs.pieces(&span.text) {
+            offset += piece.len();
+            let raw = cursor
+                .take_until(offset, offset == span.text.len())
+                .unwrap_or(piece);
+            if let Some(cells) = cells {
+                let newline = piece == "\n";
+                if newline || (used + cells > width && used > 0) {
+                    let (before, after) = if newline {
+                        raw.split_once('\n').unwrap_or_default()
+                    } else {
+                        ("", "")
+                    };
+                    if let Some(search) = &mut fragment.search_text {
+                        search.push_str(before);
                     }
-                    return;
+                    lines.last_mut().unwrap().spans.push(fragment.clone());
+                    if lines.len() == limit {
+                        return lines;
+                    }
+                    fragment.text.clear();
+                    if let Some(search) = &mut fragment.search_text {
+                        search.clear();
+                        search.push_str(after);
+                    }
+                    lines.push(Line::default());
+                    used = 0;
+                }
+                show_glyph = !newline && cells <= width;
+                if show_glyph {
+                    used += cells;
                 }
             }
-            if size <= width {
-                fragment.text.push_str(grapheme);
-                if let Some(raw) = &mut fragment.search_text {
-                    raw.push_str(source);
+            if show_glyph {
+                fragment.text.push_str(piece);
+                if let Some(search) = &mut fragment.search_text {
+                    search.push_str(raw);
                 }
-                used += size;
             }
-        });
-        if full {
-            break;
         }
         lines.last_mut().unwrap().spans.push(fragment);
     }
     lines
 }
 
+// Advances monotonically through one span, mapping visible byte offsets to
+// search text without rescanning the prefix for each wrapped row.
+struct SearchCursor<'a> {
+    source: Option<&'a str>,
+    raw_offset: usize,
+    visible_offset: usize,
+}
+
+impl<'a> SearchCursor<'a> {
+    fn new(span: &'a Span) -> Self {
+        Self {
+            source: span.search_text.as_deref(),
+            raw_offset: 0,
+            visible_offset: 0,
+        }
+    }
+
+    fn take(&mut self, end: usize) -> Option<&'a str> {
+        self.take_until(end, true)
+    }
+
+    fn take_until(&mut self, end: usize, trailing_controls: bool) -> Option<&'a str> {
+        let source = self.source?;
+        let start = self.raw_offset;
+        while self.raw_offset < source.len() {
+            let ch = source[self.raw_offset..].chars().next().unwrap();
+            if self.visible_offset >= end && (!trailing_controls || ch != '\u{85}') {
+                break;
+            }
+            self.raw_offset += ch.len_utf8();
+            if ch != '\u{85}' {
+                self.visible_offset += ch.len_utf8();
+            }
+        }
+        Some(&source[start..self.raw_offset])
+    }
+}
+
 /// Wrap styled prose at word boundaries and at literal source breaks.
 pub(super) fn wrap_words(spans: &[Span], width: usize) -> Vec<Line> {
-    if spans.iter().any(|span| span.searchable() != span.text) {
-        return wrap(spans, width);
-    }
     if !spans.iter().any(|span| span.text.contains('\n')) {
         return wrap_word_row(spans, width);
     }
     let mut output = Vec::new();
     let mut row = Vec::new();
     for span in spans {
+        let mut cursor = SearchCursor::new(span);
+        let mut offset = 0;
         for (index, text) in span.text.split('\n').enumerate() {
+            let mut leading = "";
             if index > 0 {
                 output.extend(wrap_word_row(&row, width));
                 row.clear();
+                leading = cursor
+                    .take(offset)
+                    .unwrap_or("")
+                    .strip_prefix('\n')
+                    .unwrap_or("");
             }
-            if !text.is_empty() {
-                let mut fragment = span.clone();
-                fragment.text = text.to_owned();
-                row.push(fragment);
+            let end = offset + text.len();
+            let raw = cursor.take(end).unwrap_or("");
+            if !text.is_empty() || !leading.is_empty() || raw.contains('\u{85}') {
+                let search = (leading.contains('\u{85}') || raw.contains('\u{85}'))
+                    .then(|| format!("{leading}{raw}"));
+                row.push(span.fragment(text.to_owned(), search));
             }
+            offset = end + 1;
         }
     }
     output.extend(wrap_word_row(&row, width));
@@ -1238,39 +1583,80 @@ fn javascript_whitespace(ch: char) -> bool {
 }
 
 fn wrap_word_row(spans: &[Span], width: usize) -> Vec<Line> {
-    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
-    // Preserve the existing source mapping for search-only controls and
-    // the existing behavior for raw rows that contain an embedded break.
-    if width < 2 || text.contains(['\n', '\r', '\t']) || text.width() <= width {
+    // Keep control-only spans and embedded breaks in the existing wrapper.
+    if width < 2
+        || spans.iter().any(|span| {
+            (span.text.is_empty() && span.search_text.is_some())
+                || span.text.contains(['\n', '\r', '\t'])
+        })
+    {
+        return wrap(spans, width);
+    }
+    let text = display_text(spans);
+    // More than `width` ASCII spaces already exceed the row, even with
+    // contextual ligatures elsewhere. Only compute the full width if needed.
+    if text
+        .bytes()
+        .filter(|&byte| byte == b' ')
+        .nth(width)
+        .is_none()
+        && text_width(&text) <= width
+    {
         return wrap(spans, width);
     }
     let Some(ranges) = wrapped_ranges(&text, width) else {
         return wrap(spans, width);
     };
+    let mut index = 0;
     let mut span_start = 0;
-    let mut remaining = spans.iter().peekable();
-    ranges
-        .into_iter()
-        .map(|range| {
-            let mut line = Line::default();
-            while let Some(span) = remaining.peek() {
-                let span_end = span_start + span.text.len();
-                let start = range.start.max(span_start);
-                let end = range.end.min(span_end);
-                if start < end {
-                    let mut piece = (*span).clone();
-                    piece.text = span.text[start - span_start..end - span_start].into();
-                    line.spans.push(piece);
-                }
-                if span_end > range.end {
-                    break;
-                }
-                remaining.next();
+    let mut cursor = spans.first().map(SearchCursor::new);
+    let mut position = 0;
+    let mut consume = |end: usize, visible: bool, output: &mut Vec<Span>| {
+        let mut omitted = String::new();
+        while position < end {
+            let span = &spans[index];
+            let span_end = span_start + span.text.len();
+            if position == span_end {
+                index += 1;
                 span_start = span_end;
+                cursor = spans.get(index).map(SearchCursor::new);
+                continue;
             }
-            line
-        })
-        .collect()
+            let chunk_end = end.min(span_end);
+            let local = position - span_start..chunk_end - span_start;
+            let raw = cursor.as_mut().and_then(|cursor| cursor.take(local.end));
+            if visible {
+                let search = raw
+                    .filter(|source| source.contains('\u{85}'))
+                    .map(str::to_owned);
+                output.push(span.fragment(span.text[local].to_owned(), search));
+            } else {
+                omitted.push_str(raw.unwrap_or(&span.text[local]));
+            }
+            position = chunk_end;
+        }
+        if omitted.contains('\u{85}') {
+            let span = &spans[index];
+            output.push(span.fragment(String::new(), Some(omitted)));
+        }
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for range in ranges {
+        let mut omitted = Vec::new();
+        consume(range.start, false, &mut omitted);
+        if let Some(previous) = lines.last_mut() {
+            previous.spans.extend(omitted);
+        }
+        let mut line = Line::default();
+        consume(range.end, true, &mut line.spans);
+        lines.push(line);
+    }
+    let mut omitted = Vec::new();
+    consume(text.len(), false, &mut omitted);
+    if let Some(last) = lines.last_mut() {
+        last.spans.extend(omitted);
+    }
+    lines
 }
 
 // Pi's Text component wraps on spaces and CJK graphemes. Advance by
@@ -1295,14 +1681,14 @@ fn wrapped_ranges(text: &str, width: usize) -> Option<Vec<Range<usize>>> {
     let mut row_start = 0;
     let mut used = 0;
     while let Some((start, first)) = glyphs.next() {
-        let mut token_width = first.width();
+        let mut token_width = grapheme_width(first);
         if !is_cjk(first) {
             let space = first == " ";
             while let Some(&(_, next)) = glyphs.peek() {
                 if (next == " ") != space || is_cjk(next) {
                     break;
                 }
-                token_width += next.width();
+                token_width += grapheme_width(next);
                 glyphs.next();
             }
         }
@@ -1319,7 +1705,7 @@ fn wrapped_ranges(text: &str, width: usize) -> Option<Vec<Range<usize>>> {
         }
         if token_width > width && !whitespace {
             for (offset, glyph) in text[start..end].grapheme_indices(true) {
-                let size = glyph.width();
+                let size = grapheme_width(glyph);
                 if size > width {
                     return None;
                 }
@@ -1451,7 +1837,14 @@ fn tmux_hyperlinks() -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let timeout = Duration::from_millis(250);
+    // This fixture checks capability reloads, so let its fake tmux finish under load.
+    #[cfg(all(test, unix))]
+    let timeout = match std::env::var("PI_RS_TEST_TERMINAL_DEADLINES").as_deref() {
+        Ok("tmux-hyperlinks") => Duration::from_secs(5),
+        _ => timeout,
+    };
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1505,9 +1898,12 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .flatten()
-                    .flat_map(|span| span.text.graphemes(true))
-                    .map(UnicodeWidthStr::width)
+                    .map(|cell| {
+                        DisplayGraphemes::new(cell)
+                            .map(|(_, cells)| cells)
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1529,11 +1925,7 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| {
-                        cell.iter()
-                            .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                            .sum()
-                    })
+                    .map(|cell| DisplayGraphemes::new(cell).map(|(_, cells)| cells).sum())
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1551,7 +1943,7 @@ impl Table {
                     .map(|cell| {
                         let text: String = cell.iter().map(|span| span.text.as_str()).collect();
                         text.split_whitespace()
-                            .map(UnicodeWidthStr::width)
+                            .map(|word| word.graphemes(true).map(grapheme_width).sum())
                             .max()
                             .unwrap_or(1)
                             .min(30)
@@ -1606,10 +1998,9 @@ impl Table {
                         .get(line_index)
                         .map(|line| line.spans.as_slice())
                         .unwrap_or(&[]);
-                    let used: usize = spans
-                        .iter()
-                        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                        .sum();
+                    // Match the cells advanced by Line::draw, including
+                    // grapheme boundaries within contextual ligatures.
+                    let used = DisplayGraphemes::new(spans).map(|(_, cells)| cells).sum();
                     let padding = widths[column].saturating_sub(used);
                     let left = match self.alignments[column] {
                         Alignment::Right => padding,
@@ -1673,7 +2064,7 @@ fn safe_hyperlink(url: &str) -> bool {
     !url.is_empty() && !url.chars().any(char::is_control)
 }
 
-fn osc8_destination(enabled: bool, url: &str) -> Option<String> {
+fn osc8_destination(enabled: bool, url: &str) -> Option<Arc<str>> {
     // Wrapping opens the destination again on each line. Use Pi's UTF-16
     // length limit before attaching it to any span that could be wrapped.
     const MAX_HYPERLINK_URL_LENGTH: usize = 8192;
@@ -1684,7 +2075,7 @@ fn osc8_destination(enabled: bool, url: &str) -> Option<String> {
             .count()
             <= MAX_HYPERLINK_URL_LENGTH
         && safe_hyperlink(url))
-    .then(|| url.to_owned())
+    .then(|| Arc::from(url))
 }
 
 // Parser formatting can split a local part across text events. Do not link a
@@ -2115,12 +2506,39 @@ struct MarkdownOptions<'a> {
     terminal_block: bool,
 }
 
+fn message_markdown(
+    text: &TranscriptMarkdown,
+    theme: &Theme,
+    width: usize,
+    options: TranscriptOptions<'_>,
+    mut cache: Option<&mut StreamingMarkdownCache>,
+) -> Vec<Line> {
+    let source = text.at_width(width);
+    if source != text.original
+        && let Some(cache) = cache.take()
+    {
+        cache.clear();
+    }
+    transcript_markdown_cached(source, theme, width, options, false, cache)
+}
+
 fn transcript_markdown(
     text: &str,
     theme: &Theme,
     width: usize,
     options: TranscriptOptions<'_>,
     preserve_source: bool,
+) -> Vec<Line> {
+    transcript_markdown_cached(text, theme, width, options, preserve_source, None)
+}
+
+fn transcript_markdown_cached(
+    text: &str,
+    theme: &Theme,
+    width: usize,
+    options: TranscriptOptions<'_>,
+    preserve_source: bool,
+    cache: Option<&mut StreamingMarkdownCache>,
 ) -> Vec<Line> {
     render_markdown(
         text,
@@ -2136,6 +2554,7 @@ fn transcript_markdown(
                 .unwrap_or(crate::config::DEFAULT_CODE_BLOCK_INDENT),
             terminal_block: true,
         },
+        cache,
     )
 }
 
@@ -2160,16 +2579,19 @@ fn markdown_at_depth(
             code_block_indent: crate::config::DEFAULT_CODE_BLOCK_INDENT,
             terminal_block: true,
         },
+        None,
     )
 }
 
 fn render_markdown(
-    text: &str,
+    raw: &str,
     theme: &Theme,
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    cache: Option<&mut StreamingMarkdownCache>,
 ) -> Vec<Line> {
+    let text = raw;
     // Pi expands tabs before lexing Markdown, including fenced code. Use the
     // same normalized text for block parsing and reference definitions.
     let normalized = text
@@ -2187,6 +2609,7 @@ fn render_markdown(
         width,
         depth,
         markdown,
+        cache.map(|cache| (raw, cache)),
     )
 }
 
@@ -2196,6 +2619,7 @@ fn markdown_at_depth_with_refs(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Vec<Line> {
     let parsed = super::markdown_spaces::inline_indented_comments(parsed);
     let parsed = parsed.as_ref();
@@ -2205,6 +2629,7 @@ fn markdown_at_depth_with_refs(
         width,
         depth,
         markdown,
+        streaming,
     ) {
         return lines;
     }
@@ -2238,11 +2663,7 @@ fn markdown_at_depth_with_refs(
         let rendered = (!block.pending)
             .then(|| super::math_parser::render(expression, true))
             .flatten()
-            .filter(|value| {
-                value
-                    .lines()
-                    .all(|line| UnicodeWidthStr::width(line) <= width)
-            })
+            .filter(|value| value.lines().all(|line| text_width(line) <= width))
             .unwrap_or_else(|| super::math_parser::trim_js(raw).to_owned());
         append_math_section(
             &mut lines,
@@ -2272,11 +2693,24 @@ fn markdown_with_block_spacing(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Option<Vec<Line>> {
     use super::markdown_spaces::{BlockFlavor, BlockTokenKind};
     if text.trim().is_empty() {
+        if let Some((_, cache)) = streaming {
+            cache.clear();
+        }
         return Some(Vec::new());
     }
+    let mut reuse = streaming.and_then(|(raw, cache)| {
+        cache.begin(
+            raw,
+            (text, parsed, reference_source),
+            theme,
+            width,
+            markdown,
+        )
+    });
     let mut tokens = super::markdown_spaces::block_inventory(parsed)?;
     for index in (0..tokens.len()).rev() {
         let Some(token) = tokens.get(index) else {
@@ -2315,6 +2749,24 @@ fn markdown_with_block_spacing(
     if tokens.len() > 1024 || text.len().saturating_mul(count) > 1024 * 1024 {
         return None;
     }
+    let last = reuse.as_ref().and_then(|_| {
+        tokens.iter().rposition(|token| {
+            matches!(token.kind, BlockTokenKind::Block(_) | BlockTokenKind::Math)
+        })
+    });
+    if let Some(frame) = &reuse
+        && (tokens.iter().any(|token| {
+            matches!(
+                token.kind,
+                BlockTokenKind::Math | BlockTokenKind::Definition
+            )
+        }) || !tokens[..last.unwrap_or(0)].iter().any(|token| {
+            token.kind == BlockTokenKind::Block(BlockFlavor::Paragraph)
+                && frame.candidate(&token.range)
+        }) || !empty_streaming_references(reference_source))
+    {
+        reuse = None;
+    }
     let mut lines = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if super::strike::frame_expired() {
@@ -2329,25 +2781,32 @@ fn markdown_with_block_spacing(
                 let rendered = (!token.pending)
                     .then(|| super::math_parser::render(expression, true))
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .lines()
-                            .all(|line| UnicodeWidthStr::width(line) <= width)
-                    })
+                    .filter(|value| value.lines().all(|line| text_width(line) <= width))
                     .unwrap_or_else(|| {
                         super::math_parser::trim_js(&text[token.range.clone()]).to_owned()
                     });
                 lines.extend(wrap(&[Span::themed(rendered, theme, "text")], width));
             }
             BlockTokenKind::Block(flavor) => {
-                let masked = masked_math_segment(parsed, token.range.clone());
-                let mut block_lines = markdown_plain_at_depth(
-                    (text, &masked, reference_source),
-                    theme,
-                    width,
-                    depth,
-                    markdown,
-                );
+                let render = || {
+                    let masked = masked_math_segment(parsed, token.range.clone());
+                    markdown_plain_at_depth(
+                        (text, &masked, reference_source),
+                        theme,
+                        width,
+                        depth,
+                        markdown,
+                    )
+                };
+                let mut block_lines = if flavor == BlockFlavor::Paragraph
+                    && last.is_some_and(|last| index < last)
+                    && let Some(frame) = &mut reuse
+                    && frame.candidate(&token.range)
+                {
+                    frame.block(token.range.clone(), render)
+                } else {
+                    render()
+                };
                 // Masking preserves source newlines after the HTML token for
                 // offset stability; Marked trims them from HTML output.
                 if flavor == BlockFlavor::Html {
@@ -2376,7 +2835,24 @@ fn markdown_with_block_spacing(
     if lines.is_empty() {
         lines.push(Line::default());
     }
+    if let Some(frame) = reuse {
+        frame.finish();
+    }
     Some(lines)
+}
+
+fn empty_streaming_references(source: &str) -> bool {
+    if !source.as_bytes().contains(&b'[') {
+        return true;
+    }
+    // Only the empty authoritative map is reusable. Leave footnote syntax
+    // to the ordinary renderer even when it has no link definitions.
+    !source.as_bytes().windows(2).any(|bytes| bytes == b"[^")
+        && Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS)
+            .reference_definitions()
+            .iter()
+            .next()
+            .is_none()
 }
 
 // Preserve offsets into the original message. Reference links are resolved
@@ -2521,6 +2997,320 @@ fn insert_list_math(
     output
 }
 
+// Pi unescapes punctuation in the info string but displays entity references literally.
+fn fence_info(source: &str) -> String {
+    let opening = source.lines().next().unwrap_or("");
+    let Some(marker @ ('`' | '~')) = opening.chars().next() else {
+        return String::new();
+    };
+    let info = super::math_parser::trim_js(opening.trim_start_matches(marker));
+    let mut chars = info.chars().peekable();
+    let mut label = String::with_capacity(info.len());
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            label.extend(chars.next());
+        } else {
+            label.push(ch);
+        }
+    }
+    label
+}
+
+// Keep raw terminal operations out of the transcript. Like Pi's ANSI wrapper,
+// style and hyperlinks carry across the words and rows that use them.
+fn fence_label(info: &str, theme: &Theme, hyperlinks: bool) -> Vec<Span> {
+    const ESCAPES: [char; 7] = [
+        '\x1b', '\u{9b}', '\u{9d}', '\u{9f}', '\u{90}', '\u{98}', '\u{9e}',
+    ];
+    let Some(start) = info.find(ESCAPES) else {
+        return vec![Span::themed(
+            format!("```{info}"),
+            theme,
+            "mdCodeBlockBorder",
+        )];
+    };
+
+    let prefix = Span::themed(format!("```{}", &info[..start]), theme, "mdCodeBlockBorder");
+    let mut style = prefix.fragment(String::new(), None);
+    let mut spans = vec![prefix];
+    let mut remaining = &info[start..];
+    while !remaining.is_empty() {
+        let (kind, payload, tail) = fence_escape(remaining);
+        match kind {
+            'm' => apply_fence_sgr(&mut style, payload),
+            ']' => {
+                if let Some((params, url)) =
+                    payload.strip_prefix("8;").and_then(|s| s.split_once(';'))
+                {
+                    style.hyperlink = osc8_destination(hyperlinks, url);
+                    let terminator = if remaining[..remaining.len() - tail.len()].ends_with('\x07')
+                    {
+                        "\x07"
+                    } else {
+                        "\x1b\\"
+                    };
+                    // Long parameters are repeated on every wrapped row.
+                    // Keep the destination usable while bounding that output.
+                    const MAX_OSC8_PARAMS_BYTES: usize = 256;
+                    style.osc8 = style.hyperlink.as_ref().and_then(|_| {
+                        (!params.chars().any(char::is_control)).then(|| {
+                            Arc::new(Osc8 {
+                                params: if params.len() <= MAX_OSC8_PARAMS_BYTES {
+                                    params.to_owned()
+                                } else {
+                                    String::new()
+                                },
+                                terminator,
+                            })
+                        })
+                    });
+                    if style.osc8.is_none() {
+                        style.hyperlink = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let end = tail.find(ESCAPES).unwrap_or(tail.len());
+        style.set_source(&tail[..end]);
+        if !style.text.is_empty() {
+            spans.push(style.clone());
+        } else if let Some(raw) = &style.search_text {
+            // A style change around a search-only control must not create an
+            // empty span that bypasses word wrapping.
+            let previous = spans.last_mut().unwrap();
+            let source = previous
+                .search_text
+                .get_or_insert_with(|| previous.text.clone());
+            source.push_str(raw);
+        }
+        remaining = &tail[end..];
+    }
+    join_split_graphemes(spans)
+}
+
+// A terminal grapheme can contain an escape between its code points. Apply
+// the style at its first code point to the complete grapheme, so both wrapping
+// and drawing measure the same cells.
+fn join_split_graphemes(spans: Vec<Span>) -> Vec<Span> {
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut boundaries = spans
+        .iter()
+        .scan(0, |offset, span| {
+            *offset += span.text.len();
+            Some(*offset)
+        })
+        .peekable();
+    let mut crossing = Vec::new();
+    for (start, glyph) in text.grapheme_indices(true) {
+        let end = start + glyph.len();
+        while boundaries.peek().is_some_and(|boundary| *boundary <= start) {
+            boundaries.next();
+        }
+        if boundaries.peek().is_some_and(|boundary| *boundary < end) {
+            crossing.push(start..end);
+        }
+    }
+    if crossing.is_empty() {
+        return spans;
+    }
+    let mut output = Vec::new();
+    let mut index = 0;
+    let mut span_start = 0;
+    let mut position = 0;
+    let mut cursor = SearchCursor::new(&spans[0]);
+    let mut consume = |end: usize, merge: bool| {
+        let mut merged: Option<Span> = None;
+        while position < end {
+            let span = &spans[index];
+            let span_end = span_start + span.text.len();
+            if position == span_end {
+                index += 1;
+                span_start = span_end;
+                cursor = SearchCursor::new(&spans[index]);
+                continue;
+            }
+            let chunk_end = end.min(span_end);
+            let range = position - span_start..chunk_end - span_start;
+            let raw = cursor.take(range.end);
+            let piece = &span.text[range];
+            if merge {
+                let current = merged.get_or_insert_with(|| span.fragment(String::new(), None));
+                if raw.is_some_and(|source| source.contains('\u{85}'))
+                    && current.search_text.is_none()
+                {
+                    current.search_text = Some(current.text.clone());
+                }
+                if let Some(source) = &mut current.search_text {
+                    source.push_str(raw.unwrap_or(piece));
+                }
+                current.text.push_str(piece);
+            } else {
+                output.push(
+                    span.fragment(
+                        piece.to_owned(),
+                        raw.filter(|source| source.contains('\u{85}'))
+                            .map(str::to_owned),
+                    ),
+                );
+            }
+            position = chunk_end;
+        }
+        if let Some(span) = merged {
+            output.push(span);
+        }
+    };
+    for range in crossing {
+        consume(range.start, false);
+        consume(range.end, true);
+    }
+    consume(text.len(), false);
+    output
+}
+
+// Recognize complete CSI and control strings even when they have no visual
+// effect. Discard an unfinished sequence at the end of a streamed label.
+fn fence_escape(source: &str) -> (char, &str, &str) {
+    let mut chars = source.chars();
+    let kind = match chars.next().unwrap() {
+        '\u{9b}' => '[',
+        '\u{9d}' => ']',
+        '\u{9f}' => '_',
+        '\u{90}' => 'P',
+        '\u{98}' => 'X',
+        '\u{9e}' => '^',
+        _ => match chars.next() {
+            Some(kind @ ('[' | ']' | '_' | 'P' | 'X' | '^')) => kind,
+            _ => {
+                let tail = &source[1..];
+                let end = tail
+                    .bytes()
+                    .take_while(|b| (0x20..=0x2f).contains(b))
+                    .count();
+                let final_byte = usize::from(
+                    tail.as_bytes()
+                        .get(end)
+                        .is_some_and(|b| (0x30..=0x7e).contains(b)),
+                );
+                return ('\0', "", &tail[end + final_byte..]);
+            }
+        },
+    };
+    let body = chars.as_str();
+    if kind == '[' {
+        let end = body
+            .bytes()
+            .take_while(|b| (0x20..=0x3f).contains(b))
+            .count();
+        if let Some(&byte @ (0x40..=0x7e)) = body.as_bytes().get(end) {
+            let kind = if byte == b'm' { 'm' } else { '\0' };
+            return (kind, &body[..end], &body[end + 1..]);
+        }
+        return ('\0', "", &body[end..]);
+    }
+    for (offset, ch) in body.char_indices() {
+        match ch {
+            '\x07' | '\u{9c}' => return (kind, &body[..offset], &body[offset + ch.len_utf8()..]),
+            '\x1b' => {
+                return if let Some(tail) = body[offset..].strip_prefix("\x1b\\") {
+                    (kind, &body[..offset], tail)
+                } else {
+                    ('\0', "", &body[offset..])
+                };
+            }
+            _ => {}
+        }
+    }
+    ('\0', "", "")
+}
+
+fn apply_fence_sgr(style: &mut Span, params: &str) {
+    let mut normalized = String::new();
+    for (index, part) in params.split(';').enumerate() {
+        if index > 0 {
+            normalized.push(';');
+        }
+        if part.contains(':') {
+            let fields: Vec<_> = part.split(':').collect();
+            match fields.as_slice() {
+                [channel @ ("38" | "48"), "2", r, g, b]
+                | [channel @ ("38" | "48"), "2", "", r, g, b] => {
+                    normalized.push_str(&format!("{channel};2;{r};{g};{b}"));
+                }
+                [channel @ ("38" | "48"), "5", value] => {
+                    normalized.push_str(&format!("{channel};5;{value}"));
+                }
+                _ => return,
+            }
+        } else {
+            normalized.push_str(part);
+        }
+    }
+    if !normalized.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        return;
+    }
+    let mut params = normalized
+        .split(';')
+        .map(|p| if p.is_empty() { Ok(0) } else { p.parse::<u8>() });
+    while let Some(code) = params.next() {
+        let Ok(code) = code else { continue };
+        match code {
+            0 => {
+                let hyperlink = style.hyperlink.take();
+                let osc8 = style.osc8.take();
+                *style = Span::new("", Color::Reset);
+                style.hyperlink = hyperlink;
+                style.osc8 = osc8;
+            }
+            1 => style.bold = true,
+            2 => style.dim = true,
+            3 => style.italic = true,
+            4 => style.underline = true,
+            5 | 6 => style.blink = true,
+            7 => style.inverse = true,
+            8 => style.hidden = true,
+            9 => style.strikethrough = true,
+            21 => style.bold = false,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            23 => style.italic = false,
+            24 => style.underline = false,
+            25 => style.blink = false,
+            27 => style.inverse = false,
+            28 => style.hidden = false,
+            29 => style.strikethrough = false,
+            30..=37 => style.color = Color::AnsiValue(code - 30),
+            39 => style.color = Color::Reset,
+            40..=47 => style.background = Some(Color::AnsiValue(code - 40)),
+            49 => style.background = Some(Color::Reset),
+            90..=97 => style.color = Color::AnsiValue(code - 90 + 8),
+            100..=107 => style.background = Some(Color::AnsiValue(code - 100 + 8)),
+            38 | 48 => {
+                let color = match params.next() {
+                    Some(Ok(5)) => params.next().and_then(Result::ok).map(Color::AnsiValue),
+                    Some(Ok(2)) => match (params.next(), params.next(), params.next()) {
+                        (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) => Some(Color::Rgb { r, g, b }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(color) = color {
+                    if code == 38 {
+                        style.color = color;
+                        style.ansi_fg = true;
+                    } else {
+                        style.background = Some(color);
+                        style.ansi_bg = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // The parser treats a short closing fence as code until its final marker
 // arrives. Ignore that last display row only at the end of the document.
 fn trim_partial_closing_fence(source: &str, code: &mut String) {
@@ -2562,7 +3352,7 @@ fn markdown_plain_at_depth(
     let mut strikethrough = 0usize;
     let mut heading = 0usize;
     let mut quote_skip = 0usize;
-    let mut code: Option<(String, bool)> = None;
+    let mut code: Option<(String, String, bool)> = None;
     let mut code_text = String::new();
     let mut tilde_indent = None;
     let mut lists: Vec<(Option<u64>, bool, bool)> = Vec::new();
@@ -2867,25 +3657,29 @@ fn markdown_plain_at_depth(
                 .filter(|&(_, indent)| indent != 0);
                 code = Some(match kind {
                     CodeBlockKind::Fenced(language) => (
-                        language.split_whitespace().next().unwrap_or("").to_owned(),
+                        fence_info(&text[range.clone()]),
+                        language.into_string(),
                         true,
                     ),
-                    CodeBlockKind::Indented => (String::new(), false),
+                    CodeBlockKind::Indented => (String::new(), String::new(), false),
                 });
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((language, fenced)) = code.take() {
+                if let Some((info, parsed_info, fenced)) = code.take() {
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
-                            .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                            .map_or(0, |prefix| text_width(&prefix.text)),
                     );
                     if fenced && terminal_block && range.end == text.len() {
                         trim_partial_closing_fence(&text[range.clone()], &mut code_text);
                     }
                     let (art, warning) = if depth == 0
                         && lists.is_empty()
-                        && language.eq_ignore_ascii_case("mermaid")
+                        && parsed_info
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
                     {
                         super::mermaid::render(&code_text, theme, width, mermaid)
                     } else {
@@ -2896,25 +3690,23 @@ fn markdown_plain_at_depth(
                         code_text.clear();
                         continue;
                     }
-                    lines.extend(wrap(
-                        &[Span::themed(
-                            format!("```{language}"),
-                            theme,
-                            "mdCodeBlockBorder",
-                        )],
+                    lines.extend(wrap_words(
+                        &fence_label(&info, theme, hyperlinks),
                         block_width,
                     ));
                     // Syntect's bundled grammars omit TypeScript and TSX. Use
                     // its JavaScript grammar for their shared syntax.
                     let syntax_language = if matches!(
-                        language.to_ascii_lowercase().as_str(),
+                        info.to_ascii_lowercase().as_str(),
                         "ts" | "typescript" | "tsx"
                     ) {
                         "javascript"
                     } else {
-                        &language
+                        &info
                     };
-                    let syntax = SYNTAXES.find_syntax_by_token(syntax_language);
+                    let syntax = (!syntax_language.chars().any(javascript_whitespace))
+                        .then(|| SYNTAXES.find_syntax_by_token(syntax_language))
+                        .flatten();
                     let mut highlighter =
                         syntax.map(|syntax| HighlightLines::new(syntax, &SYNTAX_THEME));
                     if list_code_start.is_some_and(|(_, _, unclosed)| unclosed) {
@@ -2928,7 +3720,7 @@ fn markdown_plain_at_depth(
                     let mut indent_width = 0;
                     let mut indent_end = 0;
                     for (offset, grapheme) in indent.grapheme_indices(true) {
-                        let next_width = indent_width + UnicodeWidthStr::width(grapheme);
+                        let next_width = indent_width + grapheme_width(grapheme);
                         if next_width > indent_limit {
                             break;
                         }
@@ -3098,7 +3890,7 @@ fn markdown_plain_at_depth(
                     .saturating_sub(
                         item_prefixes
                             .last()
-                            .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                            .map_or(0, |prefix| text_width(&prefix.text)),
                     )
                     .max(1);
                 let bordered = available_width >= 3;
@@ -3116,6 +3908,7 @@ fn markdown_plain_at_depth(
                                 && !text.ends_with('\n'),
                             ..markdown
                         },
+                        None,
                     )
                 } else {
                     wrap(&[Span::themed(body, theme, "mdQuote")], content_width)
@@ -3350,17 +4143,13 @@ fn markdown_plain_at_depth(
                 let available = width.saturating_sub(
                     item_prefixes
                         .last()
-                        .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                        .map_or(0, |prefix| text_width(&prefix.text)),
                 );
                 let expression = super::math_parser::trim_js(&block.expression);
                 let rendered = (!block.pending)
                     .then(|| super::math_parser::render(expression, true))
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .lines()
-                            .all(|line| UnicodeWidthStr::width(line) <= available)
-                    })
+                    .filter(|value| value.lines().all(|line| text_width(line) <= available))
                     .unwrap_or_else(|| super::math_parser::trim_js(&block.raw).to_owned());
                 spans.push(Span::themed(rendered, theme, "text"));
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
@@ -3487,7 +4276,7 @@ fn markdown_plain_at_depth(
                     if spans.as_slice() != [prefix.clone()] {
                         flush(&mut spans, &mut lines, width, Some(prefix));
                     }
-                    let indent = prefix.text.width().min(width.saturating_sub(1));
+                    let indent = text_width(&prefix.text).min(width.saturating_sub(1));
                     let rule_width = width.saturating_sub(indent).min(80);
                     spans.push(Span::themed("─".repeat(rule_width), theme, "mdHr"));
                     flush(&mut spans, &mut lines, width, Some(prefix));
@@ -3557,7 +4346,7 @@ fn prefix_item_block(
     marker: bool,
     width: usize,
 ) {
-    let indent = UnicodeWidthStr::width(prefix.text.as_str()).min(width.saturating_sub(1));
+    let indent = text_width(&prefix.text).min(width.saturating_sub(1));
     let block: Vec<_> = lines.drain(start..).collect();
     let mut first = true;
     for line in block {
@@ -3581,7 +4370,7 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
     }
     if let Some(prefix) = prefix {
         let has_marker = spans.first() == Some(prefix);
-        let indent = UnicodeWidthStr::width(prefix.text.as_str()).min(width.saturating_sub(1));
+        let indent = text_width(&prefix.text).min(width.saturating_sub(1));
         let body = if has_marker {
             &spans[1..]
         } else {
@@ -4873,6 +5662,629 @@ mod tests {
                 .any(|span| span.hyperlink.as_deref() == Some("https://example.com"))
         );
     }
+    #[test]
+    fn fenced_code_preserves_full_info_string_and_uses_plain_fallback() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        for (source, expected, body) in [
+            (
+                "~~~  rust title=\"demo\"  \nfn main() {}\n~~~",
+                ["```rust title=\"demo\"", "  fn main() {}", "```"],
+                "fn main() {}",
+            ),
+            (
+                "> ```txt example &amp; a\\+b\n> text\n> ```",
+                ["│ ```txt example &amp; a+b", "│   text", "│ ```"],
+                "text",
+            ),
+            (
+                "- ```text example\n  content\n  ```",
+                ["- ```text example", "    content", "  ```"],
+                "content",
+            ),
+        ] {
+            let lines = markdown(source, &theme, 80);
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, expected, "{source}");
+            assert!(
+                lines[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.starts_with("```")
+                        && span.color == theme.color("mdCodeBlockBorder"))
+            );
+            assert!(
+                lines[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text == body && span.color == theme.color("mdCodeBlock"))
+            );
+        }
+    }
+
+    #[test]
+    fn fence_info_wraps_and_selects_syntax_like_pi() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let rows = markdown("```rust title=demo\nhello\n```", &theme, 12);
+        let first_rows: Vec<String> = rows
+            .iter()
+            .take(2)
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(first_rows, ["```rust", "title=demo"]);
+        assert!(
+            rows.iter()
+                .take(2)
+                .flat_map(|line| &line.spans)
+                .all(|span| span.color == theme.color("mdCodeBlockBorder"))
+        );
+
+        for (info, highlighted) in [
+            ("rust", true),
+            ("\u{feff}rust\u{feff}", true),
+            ("\u{0085}rust\u{0085}", false),
+            ("rust title=demo", false),
+            ("Bourne Again Shell (bash)", false),
+        ] {
+            let source = format!("```{info}\nfn main() {{}}\n```");
+            let lines = markdown(&source, &theme, 80);
+            let body = &lines[1].spans;
+            if highlighted {
+                assert!(body.iter().any(|span| span.text == "fn"
+                    && span.color == theme.color("syntaxKeyword")), "{info:?}: {body:?}");
+            } else {
+                assert!(
+                    body.iter().any(|span| span.text == "fn main() {}"
+                        && span.color == theme.color("mdCodeBlock")),
+                    "{info:?}: {body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_empty_sgr_parameters_reset_attributes() {
+        let theme = Theme::system();
+        for (parameters, expected_color, bold, background) in [
+            (";31", Color::AnsiValue(1), false, None),
+            (";;31", Color::AnsiValue(1), false, None),
+            ("1;;31", Color::AnsiValue(1), false, None),
+            (";1;31", Color::AnsiValue(1), true, None),
+            ("31;", Color::Reset, false, None),
+            (";", Color::Reset, false, None),
+            (";38:2::1:2:3", Color::Rgb { r: 1, g: 2, b: 3 }, false, None),
+        ] {
+            let source = format!("```x \x1b[1;44mA\x1b[{parameters}mB\nbody\n```");
+            for width in [1, 80] {
+                let lines = markdown(&source, &theme, width);
+                let spans = || lines.iter().flat_map(|line| &line.spans);
+                let first = spans().find(|span| span.text == "A").unwrap();
+                assert!(first.bold);
+                assert_eq!(first.background, Some(Color::AnsiValue(4)));
+                let second = spans().find(|span| span.text == "B").unwrap();
+                assert_eq!(
+                    (second.color, second.bold, second.background),
+                    (expected_color, bold, background),
+                    "{parameters} at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_osc8_bounds_parameters_and_preserves_links() {
+        let theme = Theme::system();
+        for (params, retained) in [
+            ("id=".to_owned() + &"p".repeat(253), true),
+            ("id=".to_owned() + &"p".repeat(254), false),
+            ("id=".to_owned() + &"界".repeat(85), false),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let source = format!(
+                    "```x \x1b]8;{params};https://example.test{terminator}hello world\x1b]8;;{terminator}\nbody\n```"
+                );
+                let lines = markdown_at_depth(
+                    &source,
+                    &theme,
+                    8,
+                    0,
+                    super::super::mermaid::Mermaid::Off,
+                    true,
+                    false,
+                );
+                let linked: Vec<_> = lines
+                    .iter()
+                    .filter(|line| line.spans.iter().any(|span| span.hyperlink.is_some()))
+                    .collect();
+                assert_eq!(linked.len(), 2);
+                for line in linked {
+                    let mut bytes = Vec::new();
+                    line.draw(&mut bytes, 8, ColorMode::TrueColor).unwrap();
+                    let output = String::from_utf8(bytes).unwrap();
+                    let expected_params = if retained { params.as_str() } else { "" };
+                    assert!(
+                        output.contains(&format!(
+                            "\x1b]8;{expected_params};https://example.test{terminator}"
+                        )),
+                        "{output:?}"
+                    );
+                    assert!(output.contains(&format!("\x1b]8;;{terminator}")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fence_osc8_large_parameters_scale_linearly() {
+        let theme = Theme::system();
+        let mut sizes = Vec::new();
+        for length in [10_000, 20_000, 40_000] {
+            let source = format!(
+                "```x \x1b]8;id={};https://example.test\x07{}\x1b]8;;\x07\nbody\n```",
+                "p".repeat(length),
+                "a".repeat(length)
+            );
+            let start = std::time::Instant::now();
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                80,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let mut output = Vec::new();
+            for line in &lines {
+                line.draw(&mut output, 80, ColorMode::TrueColor).unwrap();
+            }
+            eprintln!(
+                "label length={length}, rows={}, output={} bytes, elapsed={:?}",
+                lines.len(),
+                output.len(),
+                start.elapsed()
+            );
+            assert!(output.len() < length * 8);
+            assert!(
+                output
+                    .windows(b"https://example.test".len())
+                    .any(|part| part == b"https://example.test")
+            );
+            assert!(
+                !output
+                    .windows(64)
+                    .any(|part| part.iter().all(|byte| *byte == b'p'))
+            );
+            sizes.push(output.len());
+        }
+        assert!(sizes[1] < sizes[0] * 3);
+        assert!(sizes[2] < sizes[1] * 3);
+    }
+
+    #[test]
+    fn fence_ansi_keeps_emoji_graphemes_across_escape_sequences() {
+        let theme = Theme::system();
+        for escape in ["\x1b[31m", "\x1b[2J"] {
+            let input = format!("```a👩{escape}\u{200d}💻\nbody\n```");
+            for width in [6, 7] {
+                let lines = markdown(&input, &theme, width);
+                let label: String = lines[0]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(label, "```a👩‍💻", "{escape:?} width {width}");
+                let mut output = Vec::new();
+                lines[0]
+                    .draw(&mut output, width, ColorMode::TrueColor)
+                    .unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.contains("👩‍💻"));
+                assert!(!output.contains("\x1b[2J"));
+                let mut search = super::super::transcript_search::Search::default();
+                search.paste("👩‍💻");
+                assert_eq!(search.update(&lines, 0), Some(0..1));
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_reuses_osc8_url_and_preserves_original_terminator() {
+        let theme = Theme::system();
+        let url = format!("https://example.test/{}", "x".repeat(8192 - 21));
+        assert_eq!(url.len(), 8192);
+        let mut input = format!("```x \x1b]8;id=fixture;{url}\x07");
+        for index in 0..8000 {
+            input.push_str(if index % 2 == 0 {
+                "\x1b[31ma"
+            } else {
+                "\x1b[32mb"
+            });
+        }
+        input.push_str("\x1b]8;;\x07\nbody\n```");
+        let lines = markdown_at_depth(
+            &input,
+            &theme,
+            9000,
+            0,
+            super::super::mermaid::Mermaid::Off,
+            true,
+            false,
+        );
+        let links: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter_map(|span| span.hyperlink.as_ref())
+            .collect();
+        assert_eq!(links.len(), 8000);
+        assert!(links.iter().all(|link| Arc::ptr_eq(links[0], link)));
+        let mut output = Vec::new();
+        lines[0]
+            .draw(&mut output, 9000, ColorMode::TrueColor)
+            .unwrap();
+        eprintln!("8000 styled spans: {} rendered bytes", output.len());
+        assert!(output.len() < 1_000_000, "output bytes {}", output.len());
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("\x1b]8;id=fixture;").count(), 1);
+        assert!(output.contains(&format!("\x1b]8;id=fixture;{url}\x07")));
+        assert!(output.contains("\x1b]8;;\x07"));
+
+        for terminator in ["\x07", "\x1b\\"] {
+            let source = format!(
+                "```x \x1b]8;id=fixture;https://example.test{terminator}\x1b[31mhello world\x1b]8;;{terminator}\nbody\n```"
+            );
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                8,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let linked: Vec<_> = lines
+                .iter()
+                .filter(|line| line.spans.iter().any(|span| span.hyperlink.is_some()))
+                .collect();
+            assert_eq!(linked.len(), 2);
+            for line in linked {
+                let mut output = Vec::new();
+                line.draw(&mut output, 8, ColorMode::TrueColor).unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert!(
+                    output.contains(&format!(
+                        "\x1b]8;id=fixture;https://example.test{terminator}"
+                    )),
+                    "{output:?}"
+                );
+                assert!(
+                    output.contains(&format!("\x1b]8;;{terminator}")),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_colon_rgb_remains_truecolor_in_indexed_mode() {
+        let theme = Theme::system();
+        for sgr in [
+            "38:2::1:2:3;48:2::4:5:6",
+            "38:2:1:2:3;48:2:4:5:6",
+            "38;2;1;2;3;48;2;4;5;6",
+        ] {
+            let source = format!("```x \x1b[{sgr}mcolor\x1b[0m\nbody\n```");
+            let lines = markdown(&source, &theme, 80);
+            let span = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == "color")
+                .unwrap();
+            assert_eq!(span.color, Color::Rgb { r: 1, g: 2, b: 3 });
+            assert_eq!(span.background, Some(Color::Rgb { r: 4, g: 5, b: 6 }));
+            let mut output = Vec::new();
+            lines[0].draw(&mut output, 80, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                output.contains(&SetForegroundColor(Color::Rgb { r: 1, g: 2, b: 3 }).to_string())
+            );
+            assert!(
+                output.contains(&SetBackgroundColor(Color::Rgb { r: 4, g: 5, b: 6 }).to_string())
+            );
+            let mut lines = lines;
+            let mut search = super::super::transcript_search::Search::default();
+            search.paste("color");
+            assert!(search.update(&lines, 0).is_some());
+            search.highlight(&mut lines, 0..1, &theme);
+            let matched = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == "color")
+                .unwrap();
+            assert!(!matched.ansi_fg && !matched.ansi_bg);
+        }
+    }
+
+    #[test]
+    fn fence_ansi_preserves_style_wrap_and_search() {
+        use super::super::transcript_search::Search;
+        let theme = Theme::system();
+        let source = "```rust \x1b[1;31;48;5;24mtitle=日本語\x1b[0m end\nbody\n```";
+        let mut lines = markdown(source, &theme, 12);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(rows, ["```rust", "title=日本語", "end", "  body", "```"]);
+        for span in &lines[1].spans {
+            assert_eq!(span.color, Color::AnsiValue(1));
+            assert_eq!(span.background, Some(Color::AnsiValue(24)));
+            assert!(span.bold);
+        }
+        assert_eq!(lines[2].spans[0].color, Color::Reset);
+        assert!(!lines[2].spans[0].bold);
+
+        let mut output = Vec::new();
+        lines[1]
+            .draw(&mut output, 12, ColorMode::TrueColor)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(&SetForegroundColor(Color::AnsiValue(1)).to_string()));
+        assert!(output.contains(&SetBackgroundColor(Color::AnsiValue(24)).to_string()));
+        assert!(output.contains("\x1b[1m"));
+
+        let mut search = Search::default();
+        search.paste("rust title=日本語");
+        assert_eq!(search.update(&lines, 0), Some(0..2));
+        search.highlight(&mut lines, 0..2, &theme);
+        assert!(lines[1].spans.iter().all(|span| span.inverse));
+        for residue in ["[1;31", "[0m"] {
+            let mut search = Search::default();
+            search.paste(residue);
+            assert_eq!(search.update(&lines, 0), None);
+        }
+    }
+
+    #[test]
+    fn fence_ansi_handles_osc_apc_csi_and_streamed_prefixes() {
+        let theme = Theme::system();
+        for terminator in ["\x07", "\x1b\\"] {
+            let source = format!(
+                "```rust \x1b]8;id=fixture;https://example.test{terminator}\x1b[38;2;1;2;3mhello world\x1b]8;;{terminator}\x1b[39m\x1b]0;ignored{terminator}\x1b_ignored{terminator}\x1b[2J end\nbody\n```"
+            );
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                10,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, ["```rust", "hello", "world end", "  body", "```"]);
+            for (row, word) in [(1, "hello"), (2, "world")] {
+                let span = lines[row]
+                    .spans
+                    .iter()
+                    .find(|span| span.text == word)
+                    .unwrap();
+                assert_eq!(span.color, Color::Rgb { r: 1, g: 2, b: 3 });
+                assert_eq!(span.hyperlink.as_deref(), Some("https://example.test"));
+            }
+            assert!(lines[2].spans.last().unwrap().hyperlink.is_none());
+            let mut output = Vec::new();
+            lines[2]
+                .draw(&mut output, 10, ColorMode::TrueColor)
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                output.contains(&SetForegroundColor(Color::Rgb { r: 1, g: 2, b: 3 }).to_string())
+            );
+            assert!(!output.contains("\x1b[2J"));
+            assert!(!output.contains("ignored"));
+        }
+
+        for suffix in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[31",
+            "\x1b]8;;https://example.test",
+            "\x1b_ignored",
+        ] {
+            let lines = markdown(&format!("```rust {suffix}"), &theme, 20);
+            let label: String = lines[0].spans.iter().map(Span::searchable).collect();
+            assert_eq!(label, "```rust ", "{suffix:?}");
+        }
+    }
+
+    #[test]
+    fn fence_ansi_keeps_search_only_whitespace_at_the_wrap() {
+        use super::super::transcript_search::Search;
+        let theme = Theme::system();
+        let mut lines = markdown(
+            "```rust  \x1b[31m\u{85}\x1b[39m  verylongtitle=demo\nbody\n```",
+            &theme,
+            20,
+        );
+        let visible: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(visible, "```rust");
+        let mut search = Search::default();
+        search.paste("rust \u{85}");
+        assert_eq!(search.update(&lines, 0), Some(0..1));
+        search.highlight(&mut lines, 0..1, &theme);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "rust" && span.bold)
+        );
+        let mut search = Search::default();
+        search.paste("rust\u{85}");
+        assert_eq!(search.update(&lines, 0), None);
+    }
+
+    #[test]
+    fn fence_info_wraps_search_only_controls_at_word_boundaries() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        for (width, info, expected) in [
+            (12, "rust\u{85} title=demo", vec!["```rust", "title=demo"]),
+            (12, "rust\u{feff} title=demo", vec!["```rust", "title=demo"]),
+            (12, "rust\u{85}   title=demo", vec!["```rust", "title=demo"]),
+            (
+                12,
+                "rust  \u{85}  title=demo",
+                vec!["```rust", "title=demo"],
+            ),
+            (
+                12,
+                "rust\u{85} 日本語 test",
+                vec!["```rust 日本", "語 test"],
+            ),
+            (12, "rust\u{85} 👩‍💻 test", vec!["```rust 👩‍💻", "test"]),
+            (
+                8,
+                "rust\u{85} title=demo",
+                vec!["```rust", "title=de", "mo"],
+            ),
+            (20, "rust\u{85} title=demo", vec!["```rust title=demo"]),
+            (12, "\u{85}rust title=demo", vec!["```rust", "title=demo"]),
+            (12, "rust title=demo\u{85}", vec!["```rust", "title=demo"]),
+        ] {
+            let source = format!("```{info}\nbody\n```");
+            let lines = markdown(&source, &theme, width);
+            let label = &lines[..expected.len()];
+            let actual: Vec<String> = label
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(actual, expected, "{info:?} at {width}");
+            assert!(
+                label
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| span.color == theme.color("mdCodeBlockBorder"))
+            );
+            if info.contains('\u{85}') {
+                let searchable: String = label
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(Span::searchable)
+                    .collect();
+                assert_eq!(
+                    searchable.matches('\u{85}').count(),
+                    1,
+                    "{info:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_fence_keeps_search_only_spaces_invisible() {
+        let theme = Theme::system();
+        let lines = markdown(
+            "- ```rust  \u{85}  verylongtitle=demo\n  body\n  ```",
+            &theme,
+            22,
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(&rows[..2], ["- ```rust", "  verylongtitle=demo"]);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text.is_empty() && span.searchable() == "  \u{85}  ")
+        );
+    }
+
+    #[test]
+    fn word_wrap_preserves_search_text_and_styles_across_spans() {
+        let first = Span::new("alpha\u{85} beta", Color::Red);
+        let second = Span::new(" gamma", Color::Blue);
+        let lines = wrap_words(&[first, second], 7);
+        let visible: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(visible, ["alpha", "beta", "gamma"]);
+        let searchable: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(Span::searchable).collect())
+            .collect();
+        assert_eq!(searchable, ["alpha\u{85}", "beta", "gamma"]);
+        assert_eq!(lines[0].spans[0].color, Color::Red);
+        assert_eq!(lines[1].spans[0].color, Color::Red);
+        assert_eq!(lines[2].spans[0].color, Color::Blue);
+    }
+
+    #[test]
+    #[ignore = "manual performance measurement"]
+    fn long_searchable_word_wrap_measurement() {
+        let theme = Theme::system();
+        for (size, control) in [(80_000, true), (160_000, false), (160_000, true)] {
+            let mut text = "x".repeat(size);
+            if control {
+                text.insert(size / 2, '\u{85}');
+            }
+            let span = Span::new(text.clone(), Color::Red);
+            let start = std::time::Instant::now();
+            let lines = wrap_words(&[span], 80);
+            eprintln!(
+                "{size} characters, control={control}: wrap {:?}, {} lines",
+                start.elapsed(),
+                lines.len()
+            );
+            assert_eq!(lines.len(), size / 80);
+
+            let entry = Entry::Assistant(text.into());
+            let start = std::time::Instant::now();
+            let lines = entry.render(&theme, 80, false, true, TranscriptOptions::default());
+            eprintln!(
+                "{size} characters, control={control}: transcript {:?}, {} lines",
+                start.elapsed(),
+                lines.len()
+            );
+            assert!(lines.len() >= size / 80);
+        }
+    }
+
+    #[test]
+    fn mermaid_fence_uses_decoded_parser_info() {
+        use super::super::mermaid::Mermaid;
+        let theme = Theme::system();
+        for (info, diagram) in [
+            ("mermaid", true),
+            ("mermaid&#32;title=demo", true),
+            ("mermaidish&#32;title=demo", false),
+        ] {
+            let source = format!("```{info}\nflowchart LR\nA[Build] --> B[Ship]\n```");
+            let lines = markdown_at_depth(&source, &theme, 80, 0, Mermaid::Final, false, false);
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(
+                rows.iter().any(|row| row.contains("flowchart LR")),
+                !diagram,
+                "{info}: {rows:?}"
+            );
+            assert_eq!(rows[0].starts_with("```"), !diagram, "{info}: {rows:?}");
+        }
+    }
+
     #[test]
     fn markdown_partial_closing_fences_keep_their_rows_when_completed() {
         let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
@@ -6867,6 +8279,168 @@ mod tests {
             false
         ));
     }
+    #[test]
+    fn table_padding_uses_the_same_cells_as_terminal_drawing() {
+        let theme = Theme::system();
+        let lines = markdown("| xx |\n| --- |\n| **ل**ا |", &theme, 6);
+        let data = lines
+            .iter()
+            .find(|line| line.spans.iter().any(|span| span.text == "ل"))
+            .unwrap();
+        assert!(data.spans.iter().any(|span| span.text == "ل" && span.bold));
+        let mut output = Vec::new();
+        data.draw(&mut output, 6, ColorMode::Indexed).unwrap();
+        assert_eq!(
+            strip_shell_ansi(&String::from_utf8(output).unwrap()),
+            "│ لا │"
+        );
+    }
+
+    #[test]
+    fn display_prefix_keeps_full_grapheme_context_without_copying_unread_text() {
+        for text in ["🇯🇵🇺🇸🇯\u{301}B", "e\u{301}👩🏽‍💻", "क्\u{200d}ष", "\r\nلا"]
+        {
+            let expected: Vec<_> = text
+                .grapheme_indices(true)
+                .map(|(start, glyph)| (start..start + glyph.len(), grapheme_width(glyph)))
+                .collect();
+            // Try each two-span split, and also put every code point in its own span.
+            for (split, _) in text.char_indices() {
+                let spans = [
+                    Span::new("", Color::Reset),
+                    Span {
+                        text: text[..split].into(),
+                        ..Span::new("", Color::Reset)
+                    },
+                    Span {
+                        text: text[split..].into(),
+                        ..Span::new("", Color::Reset)
+                    },
+                ];
+                assert_eq!(
+                    DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
+                    expected,
+                    "{text:?} at {split}"
+                );
+            }
+            let spans: Vec<_> = text
+                .chars()
+                .map(|ch| Span {
+                    text: ch.to_string(),
+                    ..Span::new("", Color::Reset)
+                })
+                .collect();
+            assert_eq!(
+                DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
+                expected,
+                "{text:?}"
+            );
+        }
+        let suffix = format!("{}🇵{}", "\u{301}".repeat(129), "x".repeat(64 * 1024));
+        let spans = [
+            Span::new("🇯", Color::Reset),
+            Span::new(suffix, Color::Reset),
+        ];
+        let mut glyphs = DisplayGraphemes::new(&spans);
+        assert_eq!(glyphs.next(), Some((0..262, 2)));
+        assert_eq!(glyphs.next(), Some((262..266, 2)));
+        assert!(glyphs.prefix.len() < 512);
+    }
+
+    #[test]
+    fn regional_indicator_review_styled_flag_is_atomic() {
+        let theme = Theme::system();
+        let source = "**🇯**🇵";
+        let text = |line: &Line| {
+            line.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let expected = "🇯🇵";
+        let rendered = markdown(source, &theme, 2);
+        let visible: Vec<_> = rendered
+            .iter()
+            .map(text)
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(visible, [expected]);
+        let styled = &rendered[0].spans;
+        assert!(styled.iter().any(|span| span.text == "🇯" && span.bold));
+        assert!(styled.iter().any(|span| span.text == "🇵" && !span.bold));
+
+        let mut line = Line::plain("🇯", Color::Green);
+        line.spans[0].bold = true;
+        line.spans.push(Span::new("🇵", Color::Red));
+        line.spans[1].hyperlink = Some("https://example.test/".into());
+        line.spans.push(Span::new("B", Color::Blue));
+        for width in [1, 2, 3] {
+            let mut output = Vec::new();
+            line.draw(&mut output, width, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(
+                strip_shell_ansi(&output).trim_end(),
+                ["", "", expected, "🇯🇵B"][width]
+            );
+            assert_eq!(output.contains("https://example.test/"), width >= 2);
+        }
+        assert!(line.link_ranges(1).is_empty());
+        assert_eq!(
+            line.link_ranges(2),
+            [(0..2, "https://example.test/".into())]
+        );
+        for col in [0, 1, 2] {
+            let mut marked = line.clone();
+            marked.mark_cursor(col);
+            let inverse: String = marked
+                .spans
+                .iter()
+                .filter(|span| span.inverse)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(inverse, if col < 2 { expected } else { "B" });
+            assert!(
+                marked
+                    .spans
+                    .iter()
+                    .any(|span| span.text == "🇵" && span.hyperlink.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn regional_indicator_width_wraps_marks_cursor_and_clips() {
+        for glyph in ["🇯", "🇯🇵", "界"] {
+            let text = format!("A{glyph}B");
+            let mut line = Line::plain(&text, Color::Green);
+            let wrapped = wrap_words(&line.spans, 3);
+            let prefix = format!("A{glyph}");
+            let rows: Vec<String> = wrapped
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, [prefix.as_str(), "B"]);
+
+            let mut output = Vec::new();
+            line.draw(&mut output, 3, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains(&prefix));
+            assert!(!output.contains('B'));
+
+            line.mark_cursor(2);
+            let marked = line.spans.iter().find(|span| span.inverse).unwrap();
+            assert_eq!(marked.text, glyph);
+            assert_eq!(marked.color, Color::Green);
+        }
+
+        let line = Line::plain("e\u{301}·B", Color::Green);
+        let mut output = Vec::new();
+        line.draw(&mut output, 2, ColorMode::Indexed).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("e\u{301}·"));
+        assert!(!output.contains('B'));
+    }
+
     #[test]
     fn wraps_styles_without_splitting_graphemes_or_allowing_escapes() {
         let lines = wrap(&[Span::new("日本👩‍💻\x1b[31m", Color::Green)], 4);

@@ -6,16 +6,24 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 default-run = "pi-rs"
+# main.rs is shared frontend code included by the explicit entry points.
+autobins = false
 
 [[bin]]
 name = "pi-rs"
-path = "src/main.rs"
+path = "src/cli_entry.rs"
 
 [[bin]]
 name = "pi"
 path = "src/pi.rs"
 # This alias includes main.rs, whose unit tests already run in the pi-rs target.
 test = false
+
+[[test]]
+name = "terminal"
+path = "src/terminal_test.rs"
+# Keep cfg(test) for fixture deadlines without registering the included frontend tests.
+harness = false
 
 [features]
 evaluation-fixtures = ["dep:pi-rs-fixture-tools"]
@@ -28,6 +36,7 @@ async-stream = "0.3"
 aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
 aws-smithy-runtime-api = "1"
 base64 = "0.22"
+cap-std = "4"
 eventsource-stream = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 futures-util = "0.3"
@@ -48,6 +57,7 @@ ignore = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 jsonschema = { version = "0.33", default-features = false }
+memmap2 = "0.9"
 palette = "0.7"
 pulldown-cmark = "0.13"
 unicase = "2"
@@ -73,6 +83,7 @@ reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false,
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
+unsafe-libyaml = "0.2.11"
 same-file = "1"
 sha2 = "0.10"
 sse-stream = "0.2"
@@ -81,7 +92,7 @@ toml = "0.8"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
-tokio = { version = "1", features = ["macros", "rt", "process", "signal", "sync", "time", "fs", "io-util", "io-std", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "process", "signal", "sync", "time", "fs", "io-util", "io-std", "net"] }
 uuid = { version = "1", features = ["serde"] }
 filetime = "0.2.29"
 zip = { version = "9.8.2", default-features = false }
@@ -94,6 +105,9 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 tower = "0.5"
 zstd = { version = "0.13.3", default-features = false }
+
+[target.'cfg(unix)'.dev-dependencies]
+libtest-mimic = "0.8.2"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = "1"

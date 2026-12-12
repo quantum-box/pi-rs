@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -19,7 +17,6 @@ fn prepare_gate(socket: &std::net::TcpStream) {
         .unwrap();
 }
 
-#[test]
 fn gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -46,6 +43,45 @@ fn gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking() {
         *b"S"
     );
     reader.join().unwrap();
+}
+
+// Existing PTY scenarios start after the first-run experience. An explicit
+// setting in a fixture still controls what the application shows.
+trait TerminalFixtureCommand {
+    fn spawn_with_intro_seen(&mut self) -> std::io::Result<Child>;
+}
+
+impl TerminalFixtureCommand for Command {
+    fn spawn_with_intro_seen(&mut self) -> std::io::Result<Child> {
+        set_fixture_intro_seen(self)?;
+        self.spawn()
+    }
+}
+
+fn set_fixture_intro_seen(command: &Command) -> std::io::Result<()> {
+    let Some(home) = command
+        .get_envs()
+        .find_map(|(name, value)| (name == "PI_RS_HOME").then_some(value).flatten())
+    else {
+        return Ok(());
+    };
+    let home = std::path::Path::new(home);
+    let path = home.join("settings.json");
+    let mut settings: serde_json::Map<String, serde_json::Value> = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(settings) => settings,
+            // A fixture may deliberately preconfigure an invalid settings file.
+            Err(_) => return Ok(()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(error),
+    };
+    if !settings.contains_key("radiusIntroShown") {
+        settings.insert("radiusIntroShown".into(), true.into());
+        std::fs::create_dir_all(home)?;
+        std::fs::write(path, serde_json::to_vec(&settings)?)?;
+    }
+    Ok(())
 }
 
 struct Process(Child);
@@ -95,6 +131,7 @@ fn settings_row_shows(text: &str, label: &str, value: &str) -> bool {
     })
 }
 
+#[track_caller]
 fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
@@ -266,7 +303,7 @@ fn prestart_compaction_fixture(
     (endpoint, release, received, server)
 }
 
-#[tokio::test]
+#[tokio::main(flavor = "current_thread")]
 async fn rpc_prestart_compaction_finishes_before_agent_start_and_can_abort() {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -391,7 +428,6 @@ async fn rpc_prestart_compaction_finishes_before_agent_start_and_can_abort() {
     }
 }
 
-#[test]
 fn terminal_streams_live_output_after_rejecting_prestart_summary() {
     let root = tempfile::tempdir().unwrap();
     let (endpoint, release, _, server) =
@@ -428,7 +464,7 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -441,30 +477,189 @@ fn terminal_streams_live_output_after_rejecting_prestart_summary() {
     server.join().unwrap();
 }
 
-#[tokio::test]
+fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
+    const HEAD: &str = "SCROLLBACKMARKBEGIN";
+    const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
+    const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
+    const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        home.join("models.json"),
+        serde_json::json!({"providers":{"scroll-provider":{
+            "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
+            "models":[{"id":"scroll-model","contextWindow":8192,"maxTokens":512}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"showChangelog":false,"terminal":{"clearOnShrink":true}}"#,
+    )
+    .unwrap();
+    let (advance, gate) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("waiting for scrollback fixture request: {error}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut request = BufReader::new(&socket);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        request.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
+            "scroll-model"
+        );
+
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let send = |socket: &mut std::net::TcpStream, content: &str| {
+            let chunk = serde_json::json!({
+                "choices":[{"index":0,"delta":{"content":content},"finish_reason":null}]
+            });
+            write!(socket, "data: {chunk}\n\n").unwrap();
+            socket.flush().unwrap();
+        };
+        let paragraphs = (0..20)
+            .map(|i| format!("Terminal paragraph {i}\n\n"))
+            .collect::<String>();
+        send(
+            &mut socket,
+            &format!("[{HEAD}][fixture]\n\n{paragraphs}{FIRST_TAIL}"),
+        );
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        send(
+            &mut socket,
+            &format!("\n\n[fixture]: https://example.invalid/\n\n{SECOND_TAIL}"),
+        );
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
+    });
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("LANG", "en_US.UTF-8")
+        .args([
+            "--no-trust",
+            "--no-extensions",
+            "--no-tools",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "scroll-provider",
+            "--model",
+            "scroll-model",
+            "--tui-mode",
+            "regular",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("scroll-model"))
+    });
+    master.write_all(b"Render isolated scrollback.\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(FIRST_TAIL) {
+                return false;
+            }
+            assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
+            assert_eq!(text.matches(HEAD).count(), 1);
+            true
+        })
+    });
+
+    advance.send(()).unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(SECOND_TAIL) {
+                return false;
+            }
+            assert!(
+                frame.contains("\x1b[3J"),
+                "reclassified row was not rewritten"
+            );
+            assert!(frame.contains(HEAD));
+            assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
+            true
+        })
+    });
+
+    advance.send(()).unwrap();
+    output_until(&mut master, |text| {
+        assert!(
+            !text.contains(HEAD),
+            "final commit duplicated the streamed prefix"
+        );
+        assert!(
+            !text.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix"
+        );
+        completed_frame(text, |frame| {
+            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
+        })
+    });
+    server.join().unwrap();
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle() {
     use serde_json::Value;
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let root = tempfile::tempdir().unwrap();
-    let extension = root.path().join("agent-start.py");
-    let ready = root.path().join("hook-ready");
-    std::fs::write(&extension, r#"#!/usr/bin/env python3
-import json, pathlib, sys
-if "--pi-rs-extension-v1" in sys.argv:
-    request = json.load(sys.stdin)
-    descriptor = {"id":"agent-start-gate","dependencies":[],"tools":[],"commands":[],"lifecycle_hook":True,"lifecycle_host_calls":True}
-    result = descriptor if request["type"] == "describe" else None
-    print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
-else:
-    request = json.loads(sys.stdin.readline())["request"]
-    if request["event"]["type"] == "agent_start":
-        pathlib.Path(__file__).with_name("hook-ready").touch()
-        sys.stdin.read()
-    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
-"#).unwrap();
+    let extension = root.path().join("agent-start");
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let executable = shell_words::quote(executable.to_str().unwrap());
+    std::fs::write(
+        &extension,
+        format!("#!/bin/sh\nPI_RS_TEST_AGENT_START_GATE={} exec {executable} --exact agent_start_fixture_process --nocapture 3>&1 >/dev/null 2>>hook.stderr\n",
+            gate.local_addr().unwrap()),
+    ).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr_path = root.path().join("rpc.stderr");
+    let stderr = File::create(&stderr_path).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
@@ -485,37 +680,107 @@ else:
         .arg(extension)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let events = tokio::time::timeout(Duration::from_secs(20), async {
-        input
-            .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
-            .await
-            .unwrap();
-        while !ready.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        input
-            .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
-            .await
-            .unwrap();
-        let mut events = Vec::new();
-        while let Some(line) = output.next_line().await.unwrap() {
+    let mut events = Vec::new();
+    let diagnostics = |stage: &str, events: &[Value]| {
+        format!(
+            "RPC {stage}; events={events:?}; stderr={}; hook stderr={}",
+            std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+            std::fs::read_to_string(root.path().join("hook.stderr")).unwrap_or_default()
+        )
+    };
+    input
+        .write_all(b"{\"id\":\"ready\",\"type\":\"get_state\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = output
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{}", diagnostics("closed during startup", &events)));
             let event: Value = serde_json::from_str(&line).unwrap();
-            if event["id"] == "abort" {
+            let ready = event["id"] == "ready";
+            if ready {
                 assert_eq!(event["success"], true, "{event}");
-                input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
             }
             events.push(event);
+            if ready {
+                break;
+            }
         }
-        assert!(child.wait().await.unwrap().success());
-        events
     })
     .await
-    .expect("RPC did not settle after cancelling the agent-start hook");
+    .unwrap_or_else(|_| panic!("{}", diagnostics("get_state readiness timed out", &events)));
+
+    input
+        .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
+        .await
+        .unwrap();
+    let mut ready_socket = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                ready = gate.accept() => break ready.unwrap().0,
+                line = output.next_line() => {
+                    let line = line.unwrap()
+                        .unwrap_or_else(|| panic!("{}", diagnostics("closed before hook-ready", &events)));
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    let prompt_settled = event["id"] == "prompt";
+                    events.push(event);
+                    assert!(!prompt_settled, "{}", diagnostics("prompt settled before hook-ready", &events));
+                }
+            }
+        }
+    }).await.unwrap_or_else(|_| panic!("{}", diagnostics("hook-ready timed out", &events)));
+
+    input
+        .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !["prompt", "abort"]
+            .iter()
+            .all(|id| events.iter().any(|event| event["id"] == *id))
+        {
+            let line = output.next_line().await.unwrap().unwrap_or_else(|| {
+                panic!("{}", diagnostics("closed before abort settled", &events))
+            });
+            events.push(serde_json::from_str(&line).unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", diagnostics("abort settlement timed out", &events)));
+    assert_eq!(
+        events.iter().find(|event| event["id"] == "abort").unwrap()["success"],
+        true
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // A settled abort must also release the blocked native hook.
+        let mut byte = [0];
+        use tokio::io::AsyncReadExt;
+        assert_eq!(ready_socket.read(&mut byte).await.unwrap(), 0);
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", diagnostics("hook did not exit after abort", &events)));
+    input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(line) = output.next_line().await.unwrap() {
+            events.push(serde_json::from_str(&line).unwrap());
+        }
+        assert!(
+            child.wait().await.unwrap().success(),
+            "{}",
+            diagnostics("shutdown failed", &events)
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", diagnostics("shutdown timed out", &events)));
     let response = events.iter().find(|event| event["id"] == "prompt").unwrap();
     assert_eq!(response["success"], false, "{events:?}");
     assert!(response["error"].as_str().unwrap().contains("cancel"));
@@ -531,10 +796,60 @@ else:
     );
 }
 
+pub(super) fn agent_start_fixture_process() {
+    use serde_json::{Value, json};
+
+    let Ok(gate) = std::env::var("PI_RS_TEST_AGENT_START_GATE") else {
+        return;
+    };
+    // The launcher routes protocol replies to fd 3, away from libtest stdout.
+    let mut output = unsafe { File::from_raw_fd(3) };
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    if request["type"] == "describe" {
+        writeln!(
+            output,
+            "{}",
+            json!({"version":1,"response":{"Ok":{
+                "id":"agent-start-gate","dependencies":[],"tools":[],"commands":[],
+                "lifecycle_hook":true,"lifecycle_host_calls":true
+            }}})
+        )
+        .unwrap();
+        return;
+    }
+    if request["request"]["event"]["type"] == "agent_start" {
+        // Connect only after decoding the event, then stay in the hook until
+        // the host cancels it. Readiness cannot be mistaken for CLI startup.
+        let _ready = std::net::TcpStream::connect(gate).unwrap();
+        std::io::copy(&mut input, &mut std::io::sink()).unwrap();
+    }
+    writeln!(
+        output,
+        "{}",
+        json!({"type":"complete","response":{"Ok":null}})
+    )
+    .unwrap();
+}
+
+#[track_caller]
 fn output_until_with_timeout(
     master: &mut File,
     timeout: Duration,
     predicate: impl Fn(&str) -> bool,
+) {
+    read_terminal_until(master, timeout, "expected input", predicate, String::new);
+}
+
+#[track_caller]
+fn read_terminal_until(
+    master: &mut File,
+    timeout: Duration,
+    expected: &str,
+    predicate: impl Fn(&str) -> bool,
+    diagnostic: impl FnOnce() -> String,
 ) {
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
@@ -551,9 +866,11 @@ fn output_until_with_timeout(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let tail = output.len().saturating_sub(8192);
     panic!(
-        "terminal did not render expected input: {}",
-        String::from_utf8_lossy(&output)
+        "terminal did not render {expected}. Last output: {}{}",
+        String::from_utf8_lossy(&output[tail..]),
+        diagnostic()
     );
 }
 
@@ -568,12 +885,236 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
     spawn_child_pty(&mut command)
 }
 
+fn radius_intro_pty_command(home: &std::path::Path, mode: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("PI_RS_HOME", home)
+        .env("TERM", "xterm-256color")
+        .args(["--tui-mode", mode, "--offline", "--no-trust", "--no-mcp"]);
+    command
+}
+
+fn radius_intro_command(home: &std::path::Path, mode: &str) -> Command {
+    let mut command = radius_intro_pty_command(home, mode);
+    command.args([
+        "--no-extensions",
+        "--provider",
+        "ollama",
+        "--model",
+        "fixture",
+        "--endpoint",
+        "http://127.0.0.1:9",
+    ]);
+    command
+}
+
+fn fixture_radius_intro_seen(home: &std::path::Path) -> bool {
+    std::fs::read(home.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["radiusIntroShown"] == true)
+}
+
+fn fullscreen_radius_intro_plays_once_and_can_open_the_login_picker() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let mut command = radius_intro_command(home.path(), "regular");
+        let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/radius\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Unknown command. Use /help.")
+        });
+        assert!(!fixture_radius_intro_seen(home.path()));
+    }
+    {
+        let mut command = radius_intro_command(home.path(), "fullscreen");
+        let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+        output_until(&mut master, |text| text.contains("extends your Pi"));
+        assert!(fixture_radius_intro_seen(home.path()));
+        master.write_all(b"\x1b[<0;20;20M\x1b[<0;20;20m").unwrap();
+        output_until(&mut master, |text| text.contains("Sign in to Radius"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("Enter to send"));
+    }
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/help\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Shift+Enter inserts a newline")
+    });
+}
+
+fn radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    command.env("RADIUS_API_KEY", "fixture");
+    let (mut master, _slave, _child) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/radius\r").unwrap();
+    output_until(&mut master, |text| text.contains("extends your Pi"));
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
+fn radius_intro_yields_to_a_draft_typed_during_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let extension = write_ui_extension_script(
+        home.path(),
+        &ui_extension_fixture_script(
+            r#"
+if event['type'] == 'session_start':
+    import time
+    from pathlib import Path
+    Path('radius-startup-waiting').touch()
+    deadline = time.monotonic() + 15
+    while not Path('radius-startup-release').exists():
+        assert time.monotonic() < deadline, 'fixture did not release startup'
+        time.sleep(0.01)
+    notify('Radius draft fixture released startup')
+"#,
+            "",
+        ),
+    );
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    command
+        .env(
+            "PATH",
+            std::env::var_os("PATH").expect("PATH for the Python fixture"),
+        )
+        .arg("--extension")
+        .arg(extension);
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| {
+        assert!(
+            !fixture_radius_intro_seen(home.path()),
+            "the intro was marked seen while the startup hook was still waiting"
+        );
+        text.contains("Enter to send") && home.path().join("radius-startup-waiting").is_file()
+    });
+    master.write_all(b"draft before readiness").unwrap();
+    output_until(&mut master, |text| text.contains("draft before readiness"));
+
+    std::fs::write(home.path().join("radius-startup-release"), b"release").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Radius draft fixture released startup")
+    });
+    // Leave the draft alone while the worker publishes backend_ready and the
+    // terminal gets a chance to render the first-run intro.
+    let observe_until = Instant::now() + Duration::from_millis(750);
+    output_until(&mut master, |text| {
+        assert!(!text.contains("extends your Pi"));
+        assert!(
+            !fixture_radius_intro_seen(home.path()),
+            "the automatic intro claimed a fullscreen start with an active draft"
+        );
+        Instant::now() >= observe_until
+    });
+    master.write_all(b" still editable").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("draft before readiness still editable")
+    });
+    assert!(!fixture_radius_intro_seen(home.path()));
+}
+
+fn radius_intro_can_be_dismissed_with_settings_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let lock = File::options()
+        .write(true)
+        .create_new(true)
+        .open(home.path().join("settings.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut command = radius_intro_command(home.path(), "fullscreen");
+    let (mut master, _slave, _child) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |text| text.contains("extends your Pi"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/help\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Shift+Enter inserts a newline")
+    });
+    assert!(!fixture_radius_intro_seen(home.path()));
+    drop(lock);
+    output_until(&mut master, |_| fixture_radius_intro_seen(home.path()));
+}
+
+fn radius_intro_scopes_runtime_key_to_the_radius_route() {
+    let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", gateway.local_addr().unwrap());
+    // Radius probes /v1/config at startup. Refuse the connection immediately
+    // so the fixture exercises route selection without waiting on an idle socket.
+    drop(gateway);
+    let endpoint = format!("{origin}/messages");
+    for (provider, empty_radius_key) in
+        [("radius", false), ("anthropic", false), ("anthropic", true)]
+    {
+        let home = tempfile::tempdir().unwrap();
+        if empty_radius_key {
+            std::fs::write(
+                home.path().join("auth.json"),
+                serde_json::json!({
+                    "radius": {"type": "api_key", "key": "", "endpoint": &endpoint}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let mut command = radius_intro_pty_command(home.path(), "fullscreen");
+        command.env("PI_RADIUS_GATEWAY", &origin).args([
+            "--no-extensions",
+            "--provider",
+            provider,
+            "--model",
+            "fixture",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture-runtime-key",
+        ]);
+        let (mut master, _slave, _child) = spawn_child_pty(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        master.write_all(b"/radius\r").unwrap();
+        output_until(&mut master, |text| text.contains("extends your Pi"));
+        master.write_all(b"\r").unwrap();
+        if provider == "radius" {
+            output_until(&mut master, |text| {
+                assert!(
+                    !text.contains("Sign in to Radius"),
+                    "a runtime key bound to the Radius gateway still offered sign-in"
+                );
+                text.contains("Enter to send")
+            });
+        } else {
+            output_until(&mut master, |text| text.contains("Sign in to Radius"));
+            master.write_all(b"\x1b").unwrap();
+            output_until(&mut master, |text| text.contains("Enter to send"));
+        }
+    }
+}
+
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
+    set_fixture_intro_seen(command).unwrap();
+    spawn_child_pty_with_initial_settings(command)
+}
+
+fn spawn_child_pty_with_initial_settings(command: &mut Command) -> (File, File, Process) {
+    spawn_child_pty_with_size(command, 32, 110)
+}
+
+fn spawn_child_pty_with_size(
+    command: &mut Command,
+    rows: u16,
+    columns: u16,
+) -> (File, File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -607,7 +1148,411 @@ fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     (master, slave, process)
 }
 
-#[test]
+fn regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const HEAD: &str = "DURABLESCROLLBEGIN";
+    const TAIL: &str = "DURABLESCROLLTAIL";
+    const DRAFT: &str = "DURABLESCROLLDRAFT";
+    const FINAL: &str = "DURABLESCROLLFINISH";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"tuiMode":"regular","quietStartup":true,"theme":"dark","terminal":{"clearOnShrink":false}}"#,
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(
+        &companion,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+def send(**event):
+    print(json.dumps(event), flush=True)
+
+def assistant(text):
+    return {{'role':'assistant','content':[{{'type':'text','text':text}}]}}
+
+for command, data in [
+    ('get_state', {{'model':{{'id':'scroll-fixture'}},'isStreaming':False}}),
+    ('get_messages', {{'messages':[]}}),
+]:
+    assert json.loads(sys.stdin.readline())['type'] == command
+    send(type='response', command=command, success=True, data=data)
+send(type='agent_start')
+body = '\n\n'.join(['{HEAD}'] + [f'Paragraph {{i}}' for i in range(20)] + ['{TAIL}'])
+send(type='message_update', message=assistant(body))
+deadline = time.monotonic() + 25
+while not pathlib.Path('finish').exists():
+    assert time.monotonic() < deadline, 'finish gate timed out'
+    time.sleep(0.01)
+send(type='message_end', message=assistant(body + '\n\n{FINAL}'))
+send(type='agent_end')
+sys.stdin.read()
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(binary);
+    command
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args(["--durable", "--tui"]);
+    set_fixture_intro_seen(&command).unwrap();
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains(TAIL) && frame.contains(HEAD))
+    });
+    let draft = format!("\x1b[200~{DRAFT}{}\x1b[201~", "z".repeat(165));
+    master.write_all(draft.as_bytes()).unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains(DRAFT))
+    });
+    master.write_all(b"\x15").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            if !frame.contains(TAIL) || frame.contains(DRAFT) {
+                return false;
+            }
+            assert!(
+                !text.contains("\x1b[3J"),
+                "clearing the draft purged scrollback"
+            );
+            assert!(
+                !text.contains(HEAD),
+                "clearing the draft repeated the live prefix"
+            );
+            true
+        })
+    });
+    for (rows, columns) in [(50, 96), (9, 58)] {
+        resize_widget_terminal(&master, &process, rows, columns);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                if !frame.contains("\x1b[3J") || !frame.contains(TAIL) {
+                    return false;
+                }
+                assert_eq!(frame.matches(HEAD).count(), 1, "{rows}×{columns}");
+                true
+            })
+        });
+    }
+    std::fs::write(root.path().join("finish"), "").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains(HEAD), "finishing repeated the live prefix");
+        completed_frame(text, |frame| frame.contains(FINAL))
+    });
+}
+
+fn durable_delayed_history_preserves_messages_and_startup_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (mode, theme, invalid_keys, legacy, reply_with_colors) in [
+        ("regular", "dark", true, false, false),
+        ("regular", "dark", false, false, false),
+        ("fullscreen", "dark", true, false, false),
+        ("regular", "dark", true, true, false),
+        ("regular", "system", true, false, false),
+        ("regular", "system", true, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("keybindings.json"),
+            if invalid_keys { "[]" } else { "{}" },
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": theme}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'00000000-0000-0000-0000-000000000001'}}), flush=True)
+        open(os.environ['TEST_STATE_READY'], 'w').close()
+    elif request['type'] == 'get_messages':
+        live = {'role':'user','content':[{'type':'text','text':'LIVE_OVERLAP'}]}
+        assistant = {'role':'assistant','content':[{'type':'text','text':'ASSISTANT_HISTORY'}],'timestamp':0,'stopReason':'stop'}
+        legacy = os.environ['TEST_LEGACY'] == '1'
+        print(json.dumps({'type':'message_end','message':assistant,**({} if legacy else {'durableCommitted':True,'durableAssistantEventSequence':1})}), flush=True)
+        print(json.dumps({'type':'message_start','message':live,**({} if legacy else {'durableUserEventSequence':1})}), flush=True)
+        if not legacy:
+            print(json.dumps({'type':'message_start','message':live,'durableUserEventSequence':2}), flush=True)
+        while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']):
+            time.sleep(0.01)
+        data = {'messages':[{'role':'user','content':[{'type':'text','text':'FIRST_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'SECOND_HISTORY'}]},{'role':'user','content':[{'type':'text','text':'THIRD_HISTORY'}]}, assistant, {'role':'toolResult'}, live]}
+        post = {'role':'user','content':[{'type':'text','text':'AFTER_SNAPSHOT'}]}
+        answer = {'role':'assistant','content':[{'type':'text','text':'LATE_ANSWER'}],'timestamp':0,'stopReason':'stop'}
+        if not legacy:
+            data['durableUserEventWatermark'] = 1
+            data['durableAssistantEventWatermark'] = 1
+            data['durablePendingVisibleInputIds'] = ['00000000-0000-0000-0000-000000000002']
+            data['messages'].append(post)
+            data['messages'].append(answer)
+            occurrence_answer = {'role':'assistant','content':[{'type':'text','text':'OCCURRENCE_ANSWER'}],'durableMessageId':'00000000-0000-0000-0000-000000000006'}
+            data['messages'].append(occurrence_answer)
+            data['durablePendingVisibleAnswerIds'] = ['00000000-0000-0000-0000-000000000004']
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':data}), flush=True)
+        if not legacy:
+            print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':3,'durableSubmissionId':'00000000-0000-0000-0000-000000000002'}), flush=True)
+            print(json.dumps({'type':'message_start','message':post,'durableUserEventSequence':4,'durableSubmissionId':'00000000-0000-0000-0000-000000000003'}), flush=True)
+            print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000004'}), flush=True)
+            print(json.dumps({'type':'message_end','message':answer,'durableCommitted':True,'durableAnswerId':'00000000-0000-0000-0000-000000000005'}), flush=True)
+            print(json.dumps({'type':'message_end','message':occurrence_answer,'durableCommitted':True,'durableAssistantEventSequence':2}), flush=True)
+            occurrence_answer['durableMessageId'] = '00000000-0000-0000-0000-000000000007'
+            print(json.dumps({'type':'message_end','message':occurrence_answer,'durableCommitted':True,'durableAssistantEventSequence':3}), flush=True)
+"##).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = root.path().join("release");
+        let ready = root.path().join("state-ready");
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("TEST_STATE_READY", &ready)
+            .env("TEST_RELEASE_HISTORY", &gate)
+            .env("TEST_LEGACY", if legacy { "1" } else { "0" })
+            .args(["--durable", "--tui"]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        let reply_terminal = master.try_clone().unwrap();
+        let reply_sent = std::cell::Cell::new(false);
+        output_until(&mut master, |text| {
+            if reply_with_colors && !reply_sent.get() && text.contains("\x1b]11;?\x07") {
+                (&reply_terminal)
+                    .write_all(b"EARLY-\x1b]10;rgb:ffff/ffff/ffff\x07INPUT-\x1b]11;rgb:0000/0000/0000\x071210\x1b[?1;2c")
+                    .unwrap();
+                reply_sent.set(true);
+            }
+            let ready = (!invalid_keys || text.contains("Invalid keybindings file"))
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+                && (!reply_with_colors || text.contains("EARLY-INPUT-1210"));
+            if ready && mode == "regular" {
+                assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert!(
+                    !text.contains("LIVE_OVERLAP"),
+                    "live message preceded history: {text:?}"
+                );
+                assert_eq!(
+                    text.matches("Invalid keybindings file").count(),
+                    usize::from(invalid_keys)
+                );
+            }
+            ready
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready.exists(), "mock companion did not return state");
+        if theme == "system" && !reply_with_colors {
+            // This PTY sends no color replies. Keep history gated past the
+            // startup color timeout so any fallback repaint is observable.
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        std::fs::write(&gate, b"go").unwrap();
+        output_until(&mut master, |text| {
+            if mode == "regular" {
+                assert!(!text.contains("\x1b[3J"), "scrollback cleared: {text:?}");
+                assert!(
+                    !text.contains("Invalid keybindings file"),
+                    "warning repeated: {text:?}"
+                );
+            }
+            let complete = [
+                "FIRST_HISTORY",
+                "SECOND_HISTORY",
+                "THIRD_HISTORY",
+                "ASSISTANT_HISTORY",
+                "LIVE_OVERLAP",
+            ]
+            .iter()
+            .all(|part| text.contains(part))
+                && text.matches("LIVE_OVERLAP").count() >= 2
+                && text.matches("ASSISTANT_HISTORY").count() >= if legacy { 2 } else { 1 }
+                && (legacy || text.matches("AFTER_SNAPSHOT").count() >= 2)
+                && (legacy || text.matches("LATE_ANSWER").count() >= 2)
+                && (legacy || text.matches("OCCURRENCE_ANSWER").count() >= 2)
+                && (mode != "fullscreen" || text.contains("Invalid keybindings file"));
+            if complete && mode == "fullscreen" {
+                assert_eq!(
+                    text.matches("Invalid keybindings file").count(),
+                    1,
+                    "{text}"
+                );
+            }
+            if complete {
+                assert_eq!(text.matches("LIVE_OVERLAP").count(), 2, "{text}");
+                assert_eq!(
+                    text.matches("ASSISTANT_HISTORY").count(),
+                    if legacy { 2 } else { 1 },
+                    "{text}"
+                );
+                if !legacy {
+                    assert_eq!(text.matches("AFTER_SNAPSHOT").count(), 2, "{text}");
+                    assert_eq!(text.matches("LATE_ANSWER").count(), 2, "{text}");
+                    assert_eq!(text.matches("OCCURRENCE_ANSWER").count(), 2, "{text}");
+                }
+                assert!(
+                    text.find("THIRD_HISTORY") < text.find("ASSISTANT_HISTORY")
+                        && text.find("ASSISTANT_HISTORY") < text.find("LIVE_OVERLAP"),
+                    "{text}"
+                );
+            }
+            complete
+        });
+    }
+}
+
+fn durable_empty_snapshot_keeps_overtaking_events() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("keybindings.json"), "[]").unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":mode,"quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'00000000-0000-0000-0000-000000000001'}}), flush=True)
+    elif request['type'] == 'get_messages':
+        print(json.dumps({'type':'message_start','message':{'role':'user','content':[{'type':'text','text':'OVERTAKE_USER'}]},'durableUserEventSequence':1}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'OVERTAKE_ANSWER'}]},'durableCommitted':True,'durableAssistantEventSequence':1}), flush=True)
+        while not os.path.exists(os.environ['TEST_RELEASE_HISTORY']): time.sleep(0.01)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[],'durableUserEventWatermark':0,'durableAssistantEventWatermark':0}}), flush=True)
+"##).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = root.path().join("release");
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env("TEST_RELEASE_HISTORY", &gate)
+            .args(["--durable", "--tui"]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| {
+            text.contains("Invalid keybindings file")
+                && text.contains("Durable session ID 00000000-0000-0000-0000-000000000001")
+        });
+        std::fs::write(&gate, b"go").unwrap();
+        output_until(&mut master, |text| {
+            let complete = text.contains("OVERTAKE_USER") && text.contains("OVERTAKE_ANSWER");
+            if complete {
+                assert_eq!(text.matches("OVERTAKE_USER").count(), 1, "{text}");
+                assert_eq!(text.matches("OVERTAKE_ANSWER").count(), 1, "{text}");
+                assert!(
+                    text.find("OVERTAKE_USER") < text.find("OVERTAKE_ANSWER"),
+                    "{text}"
+                );
+                if mode == "regular" {
+                    assert!(!text.contains("\x1b[3J"), "{text:?}");
+                }
+            }
+            complete
+        });
+    }
+}
+
+fn hotkeys_keeps_active_bindings_until_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = home.join("keybindings.json");
+    std::fs::write(&path, r#"{"app.exit":"ctrl+q"}"#).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--mode",
+            "text",
+            "--tui-mode",
+            "regular",
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    std::fs::write(&path, "[]").unwrap();
+    master.write_all(b"/hotkeys\r").unwrap();
+    output_until(&mut master, |text| {
+        let Some(index) = text.find("Exit when editor is empty") else {
+            return false;
+        };
+        let line = &text[..index];
+        let line = line.rsplit(['\r', '\n']).next().unwrap_or(line);
+        assert!(line.contains("Ctrl+Q"), "{line:?}");
+        assert!(!line.contains("Ctrl+D"), "{line:?}");
+        true
+    });
+    std::fs::write(&path, r#"{"app.exit":"ctrl+q","app.clear":42}"#).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| text.contains("Reloaded settings"));
+    master.write_all(b"/hotkeys\r").unwrap();
+    output_until(&mut master, |text| {
+        let Some(index) = text.find("Exit when editor is empty") else {
+            return false;
+        };
+        let line = &text[..index];
+        let line = line.rsplit(['\r', '\n']).next().unwrap_or(line);
+        assert!(line.contains("Ctrl+Q"), "{line:?}");
+        assert!(!line.contains("Ctrl+D"), "{line:?}");
+        true
+    });
+}
+
+fn explicit_text_mode_opens_interactive_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .env("TERM", "xterm-256color")
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--mode",
+            "text",
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
 fn auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let models = serde_json::json!({"providers":{"relay":{
@@ -643,7 +1588,6 @@ fn auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint() {
     assert_ne!(settings.c_lflag & libc::ECHO, 0);
 }
 
-#[test]
 fn auth_login_sigint_exits_while_waiting_for_browser_authorization() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, mut process) =
@@ -671,7 +1615,6 @@ fn auth_login_sigint_exits_while_waiting_for_browser_authorization() {
     assert!(!root.path().join("auth.json").exists());
 }
 
-#[test]
 fn bug_report_completion_consent_and_branch_export_in_both_modes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -755,7 +1698,7 @@ fn bug_report_completion_consent_and_branch_export_in_both_modes() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         let archives = || {
@@ -862,7 +1805,6 @@ fn bug_report_completion_consent_and_branch_export_in_both_modes() {
     }
 }
 
-#[test]
 fn typing_redraws_in_a_synchronized_frame() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -902,7 +1844,7 @@ fn typing_redraws_in_a_synchronized_frame() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -1016,7 +1958,6 @@ fn resize_widget_terminal(master: &File, process: &Process, rows: u16, columns: 
     );
 }
 
-#[test]
 fn dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open() {
     let set_column = regex::Regex::new(r"\x1b\[(?:[0-9]+;)?([0-9]+)[GH]\x1b\[\?25h").unwrap();
     for mode in ["regular", "fullscreen"] {
@@ -1266,7 +2207,6 @@ fn tall_widget(label: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
 fn fullscreen_extension_widgets_stay_with_editor_when_scrolling_and_resizing() {
     let (_root, mut master, process) = fullscreen_widget_terminal(&[
         ("aboveEditor", tall_widget("dock-above")),
@@ -1328,7 +2268,6 @@ fn fullscreen_extension_widgets_stay_with_editor_when_scrolling_and_resizing() {
     });
 }
 
-#[test]
 fn fullscreen_extension_widgets_yield_to_search_on_a_short_terminal() {
     let (_root, mut master, process) = fullscreen_widget_terminal(&[
         ("aboveEditor", tall_widget("dock-above")),
@@ -1370,7 +2309,6 @@ fn fullscreen_extension_widgets_yield_to_search_on_a_short_terminal() {
     });
 }
 
-#[test]
 fn fullscreen_extension_widgets_yield_to_settings_pagination() {
     let (_root, mut master, _process) = fullscreen_widget_terminal(&[
         ("aboveEditor", tall_widget("above-first")),
@@ -1406,7 +2344,6 @@ fn fullscreen_extension_widgets_yield_to_settings_pagination() {
     });
 }
 
-#[test]
 fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
     let root = tempfile::tempdir().unwrap();
     let mut master_fd = -1;
@@ -1445,7 +2382,7 @@ fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -1471,7 +2408,6 @@ fn terminal_appearance_notifications_follow_the_saved_theme_selection() {
     output_until(&mut master, |text| text.contains("\x1b[?2031l"));
 }
 
-#[test]
 fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
     for explicit_theme in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -1527,7 +2463,7 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
 
@@ -1563,7 +2499,6 @@ fn reload_applies_saved_theme_changes_without_overriding_cli_selection() {
     }
 }
 
-#[test]
 fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -1654,7 +2589,7 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -1771,7 +2706,6 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     output_until(&mut master, |text| text.contains("prompt-still-usable"));
 }
 
-#[test]
 fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes() {
     const RGB: &str = "\x1b[38;2;255;0;0m";
     const INDEXED: &str = "\x1b[38;5;196m";
@@ -1875,11 +2809,19 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
 }
 
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
+    spawn_capability_test_terminal_sized(command, 110, 32)
+}
+
+fn spawn_capability_test_terminal_sized(
+    command: &mut Command,
+    columns: u16,
+    rows: u16,
+) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -1907,13 +2849,12 @@ fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     (master, process)
 }
 
-#[test]
 fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1957,8 +2898,7 @@ fn terminal_hyperlink_capabilities_reprobe_tmux_after_override() {
         )
         .unwrap();
         let (mut master, _process) = spawn_capability_test_terminal(
-            Command::new(env!("CARGO_BIN_EXE_pi"))
-                .current_dir(root.path())
+            terminal_fixture_command(root.path(), "tmux-hyperlinks")
                 .env("PI_RS_HOME", &home)
                 .env("TERM", "xterm-256color")
                 .env("TMUX", "fixture")
@@ -2058,7 +2998,6 @@ fn resume_report_bodies<'a>(text: &'a str, token: &'a str) -> impl Iterator<Item
     })
 }
 
-#[test]
 fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     const TOKEN: &str = "terminal-test-token";
@@ -2134,7 +3073,7 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
 
@@ -2201,27 +3140,22 @@ fn terminal_reports_persistent_resume_command_and_keeps_token_out_of_children() 
     });
 }
 
-#[test]
 fn terminal_resume_prompts_again_for_a_shared_workspace() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::SharedWorkspace, false);
 }
 
-#[test]
 fn terminal_resume_prompts_again_for_shared_project_configuration() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, false);
 }
 
-#[test]
 fn terminal_resume_preserves_saved_project_denial() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::SharedConfiguration, true);
 }
 
-#[test]
 fn terminal_resume_prompts_before_a_project_stdio_launch() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::Stdio, false);
 }
 
-#[test]
 fn terminal_resume_prompts_before_a_project_enables_global_stdio() {
     assert_terminal_resume_project_trust(ResumeTrustFixture::StdioOverride, false);
 }
@@ -2327,7 +3261,6 @@ fn assert_terminal_resume_project_trust(fixture: ResumeTrustFixture, saved_denia
     });
 }
 
-#[test]
 fn terminal_resume_worker_rejects_a_missing_journal_before_startup() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -2368,6 +3301,50 @@ fn completed_frame(text: &str, check: impl Fn(&str) -> bool) -> bool {
         .skip(1)
         .filter_map(|frame| frame.split_once("\x1b[?2026l"))
         .any(|(frame, _)| check(frame))
+}
+
+#[track_caller]
+fn wait_for_fixture_frame(master: &mut File, root: &std::path::Path, mode: &str, expected: &str) {
+    read_terminal_until(
+        master,
+        Duration::from_secs(10),
+        &format!("{mode} fixture frame containing {expected:?}"),
+        |output| {
+            completed_frame(output, |frame| {
+                completion_terminal_text(frame).contains(expected)
+            })
+        },
+        || {
+            format!(
+                "\nfixture stderr: {}",
+                std::fs::read_to_string(root.join("fixture.stderr")).unwrap_or_default()
+            )
+        },
+    );
+}
+
+#[track_caller]
+fn wait_for_fixture_record(
+    master: &mut File,
+    root: &std::path::Path,
+    mode: &str,
+    file: &str,
+    expected: &str,
+) {
+    let path = root.join(file);
+    read_terminal_until(
+        master,
+        Duration::from_secs(10),
+        &format!("{mode} fixture callback record {file}"),
+        |_| std::fs::read_to_string(&path).is_ok_and(|record| record == expected),
+        || {
+            format!(
+                "\ncallback record: {:?}\nfixture stderr: {}",
+                std::fs::read_to_string(&path),
+                std::fs::read_to_string(root.join("fixture.stderr")).unwrap_or_default()
+            )
+        },
+    );
 }
 
 fn write_image_settings(root: &std::path::Path, images: serde_json::Value, show_images: bool) {
@@ -2452,13 +3429,12 @@ fn spawn_image_terminal(
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     (master, slave, process, size)
 }
 
-#[test]
 fn terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes() {
     const DELETE_KITTY: &str = "\x1b_Ga=d,d=I,";
     const QUERY_CELL: &str = "\x1b[16t";
@@ -2536,7 +3512,6 @@ fn terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes() 
     }
 }
 
-#[test]
 fn terminal_image_protocol_switch_preserves_regular_scrollback_without_images() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, _process, _) =
@@ -2578,7 +3553,6 @@ fn switch_image_terminal_mode(master: &mut File, mode: &str, check: impl Fn(&str
     });
 }
 
-#[test]
 fn terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, _process, _) =
@@ -2636,7 +3610,6 @@ exit 1
     master.write_all(b"/reload\r").unwrap();
 }
 
-#[test]
 fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _slave, process, _) =
@@ -2661,7 +3634,6 @@ fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
     std::fs::File::create(home.join("probe-release")).unwrap();
 }
 
-#[test]
 fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, slave, mut process, _) =
@@ -2720,7 +3692,6 @@ fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     );
 }
 
-#[test]
 fn initial_appearance_report_keeps_late_color_replies() {
     let root = tempfile::tempdir().unwrap();
     let mut master_fd = -1;
@@ -2776,7 +3747,7 @@ fn initial_appearance_report_keeps_late_color_replies() {
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
-        .spawn()
+        .spawn_with_intro_seen()
         .unwrap();
     // The command retains copies of the slave descriptors. Drop them and let
     // the PTY master close before the child guard waits, including on panic.
@@ -2833,7 +3804,6 @@ fn initial_appearance_report_keeps_late_color_replies() {
     }
 }
 
-#[test]
 fn settings_picker_can_be_operated_with_the_mouse() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -2881,7 +3851,7 @@ fn settings_picker_can_be_operated_with_the_mouse() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -2944,7 +3914,6 @@ fn settings_picker_can_be_operated_with_the_mouse() {
     assert_eq!(settings["warnings"]["anthropicExtraUsage"], false);
 }
 
-#[test]
 fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3014,7 +3983,7 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3053,7 +4022,6 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     });
 }
 
-#[test]
 fn editor_component_edits_then_restores_native_keys_in_both_modes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3119,7 +4087,7 @@ else:
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("component ready"));
@@ -3163,7 +4131,6 @@ else:
     }
 }
 
-#[test]
 fn delayed_color_reply_does_not_type_tail_or_open_editor() {
     use std::os::unix::fs::PermissionsExt;
     fn wait_for(master: &mut File, expected: &str, timeout: Duration) -> String {
@@ -3250,7 +4217,7 @@ fn delayed_color_reply_does_not_type_tail_or_open_editor() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
         master: Some(master),
     };
@@ -3267,7 +4234,6 @@ fn delayed_color_reply_does_not_type_tail_or_open_editor() {
     assert!(!marker.exists(), "OSC BEL opened the external editor");
 }
 
-#[test]
 fn debug_command_and_global_shortcut_write_session_snapshots() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3307,7 +4273,7 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -3335,7 +4301,6 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
     output_until(&mut master, |text| text.contains("Enter to send"));
 }
 
-#[test]
 fn startup_extension_lists_and_reads_named_theme_palettes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3476,7 +4441,7 @@ else:
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -3492,6 +4457,113 @@ else:
     assert_eq!(settings["theme"], "light");
 }
 
+fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = serde_json::json!({"providers":{"fixture":{
+        "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+        "models":[
+            {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
+            {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
+            {"id":"vendor/literal:high", "name":"Literal"}
+        ]
+    }}});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "beta",
+            ]),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/model fixture/lagn\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Select model") && text.contains("Orchard") && text.contains("remote lagoon")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: zeta"));
+
+    master.write_all(b"/model fixture/beta\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: beta"));
+    master
+        .write_all(b"/model fixture/vendor/literal:high\r")
+        .unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Model: vendor/literal:high")
+    });
+
+    master.write_all(b"/model fixture/uncatalogued\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: uncatalogued"));
+}
+
+fn model_command_preserves_qualified_literal_and_unlisted_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let session_path = home.path().join("session.jsonl");
+    let profiles = serde_json::json!({"providers":{
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+            "models":[{"id":"beta"}, {"id":"fixture/free"}, {"id":"fixture/free:high"}]
+        },
+        "fixture-alt":{
+            "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
+            "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"},
+                {"id":"fixture/colliding-model"}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "beta",
+                "--session",
+            ])
+            .arg(&session_path),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+
+    for (query, id) in [
+        ("fixture/free", "fixture/free"),
+        ("fixture/free:high", "fixture/free:high"),
+        ("fixture/new-model", "new-model"),
+        ("fixture/colliding-model", "colliding-model"),
+    ] {
+        master
+            .write_all(format!("/model {query}\r").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| text.contains(&format!("Model: {id}")));
+        let session = pi_rs::Session::snapshot(&session_path).unwrap();
+        assert_eq!(session.model_provider(), Some("fixture"), "{query}");
+        assert_eq!(session.model_selection().unwrap().0, id, "{query}");
+    }
+}
+
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
     start_ui_extension(root, args, handler, "")
 }
@@ -3502,6 +4574,14 @@ fn start_ui_extension(
     handler: &str,
     autocomplete: &str,
 ) -> (File, Process) {
+    start_ui_extension_script(
+        root,
+        args,
+        &ui_extension_fixture_script(handler, autocomplete),
+    )
+}
+
+fn ui_extension_fixture_script(handler: &str, autocomplete: &str) -> String {
     let fixture = r#"import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
@@ -3530,10 +4610,9 @@ def active():
 def notify(message):
     assert ui('notify', message=message) is None
 "#;
-    let script = format!(
+    format!(
         "#!/usr/bin/env python3\n{autocomplete}\n{fixture}{handler}\nprint(json.dumps({{'type':'complete','response':{{'Ok':None}}}}), flush=True)\n"
-    );
-    start_ui_extension_script(root, args, &script)
+    )
 }
 
 fn start_ui_extension_script(
@@ -3541,8 +4620,48 @@ fn start_ui_extension_script(
     args: &[&str],
     script: &str,
 ) -> (File, Process) {
+    let extension = write_ui_extension_script(root, script);
+    start_ui_extension_executable(root, args, &extension, "success")
+}
+
+fn write_ui_extension_script(root: &std::path::Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
+    let extension = root.join("theme-extension.py");
+    std::fs::write(&extension, script).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+fn terminal_fixture_command(root: &std::path::Path, deadlines: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = std::env::current_exe().unwrap();
+    let quoted_harness = shell_words::quote(harness.to_str().unwrap());
+    let launcher = root.join("terminal-cli");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec {quoted_harness} --exact terminal_host --nocapture -- \"$@\" 3>&1 1>/dev/null\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&launcher);
+    command
+        .env("PI_RS_TEST_TERMINAL_WORKER", &launcher)
+        .env("PI_RS_TEST_TERMINAL_DEADLINES", deadlines)
+        .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
+        .current_dir(root);
+    command
+}
+
+fn start_ui_extension_executable(
+    root: &std::path::Path,
+    args: &[&str],
+    extension: &std::path::Path,
+    deadlines: &str,
+) -> (File, Process) {
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
@@ -3551,9 +4670,6 @@ fn start_ui_extension_script(
         br#"{"providers":{"ollama":{"models":[{"id":"fixture","reasoning":true},{"id":"alternate","reasoning":true}]}}}"#,
     )
     .unwrap();
-    let extension = root.join("theme-extension.py");
-    std::fs::write(&extension, script).unwrap();
-    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (mut master, mut slave) = (-1, -1);
     let mut size = libc::winsize {
@@ -3581,9 +4697,8 @@ fn start_ui_extension_script(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
-    let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(root)
+    let mut process = Process(
+        terminal_fixture_command(root, deadlines)
             .env("PI_RS_HOME", home)
             .env("TERM", "xterm-256color")
             .args([
@@ -3600,12 +4715,108 @@ fn start_ui_extension_script(
             .args(args)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave))
-            .spawn()
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn_with_intro_seen()
             .unwrap(),
     );
-    master.write_all(b"\x1b[?1;2c").unwrap();
+    send_primary_device_attributes(&mut master, &slave, || {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            panic!("terminal fixture exited before entering raw mode: {status}");
+        }
+    });
     (master, process)
+}
+
+fn send_primary_device_attributes(master: &mut File, slave: &File, mut check_child: impl FnMut()) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr initializes attributes on success, and slave stays open.
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), attributes.as_mut_ptr()) },
+            0,
+            "read terminal fixture attributes: {}",
+            std::io::Error::last_os_error()
+        );
+        let attributes = unsafe { attributes.assume_init() };
+        if attributes.c_lflag & (libc::ICANON | libc::ECHO) == 0 {
+            master.write_all(b"\x1b[?1;2c").unwrap();
+            return;
+        }
+        check_child();
+        assert!(
+            Instant::now() < deadline,
+            "terminal fixture did not enter raw mode"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn terminal_probe_reply_is_sent_after_raw_mode() {
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let mut slave = unsafe { File::from_raw_fd(slave_fd) };
+    let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(slave_fd, attributes.as_mut_ptr()) },
+        0
+    );
+    let mut attributes = unsafe { attributes.assume_init() };
+    attributes.c_lflag |= libc::ECHO | libc::ICANON;
+    assert_eq!(
+        unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &attributes) },
+        0
+    );
+    let raw = slave.try_clone().unwrap();
+    let mut installed = false;
+    send_primary_device_attributes(&mut master, &slave, || {
+        // The first observation of cooked mode releases the fixture startup.
+        // The pre-fix write echoes its response before this transition.
+        unsafe { libc::cfmakeraw(&mut attributes) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(raw.as_raw_fd(), libc::TCSANOW, &attributes) },
+            0
+        );
+        installed = true;
+    });
+    assert!(installed, "probe response bypassed raw-mode readiness");
+    let mut reply = [0; 7];
+    let flags = unsafe { libc::fcntl(slave_fd, libc::F_GETFL) };
+    assert_eq!(
+        unsafe { libc::fcntl(slave_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut offset = 0;
+    while offset < reply.len() {
+        match slave.read(&mut reply[offset..]) {
+            Ok(0) => panic!("terminal probe closed before the full response"),
+            Ok(count) => offset += count,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "terminal probe response timed out after {offset} bytes"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("terminal probe read failed: {error}"),
+        }
+    }
+    assert_eq!(&reply, b"\x1b[?1;2c");
 }
 
 fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
@@ -3614,7 +4825,6 @@ fn completion_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
         .replace_all(text, "")
 }
 
-#[test]
 fn native_autocomplete_renders_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -3679,48 +4889,39 @@ if event['type'] == 'session_start':
     }
 }
 
-#[test]
 fn native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_autocomplete_fixture(root.path(), mode, "wrapped");
-        output_until(&mut master, |text| {
-            text.contains("Dynamic completion ready")
-        });
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "wrapped", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
         master.write_all(b"tail\x01(#r").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped Right result"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped Right result");
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(<#right>tail")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "(<#right>tail");
 
         master.write_all(b"\x05\x15!g").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped Static choice"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped Static choice");
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("<!go>")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "<!go>");
 
-        master.write_all(b"\x15/hotk").unwrap();
-        output_until(&mut master, |text| text.contains("Wrapped hotkeys"));
+        master.write_all(b"\x05\x15/hotk").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped hotkeys");
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| text.contains("/hotkeys"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/hotkeys");
 
         master.write_all(b"\x1b[Z").unwrap();
-        output_until(&mut master, |text| text.contains("Thinking level: minimal"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Thinking level: minimal");
         master.write_all(b"\x1b[Z").unwrap();
-        output_until(&mut master, |text| {
-            text.contains("Outer completion released")
-        });
-        master.write_all(b"#r").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Outer completion released");
+        // Seed the trigger with paste so only the final draft starts completion.
+        master.write_all(b"\x05\x15\x1b[200~#\x1b[201~r").unwrap();
         output_until(&mut master, |text| {
             assert!(!text.contains("Wrapped Right result"));
-            text.contains("Right result")
+            completed_frame(text, |frame| frame.contains("Right result"))
         });
         master.write_all(b"\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("[#right]")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "[#right]");
     }
 }
 
@@ -3728,181 +4929,29 @@ fn start_autocomplete_fixture(
     root: &std::path::Path,
     mode: &str,
     scenario: &str,
+    deadlines: &str,
 ) -> (File, Process) {
-    // The runner's stdout is reserved for libtest. Send extension replies to
-    // the original stdout on fd 3, without starting a Python interpreter for
-    // every callback inside the host's deadline.
-    let executable = std::env::current_exe().unwrap();
-    let executable = shell_words::quote(executable.to_str().unwrap());
-    let script = format!(
-        "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE={scenario} exec {executable} --exact autocomplete_fixture_process --nocapture 3>&1 >/dev/null\n"
-    );
-    start_ui_extension_script(root, &["--tui-mode", mode], &script)
-}
+    use std::os::unix::fs::PermissionsExt;
 
-#[test]
-fn autocomplete_fixture_process() {
-    use serde_json::{Value, json};
-
-    let Ok(scenario) = std::env::var("PI_RS_TEST_AUTOCOMPLETE") else {
-        return;
-    };
-    // The fixture launcher duplicates the protocol stdout onto fd 3.
-    let mut output = unsafe { File::from_raw_fd(3) };
-    let mut input = std::io::stdin().lock();
-    let mut line = String::new();
-    input.read_line(&mut line).unwrap();
-    let request: Value = serde_json::from_str(&line).unwrap();
-    let reply = match request["type"].as_str() {
-        Some("describe") => json!({
-            "id":"theme-extension", "dependencies":[], "commands":[], "tools":[],
-            "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
-            "model_selection_hook":true, "autocomplete_hook":true,
-        }),
-        Some("autocomplete") => autocomplete_fixture_reply(&request, scenario == "gated"),
-        _ => {
-            let mut ui = |request: Value| {
-                writeln!(output, "{}", json!({"type":"ui","request":request})).unwrap();
-                output.flush().unwrap();
-                line.clear();
-                input.read_line(&mut line).unwrap();
-                serde_json::from_str::<Value>(&line).unwrap()["Ok"].clone()
-            };
-            let event = &request["request"]["event"];
-            if event["type"] == "session_start" {
-                let keys: &[_] =
-                    if scenario == "gated" && !std::path::Path::new("gate-suggestions").exists() {
-                        &["inner"]
-                    } else {
-                        &["inner", "outer"]
-                    };
-                for key in keys {
-                    assert_eq!(
-                        ui(json!({"method":"setAutocompleteCallback","key":key,
-                        "extension":"theme-extension","triggers":[]})),
-                        true
-                    );
-                }
-                if scenario == "wrapped" {
-                    assert_eq!(
-                        ui(json!({"method":"setAutocompleteCallback","key":"unknown",
-                        "extension":"missing"})),
-                        false
-                    );
-                    ui(json!({"method":"setAutocompleteProvider","key":"static",
-                        "provider":{"trigger":"!","items":[{"value":"!go","label":"Static choice"}]}}));
-                }
-                ui(json!({"method":"notify","message":"Dynamic completion ready"}));
-            } else if event["type"] == "thinking_level_select" && event["level"] == "low" {
-                assert_eq!(
-                    ui(json!({"method":"setAutocompleteCallback","key":"outer"})),
-                    true
-                );
-                ui(json!({"method":"notify","message":"Outer completion released"}));
-            }
-            writeln!(
-                output,
-                "{}",
-                json!({"type":"complete","response":{"Ok":null}})
-            )
-            .unwrap();
-            return;
-        }
-    };
-    writeln!(output, "{}", json!({"version":1,"response":{"Ok":reply}})).unwrap();
-}
-
-fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
-    use serde_json::{Value, json};
-
-    fn wait_for_release() -> bool {
-        let port = std::fs::read_to_string("autocomplete-gate").unwrap();
-        let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-        socket.write_all(b"S").unwrap();
-        let mut release = [0];
-        socket.read_exact(&mut release).is_ok() && release == *b"R"
-    }
-
-    let call = &request["call"];
-    let method = call["method"].as_str().unwrap();
-    if request["key"] == "outer" {
-        if gated {
-            return if method == "getSuggestions" && call["draft"]["text"] == "#" {
-                json!({"type":"delegate","call":{
-                    "method":"getSuggestions","draft":{"text":"#slow","cursor":5},"force":false,
-                }})
-            } else {
-                Value::Null
-            };
-        }
-        if method != "afterNext" {
-            return json!({"type":"next"});
-        }
-        let mut result = call["result"].clone();
-        if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
-            for item in items {
-                let label = item["label"]
-                    .as_str()
-                    .or_else(|| item["value"].as_str())
-                    .unwrap();
-                item["label"] = json!(format!("Wrapped {label}"));
-            }
-        }
-        if let Some(text) = result["text"]
-            .as_str()
-            .and_then(|text| text.strip_prefix('['))
-        {
-            assert!(
-                call["call"]["item"]["label"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("Wrapped ")
-            );
-            result["text"] = json!(format!("<{}>", text.strip_suffix(']').unwrap()));
-        }
-        return result;
-    }
-
-    let draft = &call["draft"];
-    let cursor = draft["cursor"].as_u64().unwrap() as usize;
-    let left = &draft["text"].as_str().unwrap()[..cursor];
-    if method == "getSuggestions" {
-        let (prefix, value, label) = if !gated && left.ends_with("#r") {
-            ("#r", "#right", "Right result")
-        } else if gated && left.ends_with("#f") {
-            ("#f", "#fresh", "Fresh result")
-        } else if gated && left == "#slow" {
-            if !wait_for_release() {
-                return Value::Null;
-            }
-            ("#", "#stale", "Stale result")
-        } else if gated && left.ends_with('#') {
-            ("#", "#right", "Right result")
-        } else {
-            return Value::Null;
-        };
-        return json!({"type":"suggestions","prefix":prefix,"items":[{"value":value,"label":label}]});
-    }
-    if method == "applyCompletion" {
-        let prefix = call["prefix"].as_str().unwrap();
-        if prefix.starts_with(['#', '!']) && (!gated || wait_for_release()) {
-            let value = call["item"]["value"].as_str().unwrap();
-            let text = if gated {
-                format!("<{value}>")
-            } else {
-                format!("[{value}]")
-            };
-            let start = cursor - prefix.len();
-            return json!({"type":"edit","start":start,"end":cursor,"text":text,
-                "cursor":start+text.len()-1});
-        }
-    }
-    Value::Null
+    let executable = root.join(scenario);
+    let harness = std::env::current_exe().unwrap();
+    let harness = shell_words::quote(harness.to_str().unwrap());
+    // Keep libtest's stdout out of the extension protocol.
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nPI_RS_TEST_AUTOCOMPLETE_SCENARIO={scenario} exec {harness} --exact terminal_autocomplete_process --nocapture 3>&1 1>/dev/null\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
 }
 
 fn start_gated_autocomplete(
     root: &std::path::Path,
     mode: &str,
+    deadlines: &str,
 ) -> (File, Process, std::net::TcpListener) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -3911,10 +4960,8 @@ fn start_gated_autocomplete(
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
-    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated");
-    output_until(&mut master, |text| {
-        text.contains("Dynamic completion ready")
-    });
+    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated", deadlines);
+    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
     (master, process, listener)
 }
 
@@ -3924,22 +4971,28 @@ fn wait_for_autocomplete_callback(
     master: &mut File,
 ) -> std::net::TcpStream {
     let socket = std::cell::Cell::new(None);
-    output_until_with_timeout(master, Duration::from_secs(5), |_| {
-        // Keep draining the PTY while the callback starts. In fullscreen
-        // mode the frame can span multiple reads before the next key is read.
-        match listener.accept() {
-            Ok((connection, _)) => {
-                socket.set(Some(connection));
-                true
+    read_terminal_until(
+        master,
+        Duration::from_secs(5),
+        &format!("{mode} autocomplete callback gate"),
+        |_| {
+            // Keep draining the PTY while the callback starts. In fullscreen
+            // mode the frame can span multiple reads before the next key is read.
+            match listener.accept() {
+                Ok((connection, _)) => {
+                    socket.set(Some(connection));
+                    true
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    false
+                }
+                Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
             }
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                false
-            }
-            Err(error) => panic!("waiting for autocomplete callback in {mode}: {error}"),
-        }
-    });
+        },
+        String::new,
+    );
     let mut socket = socket.into_inner().unwrap();
     prepare_gate(&socket);
     let mut started = [0];
@@ -3948,15 +5001,12 @@ fn wait_for_autocomplete_callback(
     socket
 }
 
-#[test]
 fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode, "success");
         master.write_all(b"tail\x01(#").unwrap();
-        output_until(&mut master, |text| {
-            completed_frame(text, |body| body.contains("Right result"))
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Right result");
         master.write_all(b"\t").unwrap();
         let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
 
@@ -3964,18 +5014,15 @@ fn native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes
         // has been written to the terminal.
         master.write_all(b"X").unwrap();
         apply.write_all(b"R").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(<#rightX>tail")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "(<#rightX>tail");
     }
 }
 
-#[test]
 fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("gate-suggestions"), "").unwrap();
-        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode, "success");
         master.write_all(b"#").unwrap();
         // Keep the old callback's reply withheld while editing. Cancellation
         // and late replies are checked separately without a real-time deadline.
@@ -3983,170 +5030,56 @@ fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal
         master.write_all(b"f").unwrap();
         output_until(&mut master, |text| {
             assert!(!text.contains("Stale result"), "{mode}");
-            text.contains("Fresh result")
+            completed_frame(text, |frame| frame.contains("Fresh result"))
         });
     }
 }
 
-#[test]
 fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process, gate) = start_gated_autocomplete(root.path(), mode);
+        let (mut master, _process, gate) =
+            start_gated_autocomplete(root.path(), mode, "apply-timeout");
         master.write_all(b"#").unwrap();
-        output_until(&mut master, |text| {
-            completed_frame(text, |body| body.contains("Right result"))
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Right result");
         master.write_all(b"\t").unwrap();
         let mut apply = wait_for_autocomplete_callback(&gate, mode, &mut master);
 
         // Keep the gate closed. The host deadline must cancel the child and
         // apply the selected item using the default edit.
         assert_eq!(apply.read(&mut [0]).unwrap(), 0, "{mode}");
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("#right")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "#right");
     }
 }
 
-#[test]
 fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_ui_extension(
-            root.path(),
-            &["--tui-mode", mode],
-            r#"
-if event['type'] == 'session_start':
-    for key in ('lower','alias'):
-        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
-    notify('Rewrite fixture ready')
-"#,
-            r#"
-def autocomplete(request):
-    call = request['call']
-    method = call['method']
-    key = request['key']
-    if key == 'lower':
-        draft = call['draft']
-        if draft['text'].startswith('context'):
-            left, right = draft['text'].encode()[:draft['cursor']], draft['text'].encode()[draft['cursor']:]
-            assert left in (b'context\nno-match', b'context\n/hotk', b'context\n#replace')
-            assert right == b' RIGHT'
-            assert method != 'applyCompletion' or (
-                call['item']['value'] == '[done]' and call['prefix'] == '#replace'
-            )
-        return None
-    def forward(left, method, state, **fields):
-        return {'type':'delegate','state':state,'call':{
-            'method':method,'draft':{'text':left+' RIGHT','cursor':len(left.encode())},**fields,
-        }}
-    if method == 'getSuggestions' and call['draft']['text'] == '#m':
-        return forward('context\nno-match', method, ['get',1], force=False)
-    if method == 'applyCompletion' and call['draft']['text'] == '#m':
-        return forward('context\n#replace', method, ['apply'], prefix='#replace',
-            item={'value':'[done]','label':'Rewritten value'})
-    if method == 'afterDelegate':
-        assert call['call']['draft']['text'] == '#m'
-        if call['state'] == ['get',1]:
-            assert call['result'] is None
-            return forward('context\n/hotk', 'getSuggestions', ['get',2], force=False)
-        if call['state'] == ['get',2]:
-            assert call['delegatedCall']['draft']['text'] == 'context\n/hotk RIGHT'
-            assert call['result']['prefix'] == '/hotk'
-            assert call['result']['items'][0]['value'] == 'hotkeys'
-            assert call['result']['items'][0]['label'] == 'hotkeys'
-            call['result']['items'][0]['label'] = 'Rewritten built-in choice'
-            return call['result']
-        if call['state'] == ['apply']:
-            assert call['result']['text'] == '[done]'
-            assert call['result']['start'] == len('context\n')
-            assert call['result']['cursor'] == len('context\n[done]')
-            # Returning None forwards the nested edit and its rewritten draft.
-            return None
-    return None
-"#,
-        );
-        output_until(&mut master, |text| text.contains("Rewrite fixture ready"));
-        master.write_all(b"#m").unwrap();
-        output_until(&mut master, |text| {
-            text.contains("Rewritten built-in choice")
-        });
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "rewrite", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Rewrite fixture ready");
+        // Seed the trigger with paste, then start one natural completion with m.
+        master.write_all(b"\x1b[200~#\x1b[201~m").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Rewritten built-in choice");
         master.write_all(b"\tX").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("[done]X RIGHT")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "[done]X RIGHT");
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "rewrite-apply-verified",
+            "ok",
+        );
     }
 }
 
-#[test]
 fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("path-fixture.txt"), "").unwrap();
-        let (mut master, _process) = start_ui_extension(
-            root.path(),
-            &["--tui-mode", mode],
-            r#"
-if event['type'] == 'session_start':
-    assert ui('setAutocompleteCallback', key='alias', extension='theme-extension') is True
-    assert ui('setAutocompleteProvider', key='legacy', provider={
-        'trigger':'@', 'items':[{'value':'@legacy','label':'Legacy attachment'}],
-    }) is None
-    notify('Range fixture ready')
-"#,
-            r#"
-def autocomplete(request):
-    call = request['call']
-    method = call['method']
-    if method == 'getSuggestions':
-        draft = call['draft']
-        before = draft['text'].encode()[:draft['cursor']].decode()
-        if before in ('@le','/hotk') or before.endswith('/path-fix'):
-            return {'type':'next'}
-        if before == '@leg':
-            return {'type':'suggestions','prefix':'@leg',
-                    'items':[{'value':'@legacy','label':'Dynamic attachment'}]}
-        if before.endswith(('#m','plain')):
-            return {'type':'delegate', 'call':{
-                'method':'getSuggestions','draft':{'text':'/hotk','cursor':5},'force':False,
-            }, 'state':before.endswith('plain')}
-    if method == 'afterNext' and call['call']['draft']['text'] == '/hotk':
-        assert call['result']['items'][0]['value'] == 'hotkeys'
-        return None
-    if method == 'afterDelegate':
-        result = call['result']
-        assert result['prefix'] == '/hotk'
-        result['items'][0]['label'] = 'Virtual slash choice'
-        if call['state']:
-            result['items'].append({'value':'/help','label':'Second choice'})
-        return result
-    if method == 'applyCompletion' and call['draft']['text'].endswith('/path-fix'):
-        from pathlib import Path
-        expected = call['draft']['text'] + 'ture.txt'
-        assert call['item']['value'] == expected
-        Path('native-path-item.txt').write_text(expected)
-        return None
-    if method == 'applyCompletion' and call['draft']['text'] == '/hotk':
-        from pathlib import Path
-        assert call['item']['value'] == 'hotkeys'
-        Path('native-command-item.txt').write_text(call['item']['value'])
-        return None
-    if method == 'applyCompletion' and call['prefix'] == '/hotk':
-        from pathlib import Path
-        draft = call['draft']
-        assert call['prefix'] == '/hotk'
-        remaining = draft['text'].encode()[draft['cursor']:]
-        assert remaining == b' RIGHT'
-        assert call['item']['value'] == 'hotkeys'
-        with Path('apply-contexts.txt').open('a', encoding='utf-8') as observed:
-            observed.write(draft['text'] + '\n')
-        # Exercise the terminal's default application, using the original range.
-        return None
-    return None
-"#,
-        );
-        output_until(&mut master, |text| text.contains("Range fixture ready"));
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "range", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Range fixture ready");
         // Pi prints these results for the original draft and the forwarded /hotk prefix.
         for (before, expected) in [
             ("say #m", "shotkeysX RIGHT"),
@@ -4155,29 +5088,32 @@ def autocomplete(request):
             master
                 .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
                 .unwrap();
-            output_until(&mut master, |text| text.contains("Virtual slash choice"));
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Virtual slash choice");
             master.write_all(b"\tX").unwrap();
-            output_until(&mut master, |text| {
-                completion_terminal_text(text).contains(expected)
-            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, expected);
         }
 
-        master.write_all(b"\x05\x15 RIGHT\x01say plain\t").unwrap();
-        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        master.write_all(b"\x05\x15 RIGHT\x01say plain").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "say plain RIGHT");
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Virtual slash choice");
         master.write_all(b"\tX").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("say hotkeysX RIGHT")
-        });
-        master.write_all(b"\x05\x15 RIGHT\x01plain\t").unwrap();
-        output_until(&mut master, |text| text.contains("Virtual slash choice"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "say hotkeysX RIGHT");
+        master.write_all(b"\x05\x15 RIGHT\x01plain").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "plain RIGHT");
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Virtual slash choice");
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             let text = completion_terminal_text(text);
             assert!(!text.contains("//hotkeys X RIGHT"));
             text.contains("/hotkeys X RIGHT")
         });
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("apply-contexts.txt")).unwrap(),
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "apply-contexts.txt",
             "say #m RIGHT\n猫 café #m RIGHT\nsay plain RIGHT\nplain RIGHT\n",
         );
 
@@ -4188,36 +5124,40 @@ def autocomplete(request):
             master
                 .write_all(format!("\x05\x15 RIGHT\x01{before}").as_bytes())
                 .unwrap();
-            output_until(&mut master, |text| text.contains(label));
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
             master.write_all(b"\tX").unwrap();
-            output_until(&mut master, |text| {
-                completion_terminal_text(text).contains(expected)
-            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, expected);
         }
 
         master.write_all(b"\x05\x15/hotk").unwrap();
-        output_until(&mut master, |text| text.contains("/hotkeys"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/hotkeys");
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             let text = completion_terminal_text(text);
             assert!(!text.contains("//hotkeysX"));
             text.contains("/hotkeysX")
         });
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("native-command-item.txt")).unwrap(),
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "native-command-item.txt",
             "hotkeys",
         );
         let path_prefix = root.path().join("path-fix").display().to_string();
         let path = format!("{path_prefix}ture.txt");
         master
-            .write_all(format!("\x15{path_prefix}\t").as_bytes())
+            .write_all(format!("\x15{path_prefix}").as_bytes())
             .unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains(&path)
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("native-path-item.txt")).unwrap(),
-            path
+        wait_for_fixture_frame(&mut master, root.path(), mode, &path_prefix);
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, &path);
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "native-path-item.txt",
+            &path,
         );
     }
 }
@@ -4243,7 +5183,6 @@ fn paste_completion_payload(master: &mut File, mode: &str, token: &str) {
     }
 }
 
-#[test]
 fn autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4305,7 +5244,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         for (token, added) in [("#m", ""), ("#s", "猫 ")] {
@@ -4401,7 +5339,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4433,7 +5370,6 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn theme_requests_finish_during_selection_callbacks() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _process) = start_theme_extension(
@@ -4474,7 +5410,6 @@ elif event['type'] == 'model_select':
     });
 }
 
-#[test]
 fn mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4501,7 +5436,6 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
     }
 }
 
-#[test]
 fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         for wrapped in [false, true] {
@@ -4557,50 +5491,23 @@ def autocomplete(request):
     }
 }
 
-#[test]
 fn native_dynamic_completion_and_widget_share_the_editor_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, process) = start_ui_extension(
-            root.path(),
-            &["--tui-mode", mode],
-            r#"
-if event['type'] == 'session_start':
-    assert ui('setAutocompleteCallback', key='joint', extension='theme-extension', triggers=[]) is True
-    assert ui('setWidgetRenderer', widgetKey='joint', enabled=True, widgetPlacement='belowEditor') is None
-"#,
-            r#"
-def autocomplete(request):
-    assert request['key'] == 'joint'
-    call = request['call']
-    draft = call['draft']
-    cursor = draft['cursor']
-    if call['method'] == 'getSuggestions' and draft['text'] == '#joint':
-        return {'type':'suggestions','prefix':'#joint','items':[
-            {'value':'first','label':'First dynamic choice'},
-            {'value':'second','label':'Second dynamic choice'},
-        ]}
-    if call['method'] == 'applyCompletion' and call['prefix'] == '#joint':
-        text = '[' + call['item']['value'] + ' via callback]'
-        return {'type':'edit','start':0,'end':cursor,'text':text,'cursor':len(text)}
-    return None
-"#,
-        );
-        output_until(&mut master, |text| text.contains("Widget joint 110 dark"));
+        let (mut master, process) =
+            start_autocomplete_fixture(root.path(), mode, "joint", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Widget joint 110 dark");
         master.write_all(b"#joint").unwrap();
-        output_until(&mut master, |text| text.contains("Second dynamic choice"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Second dynamic choice");
 
         // Rerender the widget while the completion picker owns editor navigation.
         resize_widget_terminal(&master, &process, 32, 84);
-        output_until(&mut master, |text| text.contains("Widget joint 84 dark"));
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Widget joint 84 dark");
         master.write_all(b"\x1b[B\t").unwrap();
-        output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("[second via callback]")
-        });
+        wait_for_fixture_frame(&mut master, root.path(), mode, "[second via callback]");
     }
 }
 
-#[test]
 fn dynamic_widget_renders_through_native_host_at_current_width_and_theme() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -4630,7 +5537,6 @@ elif event['type'] == 'model_select':
     }
 }
 
-#[test]
 fn static_widget_overflow_keeps_executable_callback_running() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, process) = start_theme_extension(
@@ -4653,7 +5559,6 @@ if event['type'] == 'session_start':
     });
 }
 
-#[test]
 fn final_selection_callback_can_read_but_cannot_change_theme() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, mut process) = start_theme_extension(
@@ -4705,7 +5610,6 @@ elif event['type'] == 'thinking_level_select':
     assert_eq!(settings["theme"], "dark");
 }
 
-#[test]
 fn reload_discards_extension_palette_if_saved_theme_is_missing() {
     let root = tempfile::tempdir().unwrap();
     let (mut master, _process) = start_theme_extension(
@@ -4735,7 +5639,6 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     });
 }
 
-#[test]
 fn reload_reads_saved_theme_after_named_extension_selection() {
     for cli_theme in [None, Some("system")] {
         let root = tempfile::tempdir().unwrap();
@@ -4766,7 +5669,6 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     }
 }
 
-#[test]
 fn named_theme_lookup_and_selection_share_snapshot_until_reload() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("theme.json");
@@ -4812,7 +5714,109 @@ elif event['type'] == 'session_start' and event['reason'] == 'reload':
     });
 }
 
-#[test]
+fn executable_custom_markdown_transforms_fallback_in_both_terminal_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("custom-markdown.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+request = json.load(sys.stdin)
+kind = request["type"]
+result = None
+if kind == "describe":
+    result = {"id":"custom-markdown", "dependencies":[], "commands":[], "tools":[],
+              "custom_markdown_transform_hook":True, "custom_message_renderers":["typed", "declines"]}
+elif kind == "render_custom_message":
+    custom_type = request["message"]["customType"]
+    with open(os.environ["PI_RS_TEST_CUSTOM_MARKDOWN_TRACE"], "a") as trace:
+        trace.write(custom_type + "\n")
+    if custom_type == "typed":
+        result = {"lines":[[{"text":"typed renderer wins"}]]}
+elif kind == "transform_markdown":
+    markdown = request["markdown"]
+    with open(os.environ["PI_RS_TEST_CUSTOM_MARKDOWN_TRACE"], "a") as trace:
+        trace.write(json.dumps(markdown) + "\n")
+    context = request["context"]
+    assert context["messageType"] == "custom" and not context["isStreaming"]
+    assert context["messageId"] > 0 and context["timestamp"] and context["availableWidth"] > 0
+    assert set(context) == {"messageType", "isStreaming", "messageId", "timestamp", "availableWidth"}
+    result = {"raw fallback":"decorated fallback", "":"decorated empty", "retained fallback":None}[markdown]
+
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for mode in ["regular", "fullscreen"] {
+        let home = root.path().join(format!("{mode}-home"));
+        let journal = root.path().join(format!("{mode}.jsonl"));
+        let trace = root.path().join(format!("{mode}-trace"));
+        let mut session = pi_rs::Session::open(&journal).unwrap();
+        for (custom_type, content, display) in [
+            ("declines", "raw fallback", true),
+            ("typed", "raw typed", true),
+            ("unregistered", "", true),
+            ("unchanged", "retained fallback", true),
+            ("hidden", "raw hidden", false),
+        ] {
+            session
+                .append_custom_message(pi_rs::CustomMessage {
+                    custom_type: custom_type.into(),
+                    content: pi_rs::ContextContent::Text(content.into()),
+                    display,
+                    details: None,
+                })
+                .unwrap();
+        }
+        drop(session);
+        let original_journal = std::fs::read(&journal).unwrap();
+
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(root.path())
+                .env("PI_RS_HOME", home)
+                .env("PI_RS_TEST_CUSTOM_MARKDOWN_TRACE", &trace)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-mcp",
+                    "--no-trust",
+                    "--model",
+                    "fixture",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&journal)
+                .arg("--extension")
+                .arg(&extension),
+        );
+        output_until_with_timeout(&mut master, Duration::from_secs(15), |text| {
+            text.contains("typed renderer wins")
+                && text.contains("decorated fallback")
+                && text.contains("decorated empty")
+                && text.contains("retained fallback")
+        });
+
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(trace.find("declines").unwrap() < trace.find(r#""raw fallback""#).unwrap());
+        assert!(trace.contains(r#""retained fallback""#), "{mode}: {trace}");
+        assert!(!trace.contains("raw typed"), "{mode}: {trace}");
+        assert!(!trace.contains("raw hidden"), "{mode}: {trace}");
+        // Startup may append session and model metadata to the original records.
+        let saved = std::fs::read(&journal).unwrap();
+        assert!(
+            saved.starts_with(&original_journal),
+            "{mode}: journal records changed"
+        );
+    }
+}
+
 fn extension_tool_renderer_displays_resumed_result_and_updates_on_expand() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4917,7 +5921,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until_with_timeout(&mut master, Duration::from_secs(15), |text| {
@@ -4929,7 +5933,6 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     });
 }
 
-#[test]
 fn delayed_thinking_callback_preserves_the_next_selection() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -5015,7 +6018,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5080,7 +6083,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     );
 }
 
-#[test]
 fn thinking_command_notifies_native_extension_from_terminal() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -5152,7 +6154,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5185,7 +6187,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     );
 }
 
-#[test]
 fn follow_up_submits_the_selected_command_with_a_remapped_key() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -5217,7 +6218,6 @@ fn follow_up_submits_the_selected_command_with_a_remapped_key() {
     output_until(&mut master, |text| text.contains("Reloaded settings"));
 }
 
-#[test]
 fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("follow-up-a.txt"), "").unwrap();
@@ -5244,7 +6244,6 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
     output_until(&mut master, |text| text.contains("check @follow-up-a.txt!"));
 }
 
-#[test]
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     for mode in ["regular", "fullscreen"] {
         check_setting_cycle(
@@ -5263,7 +6262,6 @@ fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
     }
 }
 
-#[test]
 fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     for mode in ["regular", "fullscreen"] {
         check_setting_cycle(
@@ -5278,7 +6276,6 @@ fn settings_treats_integer_equivalent_editor_padding_as_the_same_preset() {
     }
 }
 
-#[test]
 fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
     use serde_json::json;
 
@@ -5303,7 +6300,6 @@ fn settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle() {
     }
 }
 
-#[test]
 fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
     use serde_json::json;
 
@@ -5329,7 +6325,6 @@ fn settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value() {
     }
 }
 
-#[test]
 fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
     let (_root, mut master, _process, _) = wheel_project_terminal("fullscreen");
     choose_live_fullscreen_wheel_speed(&mut master);
@@ -5344,7 +6339,6 @@ fn settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll() {
     assert_fullscreen_wheel_scroll(&mut master, 10, |frame| frame.contains("history-row-79"));
 }
 
-#[test]
 fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     for command in ["fork", "clone"] {
         let (root, mut master, _process, last) = wheel_project_terminal("fullscreen");
@@ -5376,7 +6370,6 @@ fn settings_live_wheel_speed_resets_when_forking_or_cloning() {
     }
 }
 
-#[test]
 fn settings_switching_into_fullscreen_reapplies_project_wheel_speed() {
     let label = "Fullscreen wheel scrolling";
     for initial in ["regular", "fullscreen"] {
@@ -5610,7 +6603,6 @@ fn check_setting_cycle(
     }
 }
 
-#[test]
 fn settings_stays_open_after_changes_and_editor_cancel() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -5740,7 +6732,7 @@ fn settings_stays_open_after_changes_and_editor_cancel() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -5884,19 +6876,16 @@ fn settings_stays_open_after_changes_and_editor_cancel() {
     }
 }
 
-#[test]
 fn resize_and_suspend_preserve_input_and_restore_terminal() {
     exercise_terminal_suspend("fullscreen", SuspendTrigger::Key);
 }
 
-#[test]
 fn external_suspend_restores_the_terminal_and_preserves_the_draft() {
     for mode in ["regular", "fullscreen"] {
         exercise_terminal_suspend(mode, SuspendTrigger::Signal);
     }
 }
 
-#[test]
 fn external_suspend_interrupts_the_wait_during_reload_without_losing_preparation() {
     exercise_terminal_suspend("fullscreen", SuspendTrigger::Reload);
 }
@@ -5978,7 +6967,7 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -6151,7 +7140,6 @@ exit 1
     assert_eq!(original.c_cc, restored.c_cc);
 }
 
-#[test]
 fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -6244,7 +7232,7 @@ fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Resume session"));
@@ -6281,7 +7269,6 @@ fn resume_picker_and_runtime_skip_malformed_theme_before_journal_update() {
     assert!(std::fs::read(&journal).unwrap().starts_with(&original));
 }
 
-#[test]
 fn rpc_resume_uses_controlling_terminal_without_corrupting_protocol() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -6480,7 +7467,6 @@ fn rpc_resume_uses_controlling_terminal_without_corrupting_protocol() {
     );
 }
 
-#[test]
 fn resume_selector_escape_cancels_with_redirected_stdio() {
     let root = tempfile::tempdir().unwrap();
     let mut master_fd = -1;
@@ -6575,7 +7561,6 @@ fn resume_selector_escape_cancels_with_redirected_stdio() {
     assert!(output.is_empty(), "unexpected stdout: {output}");
 }
 
-#[test]
 fn settings_switches_terminal_modes_and_restores_input() {
     for initial in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -6622,7 +7607,7 @@ fn settings_switches_terminal_modes_and_restores_input() {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave))
-                .spawn()
+                .spawn_with_intro_seen()
                 .unwrap(),
         );
         output_until(&mut master, |text| text.contains("Enter to send"));
@@ -6733,7 +7718,6 @@ fn settings_switches_terminal_modes_and_restores_input() {
     }
 }
 
-#[test]
 fn settings_theme_preview_cancel_and_automatic_selection() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -6782,7 +7766,7 @@ fn settings_theme_preview_cancel_and_automatic_selection() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| {
@@ -6863,22 +7847,18 @@ fn settings_theme_preview_cancel_and_automatic_selection() {
     assert_eq!(read_theme(), "system/dark");
 }
 
-#[test]
 fn settings_choose_and_clear_per_model_thinking() {
     check_per_model_thinking_settings(false, false, false);
 }
 
-#[test]
 fn project_per_model_thinking_preserves_live_edits_and_disk_precedence() {
     check_per_model_thinking_settings(true, false, false);
 }
 
-#[test]
 fn clearing_per_model_thinking_uses_unqualified_model_fallback() {
     check_per_model_thinking_settings(false, true, false);
 }
 
-#[test]
 fn delayed_per_model_thinking_callback_preserves_next_selection() {
     check_per_model_thinking_settings(false, true, true);
 }
@@ -6998,7 +7978,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7209,7 +8189,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     });
 }
 
-#[test]
 fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7286,7 +8265,7 @@ fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7307,7 +8286,6 @@ fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     server.join().unwrap();
 }
 
-#[test]
 fn save_default_model_persists_provider_and_extends_scope() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -7363,7 +8341,7 @@ fn save_default_model_persists_provider_and_extends_scope() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7455,7 +8433,6 @@ fn save_default_model_persists_provider_and_extends_scope() {
     assert_eq!(state["data"]["model"]["id"], "second");
 }
 
-#[test]
 fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
     let root = tempfile::tempdir().unwrap();
     let (mut master_fd, mut slave_fd) = (-1, -1);
@@ -7530,7 +8507,7 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7633,7 +8610,6 @@ fn exit_during_shell_restores_terminal_and_drains_late_key_release() {
     }
 }
 
-#[test]
 fn reload_preserves_broken_settings_in_restarted_worker() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -7766,7 +8742,7 @@ fn reload_preserves_broken_settings_in_restarted_worker() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     fn wait_terminal(
@@ -7854,7 +8830,6 @@ fn reload_preserves_broken_settings_in_restarted_worker() {
     server.join().unwrap();
 }
 
-#[test]
 fn reload_waits_for_auth_lock_without_closing_terminal() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -7903,7 +8878,7 @@ fn reload_waits_for_auth_lock_without_closing_terminal() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -7946,7 +8921,6 @@ fn reload_waits_for_auth_lock_without_closing_terminal() {
     );
 }
 
-#[test]
 fn sigint_cancels_interactive_startup_model_discovery() {
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -8007,7 +8981,7 @@ fn sigint_cancels_interactive_startup_model_discovery() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     started_rx.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -8025,7 +8999,6 @@ fn sigint_cancels_interactive_startup_model_discovery() {
     assert_eq!(status.and_then(|status| status.code()), Some(130));
 }
 
-#[test]
 fn external_sigint_interrupts_stalled_interactive_transition() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -8093,7 +9066,7 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8137,7 +9110,6 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     );
 }
 
-#[test]
 fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -8217,7 +9189,7 @@ fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8292,7 +9264,6 @@ fn sigint_restores_terminal_before_waiting_for_refresh_barrier() {
     assert_eq!(stored["kimi-coding"]["refresh"], "rotated");
 }
 
-#[test]
 fn bedrock_login_selects_profile_chain_and_logout() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -8340,7 +9311,7 @@ fn bedrock_login_selects_profile_chain_and_logout() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8393,7 +9364,6 @@ fn bedrock_login_selects_profile_chain_and_logout() {
     assert!(auth.get("amazon-bedrock").is_none());
 }
 
-#[test]
 fn tree_navigation_during_streaming_restores_the_queue_before_checkout() {
     for mode in ["regular", "fullscreen"] {
         check_streaming_tree_navigation(mode);
@@ -8511,7 +9481,7 @@ fn check_streaming_tree_navigation(mode: &str) {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
 
@@ -8572,7 +9542,6 @@ fn check_streaming_tree_navigation(mode: &str) {
     server.join().unwrap();
 }
 
-#[test]
 fn vertex_login_saves_service_account_configuration() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -8622,7 +9591,7 @@ fn vertex_login_saves_service_account_configuration() {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -8687,7 +9656,6 @@ fn vertex_login_saves_service_account_configuration() {
     );
 }
 
-#[test]
 fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -8752,7 +9720,7 @@ fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
             Ok(())
         });
     }
-    process = Process(command.spawn().unwrap());
+    process = Process(command.spawn_with_intro_seen().unwrap());
     output_until(&mut master, |text| text.contains("Enter to send"));
     master
         .write_all(b"!echo WORKER_ACTIVE; while [ ! -f allow-worker ]; do sleep .1; done; echo survived > worker-marker\r")
@@ -8791,7 +9759,6 @@ fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
 fn extension_editor_timeout_disconnects_reparented_terminal_reader() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -8997,7 +9964,7 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
         });
     }
     let mut process = BoundedProcess {
-        child: command.spawn().unwrap(),
+        child: command.spawn_with_intro_seen().unwrap(),
         master: Some(master),
     };
     let master = process.master.as_mut().unwrap();
@@ -9057,7 +10024,6 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
     assert_eq!(restored.c_cc, baseline.c_cc);
 }
 
-#[test]
 fn mcp_inspector_lists_servers_and_announced_tool_exposure() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -9137,7 +10103,7 @@ for line in sys.stdin:
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
-            .spawn()
+            .spawn_with_intro_seen()
             .unwrap(),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
@@ -9235,7 +10201,6 @@ for line in sys.stdin:
     output_until(&mut master, |text| text.contains("fixture_tool · hidden"));
 }
 
-#[test]
 fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mcp_manager_oauth.py");
@@ -9251,149 +10216,439 @@ fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
     );
 }
 
-#[test]
-fn edit_preview_is_visible_before_the_file_changes_in_both_terminal_modes() {
+fn terminal_runner_cli_compatibility() {
+    let exe = std::env::current_exe().unwrap();
+    let run = |arguments: &[&str]| {
+        Command::new(&exe)
+            .env_remove("RUSTC_BOOTSTRAP")
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let name = "gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking";
+    let output = run(&["--list", "--exact", name, "--format=json"]);
+    assert_eq!(output.status.code(), Some(101));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("only accepted on the nightly compiler")
+    );
+
+    if cfg!(libtest_unstable) {
+        let output = run(&[
+            "-Z",
+            "unstable-options",
+            "--format=json",
+            "--list",
+            "--exact",
+            name,
+        ]);
+        assert!(output.status.success());
+        let events: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["name"], name);
+        assert_eq!(events[2]["tests"], 1);
+
+        let output = run(&[
+            "-Z",
+            "unstable-options",
+            "--format=json",
+            "--show-output",
+            "--exact",
+            name,
+        ]);
+        assert!(output.status.success());
+        let events: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events.last().unwrap()["event"], "ok");
+
+        let output = Command::new(&exe)
+            .env("PATH", "/nonexistent-pi-terminal-test")
+            .args([
+                "-Z",
+                "unstable-options",
+                "--format=json",
+                "--show-output",
+                "--exact",
+                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101));
+        let events: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events[2]["event"], "failed");
+        assert!(events[2]["stdout"].as_str().unwrap().contains("panicked"));
+
+        let output = Command::new(&exe)
+            .env("PATH", "/nonexistent-pi-terminal-test")
+            .args([
+                "-Z",
+                "unstable-options",
+                "--fail-fast",
+                "--test-threads=1",
+                "--exact",
+                "mcp_manager_handles_loopback_oauth_sign_in_and_sign_out",
+                "terminal_host",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 failed"));
+        assert!(!stdout.contains("test terminal_host"));
+    } else {
+        let output = run(&["-Z", "unstable-options", "--list"]);
+        assert_eq!(output.status.code(), Some(101));
+        let output = run(&["-Z", "unstable-options", "--fail-fast", "--list"]);
+        assert_eq!(output.status.code(), Some(101));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Unrecognized option: 'fail-fast'")
+        );
+
+        // Stable libtest honors the variable at runtime, independent of how
+        // the executable was built. Even an empty value enables -Z.
+        for value in ["1", "0", ""] {
+            let output = Command::new(&exe)
+                .env("RUSTC_BOOTSTRAP", value)
+                .args([
+                    "-Z",
+                    "unstable-options",
+                    "--format=json",
+                    "--list",
+                    "--exact",
+                    name,
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let events: Vec<serde_json::Value> = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            assert_eq!(events[1]["name"], name);
+            let output = Command::new(&exe)
+                .env("RUSTC_BOOTSTRAP", value)
+                .args(["-Z", "unstable-options", "--fail-fast", "--list"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(101));
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Unrecognized option: 'fail-fast'")
+            );
+        }
+    }
+
+    let output = run(&["--show-output", "--exact", name]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.find("successes:").unwrap() < stdout.find("test result:").unwrap());
+}
+
+pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
+    macro_rules! terminal_trials {
+        ($($(#[$attr:meta])* $test:ident,)*) => {
+            vec![$($(#[$attr])* (stringify!($test), $test)),*]
+        };
+    }
+
+    terminal_trials! {
+        terminal_runner_cli_compatibility,
+        gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
+        rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
+        terminal_streams_live_output_after_rejecting_prestart_summary,
+        fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
+        radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider,
+        radius_intro_yields_to_a_draft_typed_during_startup,
+        radius_intro_can_be_dismissed_with_settings_locked,
+        radius_intro_scopes_runtime_key_to_the_radius_route,
+        regular_scrollback_streams_text_and_repairs_reclassified_markdown,
+        rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
+        agent_start_fixture_process,
+        regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
+        durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_empty_snapshot_keeps_overtaking_events,
+        hotkeys_keeps_active_bindings_until_reload,
+        explicit_text_mode_opens_interactive_terminal,
+        auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
+        auth_login_sigint_exits_while_waiting_for_browser_authorization,
+        bug_report_completion_consent_and_branch_export_in_both_modes,
+        typing_redraws_in_a_synchronized_frame,
+        dialog_prefill_scrolls_to_unicode_tail_and_keeps_empty_rename_open,
+        fullscreen_extension_widgets_stay_with_editor_when_scrolling_and_resizing,
+        fullscreen_extension_widgets_yield_to_search_on_a_short_terminal,
+        fullscreen_extension_widgets_yield_to_settings_pagination,
+        terminal_appearance_notifications_follow_the_saved_theme_selection,
+        reload_applies_saved_theme_changes_without_overriding_cli_selection,
+        malformed_models_json_warns_at_terminal_startup_and_reload,
+        model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
+        model_command_preserves_qualified_literal_and_unlisted_routes,
+        terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
+        terminal_hyperlink_capabilities_reprobe_tmux_after_override,
+        terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
+        terminal_resume_prompts_again_for_a_shared_workspace,
+        terminal_resume_prompts_again_for_shared_project_configuration,
+        terminal_resume_preserves_saved_project_denial,
+        terminal_resume_prompts_before_a_project_stdio_launch,
+        terminal_resume_prompts_before_a_project_enables_global_stdio,
+        terminal_resume_worker_rejects_a_missing_journal_before_startup,
+        terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes,
+        terminal_image_protocol_switch_preserves_regular_scrollback_without_images,
+        terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload,
+        terminal_image_exit_replay_uses_settings_from_an_interrupted_reload,
+        terminal_image_interrupt_during_reload_keeps_regular_transcript,
+        initial_appearance_report_keeps_late_color_replies,
+        settings_picker_can_be_operated_with_the_mouse,
+        project_settings_do_not_prevent_live_compaction_and_retry_toggles,
+        editor_component_edits_then_restores_native_keys_in_both_modes,
+        delayed_color_reply_does_not_type_tail_or_open_editor,
+        debug_command_and_global_shortcut_write_session_snapshots,
+        startup_extension_lists_and_reads_named_theme_palettes,
+        terminal_probe_reply_is_sent_after_raw_mode,
+        native_autocomplete_renders_and_applies_in_both_terminal_modes,
+        native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes,
+        native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
+        native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
+        native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
+        native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
+        rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
+        autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
+        autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes,
+        enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes,
+        theme_requests_finish_during_selection_callbacks,
+        mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
+        quoted_attachment_directory_completion_continues_in_both_terminal_modes,
+        native_dynamic_completion_and_widget_share_the_editor_in_both_modes,
+        dynamic_widget_renders_through_native_host_at_current_width_and_theme,
+        static_widget_overflow_keeps_executable_callback_running,
+        final_selection_callback_can_read_but_cannot_change_theme,
+        reload_discards_extension_palette_if_saved_theme_is_missing,
+        reload_reads_saved_theme_after_named_extension_selection,
+        named_theme_lookup_and_selection_share_snapshot_until_reload,
+        executable_custom_markdown_transforms_fallback_in_both_terminal_modes,
+        extension_tool_renderer_displays_resumed_result_and_updates_on_expand,
+        delayed_thinking_callback_preserves_the_next_selection,
+        thinking_command_notifies_native_extension_from_terminal,
+        follow_up_submits_the_selected_command_with_a_remapped_key,
+        follow_up_confirms_a_file_completion_and_leaves_the_draft_editable,
+        autocomplete_settings_cycle_starts_at_first_preset_for_custom_value,
+        settings_treats_integer_equivalent_editor_padding_as_the_same_preset,
+        settings_keeps_custom_fullscreen_wheel_speed_in_the_cycle,
+        settings_applies_fullscreen_wheel_choice_over_a_trusted_project_value,
+        settings_reopen_shows_project_wheel_speed_without_resetting_live_scroll,
+        settings_live_wheel_speed_resets_when_forking_or_cloning,
+        settings_switching_into_fullscreen_reapplies_project_wheel_speed,
+        settings_stays_open_after_changes_and_editor_cancel,
+        resize_and_suspend_preserve_input_and_restore_terminal,
+        external_suspend_restores_the_terminal_and_preserves_the_draft,
+        external_suspend_interrupts_the_wait_during_reload_without_losing_preparation,
+        resume_picker_and_runtime_skip_malformed_theme_before_journal_update,
+        rpc_resume_uses_controlling_terminal_without_corrupting_protocol,
+        resume_selector_escape_cancels_with_redirected_stdio,
+        settings_switches_terminal_modes_and_restores_input,
+        settings_theme_preview_cancel_and_automatic_selection,
+        settings_choose_and_clear_per_model_thinking,
+        project_per_model_thinking_preserves_live_edits_and_disk_precedence,
+        clearing_per_model_thinking_uses_unqualified_model_fallback,
+        delayed_per_model_thinking_callback_preserves_next_selection,
+        thinking_model_discovery_can_be_cancelled_while_server_is_slow,
+        save_default_model_persists_provider_and_extends_scope,
+        exit_during_shell_restores_terminal_and_drains_late_key_release,
+        reload_preserves_broken_settings_in_restarted_worker,
+        reload_waits_for_auth_lock_without_closing_terminal,
+        sigint_cancels_interactive_startup_model_discovery,
+        external_sigint_interrupts_stalled_interactive_transition,
+        sigint_restores_terminal_before_waiting_for_refresh_barrier,
+        bedrock_login_selects_profile_chain_and_logout,
+        tree_navigation_during_streaming_restores_the_queue_before_checkout,
+        vertex_login_saves_service_account_configuration,
+        external_editor_ctrl_c_does_not_cancel_active_backend_shell,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        extension_editor_timeout_disconnects_reparented_terminal_reader,
+        mcp_inspector_lists_servers_and_announced_tool_exposure,
+        mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+        fast_edit_previews_render_in_regular_and_restored_fullscreen,
+        batched_edit_previews_in_short_regular_terminal_are_acknowledged,
+        edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
+        edit_preview_stays_out_of_public_json_and_rpc,
+        slow_large_edit_reports_omitted_preview_before_mutation,
+    }
+}
+
+fn edit_preview_model(
+    edits: Vec<serde_json::Value>,
+    edit_requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
     use serde_json::json;
-    use sha2::{Digest, Sha256};
+    let calls: Vec<_> = edits
+        .into_iter()
+        .enumerate()
+        .map(|(index, args)| {
+            json!({"index":index,"id":format!("edit-call-{index}"),"type":"function",
+               "function":{"name":"edit","arguments":args.to_string()}})
+        })
+        .collect();
+    let tool_calls = json!({"tool_calls":calls});
+    let mut replies = vec![(tool_calls, "tool_calls"); edit_requests];
+    replies.push((json!({"content":"Edit fixture finished"}), "stop"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (delta, finish) in replies {
+            let mut socket = loop {
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("waiting for model request: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let post = line.starts_with("POST ");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                if post {
+                    break socket;
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            };
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+            let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+        }
+    });
+    (endpoint, server)
+}
+
+fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root)
+        .env("PI_RS_HOME", root.join("home"))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-trust",
+            "--no-mcp",
+            "--offline",
+            "--model",
+            "fixture",
+            "--endpoint",
+            endpoint,
+        ]);
+    command
+}
+
+fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
+    use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
     let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
-    let has_diff = |text: &str| {
-        let plain = sgr.replace_all(text, "");
-        plain.contains("-1 original-value") && plain.contains("+1 updated-value")
-    };
-
-    for (mode, expanded, edit_enabled) in [
-        ("regular", false, true),
-        ("fullscreen", true, true),
-        ("regular", false, false),
-    ] {
+    for (mode, edit_enabled) in [("regular", true), ("fullscreen", true), ("regular", false)] {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
+        let workspace = root.path().canonicalize().unwrap();
+        if mode == "fullscreen" && !osc_test_mount_supported(&workspace) {
+            continue;
+        }
+        let home = workspace.join("home");
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
             home.join("settings.json"),
-            json!({"expandTools":expanded}).to_string(),
+            json!({"expandTools":mode == "fullscreen"}).to_string(),
         )
         .unwrap();
-        let target = root.path().join("sample.txt");
+        let target = workspace.join("sample.txt");
         std::fs::write(&target, "original-value\n").unwrap();
-        let extension = root.path().join("hold-edit.py");
-        std::fs::write(
-            &extension,
-            r#"#!/usr/bin/env python3
-import json, pathlib, sys, time
+        // Remove successful final diffs so only a live, flushed frame can satisfy the PTY assertion.
+        let extension = workspace.join("hide-result-diff.py");
+        std::fs::write(&extension, r#"#!/usr/bin/env python3
+import json, sys
 
 request = json.load(sys.stdin)
 result = None
 if request["type"] == "describe":
-    result = {"id":"hold-edit","dependencies":[],"tools":[],"commands":[]}
+    result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],"tool_result_hook":True}
 elif request["type"] == "before_request":
     result = request["request"]
 elif request["type"] == "before_tool":
-    if request["name"] == "edit":
-        root = pathlib.Path(__file__).parent
-        count = 2 if (root / "waiting-1").exists() else 1
-        (root / f"waiting-{count}").touch()
-        deadline = time.monotonic() + 30
-        while not (root / f"release-{count}").exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
     result = {"allow":True,"reason":None}
+elif request["type"] == "tool_result" and request["outcome"]["status"] == "succeeded_with_details":
+    result = {"status":"succeeded","detail":"Fixture edit committed"}
 print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
-"#,
-        )
-        .unwrap();
+"#).unwrap();
         std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let endpoint = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
+        let (endpoint, server) = edit_preview_model(
+            vec![
+                json!({"path":"sample.txt","edits":[{"oldText":"original-value","newText":"updated-value"}]}),
+                json!({"path":"sample.txt","edits":{"oldText":"updated-value","newText":"final-value"}}),
+                json!({"path":"sample.txt","oldText":"missing-match","newText":"unused"}),
+            ],
+            1,
         );
-        let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            for (delta, finish) in [
-                (
-                    json!({"tool_calls":[
-                        {"index":0,"id":"edit-call","type":"function",
-                         "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":[
-                            {"oldText":"original-value","newText":"updated-value"}
-                         ]}).to_string()}},
-                        {"index":1,"id":"edit-call-2","type":"function",
-                         "function":{"name":"edit","arguments":json!({"path":"sample.txt","edits":
-                            {"oldText":"updated-value","newText":"final-value"}
-                         }).to_string()}}
-                    ]}),
-                    "tool_calls",
-                ),
-                (json!({"content":"Edit fixture finished"}), "stop"),
-            ] {
-                let mut socket = loop {
-                    let mut socket = match listener.accept() {
-                        Ok((socket, _)) => socket,
-                        Err(error)
-                            if error.kind() == ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        Err(error) => panic!("waiting for model request: {error}"),
-                    };
-                    prepare_gate(&socket);
-                    let mut reader = BufReader::new(&socket);
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let post = line.starts_with("POST ");
-                    let mut length = 0;
-                    loop {
-                        line.clear();
-                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                            break;
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap();
-                        }
-                    }
-                    reader.read_exact(&mut vec![0; length]).unwrap();
-                    if post {
-                        break socket;
-                    }
-                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                };
-                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
-                let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
-                let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-            }
-        });
-
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        let mut command = edit_preview_command(&workspace, &endpoint);
         command
-            .current_dir(root.path())
-            .env("PI_RS_HOME", &home)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .env("TERM", "xterm-256color")
-            .args([
-                "--no-trust",
-                "--no-mcp",
-                "--offline",
-                "--model",
-                "fixture",
-                "--endpoint",
-                &endpoint,
-                "--tui-mode",
-                mode,
-                "--extension",
-            ])
+            .args(["--tui-mode", mode, "--extension"])
             .arg(&extension);
-        if edit_enabled {
+        if mode == "fullscreen" {
+            let session_path = workspace.join("restored.jsonl");
+            let mut session = pi_rs::Session::open(&session_path).unwrap();
+            session.set_working_directory(&workspace).unwrap();
+            session
+                .append_user_with_images("Restored fullscreen anchor".into(), vec![], None)
+                .unwrap();
+            drop(session);
+            command
+                .env("OSC7577_TOKEN", "edit-preview-restore-token")
+                .arg("--terminal-resume")
+                .arg("--workspace")
+                .arg(&workspace)
+                .arg("--session")
+                .arg(&session_path);
+        }
+        if edit_enabled && mode == "regular" {
             command.arg("--no-session");
-        } else {
+        } else if !edit_enabled {
             let session_path = root.path().join("plan.jsonl");
             let events = [
                 pi_rs::Event::Created {
@@ -9428,65 +10683,46 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
                 .unwrap();
             command.arg("--session").arg(session_path);
         }
-        let lock_owner = std::env::var_os("HOME").unwrap_or_default();
-        let lock_dir = std::env::temp_dir().join(format!(
-            "pi-rs-file-locks-{:x}",
-            Sha256::digest(lock_owner.as_encoded_bytes())
-        ));
-        std::fs::create_dir_all(&lock_dir).unwrap();
-        let canonical = target.canonicalize().unwrap();
-        let lock_path = lock_dir.join(format!(
-            "{:x}.lock",
-            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
-        ));
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .unwrap();
-        lock.lock().unwrap();
 
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
-        output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
-            text.contains("Ctrl+O")
-        });
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "preview terminal startup",
+            |text| {
+                text.contains("Ctrl+O")
+                    && (mode != "fullscreen" || text.contains("Restored fullscreen anchor"))
+            },
+            String::new,
+        );
         master.write_all(b"edit sample file\r").unwrap();
-        if edit_enabled {
-            output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
-                root.path().join("waiting-1").exists()
-            });
-            std::fs::write(root.path().join("release-1"), "").unwrap();
-            output_until_with_timeout(&mut master, Duration::from_secs(20), has_diff);
-            assert_eq!(
-                std::fs::read_to_string(&target).unwrap(),
-                "original-value\n"
-            );
-            lock.unlock().unwrap();
-            output_until_with_timeout(&mut master, Duration::from_secs(20), |_| {
-                root.path().join("waiting-2").exists()
-            });
-            lock.lock().unwrap();
-            std::fs::write(root.path().join("release-2"), "").unwrap();
-            output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "preview and settled edits",
+            |text| {
                 let plain = sgr.replace_all(text, "");
-                plain.contains("-1 updated-value") && plain.contains("+1 final-value")
-            });
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
-            lock.unlock().unwrap();
-        } else {
-            lock.unlock().unwrap();
-        }
-        output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
-            if !edit_enabled {
-                assert!(
-                    !has_diff(text),
-                    "read-only tool profile rendered an edit preview"
-                );
-            }
-            text.contains("Edit fixture finished")
-        });
+                let first = plain.find("-1 original-value");
+                if edit_enabled {
+                    let Some(first) = first else {
+                        return false;
+                    };
+                    let Some(second) = plain.find("-1 updated-value") else {
+                        return false;
+                    };
+                    assert!(first < second);
+                    plain.contains("+1 updated-value")
+                        && plain.contains("+1 final-value")
+                        && plain.contains("Fixture edit committed")
+                        && plain.contains("Could not find")
+                        && plain.contains("Edit fixture finished")
+                } else {
+                    assert!(first.is_none(), "read-only plan rendered an edit preview");
+                    plain.contains("Edit fixture finished")
+                }
+            },
+            String::new,
+        );
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             if edit_enabled {
@@ -9499,7 +10735,235 @@ print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
     }
 }
 
-#[test]
+fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let original: String = (1..=8).map(|index| format!("original-{index}\n")).collect();
+    let expected: String = (1..=8).map(|index| format!("updated-{index}\n")).collect();
+    std::fs::write(&path, original).unwrap();
+    let edits = (1..=8)
+        .map(|index| json!({
+            "path": "sample.txt",
+            "edits": [{"oldText": format!("original-{index}"), "newText": format!("updated-{index}")}],
+        }))
+        .collect();
+    let (endpoint, server) = edit_preview_model(edits, 1);
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "regular", "--no-session"]);
+    // The first diff goes to scrollback while the pending call panels fill the viewport.
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit all eight lines\r").unwrap();
+
+    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "all eight edits to finish without a frame timeout",
+        |text| {
+            let plain = sgr.replace_all(text, "");
+            assert!(
+                !plain.contains("terminal did not display it before the deadline"),
+                "a written preview timed out waiting for its frame acknowledgement"
+            );
+            plain.contains("-1 original-1")
+                && plain.contains("+1 updated-1")
+                && plain.contains("Edit fixture finished")
+        },
+        String::new,
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    server.join().unwrap();
+}
+
+fn read_edit_preview_events(
+    stdout: std::process::ChildStdout,
+) -> (
+    std::sync::mpsc::Receiver<serde_json::Value>,
+    std::thread::JoinHandle<()>,
+) {
+    let (send, events) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if send
+                .send(serde_json::from_str(&line).expect("JSON event"))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (events, reader)
+}
+
+fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch() {
+    use serde_json::{Value, json};
+
+    let root = tempfile::tempdir().unwrap();
+    let session = root.path().join("session.jsonl");
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, "original-value\n").unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
+        2,
+    );
+    let mut child = Process(
+        edit_preview_command(root.path(), &endpoint)
+            .args([
+                "--terminal-managed-worker",
+                "--stdin-control",
+                "--trace",
+                "--session",
+            ])
+            .arg(&session)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+    let mut send = |event: Value| {
+        writeln!(input, "{event}").unwrap();
+        input.flush().unwrap();
+    };
+    let receive = || {
+        events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker event")
+    };
+    let mut stale = json!(uuid::Uuid::new_v4());
+    for cancel in [true, false] {
+        send(json!({"type":"prompt","content":"edit sample file"}));
+        let operation = loop {
+            let event = receive();
+            assert_ne!(event["type"], "error", "{event}");
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
+            if event["type"] == "internal_edit_preview" {
+                assert_eq!(event["awaitFrame"], true, "{event}");
+                assert!(event["text"].as_str().unwrap().contains("+1 updated-value"));
+                break event["operationId"].clone();
+            }
+        };
+        assert_ne!(operation, stale);
+        send(json!({"type":"edit_preview_presented","operation_id":stale}));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while let Ok(event) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original-value\n"
+        );
+        if cancel {
+            send(json!({"type":"cancel"}));
+        }
+        send(json!({"type":"edit_preview_presented","operation_id":operation}));
+        let mut started = false;
+        loop {
+            let event = receive();
+            started |= event["record"]["event"]["type"] == "tool_started";
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], cancel, "{event}");
+                assert_eq!(event["success"], !cancel, "{event}");
+                break;
+            }
+        }
+        assert_eq!(started, !cancel);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            if cancel {
+                "original-value\n"
+            } else {
+                "updated-value\n"
+            }
+        );
+        stale = operation;
+    }
+    assert!(
+        !std::fs::read_to_string(&session)
+            .unwrap()
+            .contains("internal_edit_preview")
+    );
+    send(json!({"type":"shutdown","force":false}));
+    drop(input);
+    assert!(child.0.wait().unwrap().success());
+    reader.join().unwrap();
+    server.join().unwrap();
+}
+
+fn edit_preview_stays_out_of_public_json_and_rpc() {
+    use serde_json::{Value, json};
+    for mode in ["json", "rpc"] {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("sample.txt");
+        std::fs::write(&target, "original-value\n").unwrap();
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command.args(["--mode", mode, "--no-session"]);
+        if mode == "json" {
+            let output = command.args(["-p", "edit sample file"]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            for line in stdout.lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                assert_ne!(event["type"], "internal_edit_preview");
+            }
+            assert!(stdout.contains("Edit fixture finished"), "{stdout}");
+        } else {
+            let mut child = Process(
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut input = child.0.stdin.take().unwrap();
+            let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+            writeln!(
+                input,
+                "{}",
+                json!({"type":"prompt","id":"edit","message":"edit sample file"})
+            )
+            .unwrap();
+            input.flush().unwrap();
+            loop {
+                let event = events
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("RPC event");
+                assert_ne!(event["type"], "internal_edit_preview");
+                if event["type"] == "agent_end" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert!(
+                        event.to_string().contains("Edit fixture finished"),
+                        "{event}"
+                    );
+                    break;
+                }
+            }
+            drop(input);
+            assert!(child.0.wait().unwrap().success());
+            reader.join().unwrap();
+            for event in events.try_iter() {
+                assert_ne!(event["type"], "internal_edit_preview");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
+        server.join().unwrap();
+    }
+}
+
 fn slow_large_edit_reports_omitted_preview_before_mutation() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

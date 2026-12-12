@@ -504,6 +504,63 @@ async fn committed_view_rejects_unproven_observer_records() {
     );
 }
 
+#[test]
+fn committed_view_rejects_a_mismatched_context_generation() {
+    use durable_store::{Mutation, Store};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let model = Arc::new(PartialModel {
+        calls: AtomicUsize::new(0),
+        reached: Arc::new(tokio::sync::Notify::new()),
+    });
+    let mut harness = Harness::open_paused(&path, opts(model)).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    let cursor = harness
+        .watch_committed_view(id, None, Duration::from_millis(1))
+        .unwrap()
+        .cursor()
+        .clone();
+    let store = Store::open(&path).unwrap();
+    let mut observation = b"durable/observer/".to_vec();
+    observation.extend_from_slice(id.as_bytes());
+    observation.extend_from_slice(b"/r");
+    observation.extend_from_slice(&cursor.position.to_be_bytes());
+    let fork = format!("runtime/fork/{id}/{:020}", cursor.position).into_bytes();
+    let mut event: serde_json::Value =
+        serde_json::from_slice(&store.get(&observation).unwrap().unwrap().value).unwrap();
+    let snapshot = store.get(&fork).unwrap().unwrap().value;
+    event["context_generation"] = serde_json::json!(uuid::Uuid::new_v4());
+    // Both records are written in the same transaction, so transaction
+    // provenance alone cannot detect the changed generation.
+    store
+        .commit(
+            &[],
+            &[
+                Mutation::Put {
+                    key: observation,
+                    value: serde_json::to_vec(&event).unwrap(),
+                },
+                Mutation::Put {
+                    key: fork,
+                    value: snapshot,
+                },
+            ],
+        )
+        .unwrap();
+    assert!(
+        harness
+            .watch_committed_view(id, None, Duration::from_millis(1))
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn committed_view_keeps_ordered_block_occurrence() {
     use std::time::Duration;

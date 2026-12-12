@@ -505,6 +505,7 @@ export type PromptInputProps = Omit<
     code: "max_files" | "max_file_size" | "accept";
     message: string;
   }) => void;
+  onPreparingChange?: (preparing: boolean) => void;
   onSubmit: (
     message: PromptInputMessage,
     event: FormEvent<HTMLFormElement>
@@ -520,6 +521,7 @@ export const PromptInput = ({
   maxFiles,
   maxFileSize,
   onError,
+  onPreparingChange,
   onSubmit,
   children,
   ...props
@@ -531,6 +533,7 @@ export const PromptInput = ({
   // Refs
   const inputRef = useRef<HTMLInputElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
+  const submitting = useRef(false);
 
   // ----- Local attachments (only used when no provider)
   const [items, setItems] = useState<(FileUIPart & { id: string })[]>([]);
@@ -702,11 +705,20 @@ export const PromptInput = ({
     []
   );
 
-  const add = usingProvider ? addWithProviderValidation : addLocal;
-  const remove = usingProvider ? controller.attachments.remove : removeLocal;
-  const openFileDialog = usingProvider
+  const addFiles = usingProvider ? addWithProviderValidation : addLocal;
+  const removeFile = usingProvider ? controller.attachments.remove : removeLocal;
+  const showFileDialog = usingProvider
     ? controller.attachments.openFileDialog
     : openFileDialogLocal;
+  const add = useCallback((incoming: File[] | FileList) => {
+    if (!submitting.current) addFiles(incoming);
+  }, [addFiles]);
+  const remove = useCallback((id: string) => {
+    if (!submitting.current) removeFile(id);
+  }, [removeFile]);
+  const openFileDialog = useCallback(() => {
+    if (!submitting.current) showFileDialog();
+  }, [showFileDialog]);
 
   const clear = useCallback(() => {
     clearAttachments();
@@ -844,6 +856,8 @@ export const PromptInput = ({
   const handleSubmit: FormEventHandler<HTMLFormElement> = useCallback(
     async (event) => {
       event.preventDefault();
+      if (submitting.current) return;
+      submitting.current = true;
 
       const form = event.currentTarget;
       const text = usingProvider
@@ -860,20 +874,21 @@ export const PromptInput = ({
       }
 
       try {
-        // Convert blob URLs to data URLs asynchronously
-        const convertedFiles: FileUIPart[] = await Promise.all(
-          files.map(async ({ id: _id, ...item }) => {
-            if (item.url?.startsWith("blob:")) {
-              const dataUrl = await convertBlobUrlToDataUrl(item.url);
-              // If conversion failed, keep the original blob URL
-              return {
-                ...item,
-                url: dataUrl ?? item.url,
-              };
-            }
-            return item;
-          })
-        );
+        let convertedFiles: FileUIPart[];
+        onPreparingChange?.(true);
+        try {
+          convertedFiles = await Promise.all(
+            files.map(async ({ id: _id, ...item }) => {
+              if (item.url?.startsWith("blob:")) {
+                const dataUrl = await convertBlobUrlToDataUrl(item.url);
+                return { ...item, url: dataUrl ?? item.url };
+              }
+              return item;
+            })
+          );
+        } finally {
+          onPreparingChange?.(false);
+        }
 
         const result = onSubmit({ files: convertedFiles, text }, event);
 
@@ -897,9 +912,11 @@ export const PromptInput = ({
         }
       } catch {
         // Don't clear on error - user may want to retry
+      } finally {
+        submitting.current = false;
       }
     },
-    [usingProvider, controller, files, onSubmit, clear]
+    [usingProvider, controller, files, onPreparingChange, onSubmit, clear]
   );
 
   // Render with or without local provider
