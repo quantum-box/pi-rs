@@ -1456,6 +1456,25 @@ unindented `description` and `argument-hint` keep-chomp scalars at the closing
 fence, its newline adjustment covers trailing ASCII-space-only lines. That
 adjustment has limited support for escaped keys and tags before the scalar marker.
 
+When libyaml rejects a leading content tab in an implicitly indented literal or
+folded scalar, the SDK can infer an equivalent explicit indicator from the
+scanner's block tokens and retry validation. The first content line must start
+with spaces, followed by the tab, and be deeper than its parent. For indentation
+greater than nine spaces beyond the parent, the SDK reduces the prefix in the
+scalar's verified source span while preserving its content and end boundary.
+If the first scratch scan cannot find the edits, the SDK can retry once with
+substitutions limited to candidate scalar content. This preserves unrelated
+tab separators in flow collections. The same token and source span checks
+apply to both scans. Tabs in indentation and over-indented leading blank lines
+remain errors. The SDK validates the complete repaired frontmatter with serde_yaml.
+
+The SDK can also recover a whitespace-only block that starts with a tab at
+its nonzero parent indent. It verifies libyaml's failure position and lifts
+the whitespace under an explicit indent of one when the run ends at
+unindented input or the fence. It checks the rewritten scalar's complete span
+and validates the document. This path applies when that block accounts for
+the frontmatter's tab-indentation failure.
+
 After validation, the SDK uses libyaml scalar events for two metadata
 corrections. Untagged core numeric scalars such as `0123` and `1e999` do not
 supply a string description or argument hint, including when used through a
@@ -7000,8 +7019,9 @@ the configured classifier through Codemode against the published Pi adapter.
 Native snapshots the router catalog at Codemode startup from the Pi-format
 `llama.cpp` API-key entry in `auth.json` or from `LLAMA_BASE_URL`. A saved URL
 takes precedence, and the optional key is scoped to its configured router.
-Native Codemode applies its existing transport policy to these endpoints.
-Use HTTPS for remote servers. Plain HTTP is supported on loopback.
+Discovery and requests to a configured plain HTTP loopback router connect
+directly for chat and classification. HTTPS router traffic and standalone
+model routes follow the configured proxy policy.
 Single-model servers can be registered explicitly. Automatic discovery
 requires the router catalog, as in Pi.
 Loaded and sleeping models appear first. When the router confirms autoload,
@@ -7026,10 +7046,28 @@ When a refresh omits the runtime and configured context windows, it reuses
 a cached runtime window. A newly reported training window takes precedence
 over a cached estimate.
 Offline discovery uses a configured literal key or a keyless router without
-resolving credential commands. This refresh is scoped to the native Codemode
-classifier catalog. Pi also refreshes its chat catalog. A llama-server 1.0.0
-router run discovered an unloaded preset and exercised autoload and
-classification via Codemode. An authenticated run verified saved endpoint and
+resolving credential commands.
+
+The same configured router supplies the native chat provider when no explicit
+llama.cpp chat profile is present. Its OpenAI-compatible chat endpoint uses
+the same server prefix and the router's optional key. Router credentials are
+bound to the generated endpoint. Legacy credentials without a router or
+endpoint binding apply only to explicit provider profiles. Native discovery
+admits decision models with text output and filters decision-only models.
+The CLI lists router context limits, image input support, labels, and ranks.
+Generated router models use discovered image support when no model profile
+supplies a capability.
+Chat uses the discovered context and output limits as defaults, with explicit
+context and output settings taking precedence. The output allowance fits the
+space remaining after the prompt. When a worker switches models, it loads limits
+for the selected router and model if they are missing from its catalog. Live
+selection keeps the worker's controls responsive while it waits for discovery.
+Live refreshes read the shared cache and keep new metadata in memory.
+Offline selection uses the credential-scoped cache. Interactive router
+management and template-based thinking discovery remain separate.
+
+A llama-server 1.0.0 router run discovered an unloaded preset and exercised
+autoload and classification via Codemode. An authenticated run verified saved endpoint and
 key precedence. The native score and confidence matched Pi 1.5.0. The System
 One route was checked with a loopback catalog fixture.
 
@@ -9036,6 +9074,22 @@ Separately granted resource directories and loader-level validation or name
 collisions follow the existing loader rules. Pi associates resource paths with
 package-manager source and settings scope. Native provenance records the
 explicit host grants. [Pi package manager](https://github.com/earendil-works/pi/blob/524f015b3c951abc4b853ffe4ebd879a9aedd43f/packages/coding-agent/src/core/package-manager.ts)
+
+`ResourceFactory::load_with_package_filters` applies the native CLI's settings
+selection to the manifest-selected paths in each authorized local package
+root. It distinguishes omitted and empty resource lists and uses the same
+include, exclude and exact-override precedence as CLI package settings.
+An `autoload: false` delta contributes only its matching votes. The first
+vote for an equal path wins when the host supplies overlapping grants.
+Repeated grants with the same root spelling reuse discovered candidates.
+Absolute filters match against the candidate spelling produced by that root.
+On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
+compare equivalently. Provenance retains the original spelling. Package filters
+leave direct file grants independent. Home-relative filters use the optional
+directory the host provides. Matching filters is lexical.
+The host resolves declarations to approved local roots and authorizes
+extension execution independently.
+[Pi package filter implementation](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts)
 
 Discovery shares the native CLI's manifest
 precedence of `pi-package.json`, Cargo metadata and Pi `package.json`. Explicit

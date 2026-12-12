@@ -4108,13 +4108,35 @@ impl Agent<'_> {
     async fn prepare_attempt<'a, T: Into<AgentInput> + Send>(
         &'a self,
         session: &mut Session,
-        request: ModelRequest,
+        mut request: ModelRequest,
         retain_reply: bool,
         transformed: bool,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<PreparedAttempt<'a>> {
+        if self.model.fit_output_to_context(&request.model)
+            && let Some(window) = self.context_capacity(&request, cancel).await?
+        {
+            let estimated = self.model.estimate_request_tokens(&request);
+            let input = if retain_reply {
+                let configuration = request_configuration_hash(self.model, &request);
+                estimated.max(self.request_budget_tokens(
+                    session,
+                    &request,
+                    session.context_budget_estimate(),
+                    transformed,
+                    configuration.as_deref(),
+                ))
+            } else {
+                estimated
+            };
+            let remaining = u64::from(window).saturating_sub(input) as u32;
+            // A request with no generation room takes the usual compaction path.
+            if remaining >= self.model.minimum_output_tokens().max(1) {
+                request.max_output_tokens = request.max_output_tokens.min(remaining);
+            }
+        }
         let declarations = self.registry.declarations_for_request(&request);
         let request_id = Uuid::new_v4();
         let dispatch_context = crate::ToolDispatchContext {

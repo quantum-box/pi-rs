@@ -725,3 +725,287 @@ fn explicit_tags_preserve_metadata_types_and_allow_separate_block_headers() {
         assert!(grants.load().is_err(), "{yaml:?}");
     }
 }
+
+#[test]
+fn implicit_block_scalars_keep_tabs_after_space_indentation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            (
+                "description: |\n\n \tfirst\n regular",
+                "\n\tfirst\nregular\n",
+                None,
+            ),
+            (
+                "é: prefix\nouter:\n  - name: &v !!str\n      >- # note\n      \tfirst\n      normal\ndescription: *v\nargument-hint: |+\n \targ\n",
+                "\tfirst\nnormal",
+                Some("\targ\n"),
+            ),
+            (
+                "quoted: &q \"one\n \tlooks: |-\n \tend\"\nsource: &v |-\n \tfirst\nrebind: &v !!str \"replacement\"\ndescription: *v\nargument-hint: *q",
+                "replacement",
+                Some("one looks: |- end"),
+            ),
+            (
+                "source: &b !!binary |-\n \tYQ==\ndescription: *b",
+                "Body",
+                None,
+            ),
+            // The alias key still identifies numeric metadata after redefinition.
+            (
+                "source: &a |-\n \tunused\nkey: &k description\nrebind: &a 'replacement'\n*k : 0123",
+                "Body",
+                None,
+            ),
+            (
+                "description: >-\n \tfirst\n normal\n \tlast",
+                "\tfirst\nnormal\n\tlast",
+                None,
+            ),
+            (
+                "flow: [\n \t\"literal, @ in quote\",\n foo\n]\nsource: &v |-\n \tfirst\nafter: [\n \t# , @ is a comment\n foo\n]\ndescription: *v",
+                "\tfirst",
+                None,
+            ),
+            (
+                "flow: {\n \t\"quoted, @\": true\n}\nsource: &v >-\n \tfirst\n normal\n \tlast\ndescription: *v\n\"hint # key\": &h |- # actual comment\n \targ\nargument-hint: *h",
+                "\tfirst\nnormal\n\tlast",
+                Some("\targ"),
+            ),
+        ] {
+            let input = format!("---\n{yaml}\n---\n  Body\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants
+                .load()
+                .unwrap_or_else(|err| panic!("{yaml:?}: {err}"))[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+            assert_eq!(template.body, "Body");
+        }
+    }
+}
+
+#[test]
+fn recovering_implicit_block_tabs_preserves_frontmatter_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "description: |\n\tbad",
+        "outer:\n  item: |\n  \tbad",
+        "description: |\n   \n \tbad",
+        "description: |2\n \tbad",
+        "description: |\n \tgood\n\tx: bad",
+        "description: \"quoted\n  example: |-\n  \tline\"\njunk:\n \tunexpected: thing",
+        "description: |-\n \tok\nrepeat: first\nrepeat: second",
+        "source: |-\n \tok\ndescription: *missing",
+        "description: |-\n \tok\nx: &a [*a]",
+        "description: |-\n \tok\nx: !<bad",
+        "description: |-\n \tok\nflow: [\n \t\"quoted, @\"\n]\nrepeated: first\nrepeated: second",
+        "flow: [\n \t# , @ is a comment\n foo\n]\ndescription: |-\n \tok\njunk:\n\tbad: true",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}
+
+#[test]
+fn implicit_content_tabs_keep_redefined_anchor_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tab-anchor.md");
+    std::fs::write(
+        &path,
+        "---\nfirst: &a |-\n  \tearly\ndescription: *a\nsecond: &a >-\n  \tlater\nother: &b other\nargument-hint: *a\n---\nBody",
+    )
+    .unwrap();
+    let snapshot = TemplateReadGrants { files: vec![path] }.load().unwrap();
+    assert_eq!(snapshot[0].description, "\tearly");
+    assert_eq!(snapshot[0].argument_hint.as_deref(), Some("\tlater"));
+}
+
+#[test]
+fn deep_implicit_block_tabs_keep_folding_and_fence_whitespace() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deep-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let indent = " ".repeat(10);
+    let nested_indent = " ".repeat(24);
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            (
+                format!(
+                    "description: >-\n{indent}\tfirst\n{indent}alpha\n{indent}beta\n{indent}  indented\n{indent}last\nargument-hint: |+\n{indent}\tanother\n{indent}"
+                ),
+                "\tfirst\nalpha beta\n  indented\nlast",
+                "\tanother\n",
+            ),
+            (
+                format!(
+                    "before: &v |-\n \told\nouter:\n  - text: &v !!str >-\n{nested_indent}\tfirst\n{nested_indent}alpha\n{nested_indent}beta\ndescription: *v\nargument-hint: >-\n \tlast"
+                ),
+                "\tfirst\nalpha beta",
+                "\tlast",
+            ),
+            (
+                format!(
+                    "flow: [ # pipe |\n \t\"literal, @\"\n]\nouter:\n  - text: &v !!str >-\n{nested_indent}\tfirst\n{nested_indent}alpha\n{nested_indent}beta\ndescription: *v\nafter: {{\n \t# , @ is a comment\n key: true\n}}\nargument-hint: |+\n{indent}\tlast\n{indent}"
+                ),
+                "\tfirst\nalpha beta",
+                "\tlast\n",
+            ),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody\n").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants.load().unwrap()[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), Some(hint), "{yaml:?}");
+            assert_eq!(template.body, "Body");
+        }
+    }
+}
+
+#[test]
+fn deep_keep_chomp_retains_unfinished_space_line_at_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("keep-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (parent, increment, trailing_spaces) in [(0, 10, 1), (1, 10, 1), (2, 11, 2)] {
+        let key_indent = " ".repeat(parent);
+        let content_indent = " ".repeat(parent + increment);
+        let unfinished = " ".repeat(trailing_spaces);
+        for marker in ["|+", ">+"] {
+            let yaml =
+                format!("{key_indent}description: {marker}\n{content_indent}\ttext\n{unfinished}");
+            for newline in ["\n", "\r\n", "\r"] {
+                let input = format!("---\n{yaml}\n---\nBody").replace('\n', newline);
+                std::fs::write(&path, input).unwrap();
+                let template = &grants.load().unwrap()[0];
+                assert_eq!(template.description, "\ttext\n", "{yaml:?}");
+                assert_eq!(template.body, "Body");
+            }
+        }
+    }
+}
+
+#[test]
+fn deep_tab_recovery_preserves_the_block_end_and_invalid_indent() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deep-tabs.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for (yaml, diagnostic) in [
+        (
+            "description: >-\n          \tfirst\n         sibling: outside",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: >-\n          \tfirst\n         sibling: outside\nflow: [\n \t\"literal, @\"\n]",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: >-\n          \tfirst\n         \tbad",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: |-\n           \n          \tfirst",
+            "at line 3 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: |-\n          \tfirst\nouter:\n  scalar: |\n  \t",
+            "at line 2 column 11, while scanning a block scalar at line 1 column 14",
+        ),
+        (
+            "description: |-\n          \tfirst\nx: one\nx: two",
+            "duplicate entry with key",
+        ),
+        (
+            "source: |-\n          \tfirst\ndescription: *missing",
+            "unknown anchor at line 3 column 14",
+        ),
+        (
+            "description: !!int |-\n          \tfirst",
+            "expected an integer at line 1 column 14",
+        ),
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody\n")).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(error.contains(diagnostic), "{yaml:?}: {error}");
+    }
+}
+
+#[test]
+fn equal_indent_whitespace_tabs_match_nested_block_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("equal-tab.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        for (yaml, description, hint) in [
+            ("outer:\n  value: &a |\n  \t\ndescription: *a", "\t\n", None),
+            (
+                "flow: [\n \t\"literal, @\"\n]\nouter:\n  value: &a |\n  \t\ndescription: *a",
+                "\t\n",
+                None,
+            ),
+            (
+                "outer:\n  - &a >-\n  \t\n  \t \nargument-hint: *a",
+                "Body",
+                Some("\t\n\t "),
+            ),
+            (
+                "outer:\n  - value: &a !!str >+\n    \t\n      \ndescription: *a",
+                "\t\n  \n",
+                None,
+            ),
+            (
+                "outer:\n  value: &a !!binary |-\n  \t\ndescription: *a",
+                "Body",
+                None,
+            ),
+        ] {
+            let input = format!("---\n{yaml}\n---\nBody").replace('\n', newline);
+            std::fs::write(&path, input).unwrap();
+            let template = &grants
+                .load()
+                .unwrap_or_else(|err| panic!("{yaml:?}: {err}"))[0];
+            assert_eq!(template.description, description, "{yaml:?}");
+            assert_eq!(template.argument_hint.as_deref(), hint, "{yaml:?}");
+        }
+    }
+}
+
+#[test]
+fn equal_indent_tab_recovery_rejects_invalid_tab_and_control_content() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("equal-tab.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for yaml in [
+        "description: |\n\t",
+        "outer:\n  value: &a |\n \t\ndescription: *a",
+        "outer:\n  value: &a |\n  \tword\ndescription: *a",
+        "outer:\n  value: &a |\n   \n  \t\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\0\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\u{0008}\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\u{0085}\ndescription: *a",
+        "outer:\n  value: &a |\n  \t\n\tbad: indented",
+        "outer:\n  value: &a |\n  \t\nx: &r [*r]",
+        "outer:\n  value: &a |\n  \t\nx: one\nx: two",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+}

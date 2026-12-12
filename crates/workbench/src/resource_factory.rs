@@ -3,8 +3,10 @@ use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Registry, RegistryUpdate, Result, SessionBuilder};
 
+use crate::package_pattern::comparable_path;
 use crate::package_resources::{
-    PackageResourcePaths, PackageResourceProvenance, ResourcePathOrigin, ResourcePathSelection,
+    PackageReadGrant, PackageResourcePaths, PackageResourceProvenance, ResourcePathOrigin,
+    ResourcePathSelection,
 };
 use crate::prompt_resources::{
     ContextReadGrants, ContextResources, ExplicitPromptResourceFactory, PromptReadGrants,
@@ -98,7 +100,32 @@ impl ResourceFactory {
         package_directories: &[PathBuf],
     ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
         validate_grants(grants, theme_directories)?;
-        let mut provenance = PackageResourcePaths::discover_with_provenance(package_directories)?;
+        let provenance = PackageResourcePaths::discover_with_provenance(package_directories)?;
+        self.load_package_paths(grants, theme_directories, provenance)
+    }
+
+    /// Load a resource snapshot using package-specific settings filters.
+    /// The host supplies authorized local roots in precedence order and can
+    /// provide its home directory for filter matching. Direct file grants
+    /// remain independent of package filters.
+    pub fn load_with_package_filters(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        packages: &[PackageReadGrant],
+        home: Option<&Path>,
+    ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
+        validate_grants(grants, theme_directories)?;
+        let provenance = PackageResourcePaths::discover_filtered_with_provenance(packages, home)?;
+        self.load_package_paths(grants, theme_directories, provenance)
+    }
+
+    fn load_package_paths(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        mut provenance: PackageResourceProvenance,
+    ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
         let mut grants = grants.clone();
         merge_file_grants(&mut grants.skills.files, &mut provenance.skills);
         merge_file_grants(&mut grants.templates.files, &mut provenance.prompts);
@@ -166,7 +193,10 @@ fn validate_grants(grants: &ResourceReadGrants, theme_directories: &[PathBuf]) -
 }
 
 fn merge_file_grants(grants: &mut Vec<PathBuf>, selected: &mut Vec<ResourcePathSelection>) {
-    selected.retain(|entry| !grants.contains(&entry.path));
+    selected.retain(|entry| {
+        let path = comparable_path(&entry.path);
+        !grants.iter().any(|direct| comparable_path(direct) == path)
+    });
     let mut combined: Vec<_> = grants
         .iter()
         .map(|path| ResourcePathSelection {

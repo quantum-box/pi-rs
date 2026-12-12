@@ -49,6 +49,9 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let router = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio::io::BufReader::new(socket);
@@ -78,9 +81,11 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
     });
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HTTP_PROXY", proxy_url)
         .env("PI_RS_HOME", root.path())
         .env("LLAMA_BASE_URL", endpoint)
-        .env_remove("LLAMA_API_KEY")
         .args([
             "--mode",
             "rpc",
@@ -127,6 +132,10 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
         .unwrap();
     let cache = std::fs::read_to_string(root.path().join("llama-classifier-models.json")).unwrap();
     assert!(cache.contains("router-only-judge"), "{cache}");
+    assert_eq!(
+        proxy.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
