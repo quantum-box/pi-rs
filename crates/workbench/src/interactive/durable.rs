@@ -1160,6 +1160,18 @@ mod tests {
     }
 
     #[test]
+    fn retry_border_reserves_two_cells_for_a_single_regional_indicator() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let mut view = View::default();
+        let status = "🇯";
+        assert_eq!(view.input_border(status, 4, &theme).spans[0].text, "🇯──");
+        view.durable_retry_deadline_ms = Some(1);
+        let border = view.input_border(status, 4, &theme);
+        assert_eq!(border.spans[0].text, status);
+        assert_eq!(border.spans[1].text, "──");
+    }
+
+    #[test]
     fn retry_status_recovers_then_follows_live_events() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();

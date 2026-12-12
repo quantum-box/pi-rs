@@ -536,6 +536,18 @@ async fn respond(
             Some(data)
         }).map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
+        "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
+            // The last partial was already emitted on this RPC stream. Check that
+            // its request still owns the active attempt before returning it.
+            let live = active.as_ref()
+                .filter(|turn| turn.assistant_open && turn.attempt.is_some()
+                    && state.copyable_model_request_id(turn.submission) == turn.attempt)
+                .map(|turn| pi_rs_core::trim_ecmascript_whitespace(&turn.partial))
+                .filter(|text| !text.is_empty());
+            Some(live.or_else(|| state.latest_proven_interrupted_text())
+                .or_else(|| last_assistant_text(&state.messages))
+                .map_or_else(|| json!({}), |text| json!({"text": text})))
+        }).map_err(|error| error.to_string()),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
             let ids = scheduler.message_render_ids(&state)?;
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
@@ -1131,6 +1143,19 @@ fn projected_call_id(
     Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"))
 }
 
+fn last_assistant_text(messages: &[Message]) -> Option<&str> {
+    let content = messages.iter().rev().find_map(|message| match message {
+        Message::Assistant { content, calls, .. }
+            if calls.is_empty() || !pi_rs_core::trim_ecmascript_whitespace(content).is_empty() =>
+        {
+            Some(content.as_str())
+        }
+        _ => None,
+    })?;
+    let text = pi_rs_core::trim_ecmascript_whitespace(content);
+    (!text.is_empty()).then_some(text)
+}
+
 fn messages(state: &Conversation) -> Vec<Value> {
     messages_at(state, state.context_generation(), &[])
 }
@@ -1447,5 +1472,57 @@ mod occurrence_tests {
         assert_eq!(before, after);
         assert_ne!(before, projected_call_id(Some(occurrence), None, 2, 1));
         assert_ne!(before, projected_call_id(Some(Uuid::new_v4()), None, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod last_assistant_text_tests {
+    use super::*;
+
+    fn assistant(content: &str, with_call: bool) -> Message {
+        Message::Assistant {
+            content: content.into(),
+            calls: if with_call {
+                vec![ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+            replay: None,
+        }
+    }
+
+    #[test]
+    fn skips_textless_tool_calls_but_not_empty_final_replies() {
+        assert_eq!(last_assistant_text(&[]), None);
+        let prior = assistant("  earlier answer \n", false);
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant(" next ", true)]),
+            Some("next")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", false)]),
+            None
+        );
+        assert_eq!(last_assistant_text(&[assistant("\u{feff}", false)]), None);
+        assert_eq!(
+            last_assistant_text(&[assistant("\u{0085}", false)]),
+            Some("\u{0085}")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("\u{feff}", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior, assistant("\u{0085}", true)]),
+            Some("\u{0085}")
+        );
     }
 }

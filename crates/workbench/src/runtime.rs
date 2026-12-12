@@ -1922,12 +1922,17 @@ pub(super) fn model_client(
     });
     Ok(super::image_policy::WorkbenchModel {
         strict_policy,
+        prompt_models: Some(Arc::new(super::image_policy::PromptModels {
+            profiles: args.model_profiles.clone(),
+            provider: args.provider.clone(),
+        })),
         client: if observe { client.observe() } else { client },
         block_images: args.settings.block_model_images(),
         supports_images: args
             .model_profiles
             .model(&args.provider, &args.model)
-            .and_then(|model| model.supports_images()),
+            .and_then(|model| model.supports_images())
+            .or_else(|| args.llama_chat_model().map(|model| model.images)),
         price: args
             .model_profiles
             .model(&args.provider, &args.model)
@@ -2513,6 +2518,43 @@ mod resource_origin_tests {
     use super::*;
 
     #[test]
+    fn native_model_prompt_uses_the_catalog_name_on_the_bound_provider() {
+        use clap::Parser;
+        use pi_rs::Model;
+
+        for (provider, api, path, name) in [
+            ("first", "openai-responses", "v1", "Catalog name"),
+            ("second", "anthropic-messages", "v1/messages", "Other name"),
+        ] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            let endpoint = format!("http://127.0.0.1:1234/{path}");
+            args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+                "providers": {(provider): {
+                    "api": api,
+                    "baseUrl": endpoint,
+                    "models": [{"id": "same-id", "name": name}]
+                }}
+            }))
+            .unwrap();
+            args.provider = args.model_profiles.provider(provider).unwrap();
+            args.model = "same-id".into();
+            args.endpoint = endpoint;
+            args.api_key = Some("fixture".into());
+            let adapter = model_client(&args, false, false).unwrap();
+            let known = adapter.system_prompt_identity("same-id").unwrap();
+            assert_eq!(
+                (known.provider.as_str(), known.name.as_str()),
+                (provider, name)
+            );
+            let unknown = adapter.system_prompt_identity("unlisted").unwrap();
+            assert_eq!(
+                (unknown.provider.as_str(), unknown.name.as_str()),
+                (provider, "unlisted")
+            );
+        }
+    }
+
+    #[test]
     fn runtime_final_strict_policy_tracks_adapter_support() {
         use clap::Parser;
         for (api, path, expected) in [
@@ -2546,6 +2588,36 @@ mod resource_origin_tests {
                 .strict_policy
                 .is_some()
         );
+    }
+
+    #[test]
+    fn runtime_preserves_explicit_llama_image_capabilities() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        args.model_profiles =
+            super::super::model_profiles::Profiles::parse(&json!({"providers":{"llama.cpp":{
+                "api":"openai-completions", "baseUrl":"http://127.0.0.1:1234/v1",
+                "models":[{"id":"text","input":["text"]},
+                          {"id":"vision","input":["text","image"]},
+                          {"id":"unspecified"}]
+            }}}))
+            .unwrap();
+        args.provider = args.model_profiles.provider("llama.cpp").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.api_key = Some("fixture-key".into());
+        for (model, expected) in [
+            ("text", Some(false)),
+            ("vision", Some(true)),
+            ("unspecified", Some(false)),
+            ("unconfigured", None),
+        ] {
+            args.model = model.into();
+            assert_eq!(
+                model_client(&args, false, false).unwrap().supports_images,
+                expected
+            );
+        }
     }
 
     struct InlineCommand;

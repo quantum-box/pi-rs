@@ -816,6 +816,13 @@ enum OpenAiRemovalReason {
     Prefix,
 }
 
+/// Display metadata for the model ID supplied in a request.
+#[derive(Clone, Debug)]
+pub struct SystemPromptIdentity {
+    pub name: String,
+    pub provider: String,
+}
+
 /// Canonical provider and model names reported by the host adapter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedModelIdentity {
@@ -1228,6 +1235,12 @@ pub fn validate_prepared_tool_dispatch<'a>(
 
 #[async_trait::async_trait]
 pub trait Model: Send + Sync {
+    /// Name this model ID in a structured prompt built with Registry::compose_system_prompt.
+    /// Return only display metadata, without credentials or routing details.
+    fn system_prompt_identity(&self, _model: &str) -> Option<SystemPromptIdentity> {
+        None
+    }
+
     /// Whether the effective route can represent system instructions in conversation order.
     fn supports_mid_conversation_system_messages(&self, _model: &str) -> bool {
         false
@@ -1300,6 +1313,11 @@ pub trait Model: Send + Sync {
     /// Effective context capacity, when the provider can discover it.
     async fn context_window(&self, _model: &str) -> Option<u32> {
         None
+    }
+
+    /// Whether to reduce the output allowance to the unused context capacity.
+    fn fit_output_to_context(&self, _model: &str) -> bool {
+        false
     }
 
     /// Smallest positive output budget accepted by this adapter.

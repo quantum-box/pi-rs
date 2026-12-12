@@ -930,6 +930,14 @@ pub enum WithdrawResult {
     Settled,
     NotFound,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PartialContextProof {
+    request_id: Uuid,
+    generation: Uuid,
+    context_sha256: [u8; 32],
+    submission: Uuid,
+}
+
 /// A persisted interrupted partial, for display only; it is never sent to a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AbortedGeneration {
@@ -1450,6 +1458,10 @@ pub struct Conversation {
     pub application_writes: Vec<ApplicationWrite>,
     #[serde(default)]
     pub aborted_generations: Vec<AbortedGeneration>,
+    // New interrupted attempts can be selected for display only while their
+    // exact context is unchanged. Missing legacy proofs are never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_context_proof: Option<PartialContextProof>,
     #[serde(default)]
     pub resets: Vec<crate::reset::Reset>,
     #[serde(default)]
@@ -2417,6 +2429,60 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    fn partial_context_proof(
+        &self,
+        request_id: Uuid,
+        submission: Uuid,
+    ) -> Option<PartialContextProof> {
+        use sha2::{Digest, Sha256};
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let generation = self.context_generation?;
+        let mut digest = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut digest, &(&self.messages, &self.content_blocks)).ok()?;
+        Some(PartialContextProof {
+            request_id,
+            generation,
+            context_sha256: digest.0.finalize().into(),
+            submission,
+        })
+    }
+
+    fn record_partial_context(&mut self, request_id: Uuid, submission: Option<Uuid>, text: &str) {
+        if !pi_rs_core::trim_ecmascript_whitespace(text).is_empty() {
+            self.partial_context_proof =
+                submission.and_then(|id| self.partial_context_proof(request_id, id));
+        }
+    }
+
+    /// Latest nonempty interrupted output proven to belong to this exact
+    /// context. It is display-only and never becomes a model input message.
+    /// Older records without context proof are not guessed.
+    pub fn latest_proven_interrupted_text(&self) -> Option<&str> {
+        let partial =
+            self.aborted_generations.iter().rev().find(|partial| {
+                !pi_rs_core::trim_ecmascript_whitespace(&partial.text).is_empty()
+            })?;
+        let proof = self.partial_context_proof.as_ref()?;
+        let context = self.partial_context_proof(Uuid::nil(), Uuid::nil())?;
+        if partial.request_id != proof.request_id
+            || partial.submission != Some(proof.submission)
+            || proof.generation != context.generation
+            || proof.context_sha256 != context.context_sha256
+        {
+            return None;
+        }
+        Some(pi_rs_core::trim_ecmascript_whitespace(&partial.text))
+    }
+
     /// Identity of the current model context, changed when it is compacted or reset.
     pub fn context_generation(&self) -> Option<Uuid> {
         self.context_generation
@@ -2590,6 +2656,20 @@ impl Conversation {
     /// The current display name. A blank session-info entry clears it.
     pub fn session_name(&self) -> Option<&str> {
         self.session_info.as_ref()?.name.as_deref()
+    }
+
+    /// Identity of the active model attempt whose already-published text may
+    /// be copied, including while its completed response awaits accounting.
+    pub fn copyable_model_request_id(&self, submission: Uuid) -> Option<Uuid> {
+        if self.abort_requested || self.running_submission()?.id != submission {
+            return None;
+        }
+        match self.phase {
+            Phase::ModelRunning { request_id, .. } | Phase::Accounting { request_id, .. } => {
+                Some(request_id)
+            }
+            _ => None,
+        }
     }
 
     /// Observe the scheduled window while the conversation waits to retry generation.
@@ -3487,6 +3567,8 @@ pub enum ProgressHistoryChange {
         state: crate::tool_progress::State,
         partial_is_null: bool,
     },
+    /// An ordinary tool report whose inline payload was retired.
+    ExpiredTool { attempt: ToolAttempt },
     /// A committed checkpointable tool report. A park or wake may end the
     /// live attempt without producing another report.
     CheckpointableTool {
@@ -3568,6 +3650,21 @@ impl ProgressHistoryRecord {
             })
             .ok_or_else(|| Error::Invalid("invalid generation progress history record".into()))
     }
+
+    pub(crate) fn inline_progress_change(
+        &self,
+        conversation: Uuid,
+    ) -> Option<&ProgressHistoryChange> {
+        if self.version == 1
+            && self.conversation == conversation
+            && self.checkpointable.is_none()
+            && self.generation.is_none()
+            && let [change] = self.changes.as_slice()
+        {
+            return Some(change);
+        }
+        None
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressHistoryFrame {
@@ -3575,6 +3672,11 @@ pub struct ProgressHistoryFrame {
     /// Database-local store commit containing this entire record.
     pub commit_sequence: u64,
     pub changes: Vec<ProgressHistoryChange>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn decode_progress_history_frame(
@@ -3634,6 +3736,21 @@ fn decode_progress_history_frame(
                 },
                 None => ProgressHistoryChange::ExpiredGeneration { request_id },
             }]
+        }
+        4 if event.checkpointable.is_none()
+            && event.generation.is_none()
+            && match event.changes.as_slice() {
+                [ProgressHistoryChange::ExpiredGeneration { request_id }] => !request_id.is_nil(),
+                [ProgressHistoryChange::ExpiredTool { attempt }] => {
+                    !attempt.operation_id.is_nil() && !attempt.attempt_id.is_nil()
+                }
+                [ProgressHistoryChange::ExpiredCheckpointableTool { task, attempt }] => {
+                    !task.is_nil() && !attempt.is_nil()
+                }
+                _ => false,
+            } =>
+        {
+            event.changes
         }
         _ => return Err(Error::Invalid("invalid progress history record".into())),
     };
@@ -4044,7 +4161,7 @@ impl MergedProgressListener {
     }
 }
 
-const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
+pub(crate) const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
 pub(crate) fn prepare_progress_history(
     store: &durable_store::Store,
     conversation: Uuid,
@@ -9357,6 +9474,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -9429,6 +9547,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.resets.clear();
         state.pending_resets.clear();
         state.pending_reset_blocks.clear();
@@ -9552,6 +9671,7 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.input_modes.clear();
         state.answer_ids.clear();
         state.auto_compaction_attempted = false;
@@ -9968,6 +10088,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: serde_json::from_value(
                 point
                     .documents
@@ -15584,26 +15705,25 @@ impl Harness {
         self.load(cursor.conversation)?;
         let observer =
             crate::observer::Observer::progress_history(self.owner.store(), cursor.conversation);
-        let page = observer.read(crate::observer::Cursor(cursor.position), limit)?;
+        let page = observer.read_entries(crate::observer::Cursor(cursor.position), limit)?;
+        #[cfg(test)]
+        PROGRESS_PAGE_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let records = page
             .records
             .into_iter()
             .map(|record| -> Result<_, Error> {
                 let key = observer.record_key(record.cursor);
-                let entry = self
-                    .owner
-                    .store()
-                    .get(&key)?
-                    .ok_or_else(|| Error::Invalid("missing progress history record".into()))?;
+                let entry = record.entry;
                 if entry.value.len() > MAX_PROGRESS_HISTORY_BYTES {
                     return Err(Error::Invalid(
                         "progress history event exceeds size limit".into(),
                     ));
                 }
                 let persisted: serde_json::Value = serde_json::from_slice(&entry.value)?;
-                if persisted != record.value {
-                    return Err(Error::Invalid("changed progress history record".into()));
-                }
                 let commit_sequence = self
                     .owner
                     .store()
@@ -15650,7 +15770,9 @@ impl Harness {
     }
 
     /// Poll committed replacement and terminal events for one attempt. Cursors
-    /// are exclusive and scoped to this attempt and database.
+    /// are exclusive and scoped to this attempt and database. The inline
+    /// retention opt-in exposes retired running reports with `expired: true`
+    /// and no partial at their original cursor.
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -18319,6 +18441,7 @@ impl Harness {
                             .iter()
                             .any(|entry| entry.request_id == request_id)
                     {
+                        c.record_partial_context(request_id, c.active, &partial.text);
                         c.aborted_generations.push(AbortedGeneration {
                             request_id,
                             text: partial.text.clone(),
@@ -19660,16 +19783,18 @@ impl Harness {
                     .iter()
                     .any(|p| p.request_id == request_id)
             {
+                let submission = match c.phase {
+                    Phase::ModelRunning { .. }
+                    | Phase::AbandonedModel { .. }
+                    | Phase::FailedModel { .. }
+                    | Phase::Accounting { .. } => c.active,
+                    _ => None,
+                };
+                c.record_partial_context(request_id, submission, &partial.text);
                 c.aborted_generations.push(AbortedGeneration {
                     request_id,
                     text: partial.text.clone(),
-                    submission: match c.phase {
-                        Phase::ModelRunning { .. }
-                        | Phase::AbandonedModel { .. }
-                        | Phase::FailedModel { .. }
-                        | Phase::Accounting { .. } => c.active,
-                        _ => None,
-                    },
+                    submission,
                     terminal: true,
                 });
             }
@@ -21288,6 +21413,7 @@ impl Harness {
                                     .iter()
                                     .any(|entry| entry.request_id == request_id)
                             {
+                                c.record_partial_context(request_id, c.active, &progress.text);
                                 c.aborted_generations.push(AbortedGeneration {
                                     request_id,
                                     text: progress.text.clone(),
@@ -24458,6 +24584,8 @@ pub struct Scheduler {
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     published_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_tool_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -25452,6 +25580,8 @@ impl Scheduler {
             progress_retention: None,
             published_progress_retention: None,
             published_generation_retention: None,
+            inline_generation_retention: None,
+            inline_tool_progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -27277,10 +27407,17 @@ impl Scheduler {
         let cancel = self.reporter_cancel.clone();
         self.progress_retention = Some(tokio::spawn(async move {
             let mut after = Vec::new();
+            let mut after_orphans = Vec::new();
             while !cancel.is_cancelled() {
                 crate::progress_retention::sweep(
                     reader.owner.store(),
                     &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                crate::progress_retention::sweep_orphaned_observations(
+                    reader.owner.store(),
+                    &mut after_orphans,
                     unix_ms(),
                     retain_ms,
                 )?;
@@ -27361,6 +27498,84 @@ impl Scheduler {
             let mut after = Vec::new();
             while !cancel.is_cancelled() {
                 retention::sweep(reader.owner.store(), &mut after, unix_ms(), retain_ms)?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Retire old inline model partials after observing their terminal state.
+    /// The worker is opt-in and the age observations survive reopen. After
+    /// retirement, history readers must support the inline expiration record.
+    pub fn start_inline_generation_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Generation,
+            retain_for,
+            interval,
+        )
+    }
+
+    /// Retire inline ordinary and checkpointable tool reports after observing
+    /// their terminal evidence. The collector preserves the terminal records
+    /// and leaves each original progress cursor at the same commit.
+    pub fn start_inline_tool_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Tools,
+            retain_for,
+            interval,
+        )
+    }
+
+    fn start_inline_progress_retention(
+        &mut self,
+        scope: crate::published_progress_retention::inline::Scope,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        use crate::published_progress_retention::inline::{self, Scope};
+
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid inline progress retention".into()))?;
+        let worker = match scope {
+            Scope::Generation => &mut self.inline_generation_retention,
+            Scope::Tools => &mut self.inline_tool_progress_retention,
+        };
+        if interval.is_zero() || worker.is_some() {
+            return Err(Error::Invalid(
+                "inline progress retention needs a nonzero interval and one worker per scope"
+                    .into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        let cancel = self.reporter_cancel.clone();
+        *worker = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            let mut after_attempts = Vec::new();
+            while !cancel.is_cancelled() {
+                let now = unix_ms();
+                inline::sweep(reader.owner.store(), &mut after, scope, now, retain_ms)?;
+                if matches!(scope, Scope::Tools) {
+                    inline::sweep_tool_attempts(
+                        reader.owner.store(),
+                        &mut after_attempts,
+                        now,
+                        retain_ms,
+                    )?;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(interval) => (),
@@ -27661,6 +27876,8 @@ impl Scheduler {
             self.progress_retention.take(),
             self.published_progress_retention.take(),
             self.published_generation_retention.take(),
+            self.inline_generation_retention.take(),
+            self.inline_tool_progress_retention.take(),
         ]
         .into_iter()
         .flatten()
@@ -37035,6 +37252,7 @@ mod scheduler_tests {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
