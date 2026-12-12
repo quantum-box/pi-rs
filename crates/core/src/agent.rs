@@ -1253,6 +1253,12 @@ impl Agent<'_> {
             .clone()
             .or(pending_initial)
             .map(|content| (run_id, content));
+        let previously_completed = effective_input.is_none()
+            && recovered.is_none()
+            && branch.iter().rev().find_map(|record| match record.event {
+                Event::Run { state, .. } if record.run_id == Some(run_id) => Some(state),
+                _ => None,
+            }) == Some(RunState::Completed);
         commit(
             session,
             Event::Run {
@@ -1261,6 +1267,7 @@ impl Agent<'_> {
             },
             observer,
         )?;
+        let replay_start = previously_completed.then(|| session.records().len());
         let mut prior_result = if recovered_summary_overrun {
             Err(Error::Budget)
         } else {
@@ -1409,6 +1416,9 @@ impl Agent<'_> {
             {
                 return Err(error);
             }
+            // A saved reply can complete without recording any work after the
+            // run marker. New turns, recovery, and continuations advance the journal.
+            let replayed_reply = result.is_ok() && replay_start == Some(session.records().len());
             let mut ended = false;
             if boundary
                 && started
@@ -1490,7 +1500,7 @@ impl Agent<'_> {
             } else {
                 finish?
             };
-            *settlement = finished.filter(|_| settled);
+            *settlement = finished.filter(|_| settled && !replayed_reply);
             return result;
         }
     }
@@ -1539,7 +1549,9 @@ impl Agent<'_> {
             )
             .await?;
         }
-        Ok(terminal.then_some(crate::RunSettlement { run_id, aborted }))
+        // An undelivered trigger can resume under the same ID on startup.
+        let pending_trigger = cancelled && session.is_pending_custom_trigger(run_id);
+        Ok((terminal && !pending_trigger).then_some(crate::RunSettlement { run_id, aborted }))
     }
 
     fn agent_end_event(

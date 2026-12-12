@@ -1119,15 +1119,23 @@ hook and stops before dispatching a model request. Cancelling only the backoff
 with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
 The prompt still returns `Error::Cancelled`, and the existing extension and
 RPC notifications keep their native cancellation reporting.
-[Pi startup abort](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
-[Pi retry abort](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
+[Pi startup abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
+[Pi retry abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
 
 Pi processes actions deferred by settled handlers after publishing settlement,
 including after an abort. The owned Rust SDK keeps its current operation
 cancelled and retains triggers in the journal for a later operation. The
 aborted run publishes its settlement before the idle waiter is released, with
-its queued triggers still pending.
-[Pi settlement dispatch](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+its queued triggers still pending. If the aborted run is itself an undelivered
+trigger, its ID stays pending for startup. The SDK releases idle waiters and
+defers the trigger's settlement until it reaches a terminal boundary.
+[Pi settlement dispatch](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+
+The Rust SDK's durable run IDs also support replay. A call that only returns
+a completed run's saved reply skips settlement publication. A call that drives
+a queued follow-up or completes interrupted work under the same ID can
+publish a settlement.
+[Pi prompt and continuation boundary](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
 
 ### SDK compaction events
 

@@ -2612,10 +2612,20 @@ impl Session {
 
     /// Find a callback-triggered run that has not started or was interrupted.
     pub fn pending_custom_trigger(&self) -> Option<Uuid> {
-        self.pending_custom_triggers(true).next()
+        self.pending_custom_triggers(true, None).next()
     }
 
-    fn pending_custom_triggers(&self, include_branch: bool) -> impl Iterator<Item = Uuid> + '_ {
+    pub(crate) fn is_pending_custom_trigger(&self, run_id: Uuid) -> bool {
+        self.pending_custom_triggers(true, Some(run_id))
+            .next()
+            .is_some()
+    }
+
+    fn pending_custom_triggers(
+        &self,
+        include_branch: bool,
+        only_id: Option<Uuid>,
+    ) -> impl Iterator<Item = Uuid> + '_ {
         let branch = if include_branch {
             self.branch()
         } else {
@@ -2629,10 +2639,18 @@ impl Session {
                 Event::TreeMessageQueued { input } => (input, true),
                 _ => return None,
             };
-            if input.delivery != crate::CustomMessageDelivery::TriggerTurn {
+            if only_id.is_some_and(|id| id != input.id)
+                || input.delivery != crate::CustomMessageDelivery::TriggerTurn
+            {
                 return None;
             }
-            let entries: Vec<_> = if global { self.records.iter().collect() } else { branch.clone() };
+            let global_entries;
+            let entries = if global {
+                global_entries = self.records.iter().collect::<Vec<_>>();
+                &global_entries
+            } else {
+                &branch
+            };
             let last_state = entries.iter().rev().find_map(|entry| match entry.event {
                 Event::Run { state, .. } if entry.run_id == Some(input.id) => Some(state),
                 _ => None,
@@ -2658,7 +2676,7 @@ impl Session {
 
     /// Branches with recorded work that startup may resume in a tree handoff.
     pub(crate) fn pending_tree_trigger_heads(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pending_custom_triggers(false)
+        self.pending_custom_triggers(false, None)
             .filter_map(|id| self.tree_trigger_run_head(id))
     }
 

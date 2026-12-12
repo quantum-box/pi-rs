@@ -3235,8 +3235,11 @@ impl AgentSession {
     ///
     /// A run publishes after its settled lifecycle callbacks, before a separate
     /// run triggered by those callbacks starts. A run-wide abort preserves
-    /// queued triggers for a later operation. A busy idle waiter is released
-    /// when its SDK operation finishes, which may include additional runs.
+    /// queued triggers for a later operation. An undelivered trigger can
+    /// resume with its original ID and settles when it reaches a terminal
+    /// boundary. A call that only replays a completed reply emits no settlement.
+    /// A busy idle waiter is released when its SDK operation finishes, which
+    /// may include additional runs.
     /// The stream retains up to 32 notifications, reports lag, and closes when
     /// the session closes. Subscribe before starting work to observe its settlement.
     pub fn subscribe_run_settlement(&self) -> broadcast::Receiver<RunSettlement> {
@@ -18086,8 +18089,9 @@ mod tests {
         let prompt_id = Uuid::new_v4();
         let (result, settlement) =
             platform_time::timeout(std::time::Duration::from_secs(3), async {
+                let mut observe = |_: Notification<'_>| {};
                 tokio::join!(
-                    session.run(Some("user".into()), prompt_id, &mut |_| {}),
+                    session.run(Some("user".into()), prompt_id, &mut observe),
                     async {
                         while !matches!(events.recv().await.unwrap(), SessionEvent::Request(_)) {}
                         let mut wait = std::pin::pin!(control.wait_for_idle());
@@ -18123,6 +18127,164 @@ mod tests {
             record.run_id == Some(trigger_id)
                 || matches!(record.event, crate::Event::CustomMessageDelivered { id, .. } if id == trigger_id)
         }));
+    }
+
+    #[tokio::test]
+    async fn completed_reply_replay_skips_settlement_but_follow_up_settles() {
+        let model = Arc::new(EchoModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .in_memory()
+            .unwrap();
+        let control = session.controls();
+        let mut settlements = session.subscribe_run_settlement();
+        let run_id = Uuid::new_v4();
+        let expected = RunSettlement {
+            run_id,
+            aborted: false,
+        };
+        let mut observe = |_: Notification<'_>| {};
+
+        assert_eq!(
+            session
+                .run(Some("hi".into()), run_id, &mut observe)
+                .await
+                .unwrap(),
+            "answer 1"
+        );
+        assert_eq!(settlements.try_recv().unwrap(), expected);
+
+        assert_eq!(
+            session.run(None, run_id, &mut observe).await.unwrap(),
+            "answer 1"
+        );
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        assert!(control.is_idle().unwrap());
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+
+        control.follow_up("new work").await.unwrap();
+        assert_eq!(
+            session.run(None, run_id, &mut observe).await.unwrap(),
+            "answer 2"
+        );
+        assert_eq!(model.0.load(Ordering::SeqCst), 2);
+        assert_eq!(settlements.try_recv().unwrap(), expected);
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn aborted_undelivered_trigger_settles_only_after_restart() {
+        struct BlockPreflight(tokio::sync::Notify);
+
+        #[async_trait::async_trait]
+        impl Extension for BlockPreflight {
+            fn id(&self) -> &str {
+                "block-trigger-preflight"
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                true
+            }
+
+            async fn before_agent_start(
+                &self,
+                event: &crate::BeforeAgentStartEvent,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::BeforeAgentStartResult> {
+                assert!(matches!(
+                    &event.trigger,
+                    crate::AgentStartTrigger::Custom { .. }
+                ));
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let run_id = Uuid::new_v4();
+        let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+        crate::agent::queue_custom_message(
+            &mut journal,
+            crate::QueuedCustomMessage {
+                id: run_id,
+                delivery: crate::CustomMessageDelivery::TriggerTurn,
+                message: crate::CustomMessage {
+                    custom_type: "trigger".into(),
+                    content: crate::ContextContent::Text("pending".into()),
+                    display: false,
+                    details: None,
+                },
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let model = Arc::new(EchoModel(AtomicUsize::new(0)));
+        let hook = Arc::new(BlockPreflight(tokio::sync::Notify::new()));
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .extension(hook.clone())
+            .unwrap()
+            .build(journal)
+            .unwrap();
+        let control = session.controls();
+        let mut settlements = session.subscribe_run_settlement();
+        let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(session.start(), async {
+                hook.0.notified().await;
+                let mut wait = std::pin::pin!(control.wait_for_idle());
+                assert!(futures_util::poll!(wait.as_mut()).is_pending());
+                control.abort();
+                wait.await.unwrap();
+            })
+        })
+        .await
+        .expect("aborting the trigger must release the idle waiter");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(model.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+
+        let restored = {
+            let journal = session.journal().unwrap();
+            assert_eq!(journal.pending_custom_trigger(), Some(run_id));
+            assert!(journal.records().iter().any(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(
+                        record.event,
+                        crate::Event::Run {
+                            state: crate::RunState::Cancelled,
+                            ..
+                        }
+                    )
+            }));
+            Session::from_records(journal.records().to_vec()).unwrap()
+        };
+        session.close().await.unwrap();
+
+        let mut restarted = SessionBuilder::new(model.clone(), "fixture")
+            .build(restored)
+            .unwrap();
+        let mut settlements = restarted.subscribe_run_settlement();
+        restarted.start().await.unwrap();
+        restarted.start().await.unwrap();
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        assert_eq!(restarted.journal().unwrap().pending_custom_trigger(), None);
+        assert_eq!(
+            settlements.try_recv().unwrap(),
+            RunSettlement {
+                run_id,
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
     }
 
     #[tokio::test]
@@ -18176,12 +18338,25 @@ mod tests {
             let mut session = SessionBuilder::new(model.clone(), "fixture")
                 .build(restored)
                 .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
             session.start().await.unwrap();
             session.start().await.unwrap();
             assert_eq!(
                 model.0.load(Ordering::SeqCst),
                 usize::from(phase != 3),
                 "phase {phase}"
+            );
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: id,
+                    aborted: false,
+                },
+                "phase {phase}"
+            );
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
             );
             assert_eq!(session.journal().unwrap().records().iter().filter(|r| matches!(r.event, crate::Event::CustomMessageDelivered { id: delivered, .. } if delivered == id)).count(), 1);
             assert!(
