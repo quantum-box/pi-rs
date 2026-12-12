@@ -380,6 +380,28 @@ workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
 
+## Latest response model
+
+`AgentSession::last_response_model()` reads the recorded provider and model
+ID for the latest successful assistant response visible on the current branch.
+This can differ from `model_name()` and `model_provider()` when an adapter
+reports a server-side fallback. The result follows branch checkout, journal
+reopen, compaction, and context omissions.
+
+Failed and cancelled responses are skipped. Empty, tool-use, and length-limited
+responses still qualify. If the latest qualifying assistant lacks a preceding
+`ModelFinished` for the same request and run, or that completion lacks
+`resolved_model`, the result is `Ok(None)` even if an earlier reply has an
+identity. A completion can be paired once, and a new request with the same
+ID starts a new pairing. This covers older journals with incomplete metadata.
+The SDK reads the identity as stored and makes no provider calls. It returns
+an error for a closed or busy session or while the session is restoring a
+branch.
+
+The returned `ResolvedModelIdentity` serializes as `{ provider, model }`.
+A Tauri command can return it while holding the application's session lock.
+The API is also available to Rust hosts targeting wasm32.
+
 ## Fork picker
 
 Call `AgentSession::fork_messages()` to get the original text of user messages

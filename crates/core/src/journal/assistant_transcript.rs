@@ -6,7 +6,7 @@ use super::{
     is_ecmascript_whitespace, nearest_model_completion, retained_message_floor,
     turn_partial_failure,
 };
-use crate::{ContentBlock, ContextContent};
+use crate::{ContentBlock, ContextContent, ResolvedModelIdentity};
 
 pub(crate) const RETRY_SCHEDULED: &str = "pi-rs:retry-scheduled";
 
@@ -110,6 +110,46 @@ impl Session {
             }
         }
         None
+    }
+
+    pub(crate) fn last_response_model(&self) -> Option<&ResolvedModelIdentity> {
+        let branch = self.branch();
+        let retain_from = retained_message_floor(&branch);
+        let edits = context_edits(&branch);
+        let mut completions = BTreeMap::new();
+        let mut last_model = None;
+        for record in branch {
+            match &record.event {
+                Event::ModelRequested {
+                    request_id: Some(request_id),
+                    ..
+                } => {
+                    completions.remove(&(record.run_id, *request_id));
+                }
+                Event::ModelFinished {
+                    request_id,
+                    metadata,
+                    failure,
+                    ..
+                } => {
+                    completions.insert((record.run_id, *request_id), (metadata, *failure));
+                }
+                Event::Assistant { request_id, .. } => {
+                    // An omitted or compacted reply still consumes its completion.
+                    let completion =
+                        request_id.and_then(|id| completions.remove(&(record.run_id, id)));
+                    if record.id >= retain_from
+                        && !matches!(edits.get(&record.id), Some(None))
+                        && completion.is_none_or(|(_, failure)| failure.is_none())
+                    {
+                        last_model =
+                            completion.and_then(|(metadata, _)| metadata.resolved_model.as_ref());
+                    }
+                }
+                _ => {}
+            }
+        }
+        last_model
     }
 
     /// Assistant entries for display, including replies elided from model context.
