@@ -20,6 +20,7 @@ use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 
 mod events;
 mod gateway_protocol;
+mod host_tools;
 
 // Web Locks holds an exclusive session owner across tabs and releases it on close.
 #[wasm_bindgen(inline_js = r#"
@@ -305,6 +306,12 @@ struct TreeSummaryResult {
     summary_entry_id: Option<String>,
 }
 
+enum ToolRegistration {
+    None,
+    Demo,
+    Host(host_tools::HostTools),
+}
+
 enum SessionOperation {
     Prompt(String),
     PromptWithImages(Prompt),
@@ -336,7 +343,16 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, false, None).await
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::None,
+            None,
+        )
+        .await
     }
     /// Opens a persisted session using a Fetch implementation scoped to this session.
     pub async fn open_with_fetch(
@@ -347,7 +363,39 @@ impl BrowserSession {
         timeout_ms: u32,
         fetch: Function,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, false, Some(fetch)).await
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::None,
+            Some(fetch),
+        )
+        .await
+    }
+    /// Opens a session with explicitly registered tool callbacks from the browser host.
+    pub async fn open_with_tools(
+        key: String,
+        endpoint: String,
+        model: String,
+        bearer: String,
+        timeout_ms: u32,
+        tools: host_tools::BrowserToolList,
+        fetch: Option<Function>,
+    ) -> Result<BrowserSession, JsValue> {
+        let tools = host_tools::HostTools::parse(&tools)
+            .ok_or_else(host_tools::HostTools::registration_error)?;
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::Host(tools),
+            fetch,
+        )
+        .await
     }
     /// Opens a demonstration session with a built-in, side-effect-free addition tool.
     pub async fn open_demo(
@@ -357,7 +405,16 @@ impl BrowserSession {
         bearer: String,
         timeout_ms: u32,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, true, None).await
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::Demo,
+            None,
+        )
+        .await
     }
     /// Opens a demonstration session using a Fetch implementation scoped to this session.
     pub async fn open_demo_with_fetch(
@@ -368,7 +425,16 @@ impl BrowserSession {
         timeout_ms: u32,
         fetch: Function,
     ) -> Result<BrowserSession, JsValue> {
-        Self::open_inner(key, endpoint, model, bearer, timeout_ms, true, Some(fetch)).await
+        Self::open_inner(
+            key,
+            endpoint,
+            model,
+            bearer,
+            timeout_ms,
+            ToolRegistration::Demo,
+            Some(fetch),
+        )
+        .await
     }
     pub fn prompt(&self, input: String) -> js_sys::Promise {
         self.run_operation(SessionOperation::Prompt(input))
@@ -392,6 +458,51 @@ impl BrowserSession {
             .set(self.inner.cancel_sequence.get().wrapping_add(1));
         self.inner.control.abort();
     }
+    /// Record an authoritative outcome for an uncertain host tool dispatch.
+    pub fn reconcile_tool(
+        &self,
+        operation_id: JsString,
+        succeeded: bool,
+        evidence: JsString,
+    ) -> Result<(), JsValue> {
+        let operation_id = host_tools::copy_string(operation_id, &mut 36)
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(|| js_error("invalid tool operation ID"))?;
+        let evidence = host_tools::copy_string(evidence, &mut (16 * 1024))
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                js_error("reconciliation requires authoritative evidence of at most 16 KiB")
+            })?;
+        let mut slot = self.inner.session.borrow_mut();
+        let session = slot
+            .as_mut()
+            .ok_or_else(|| js_error("session busy or closed"))?;
+        let host_operation = session
+            .journal()
+            .map_err(js_core_error)?
+            .operations()
+            .iter()
+            .any(|(invocation, _)| {
+                invocation.operation_id == operation_id
+                    && session
+                        .registered_tool(&invocation.call.name)
+                        .is_some_and(|tool| tool.extension_id == host_tools::EXTENSION_ID)
+            });
+        if !host_operation {
+            return Err(js_error(
+                "no matching browser host tool operation on the active branch",
+            ));
+        }
+        let outcome = if succeeded {
+            Outcome::Succeeded(evidence)
+        } else {
+            Outcome::Failed(evidence)
+        };
+        session
+            .reconcile_tool(operation_id, outcome)
+            .map_err(js_core_error)
+    }
+
     /// Close an idle session and wait for its cross-tab lock to be released.
     pub fn close(&self) -> js_sys::Promise {
         if let Some(promise) = self.inner.close_promise.borrow().clone() {
@@ -531,17 +642,12 @@ impl BrowserSession {
         model: String,
         bearer: String,
         timeout_ms: u32,
-        demo_tool: bool,
+        tools: ToolRegistration,
         fetch: Option<Function>,
     ) -> Result<BrowserSession, JsValue> {
         let storage_key = storage_key(&key)?;
         let release = lock_session(&storage_key).await?;
         let result = (|| {
-            let journal = Session::with_store(LocalStore {
-                key: storage_key,
-                records: Vec::new(),
-            })
-            .map_err(|e| js_error(&e.to_string()))?;
             let mut limits = Limits::default();
             if timeout_ms != 0 {
                 limits.model_timeout = std::time::Duration::from_millis(timeout_ms.into());
@@ -555,12 +661,21 @@ impl BrowserSession {
                 model,
             )
             .limits(limits);
-            if demo_tool {
-                builder = builder.system_prompt("You are a browser demo assistant. The only available tool adds two numbers. You cannot access files, a shell, or the network.");
-                builder = builder
+            builder = match tools {
+                ToolRegistration::None => builder,
+                ToolRegistration::Demo => builder
+                    .system_prompt("You are a browser demo assistant. The only available tool adds two numbers. You cannot access files, a shell, or the network.")
                     .extension(Arc::new(BrowserTools))
-                    .map_err(|e| js_error(&e.to_string()))?;
-            }
+                    .map_err(js_core_error)?,
+                ToolRegistration::Host(tools) => builder
+                    .extension(Arc::new(tools))
+                    .map_err(|_| host_tools::HostTools::registration_error())?,
+            };
+            let journal = Session::with_store(LocalStore {
+                key: storage_key,
+                records: Vec::new(),
+            })
+            .map_err(js_core_error)?;
             let session = builder
                 .build(journal)
                 .map_err(|e| js_error(&e.to_string()))?;
