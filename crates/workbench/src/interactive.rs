@@ -5843,11 +5843,11 @@ render_call_id: None,
         }
 
         let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-        let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_search_rows);
+        let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
         widgets.truncate(dialog_height.saturating_sub(minimum_rows));
         let keep = dialog_height - widgets.len();
         let (rows, cursor) = if let Some(picker) = &self.picker {
-            let picker_height = if minimum_rows > 0 || picker.is_session_picker() {
+            let picker_height = if minimum_rows > 0 {
                 keep
             } else {
                 dialog_height
@@ -18629,15 +18629,21 @@ exit {exit}
 
         let theme = Theme::system();
         let keys = Keys::default();
+        let directory = tempfile::tempdir().unwrap();
+        let selected_path = directory.path().join("b.jsonl");
+        std::fs::write(&selected_path, "").unwrap();
         let mut picker = Picker::sessions(
-            ["test-first", "test-second"]
-                .into_iter()
-                .map(|label| Item {
-                    label: label.into(),
-                    selection: Selection::Resume(PathBuf::from(format!("{label}.jsonl"))),
-                })
-                .collect(),
-            PathBuf::from("active.jsonl"),
+            vec![
+                Item {
+                    label: "test-first".into(),
+                    selection: Selection::Resume(directory.path().join("a.jsonl")),
+                },
+                Item {
+                    label: "test-second".into(),
+                    selection: Selection::Resume(selected_path.clone()),
+                },
+            ],
+            directory.path().join("active.jsonl"),
             Default::default(),
         );
         picker.paste("test");
@@ -18646,6 +18652,12 @@ exit {exit}
         let mut view = View {
             picker: Some(picker),
             ..Default::default()
+        };
+        let press = |view: &mut View, action| {
+            view.picker
+                .as_mut()
+                .unwrap()
+                .input(keys.first_binding(action).unwrap(), &keys)
         };
         assert!(
             view.ui_request(&json!({
@@ -18687,8 +18699,49 @@ exit {exit}
             );
         }
         assert!(matches!(
-            view.picker.as_mut().unwrap().input(keys.first_binding("tui.select.confirm").unwrap(), &keys),
-            Input::Select(Selection::Resume(path)) if path == PathBuf::from("test-second.jsonl")
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::Resume(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "app.session.delete"),
+            Input::Continue
+        ));
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert!(cursor.is_none());
+        assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::DeleteSession(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "tui.select.cancel"),
+            Input::Continue
+        ));
+        assert!(matches!(
+            press(&mut view, "app.session.rename"),
+            Input::Continue
+        ));
+        view.picker.as_mut().unwrap().paste("renamed");
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].spans[0].text, "Rename session");
+        assert_eq!(rows[1].spans[0].text, "renamed");
+        assert_eq!(cursor, Some((1, 7)));
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::RenameSession(path, name)) if path == selected_path && name == "renamed"
         ));
     }
 

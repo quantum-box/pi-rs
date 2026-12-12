@@ -3407,7 +3407,9 @@ match. Session actions retain precedence over editing shortcuts, including
 Ctrl+D opening the selected session's deletion confirmation. In a short
 terminal the picker keeps the search field, caret and selected row visible.
 The regular screen reserves those rows before placing above-editor widgets.
-The picker omits the count and key hints as needed.
+The reservation also keeps the deletion prompt and rename field visible as
+focus moves away from the list. The picker omits the count and key hints
+as needed.
 [Pi session picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/session-selector.ts#L589-L665)
 
 With configured scoped models, `/model` starts with that ordered list. The

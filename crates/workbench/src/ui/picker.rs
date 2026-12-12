@@ -726,7 +726,7 @@ impl Picker {
             ..Self::new("Resume session", items).with_input_query(String::new())
         }
     }
-    pub(crate) fn is_session_picker(&self) -> bool {
+    fn is_session_picker(&self) -> bool {
         self.active_session.is_some()
     }
 
@@ -734,8 +734,8 @@ impl Picker {
         self.model_presentation.is_some() && self.model_scope.is_none()
     }
 
-    pub(crate) fn minimum_search_rows(&self) -> usize {
-        if self.session_action.is_none() && (self.is_session_picker() || self.is_model_picker()) {
+    pub(crate) fn minimum_visible_rows(&self) -> usize {
+        if self.is_session_picker() || self.is_model_picker() {
             2
         } else {
             0
@@ -1490,7 +1490,11 @@ impl Picker {
         let (prefix, editor) = self.input_field()?;
         let text = InputText::new(editor);
         if width.saturating_sub(text_width(&prefix)) < text.minimum_width().max(2) {
-            let minimum = self.minimum_search_rows().max(1);
+            let minimum = if self.session_action.is_some() {
+                1
+            } else {
+                self.minimum_visible_rows().max(1)
+            };
             let title =
                 (height > minimum).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
             let (input, cursor) = text.window("", width);
@@ -1536,8 +1540,8 @@ impl Picker {
         keys: &Keys,
     ) -> Vec<Line> {
         let sessions = self.is_session_picker();
-        let reserve_search = self.minimum_search_rows() > 0;
-        if height == 0 && (sessions || reserve_search) {
+        let reserve_search = self.minimum_visible_rows() > 0;
+        if height == 0 && reserve_search {
             self.mouse_layout.set((0, 0, 0, 0));
             return Vec::new();
         }
@@ -3139,33 +3143,44 @@ mod tests {
                 vec!["ollama/scoped-only".into()],
                 "ollama/scoped-only".into(),
             );
-        picker.show_feedback(Err("catalog offline".into()));
         picker.input(keys::parse("left").unwrap(), &keys);
 
-        for height in [2, 3, 4] {
-            let mut rows = picker.render_in_terminal(&theme, 16, height, 7, &keys);
-            assert_eq!(rows.len(), height);
-            let (row, column) = picker.input_cursor(16, height).unwrap();
-            rows[row].mark_cursor(column);
-            assert!(
-                rows[row]
-                    .spans
-                    .iter()
-                    .any(|span| span.inverse && span.text == "p")
-            );
-            assert_eq!(rows[row + 1].background, Some(theme.color("selectedBg")));
-            assert!(
-                rows[row + 1]
-                    .spans
-                    .iter()
-                    .any(|span| span.text == "scoped-only")
-            );
-            assert_eq!(
-                rows.iter().any(|line| line.spans.iter().any(|span| {
-                    span.text == "catalog offline" && span.color == theme.color("error")
-                })),
-                height == 4
-            );
+        for feedback in [false, true] {
+            if feedback {
+                picker.show_feedback(Err("catalog offline".into()));
+            }
+            for height in [2, 3, 4] {
+                let mut rows = picker.render_in_terminal(&theme, 16, height, 7, &keys);
+                assert_eq!(rows.len(), height);
+                let (row, column) = picker.input_cursor(16, height).unwrap();
+                rows[row].mark_cursor(column);
+                assert!(
+                    rows[row]
+                        .spans
+                        .iter()
+                        .any(|span| span.inverse && span.text == "p")
+                );
+                assert_eq!(rows[row + 1].background, Some(theme.color("selectedBg")));
+                assert!(
+                    rows[row + 1]
+                        .spans
+                        .iter()
+                        .any(|span| span.text == "scoped-only")
+                );
+                assert_eq!(
+                    rows.iter().any(|line| line.spans.iter().any(|span| {
+                        span.text == "catalog offline" && span.color == theme.color("error")
+                    })),
+                    feedback && height == 4,
+                );
+                assert_eq!(
+                    rows.iter().any(|line| line
+                        .spans
+                        .iter()
+                        .any(|span| span.text.contains("Type to search"))),
+                    !feedback && height == 4,
+                );
+            }
         }
     }
 
