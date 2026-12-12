@@ -167,7 +167,7 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
                 (value, Cow::Owned(source))
             }
         };
-        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(&source);
+        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(&source)?;
         description = template_metadata(&value, "description", description_adjustment);
         argument_hint = template_metadata(&value, "argument-hint", hint_adjustment);
         normalized[end + 4..].trim_matches(is_js_space).to_owned()
