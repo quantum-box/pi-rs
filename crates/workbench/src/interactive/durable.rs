@@ -2186,7 +2186,13 @@ mod tests {
         );
         assert_eq!(view.durable_retry.map(|w| w.deadline_ms), Some(42));
         resumed.event(&mut view, &mut args, json!({"type":"durable_compaction_retry","operationId":operation,"window":{"from":2,"at":100,"attempt":2,"maxAttempts":3}}));
-        assert_eq!(view.durable_retry, Some(RetryWindow {deadline_ms: 100, attempts: Some((2, 3))}));
+        assert_eq!(
+            view.durable_retry,
+            Some(RetryWindow {
+                deadline_ms: 100,
+                attempts: Some((2, 3))
+            })
+        );
         resumed.event(
             &mut view,
             &mut args,
@@ -2607,33 +2613,60 @@ mod tests {
         let mut view = View::default();
         let mut conversation = Conversation::default();
         let keys = Keys::default();
-        conversation.event(&mut view, &mut args, json!({
-            "type":"response", "command":"get_state", "success":true,
-            "data":{"isStreaming":true,"durableModelRetry":{"at":1,"attempt":1,"maxAttempts":3}}
-        }));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response", "command":"get_state", "success":true,
+                "data":{"isStreaming":true,"durableModelRetry":{"at":1,"attempt":1,"maxAttempts":3}}
+            }),
+        );
         for mode in [TuiMode::Regular, TuiMode::Fullscreen] {
             args.tui_mode = Some(mode);
-            let status = |width| view.border_status(&args, conversation.busy(), Instant::now(), width, &keys);
+            let status = |width| {
+                view.border_status(&args, conversation.busy(), Instant::now(), width, &keys)
+            };
             let full = status(80);
             assert!(full.contains("再試行待ち (1/3) 0s"), "{full}");
             let width = text_width(&full);
             assert!(status(width).contains("(1/3)"));
             let narrow = status(width - 1);
             assert!(!narrow.contains("(1/3)"));
-            assert!(narrow.contains("0s") && narrow.contains("Escで取消"), "{narrow}");
+            assert!(
+                narrow.contains("0s") && narrow.contains("Escで取消"),
+                "{narrow}"
+            );
         }
-        conversation.event(&mut view, &mut args, json!({
-            "type":"durable_model_retry","window":{"at":2,"attempt":2,"maxAttempts":3}
-        }));
-        assert!(view.border_status(&args, true, Instant::now(), 80, &keys).contains("(2/3)"));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_model_retry","window":{"at":2,"attempt":2,"maxAttempts":3}
+            }),
+        );
+        assert!(
+            view.border_status(&args, true, Instant::now(), 80, &keys)
+                .contains("(2/3)")
+        );
         for window in [
-            json!({"at":3}), json!({"at":3,"attempt":1}),
+            json!({"at":3}),
+            json!({"at":3,"attempt":1}),
             json!({"at":3,"attempt":0,"maxAttempts":3}),
             json!({"at":3,"attempt":4,"maxAttempts":3}),
             json!({"at":3,"attempt":1,"maxAttempts":u64::MAX}),
         ] {
-            conversation.event(&mut view, &mut args, json!({"type":"durable_model_retry","window":window}));
-            assert_eq!(view.durable_retry, Some(RetryWindow {deadline_ms:3, attempts:None}));
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({"type":"durable_model_retry","window":window}),
+            );
+            assert_eq!(
+                view.durable_retry,
+                Some(RetryWindow {
+                    deadline_ms: 3,
+                    attempts: None
+                })
+            );
         }
     }
 
@@ -2678,7 +2711,13 @@ mod tests {
             &mut args,
             json!({"type":"durable_model_retry","window":{"from":2,"at":3}}),
         );
-        assert_eq!(view.durable_retry, Some(RetryWindow {deadline_ms: 3, attempts: None}));
+        assert_eq!(
+            view.durable_retry,
+            Some(RetryWindow {
+                deadline_ms: 3,
+                attempts: None
+            })
+        );
         conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
         assert!(!conversation.busy());
         assert_eq!(view.durable_retry, None);
