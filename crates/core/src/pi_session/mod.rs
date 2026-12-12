@@ -99,11 +99,11 @@ pub(crate) fn export_branch_jsonl(session: &Session) -> Result<String> {
                 // A verified imported compaction projects its native boundary
                 // (or itself for no retention), even if the raw ID is numeric.
                 if original.is_some()
-                    && !projected_id
+                    && projected_id
                         .parse::<u64>()
                         .ok()
                         .and_then(|id| conversion_counts.get(&id))
-                        .is_some_and(|&count| count > 0)
+                        .is_none_or(|&count| count == 0)
                 {
                     return Err(Error::Session(
                         "unverified imported Pi compaction boundary".into(),
