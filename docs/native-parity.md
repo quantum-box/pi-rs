@@ -1061,6 +1061,13 @@ untimed exits before timestamped completions. Cases remain in the runner's
 process group. A case receiving an individual signal pauses until the runner
 cleans up its descendants, then exits with the original signal.
 
+### Native SDK tool inventory
+
+Hosts can query model-facing names, nested-call names and declared script output
+schemas separately. The [SDK inventory notes](sdk-tool-inventory.md) describe
+the native exposure rules and the distinction between the configured registry
+and a per-request refresh. The scheduler uses the same registry schema query.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,
@@ -5560,7 +5567,11 @@ Model cycling leaves the current selection intact for lists with fewer than
 two choices. If the current model is outside the list, forward and backward
 cycling start from the first slot, as in Pi.
 
-The Rust SDK also supports standalone thinking changes on the active
+The Rust SDK exposes the active branch's effective level with
+`AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
+It checks the session's exact registered client binding before reporting the
+selection and uses `off` when the branch has no explicit level.
+The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
 binding and emits only the thinking selection hook. Native journals preserve a
@@ -5701,9 +5712,16 @@ startup without a remote catalog and model listing against local Ollama.
 
 The tree's copy binding copies the full selected text and keeps the tree open.
 Shell entries copy their command, and structured tool results copy their text
-blocks. Selecting the current head is a no-op. The fork picker opens on the
-most recent user message and reports when the branch contains none. A PTY
-fixture exercised full Unicode clipboard text and the fork preselection.
+blocks. Selecting the current head is a no-op. A PTY fixture exercised full
+Unicode clipboard text.
+
+The fork picker lists original nonempty user text from all journal branches
+in journal order and preselects the last entry. Empty and image-only inputs
+are omitted from the picker.
+Selecting an entry forks immediately before it and restores its original text
+and images in the editor. Explicit numeric `/fork` IDs can still select native
+user records, including image-only inputs. Imported picker entries use the
+journal ID of the source entry.
 
 ### Branch summary checkpoint
 
@@ -7222,8 +7240,30 @@ context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
-Live refreshes read the shared cache and keep new metadata in memory.
-Offline selection uses the credential-scoped cache.
+Live refreshes and asynchronous model lists keep new metadata in memory.
+Explicit CLI discovery and idle model selection can update the shared cache.
+Loaded chat models, including models that also output decisions, get a bounded
+same-router `GET /props?model=…&autoload=false` probe. A chat template containing
+`enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
+`preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
+decision-only models skip this probe. Sleeping chat models retain a previously
+observed capability for the same router, credential, and model. Native discovery
+caps the template probe batch at two seconds and still publishes available
+model metadata when a probe fails or exceeds the time limit. Read-only
+refreshes retain the last known capability in memory for the same router,
+resolved credential, and model, with
+the matching shared snapshot as a fallback. If the model list request fails,
+the matching in-memory catalog remains available. A newer matching shared
+snapshot takes precedence. A successful plain-template probe clears thinking
+support. Writable refreshes reconcile failures with the latest
+matching snapshot at publication, preserving concurrent successful observations.
+Worker configuration, thinking level queries and idle model selection refresh
+known models, so a loaded model can gain thinking support after starting in
+sleep. During a live TUI switch, the worker applies the requested level after
+refreshing the selected router and reports the effective level back to the TUI.
+Routine
+refreshes keep the result in memory. Offline selection uses the
+credential-scoped cache without probing.
 
 #### Interactive router management
 
@@ -7279,8 +7319,7 @@ environment value authenticates search on `https://huggingface.co` and stays
 separate from router credentials. Native search runs on submit. Live search
 as you type, Hub token file discovery, repository details, quantization
 recommendations and sizes, and gated-repository prompts remain upstream-only.
-Enter a known quantization in the repository field. Template-based thinking
-discovery also remains separate.
+Enter a known quantization in the repository field.
 
 Like Pi, the explicit command can contact the router in offline mode. Public
 Hub searches require online mode. Plain HTTP loopback requests connect directly.
