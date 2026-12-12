@@ -5587,6 +5587,33 @@ elif event['type'] == 'thinking_level_select' and event['level'] == 'low':
     }
 }
 
+fn builtin_thinking_completion_opens_the_selector_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    notify('Thinking completion ready')
+"#,
+            "",
+        );
+        output_until(&mut master, |text| {
+            text.contains("Thinking completion ready")
+        });
+        master.write_all(b"/think").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "<level> — Select a thinking level",
+        );
+        master.write_all(b"\r").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Thinking level");
+    }
+}
+
 fn quoted_attachment_directory_completion_continues_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         for wrapped in [false, true] {
@@ -11429,6 +11456,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes,
         theme_requests_finish_during_selection_callbacks,
         mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
+        builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
         native_dynamic_completion_and_widget_share_the_editor_in_both_modes,
         dynamic_widget_renders_through_native_host_at_current_width_and_theme,

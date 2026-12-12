@@ -13090,7 +13090,7 @@ fn builtin_candidates(
     command_names: bool,
 ) -> Option<EditorCandidates> {
     enum CompletionSource {
-        Builtin,
+        Builtin(&'static str),
         Skill,
         Prompt(Option<String>),
         QuotedDirectory(String),
@@ -13107,35 +13107,44 @@ fn builtin_candidates(
     let start = boundary + start_in_prefix;
     let mut candidates = if command {
         [
-            "/help",
-            "/hotkeys",
-            "/new",
-            "/resume",
-            "/session",
-            "/model",
-            "/scoped-models",
-            "/login",
-            "/logout",
-            "/compact",
-            "/tree",
-            "/checkout",
-            "/quit",
-            "/extensions",
-            "/extension",
-            "/notes",
-            "/todo",
-            "/plan",
-            "/review",
-            "/theme",
-            "/settings",
-            "/debug",
-            "/bug",
-            "/changelog",
-            "/reload",
+            ("/settings", "Open the settings menu"),
+            ("/model", "<provider/model> — Select a model"),
+            ("/tree", "Navigate and switch session branches"),
+            ("/thinking", "<level> — Select a thinking level"),
+            ("/scoped-models", "Choose models for Ctrl+P cycling"),
+            ("/export", "Export the session as HTML or JSONL"),
+            ("/import", "Import a Pi JSONL session"),
+            ("/share", "Share the session through Radius or GitHub Gist"),
+            ("/bug", "<description> — Report an issue with pi-rs"),
+            ("/copy", "Copy the last assistant message"),
+            ("/name", "Set the session display name"),
+            ("/session", "Show session details and statistics"),
+            ("/changelog", "Show changes in recent releases"),
+            ("/hotkeys", "Show keyboard shortcuts"),
+            ("/fork", "Fork from an earlier user message"),
+            ("/clone", "Duplicate the session at the current position"),
+            ("/trust", "Save a project trust decision"),
+            ("/login", "<provider> — Configure provider authentication"),
+            ("/logout", "Remove saved provider authentication"),
+            ("/new", "Start a new session"),
+            ("/compact", "Compact the current conversation"),
+            ("/resume", "Resume another session"),
+            ("/reload", "Reload keybindings, resources, and extensions"),
+            ("/quit", "Exit pi-rs"),
+            ("/help", "Show common commands and controls"),
+            ("/checkout", "Switch to a session entry"),
+            ("/extensions", "List loaded extensions"),
+            ("/extension", "Run an extension command"),
+            ("/notes", "Read or edit session notes"),
+            ("/todo", "Show or update the task list"),
+            ("/plan", "Start, accept, or discard a plan"),
+            ("/review", "Start a review"),
+            ("/theme", "Select a terminal theme"),
+            ("/debug", "Show diagnostic information"),
         ]
         .into_iter()
-        .filter(|name| name.starts_with(word))
-        .map(|name| (name.to_owned(), CompletionSource::Builtin))
+        .filter(|(name, _)| name.starts_with(word))
+        .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
         .collect::<Vec<_>>()
     } else {
         let file_word = word.strip_prefix('@').unwrap_or(word);
@@ -13227,6 +13236,7 @@ fn builtin_candidates(
         .into_iter()
         .map(|(value, source)| {
             let (label, description) = match source {
+                CompletionSource::Builtin(description) => (None, Some(description.to_owned())),
                 CompletionSource::Prompt(description) => (None, description),
                 CompletionSource::QuotedDirectory(label) => (Some(label), None),
                 _ => (None, None),
@@ -16554,6 +16564,32 @@ exit {exit}
     }
 
     #[test]
+    fn builtin_completion_covers_every_upstream_command() {
+        use super::*;
+        use clap::Parser;
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("/".into());
+        let (_, suggestions) = builtin_candidates(&args, &view.editor, &view.resources, true)
+            .expect("built-in command suggestions");
+        // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
+        for command in [
+            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
+            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
+            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
+            "/compact", "/resume", "/reload", "/quit",
+        ] {
+            let found = suggestions.iter().find(|item| item.value == command)
+                .unwrap_or_else(|| panic!("missing built-in command {command}"));
+            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
+        }
+
+        view.editor.replace("/think".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/thinking");
+    }
+
+    #[test]
     fn builtin_completion_never_uses_same_named_template_metadata() {
         use super::*;
         use clap::Parser;
@@ -16587,6 +16623,7 @@ exit {exit}
             .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
             .collect::<String>();
         assert!(rendered.contains("/model"));
+        assert!(rendered.contains("<provider/model> — Select a model"));
         assert!(!rendered.contains("<wrong>"));
         assert!(!rendered.contains("Wrong template"));
         let input = picker.input(
@@ -16597,7 +16634,7 @@ exit {exit}
             &keys,
         );
         assert!(
-            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, description: None, .. }) if text == "/model")
+            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, .. }) if text == "/model")
         );
     }
 
