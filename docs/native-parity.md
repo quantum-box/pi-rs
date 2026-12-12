@@ -6734,7 +6734,10 @@ switches. If a tree-triggered run was started on another branch, recovery uses
 a journaled temporary handoff to resume there, then restores the selected branch
 on success, failure, or cancellation. Reopening repairs an interrupted handoff.
 A trigger accepted by an `agent_settled` hook during a handoff starts a
-separate run on the same temporary branch after settlement is published.
+separate run on the same temporary branch after the hook finishes and any
+parent settlement is published. A resumed replay of a saved reply still
+drains the hook's triggers. The SDK publishes settlement for those new runs
+and suppresses the replay's duplicate.
 The native drain carries only the triggers queued by the settled hook and
 runs them in journal order. If a hook queues A and B and A's settled hook
 queues C, native runs A, B, C. Pi awaits each deferred action through its own

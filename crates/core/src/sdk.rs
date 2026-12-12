@@ -18119,31 +18119,32 @@ mod tests {
         }
     }
 
-    fn seed_settled_handoff(journal: &mut Session) -> (Uuid, Uuid, u64) {
+    fn seed_settled_handoff(journal: &mut Session, unrelated: Option<Uuid>) -> (Uuid, u64) {
         journal.select_model("model-A", None).unwrap();
         journal
             .append_user_with_images("branch A".into(), vec![], None)
             .unwrap();
         let resumed = Uuid::new_v4();
-        let unrelated = Uuid::new_v4();
         let message = crate::CustomMessage {
             custom_type: "tree".into(),
             content: crate::ContextContent::Text("resume here".into()),
             display: false,
             details: None,
         };
-        journal
-            .append(crate::Event::CustomMessageQueued {
-                input: crate::QueuedCustomMessage {
-                    id: unrelated,
-                    message: crate::CustomMessage {
-                        content: crate::ContextContent::Text("unrelated branch trigger".into()),
-                        ..message.clone()
+        if let Some(unrelated) = unrelated {
+            journal
+                .append(crate::Event::CustomMessageQueued {
+                    input: crate::QueuedCustomMessage {
+                        id: unrelated,
+                        message: crate::CustomMessage {
+                            content: crate::ContextContent::Text("unrelated branch trigger".into()),
+                            ..message.clone()
+                        },
+                        delivery: crate::CustomMessageDelivery::TriggerTurn,
                     },
-                    delivery: crate::CustomMessageDelivery::TriggerTurn,
-                },
-            })
-            .unwrap();
+                })
+                .unwrap();
+        }
         journal
             .append(crate::Event::TreeMessageQueued {
                 input: crate::QueuedCustomMessage {
@@ -18173,7 +18174,190 @@ mod tests {
             .append_user_with_images("branch B".into(), vec![], None)
             .unwrap();
         let selected = journal.head();
-        (resumed, unrelated, selected)
+        (resumed, selected)
+    }
+
+    #[tokio::test]
+    async fn interrupted_tree_trigger_replay_drains_hook_work_without_republishing() {
+        struct ReplayHook {
+            resumed: Uuid,
+            starts: AtomicUsize,
+            paused: tokio::sync::Notify,
+            queued_child: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for ReplayHook {
+            fn id(&self) -> &str {
+                "replay-handoff-trigger"
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn crate::ToolHost>,
+            ) -> crate::ExtensionResult<()> {
+                match event {
+                    crate::LifecycleEvent::AgentStart { run_id, .. } if *run_id == self.resumed => {
+                        if self.starts.fetch_add(1, Ordering::SeqCst) == 1 {
+                            self.paused.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    crate::LifecycleEvent::AgentSettled { aborted: false }
+                        if self.starts.load(Ordering::SeqCst) == 3
+                            && !self.queued_child.swap(true, Ordering::SeqCst) =>
+                    {
+                        host.send_message(
+                            crate::CustomMessage {
+                                custom_type: "after-replay".into(),
+                                content: crate::ContextContent::Text("child trigger".into()),
+                                display: false,
+                                details: None,
+                            },
+                            crate::CustomMessageDelivery::TriggerTurn,
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        for handoff in [false, true] {
+            let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+            let (resumed, selected) = seed_settled_handoff(&mut journal, None);
+            let hook = Arc::new(ReplayHook {
+                resumed,
+                starts: AtomicUsize::new(0),
+                paused: tokio::sync::Notify::new(),
+                queued_child: std::sync::atomic::AtomicBool::new(false),
+            });
+            let origin_model = Arc::new(EchoModel(AtomicUsize::new(0)));
+            let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+                .branch_model("model-A", origin_model.clone())
+                .unwrap()
+                .extension(hook.clone())
+                .unwrap()
+                .build(journal)
+                .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+
+            session.start().await.unwrap();
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: resumed,
+                    aborted: false,
+                }
+            );
+            assert_eq!(origin_model.0.load(Ordering::SeqCst), 1);
+            let origin = session
+                .journal()
+                .unwrap()
+                .records()
+                .iter()
+                .rev()
+                .find(|record| {
+                    record.run_id == Some(resumed)
+                        && matches!(
+                            record.event,
+                            crate::Event::Run {
+                                state: crate::RunState::Completed,
+                                ..
+                            }
+                        )
+                })
+                .unwrap()
+                .id;
+            session.checkout(origin).unwrap();
+
+            {
+                let mut observe = |_: Notification<'_>| {};
+                let mut pending = Box::pin(session.run(None, resumed, &mut observe));
+                platform_time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::select! {
+                        result = &mut pending => panic!("replay start hook did not pause: {result:?}"),
+                        _ = hook.paused.notified() => {}
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            if handoff {
+                session.checkout(selected).unwrap();
+            }
+            let recovery_start = session.journal().unwrap().records().len();
+            assert_eq!(
+                session.journal().unwrap().pending_custom_trigger(),
+                Some(resumed)
+            );
+            platform_time::timeout(std::time::Duration::from_secs(5), session.start())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let journal = session.journal().unwrap();
+            let recovery = &journal.records()[recovery_start..];
+            assert!(!recovery.iter().any(|record| {
+                record.run_id == Some(resumed)
+                    && matches!(record.event, crate::Event::ModelRequested { .. })
+            }));
+            assert_eq!(
+                recovery.iter().any(|record| matches!(
+                    record.event, crate::Event::TreeTriggerHandoff { run_id, return_to }
+                        if run_id == resumed && return_to == selected
+                )),
+                handoff
+            );
+            let child = recovery
+                .iter()
+                .find_map(|record| match &record.event {
+                    crate::Event::CustomMessageQueued { input }
+                        if record.run_id == Some(resumed)
+                            && input.message.custom_type == "after-replay" =>
+                    {
+                        Some(input.id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(recovery.iter().any(|record| {
+                record.run_id == Some(child)
+                    && matches!(&record.event, crate::Event::ModelRequested { model, .. } if model == "model-A")
+            }));
+            assert_eq!(origin_model.0.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: child,
+                    aborted: false,
+                }
+            );
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert!(journal.pending_tree_trigger_handoff().is_none());
+            assert!(journal.pending_custom_trigger().is_none());
+            if handoff {
+                assert_eq!(journal.head(), selected);
+            }
+            assert_eq!(
+                session.model_name(),
+                if handoff { "model-B" } else { "model-A" }
+            );
+        }
     }
 
     #[tokio::test]
@@ -18184,7 +18368,8 @@ mod tests {
             crate::RunState::Cancelled,
         ] {
             let mut journal = Session::with_store(MemoryStore::default()).unwrap();
-            let (resumed, unrelated, selected) = seed_settled_handoff(&mut journal);
+            let unrelated = Uuid::new_v4();
+            let (resumed, selected) = seed_settled_handoff(&mut journal, Some(unrelated));
 
             let origin = Arc::new(SettledHandoffModel {
                 resumed,
@@ -18328,7 +18513,7 @@ mod tests {
                 fail_on_return,
             })
             .unwrap();
-            let (_, _, selected) = seed_settled_handoff(&mut journal);
+            let (_, selected) = seed_settled_handoff(&mut journal, Some(Uuid::new_v4()));
             let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
                 .branch_model("model-A", Arc::new(NamedBranchModel("model-A")))
                 .unwrap()
@@ -18470,7 +18655,7 @@ mod tests {
         }
 
         let mut journal = Session::with_store(MemoryStore::default()).unwrap();
-        let (_, _, selected) = seed_settled_handoff(&mut journal);
+        let (_, selected) = seed_settled_handoff(&mut journal, Some(Uuid::new_v4()));
         let origin = Arc::new(FifoModel {
             requests: Mutex::new(Vec::new()),
             failure,

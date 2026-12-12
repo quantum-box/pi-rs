@@ -798,8 +798,10 @@ startup can resume its original ID. Its settlement is deferred while that ID
 stays pending, and the abort still releases idle waiters. Replaying a completed
 run's saved reply with `run(None, run_id, ...)` or `resume()` emits no new
 settlement, even when an extension queues a message for the next turn.
-Retrying an interrupted replay also skips publication. Processing a queued
-follow-up, finishing an interrupted turn-end callback, or compacting a saved
+Retrying an interrupted replay also skips publication for the saved reply.
+If its settled hook schedules a separate run, that run still drains on the
+owning branch and publishes its own settlement. Processing a queued follow-up,
+finishing an interrupted turn-end callback, or compacting a saved
 answer still publishes a settlement. Reconciling an interrupted summary
 also counts as work, even if the summary is skipped without a new model
 request. Recovery may use a fresh run ID.

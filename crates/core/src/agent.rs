@@ -542,8 +542,16 @@ struct DriveStart {
 #[derive(Default)]
 struct RunCompletion {
     settlement: Option<crate::RunSettlement>,
+    suppress_replay_publication: bool,
     settled_triggers: Vec<Uuid>,
     provider_reply_failed: bool,
+}
+
+impl RunCompletion {
+    fn settlement_to_publish(&self) -> Option<crate::RunSettlement> {
+        self.settlement
+            .filter(|_| !self.suppress_replay_publication)
+    }
 }
 
 fn run_state(result: &Result<String>) -> RunState {
@@ -1080,6 +1088,7 @@ impl Agent<'_> {
             .await;
         drop(activity);
         session.set_run_id(None);
+        let publication = completion.settlement_to_publish();
         let mut handoff_head = session.head();
         let mut handoff_triggers = VecDeque::new();
         let mut handoff_restored = true;
@@ -1095,7 +1104,7 @@ impl Agent<'_> {
                 handoff_restored = false;
             }
         }
-        if let (Some(events), Some(settlement)) = (run_events, completion.settlement) {
+        if let (Some(events), Some(settlement)) = (run_events, publication) {
             events.publish_settlement(settlement);
         }
         let error = result.as_ref().err().map(ToString::to_string);
@@ -1205,6 +1214,7 @@ impl Agent<'_> {
                 .await;
             drop(activity);
             session.set_run_id(None);
+            let publication = completion.settlement_to_publish();
             let restoration = if let Some(return_to) = handoff {
                 handoff_head = session.head();
                 if completion
@@ -1217,7 +1227,7 @@ impl Agent<'_> {
             } else {
                 Ok(())
             };
-            if let (Some(events), Some(settlement)) = (run_events, completion.settlement) {
+            if let (Some(events), Some(settlement)) = (run_events, publication) {
                 events.publish_settlement(settlement);
             }
             let trigger_error = restoration
@@ -1588,8 +1598,10 @@ impl Agent<'_> {
             } else {
                 finish?
             };
-            completion.settlement =
-                finished.filter(|_| settled && (!replayed_reply || result.is_err()));
+            completion.settlement = finished.filter(|_| settled);
+            // A saved reply stays silent on the SDK stream. Its terminal
+            // boundary still allows the settled hook's new work to drain.
+            completion.suppress_replay_publication = replayed_reply && result.is_ok();
             completion.provider_reply_failed = reply_failed;
             return result;
         }
