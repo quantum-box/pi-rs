@@ -1152,8 +1152,11 @@ impl crate::ToolHost for ScopedIdleHost {
         self.supports_custom_entries()
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
-        self.append(crate::extension::SessionAppend::Usage(Box::new(record)))
-            .await
+        self.append(crate::extension::SessionAppend::Usage(
+            Box::new(record),
+            Some(self.scope.lifetime.clone()),
+        ))
+        .await
     }
     async fn custom_entries(
         &self,

@@ -313,6 +313,7 @@ pub struct ExtensionResources {
 }
 
 pub(crate) struct SessionEntryHost {
+    pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) messages: Arc<dyn ToolHost>,
     pub(crate) entries: tokio::sync::mpsc::Sender<SessionEntryRequest>,
 }
@@ -375,7 +376,7 @@ impl RecordedUsageCost {
 
 pub(crate) enum SessionAppend {
     Custom(CustomEntry),
-    Usage(Box<UsageRecord>),
+    Usage(Box<UsageRecord>, Option<CancellationToken>),
 }
 
 impl SessionAppend {
@@ -393,10 +394,11 @@ impl SessionAppend {
         {
             return acknowledge_write(Err(error), reply, true);
         }
-        let usage = matches!(self, Self::Usage(_));
+        let usage = matches!(self, Self::Usage(..));
         let result = match self {
             Self::Custom(entry) => session.append_custom_entry(entry),
-            Self::Usage(record) => session.append_usage(*record).map(|_| ()),
+            Self::Usage(_, Some(scope)) if scope.is_cancelled() => Err(Error::Cancelled),
+            Self::Usage(record, _) => session.append_usage(*record).map(|_| ()),
         };
         if result.is_ok() {
             on_commit(
@@ -546,11 +548,30 @@ impl ToolHost for SessionEntryHost {
         crate::journal::validate_custom_entry(&entry).map_err(|error| error.to_string())?;
         self.append(SessionAppend::Custom(entry)).await
     }
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            messages: self.messages.clone(),
+            entries: self.entries.clone(),
+        }))
+    }
+
     fn supports_usage_records(&self) -> bool {
         !self.entries.is_closed()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
     async fn append_usage(&self, record: UsageRecord) -> ExtensionResult<()> {
-        self.append(SessionAppend::Usage(Box::new(record))).await
+        if !self.supports_usage_records() {
+            return Err("extension callback has ended".into());
+        }
+        self.append(SessionAppend::Usage(
+            Box::new(record),
+            self.usage_scope.clone(),
+        ))
+        .await
     }
     fn supports_custom_entry_read(&self) -> bool {
         true
@@ -3315,6 +3336,7 @@ impl Registry {
                 let (sender, incoming) = tokio::sync::mpsc::channel(32);
                 let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
                 let host = Arc::new(SessionEntryHost {
+                    usage_scope: None,
                     messages: Arc::new(crate::agent::LifecycleMessageHost {
                         usage_scope: None,
                         sender,
@@ -3424,6 +3446,7 @@ impl Registry {
             let (sender, incoming) = tokio::sync::mpsc::channel(32);
             let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
             let host = Arc::new(SessionEntryHost {
+                usage_scope: None,
                 messages: Arc::new(crate::agent::LifecycleMessageHost {
                     usage_scope: None,
                     sender,
@@ -3638,6 +3661,36 @@ impl Registry {
         states: &ExtensionStates,
     ) -> Result<Option<InputEvent>> {
         prepare_input(&self.extensions, event, states).await
+    }
+
+    /// Run input hooks while the caller services writes to the session.
+    pub async fn prepare_input_in_session(
+        &self,
+        event: InputEvent,
+        session: &mut crate::Session,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<Option<InputEvent>> {
+        let states = session.extension_states();
+        let (sender, incoming) = tokio::sync::mpsc::channel(32);
+        let (entries, entry_requests) = tokio::sync::mpsc::channel(32);
+        let host = Arc::new(SessionEntryHost {
+            usage_scope: None,
+            messages: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
+                classifier: self.classifier.clone(),
+                idle: true,
+                sender,
+            }),
+            entries,
+        });
+        drive_session_entry_callback(
+            session,
+            observer,
+            incoming,
+            entry_requests,
+            self.prepare_input_with_host(event, &states, host),
+        )
+        .await?
     }
 
     pub(crate) async fn prepare_input_with_host(

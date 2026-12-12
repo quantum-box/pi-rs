@@ -15053,7 +15053,8 @@ if '--pi-rs-extension-v1' in sys.argv:
     if request['type']=='describe':
         result={'id':'usage-fixture','dependencies':[],'commands':['account'],'tools':[],
                 'command_effects':True,'lifecycle_hook':True,'session_lifecycle_hook':True,
-                'lifecycle_host_calls':True}
+                'lifecycle_host_calls':True,'resource_discovery_hook':True,'resources_hook_host_calls':True,
+                'input_hook':True,'input_hook_host_calls':True}
     elif request['type']=='command_effects':
         result={'actions':[{'type':'usage','record':{**record,'note':'command'}}]}
     else:
@@ -15061,25 +15062,43 @@ if '--pi-rs-extension-v1' in sys.argv:
     print(json.dumps({'version':1,'response':{'Ok':result}}))
 else:
     frame=json.loads(sys.stdin.readline())
-    if frame['request']['event']['type']=='session_start':
+    request=frame['request']
+    note=None
+    result=None
+    if request['type']=='discover_resources':
+        note='discovery'
+        result={'skillPaths':[],'promptPaths':[],'themePaths':[]}
+    elif request['type']=='input':
+        note='input'
+        result={'action':'handled'}
+    elif request.get('event',{}).get('type')=='session_start':
+        note='startup'
+    if note:
         assert frame['has_usage_records']
-        print(json.dumps({'type':'append_usage','record':{**record,'note':'startup'}}),flush=True)
+        print(json.dumps({'type':'append_usage','record':{**record,'note':note}}),flush=True)
         assert json.loads(sys.stdin.readline())=={'Ok':None}
-    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+    print(json.dumps({'type':'complete','response':{'Ok':result}}),flush=True)
 "##,
     )
     .unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    for (mode, commands, notes) in [
+    for (name, mode, commands, notes) in [
         (
+            "command",
             "json",
             &["extension", "usage-fixture", "account"][..],
-            &["startup", "command"][..],
+            &["startup", "discovery", "command"][..],
         ),
-        ("rpc", &[][..], &["startup"][..]),
+        (
+            "input",
+            "json",
+            &["handled prompt"][..],
+            &["startup", "discovery", "input"][..],
+        ),
+        ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
     ] {
-        let path = root.path().join(format!("{mode}.jsonl"));
+        let path = root.path().join(format!("{name}.jsonl"));
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
         command
             .current_dir(root.path())
@@ -15111,20 +15130,19 @@ else:
                 .await
                 .unwrap();
             let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-            let entry = tokio::time::timeout(Duration::from_secs(15), async {
-                while let Some(line) = lines.next_line().await.unwrap() {
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                while entries.len() < notes.len() {
+                    let Some(line) = lines.next_line().await.unwrap() else {
+                        break;
+                    };
                     let event: Value = serde_json::from_str(&line).unwrap();
                     if is_usage(&event) {
-                        return Some(event["entry"].clone());
+                        entries.push(event["entry"].clone());
                     }
                 }
-                None
             })
             .await;
             drop(child.stdin.take());
-            if let Ok(Some(entry)) = entry {
-                entries.push(entry);
-            }
             tokio::time::timeout(Duration::from_secs(15), async {
                 while let Some(line) = lines.next_line().await.unwrap() {
                     let event: Value = serde_json::from_str(&line).unwrap();
@@ -15159,18 +15177,18 @@ else:
             String::from_utf8_lossy(&result.stderr)
         );
         let journal = Session::open_existing(&path).unwrap();
-        if mode == "json" {
+        if name == "command" {
             let command = journal.records().iter().find(|entry| {
                 matches!(&entry.event, pi_rs::Event::UsageRecorded { record } if record.note.as_deref() == Some("command"))
             }).unwrap();
-            let parent = entries[1]["parentId"]
+            let parent = entries[2]["parentId"]
                 .as_str()
                 .unwrap()
                 .parse::<u64>()
                 .unwrap();
             let startup = entries[0]["id"].as_str().unwrap().parse::<u64>().unwrap();
             assert_eq!(
-                entries[1]["id"].as_str().unwrap().parse::<u64>().unwrap(),
+                entries[2]["id"].as_str().unwrap().parse::<u64>().unwrap(),
                 command.id
             );
             // The runtime can persist additional visible setup entries between the hooks.

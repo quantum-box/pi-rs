@@ -104,8 +104,18 @@ impl Runtime {
         session: &mut Session,
         reason: pi_rs::ResourceDiscoveryReason,
     ) -> Result<pi_rs::DiscoveredResources> {
-        self.discover_resources_checked(args, session, reason, false)
+        self.discover_resources_checked(args, session, reason, false, None)
             .await
+    }
+
+    pub(super) async fn discover_resources_observed(
+        &mut self,
+        args: &Cli,
+        session: &mut Session,
+        reason: pi_rs::ResourceDiscoveryReason,
+        observer: &mut pi_rs::Observer<'_>,
+    ) -> Result<pi_rs::DiscoveredResources> {
+        self.discover_resources_checked(args, session, reason, false, Some(observer)).await
     }
 
     async fn discover_resources_checked(
@@ -114,6 +124,7 @@ impl Runtime {
         session: &mut Session,
         reason: pi_rs::ResourceDiscoveryReason,
         require_complete: bool,
+        mut observer: Option<&mut pi_rs::Observer<'_>>,
     ) -> Result<pi_rs::DiscoveredResources> {
         if !self.registry.has_resource_discovery_hooks() {
             return Ok(pi_rs::DiscoveredResources::default());
@@ -147,15 +158,19 @@ impl Runtime {
                 )
                 .await
         } else {
-            let mut usage_entries = super::backend::JsonUsageEntries::new(args, session);
+            let mut usage_entries = super::backend::JsonUsageEntries::new(args);
             self.registry
                 .discover_resources_in_session(
                     &event,
                     session,
                     args.tool_timeout(),
                     &mut |event| {
-                        usage_entries.observe(args, &event);
-                        super::observe(event, args.trace);
+                        if let Some(observer) = &mut observer {
+                            observer(event);
+                        } else {
+                            usage_entries.observe(args, &event);
+                            super::observe(event, args.trace);
+                        }
                     },
                     &mut on_error,
                 )
@@ -1117,6 +1132,7 @@ async fn standalone_share_snapshot_with_runtime(
                 &mut session,
                 pi_rs::ResourceDiscoveryReason::Startup,
                 true,
+                None,
             )
             .await?;
         let base = runtime.share_base();

@@ -9254,11 +9254,13 @@ A usage entry advances the branch, preserves provider, model, kind, usage and
 an optional note, and contributes to session statistics and the model
 breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
-new entry through `entry_appended`. The native footer and `/session` include
+new entry through `entry_appended`. RPC dispatches startup hooks when its first
+worker-backed request starts the worker. The native footer and `/session` include
 totals from all branches, including provider attempts recorded during retries.
 Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
 with the same note share a cache warming notice, including native and imported
-entries. Native extensions use an acknowledged asynchronous host call. A
+entries. Regular terminal mode starts a new notice once an earlier one is part
+of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
 file-backed native journal writes the entry immediately, including before the
 first user or assistant message. Pi defers creating the session file until
 one of those messages exists. The terminal retains its native footer and

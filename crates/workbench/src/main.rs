@@ -3428,13 +3428,13 @@ async fn execute(
         .discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup)
         .await?;
     run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+        let mut usage_entries = backend::JsonUsageEntries::new(&args);
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            let mut usage_entries = backend::JsonUsageEntries::new(&args, &session);
             let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
                 &mut session, extension_id, extension_command, arguments,
                 &mut |event| {
@@ -3468,7 +3468,6 @@ async fn execute(
         }
         let registry = &runtime.registry;
         let agent = runtime.agent(&args, &session);
-        let mut usage_entries = backend::JsonUsageEntries::new(&args, &session);
         let mut observer = |event: Notification<'_>| {
             usage_entries.observe(&args, &event);
             observe(event, args.trace);
@@ -3576,7 +3575,6 @@ async fn execute(
             }
         });
         let mut truncated = false;
-        let mut usage_entries = backend::JsonUsageEntries::new(&args, &session);
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {
                 pi_rs::AgentEvent::Notification(event) => {
@@ -3626,11 +3624,10 @@ async fn execute(
                     source: pi_rs::InputSource::Interactive,
                     streaming_behavior: None,
                 };
-                let states = session.extension_states();
                 let prepared = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = registry.prepare_input(event, &states) => result?,
+                    result = registry.prepare_input_in_session(event, &mut session, &mut observer) => result?,
                 };
                 let Some(prepared) = prepared else { continue };
                 *prompt = prepared.text;
@@ -3878,7 +3875,7 @@ async fn run_pending_custom_trigger(
         return Ok(());
     }
     let agent = runtime.agent(args, session);
-    let mut usage_entries = backend::JsonUsageEntries::new(args, session);
+    let mut usage_entries = backend::JsonUsageEntries::new(args);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
     let answer = agent
         .run_correlated(

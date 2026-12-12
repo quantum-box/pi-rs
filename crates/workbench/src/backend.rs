@@ -870,37 +870,75 @@ impl SessionSnapshot {
     }
 }
 
-/// Entry projection held for one headless operation. Only usage entries are
-/// emitted here; the existing JSON stream owns the other events.
-pub(super) struct JsonUsageEntries(Option<SessionSnapshot>);
+/// A headless entry stream creates its projection on the first usage commit.
+pub(super) struct JsonUsageEntries {
+    enabled: bool,
+    projection: Option<JsonUsageProjection>,
+}
+
+struct JsonUsageProjection {
+    cursor: super::rpc_entries::Cursor,
+    records: Vec<pi_rs::Record>,
+    metadata: std::collections::BTreeMap<u64, serde_json::Value>,
+}
 
 impl JsonUsageEntries {
-    pub(super) fn new(args: &Cli, session: &Session) -> Self {
-        Self((args.mode == Some(super::OutputMode::Json))
-            .then(|| SessionSnapshot::from_session(session, true)))
+    pub(super) fn new(args: &Cli) -> Self {
+        Self { enabled: args.mode == Some(super::OutputMode::Json), projection: None }
     }
 
     pub(super) fn observe(&mut self, args: &Cli, event: &pi_rs::Notification<'_>) {
-        let (Some(snapshot), pi_rs::Notification::Committed(record)) = (&mut self.0, event) else {
+        let pi_rs::Notification::Committed(record) = event else { return; };
+        if !self.enabled || (self.projection.is_none() && !matches!(record.event, pi_rs::Event::UsageRecorded { .. })) {
             return;
-        };
-        let entries = if record.id > snapshot.records.len() as u64 + 1 {
+        }
+
+        let next_index = self.projection.as_ref().map_or(
+            record.id.saturating_sub(1) as usize,
+            |projection| projection.cursor.processed(),
+        );
+        if record.id as usize <= next_index {
+            return;
+        }
+        if self.projection.is_none() || record.id as usize > next_index + 1 {
             // An implicit compatibility marker can advance the journal without
-            // an observer event. Reconcile only when the sequence has a gap.
-            match Session::snapshot(&args.session) {
-                Ok(session) => snapshot.refresh(&session),
+            // an observer event. Reconcile only at first use or when one is missing.
+            let result = Session::snapshot(&args.session).and_then(|session| {
+                let mut cursor = super::rpc_entries::Cursor::default();
+                cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
+                let prefix = session.records().get(..next_index)
+                    .ok_or_else(|| Error::Session("session changed while projecting usage".into()))?;
+                cursor.advance(prefix, Some(MetadataSource::Session(&session)));
+                Ok(JsonUsageProjection {
+                    cursor,
+                    records: session.records().to_vec(),
+                    metadata: session.records().iter()
+                        .filter_map(|record| session.record_metadata(record.id).cloned().map(|metadata| (record.id, metadata)))
+                        .collect(),
+                })
+            });
+            match result {
+                Ok(projection) => self.projection = Some(projection),
                 Err(error) => {
                     output(json!({"type":"session_projection_error","error":error.to_string()}));
                     return;
                 }
             }
-        } else {
-            snapshot.record_with_metadata(record, pi_rs::record_event_metadata(record.id))
-        };
-        if let Some(error) = snapshot.projection_error.take() {
-            output(json!({"type":"session_projection_error","error":error}));
+        } else if let Some(projection) = &mut self.projection {
+            projection.records.push((*record).clone());
+            if let Some(metadata) = pi_rs::record_event_metadata(record.id) {
+                projection.metadata.insert(record.id, metadata);
+            }
         }
-        emit_refreshed_entries(entries.into_iter().filter(|entry| entry["type"] == "usage").collect());
+
+        let projection = self.projection.as_mut().expect("usage projection");
+        for index in next_index..projection.records.len() {
+            for entry in projection.cursor.appended(&projection.records, index, None, &projection.metadata) {
+                if entry["type"] == "usage" {
+                    output(json!({"type":"entry_appended","entry":entry}));
+                }
+            }
+        }
     }
 }
 
@@ -1233,7 +1271,7 @@ async fn run_worker(
         session = args.open_session()?;
     }
     let discovered = runtime
-        .discover_resources(
+        .discover_resources_observed(
             &args,
             &mut session,
             if matches!(startup_reason, SessionStartReason::Reload) {
@@ -1241,6 +1279,7 @@ async fn run_worker(
             } else {
                 pi_rs::ResourceDiscoveryReason::Startup
             },
+            &mut |event| observe_snapshot(event, args.trace, &snapshot),
         )
         .await?;
     let refreshed = {
@@ -1546,10 +1585,11 @@ async fn run_worker(
                     session = args.open_session()?;
                 }
                 let discovered = runtime
-                    .discover_resources(
+                    .discover_resources_observed(
                         &args,
                         &mut session,
                         pi_rs::ResourceDiscoveryReason::Startup,
+                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
                     )
                     .await?;
                 refresh_snapshot(&snapshot, &session);
@@ -1857,11 +1897,10 @@ async fn run_worker(
                             },
                             streaming_behavior: None,
                         };
-                        let states = session.extension_states();
                         let prepared = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = runtime.registry.prepare_input(event, &states) => result?,
+                            result = runtime.registry.prepare_input_in_session(event, session, &mut observer) => result?,
                         };
                         let Some(prepared) = prepared else {
                             return Ok(());

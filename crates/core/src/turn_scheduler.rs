@@ -2143,13 +2143,18 @@ impl Agent<'_> {
                 extension.as_ref(),
                 match &host {
                     Some(host) => {
+                        let lifetime = context.cancellation.child_token();
+                        let _revoke = lifetime.clone().drop_guard();
+                        let scoped = host
+                            .with_callback_lifetime(lifetime)
+                            .unwrap_or_else(|| host.clone());
                         extension
                             .tool_call_with_host(
                                 name,
                                 args,
                                 context,
                                 states.get(extension.id()),
-                                host.clone(),
+                                scoped,
                             )
                             .await
                     }
@@ -2268,7 +2273,10 @@ impl Agent<'_> {
                 biased;
                 _ = cancel.cancelled() => break,
                 result = platform_time::timeout(tool_timeout, async {
-                    let scoped_host = host.as_ref().map(|host| host.for_extension(extension.id()).unwrap_or_else(|| host.clone()));
+                    let scoped_host = host.as_ref().map(|host| {
+                        let host = host.for_extension(extension.id()).unwrap_or_else(|| host.clone());
+                        host.with_callback_lifetime(context.cancellation.clone()).unwrap_or(host)
+                    });
                     crate::track_tool_result_presence(extension.as_ref(), &invocation.call, &reply.outcome, &context, states.get(extension.id()), scoped_host).await
                 }) => result,
             };
