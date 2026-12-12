@@ -756,9 +756,9 @@ call that observes idle returns immediately, including during the settled hook.
 A call that observes a busy run waits through its settled callbacks. Dropping
 a waiter leaves the operation running. Cancelling or dropping the operation
 releases its waiters. Closing the session reports a closed-session error to
-pending waiters. An attempt to wait for settlement from the busy operation's
-own task or callback-scoped control returns an error. Expired callback-scoped
-controls remain invalid.
+pending waiters. A callback that tries to await its own busy operation receives
+an error. This also applies to SDK-spawned callbacks and callbacks running in
+a nested SDK session. Expired callback-scoped controls remain invalid.
 
 ## Compaction events
 

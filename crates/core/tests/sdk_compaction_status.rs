@@ -1,4 +1,11 @@
-use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Wake, Waker},
+    time::Duration,
+};
 
 use pi_rs_core::{
     AgentSession, BranchSummaryOptions, CancellationToken, CompactionEvent, CompactionTokens,
@@ -9,6 +16,56 @@ use pi_rs_core::{
 use tokio::{sync::Notify, time::timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ManualEndAtWake {
+    events: Mutex<tokio::sync::broadcast::Receiver<Arc<CompactionEvent>>>,
+    ended: Mutex<Option<bool>>,
+}
+
+impl ManualEndAtWake {
+    fn new(mut events: tokio::sync::broadcast::Receiver<Arc<CompactionEvent>>) -> Arc<Self> {
+        assert!(matches!(
+            &*events.try_recv().unwrap(),
+            CompactionEvent::Started {
+                reason: CompactionTrigger::Manual
+            }
+        ));
+        Arc::new(Self {
+            events: Mutex::new(events),
+            ended: Mutex::new(None),
+        })
+    }
+
+    fn check_pending(self: &Arc<Self>, wait: Pin<&mut impl Future>) {
+        let waker = Waker::from(self.clone());
+        assert!(wait.poll(&mut Context::from_waker(&waker)).is_pending());
+    }
+
+    fn assert_ended_before_wake(&self) {
+        assert_eq!(*self.ended.lock().unwrap(), Some(true));
+    }
+}
+
+impl Wake for ManualEndAtWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let mut ended = self.ended.lock().unwrap();
+        if ended.is_none() {
+            *ended = Some(self.events.lock().unwrap().try_recv().is_ok_and(|event| {
+                matches!(
+                    &*event,
+                    CompactionEvent::Ended {
+                        reason: CompactionTrigger::Manual,
+                        ..
+                    }
+                )
+            }));
+        }
+    }
+}
 
 #[derive(Default)]
 struct Gate {
@@ -234,6 +291,27 @@ async fn replacing_or_sharing_settings_does_not_move_session_status() {
     assert!(!control.is_compacting().unwrap());
 }
 
+#[tokio::test]
+async fn manual_compaction_publishes_ended_before_waking_idle_waiter() {
+    let model = Arc::new(Fixture::default());
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    session.prompt("older context").await.unwrap();
+    let control = session.controls();
+    let events = session.subscribe_compaction();
+    let mut summary = Box::pin(session.summarize(0));
+    model.summary.wait(summary.as_mut()).await;
+    let at_wake = ManualEndAtWake::new(events);
+    let mut wait = Box::pin(control.wait_for_idle());
+    at_wake.check_pending(wait.as_mut());
+
+    model.summary.open();
+    timeout(TIMEOUT, summary).await.unwrap().unwrap();
+    at_wake.assert_ended_before_wake();
+    timeout(TIMEOUT, wait).await.unwrap().unwrap();
+}
+
 #[derive(Default)]
 struct ManualFailureHook {
     failure: Gate,
@@ -276,16 +354,19 @@ async fn cancelling_manual_compaction_releases_idle_wait_before_failure_callback
         .unwrap();
     session.prompt("older context").await.unwrap();
     let control = session.controls();
+    let events = session.subscribe_compaction();
     let summary = session.summarize(0);
     tokio::pin!(summary);
     model.summary.wait(summary.as_mut()).await;
     assert!(control.is_compacting().unwrap());
 
+    let at_wake = ManualEndAtWake::new(events);
     let mut wait = Box::pin(control.wait_for_idle());
-    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    at_wake.check_pending(wait.as_mut());
     control.abort();
     hooks.failure.wait(summary.as_mut()).await;
     assert!(control.is_idle().unwrap());
+    at_wake.assert_ended_before_wake();
     timeout(TIMEOUT, wait).await.unwrap().unwrap();
     hooks.failure.open();
     assert!(matches!(

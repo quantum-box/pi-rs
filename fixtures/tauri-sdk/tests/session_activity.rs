@@ -10,7 +10,7 @@ use futures_util::{StreamExt, stream};
 use pi_rs_core::{
     Error, Model, ModelEvent, ModelRequest, ModelStream, SessionBuilder, SessionControl,
 };
-use pi_rs_tauri_sdk_fixture::{AppState, commands, session_state_from_session};
+use pi_rs_tauri_sdk_fixture::{AppState, commands, configure, session_state_from_session};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -82,6 +82,68 @@ fn request(command: &str, body: Value) -> tauri::webview::InvokeRequest {
         headers: Default::default(),
         invoke_key: tauri::test::INVOKE_KEY.into(),
     }
+}
+
+#[test]
+fn default_handler_exposes_idle_wait_during_prompt_and_after_close() {
+    use tauri::ipc::InvokeResponse;
+
+    let (entered, blocked) = mpsc::channel();
+    let (release, wait_for_release) = oneshot::channel();
+    let model = Arc::new(BlockedModel {
+        entered,
+        release: Mutex::new(Some(wait_for_release)),
+    });
+    let app = configure(tauri::test::mock_builder(), model, "fixture")
+        .unwrap()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let webview: &tauri::Webview<tauri::test::MockRuntime> = window.as_ref();
+    let invoke = |command, body| {
+        let (sender, receiver) = mpsc::channel();
+        webview.clone().on_message(
+            request(command, body),
+            Box::new(move |_, _, result, _, _| {
+                let _ = sender.send(result);
+            }),
+        );
+        receiver
+    };
+
+    assert!(matches!(
+        invoke("wait_for_idle", json!({}))
+            .recv_timeout(TIMEOUT)
+            .unwrap(),
+        InvokeResponse::Ok(_)
+    ));
+    let prompt = invoke("prompt", json!({"text":"hello"}));
+    blocked.recv_timeout(TIMEOUT).expect("model did not block");
+    let waiting = invoke("wait_for_idle", json!({}));
+    assert!(matches!(
+        waiting.recv_timeout(Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    release.send(()).unwrap();
+    assert!(matches!(
+        waiting.recv_timeout(TIMEOUT).unwrap(),
+        InvokeResponse::Ok(_)
+    ));
+    assert!(matches!(
+        prompt.recv_timeout(TIMEOUT).unwrap(),
+        InvokeResponse::Ok(_)
+    ));
+    assert!(matches!(
+        invoke("close", json!({})).recv_timeout(TIMEOUT).unwrap(),
+        InvokeResponse::Ok(_)
+    ));
+    assert!(matches!(
+        invoke("wait_for_idle", json!({})).recv_timeout(TIMEOUT).unwrap(),
+        InvokeResponse::Err(tauri::ipc::InvokeError(message)) if message == Error::Config("session is closed".into()).to_string()
+    ));
 }
 
 #[test]

@@ -11,13 +11,16 @@ use std::{
 
 use futures_util::FutureExt;
 use pi_rs_core::{
-    AgentBeforeSettle, BeforeAgentStartEvent, BeforeAgentStartResult, BoundaryDecision,
-    CompactionTokens, Error, Extension, ExtensionResult, ExtensionState, ImageContent,
-    LifecycleEvent, Limits, Message, MessageLifecycleEvent, Model, ModelEvent, ModelRequest,
-    ModelStream, RetryEvent, RetrySettings, Session, SessionBuilder, SessionControl, SessionEvent,
-    Usage,
+    AgentBeforeSettle, AgentSession, BeforeAgentStartEvent, BeforeAgentStartResult,
+    BoundaryDecision, CompactionTokens, Error, Extension, ExtensionResult, ExtensionState,
+    ImageContent, LifecycleEvent, Limits, Message, MessageLifecycleEvent, Model, ModelEvent,
+    ModelRequest, ModelStream, RetryEvent, RetrySettings, Session, SessionBuilder, SessionControl,
+    SessionEvent, Usage,
 };
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    sync::{Mutex, Notify},
+    time::timeout,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -335,6 +338,89 @@ async fn idle_wait_spans_retry_backoff_and_the_retried_request() {
         }
         idle.unwrap();
     }
+}
+
+#[derive(Default)]
+struct NestedIdleHook {
+    outer: OnceLock<SessionControl>,
+}
+
+#[async_trait::async_trait]
+impl Extension for NestedIdleHook {
+    fn id(&self) -> &str {
+        "nested-idle-fixture"
+    }
+
+    fn handles_before_agent_start(&self) -> bool {
+        true
+    }
+
+    async fn before_agent_start(
+        &self,
+        _: &BeforeAgentStartEvent,
+        _: Option<&ExtensionState>,
+    ) -> ExtensionResult<BeforeAgentStartResult> {
+        let outer = self.outer.get().unwrap();
+        assert!(!outer.is_idle().unwrap());
+        assert!(matches!(
+            outer.wait_for_idle().await,
+            Err(Error::Config(message)) if message.contains("active session callback")
+        ));
+        Ok(BeforeAgentStartResult::default())
+    }
+}
+
+struct NestedPromptModel(Mutex<AgentSession>);
+
+#[async_trait::async_trait]
+impl Model for NestedPromptModel {
+    async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+        assert_eq!(
+            Box::pin(self.0.lock().await.prompt("inner")).await?,
+            "answer"
+        );
+        FixtureModel::default().stream(request).await
+    }
+}
+
+#[test]
+fn nested_session_callback_rejects_waiting_for_the_outer_operation() {
+    // Two complete SDK prompts share this thread's debug-build stack.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run_nested_prompt()));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn run_nested_prompt() {
+    let hook = Arc::new(NestedIdleHook::default());
+    let inner = SessionBuilder::new(Arc::new(FixtureModel::default()), "fixture")
+        .extension(hook.clone())
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let mut outer = SessionBuilder::new(Arc::new(NestedPromptModel(Mutex::new(inner))), "fixture")
+        .limits(Limits {
+            model_timeout: Duration::from_secs(30),
+            ..Limits::default()
+        })
+        .in_memory()
+        .unwrap();
+    assert!(hook.outer.set(outer.controls()).is_ok());
+
+    let answer = timeout(Duration::from_secs(2), Box::pin(outer.prompt("outer")))
+        .await
+        .expect("the nested callback waited for the outer prompt")
+        .unwrap();
+    assert_eq!(answer, "answer");
 }
 
 #[derive(Default)]

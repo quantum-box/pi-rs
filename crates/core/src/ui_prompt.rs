@@ -123,7 +123,7 @@ mod native {
             let (sender, mut queue) = mpsc::channel::<Delivery>(EVENT_CAPACITY);
             let errors = ObserverErrors::default();
             let reported = errors.clone();
-            let task = tokio::spawn(async move {
+            let task = tokio::spawn(crate::sdk::inherit_activity(async move {
                 while let Some(Delivery { observer, event }) = queue.recv().await {
                     crate::lifecycle::notify(
                         &observer.registry,
@@ -147,7 +147,7 @@ mod native {
                     )
                     .await;
                 }
-            });
+            }));
             Self {
                 queue: Some(sender),
                 task,

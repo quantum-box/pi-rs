@@ -189,7 +189,7 @@ pub fn session_state_from_session(session: AgentSession) -> AppState {
     }
 }
 
-/// Install the fixture's state and a handler containing its three commands.
+/// Install the fixture's state and a handler containing its four commands.
 /// This replaces any prior invoke handler; use `session_state` and register all
 /// public commands in one handler when composing with application commands.
 pub fn configure<R: tauri::Runtime>(
@@ -202,6 +202,7 @@ pub fn configure<R: tauri::Runtime>(
         .invoke_handler(tauri::generate_handler![
             commands::prompt,
             commands::abort,
+            commands::wait_for_idle,
             commands::close
         ]))
 }

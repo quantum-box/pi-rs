@@ -140,13 +140,17 @@ pub struct SdkCompactionResult {
 }
 
 tokio::task_local! {
-    static COMPACTION_EVENTS: RefCell<CompactionPublication>;
+    static COMPACTION_EVENTS: CompactionScope;
+}
+
+struct CompactionScope {
+    context: Arc<ActivityContext>,
+    publication: RefCell<CompactionPublication>,
 }
 
 // One scope covers one SDK operation. Its drop also runs when the operation
 // is abandoned during a provider call, a retry wait, or an extension hook.
 struct CompactionPublication {
-    activity: Arc<SessionActivity>,
     manual_activity: Option<crate::agent::CompactionActivity>,
     sender: broadcast::WeakSender<Arc<CompactionEvent>>,
     active: Option<crate::CompactionTrigger>,
@@ -209,26 +213,25 @@ impl Drop for CompactionPublication {
     }
 }
 
-fn with_compaction_publication(session: &Session, update: impl FnOnce(&mut CompactionPublication)) {
-    let _ = COMPACTION_EVENTS.try_with(|state| {
-        let mut state = state.borrow_mut();
-        if state
-            .activity
-            .compaction
-            .same_session(&session.compaction_status)
-        {
-            update(&mut state);
+fn with_compaction_publication(
+    session: &Session,
+    update: impl FnOnce(&SessionActivity, &mut CompactionPublication),
+) {
+    let _ = COMPACTION_EVENTS.try_with(|scope| {
+        let activity = &scope.context.activity;
+        if activity.compaction.same_session(&session.compaction_status) {
+            update(activity, &mut scope.publication.borrow_mut());
         }
     });
 }
 
 pub(crate) fn publish_compaction_event(session: &Session, event: impl FnOnce() -> CompactionEvent) {
-    with_compaction_publication(session, |state| state.publish(event));
+    with_compaction_publication(session, |_, state| state.publish(event));
 }
 
 // Keep the committed result across the asynchronous SessionCompact callbacks.
 pub(crate) fn capture_committed_compaction(session: &Session, entry: &Record) {
-    with_compaction_publication(session, |state| {
+    with_compaction_publication(session, |_, state| {
         if state.active.is_some() {
             state.committed = Some(Box::new(SdkCompactionResult {
                 entry: entry.clone(),
@@ -280,20 +283,22 @@ pub(crate) fn publish_compaction_update(
 
 pub(crate) struct ManualCompaction;
 
-pub(crate) fn finish_manual_compaction_activity(session: &Session) {
-    with_compaction_publication(session, |state| {
-        if let Some(manual) = state.manual_activity.take() {
-            drop(manual);
-            if state.activity.is_idle() {
-                state.activity.settled.cancel();
-            }
+pub(crate) fn publish_manual_compaction_end(
+    session: &Session,
+    event: impl FnOnce() -> CompactionEvent,
+) {
+    with_compaction_publication(session, |activity, state| {
+        let was_compacting = state.manual_activity.take().is_some();
+        state.publish(event);
+        if was_compacting && activity.is_idle() {
+            activity.settled.cancel();
         }
     });
 }
 
 impl ManualCompaction {
     pub(crate) fn start(journal: &Session) {
-        with_compaction_publication(journal, |state| {
+        with_compaction_publication(journal, |_, state| {
             state.manual_activity = Some(journal.compaction_status.begin());
         });
         publish_compaction_update(
@@ -309,7 +314,6 @@ impl ManualCompaction {
         cancel: &CancellationToken,
         result: &Result<()>,
     ) {
-        finish_manual_compaction_activity(journal);
         let reason = crate::CompactionTrigger::Manual;
         match result {
             Ok(()) => {
@@ -318,7 +322,7 @@ impl ManualCompaction {
                     .rev()
                     .find(|record| matches!(record.event, crate::Event::Compacted { .. }))
                 {
-                    publish_compaction_event(journal, || CompactionEvent::Ended {
+                    publish_manual_compaction_end(journal, || CompactionEvent::Ended {
                         reason,
                         result: Some(Box::new(SdkCompactionResult {
                             entry: entry.clone(),
@@ -336,7 +340,7 @@ impl ManualCompaction {
             }
             Err(error) => {
                 let aborted = cancel.is_cancelled() || matches!(error, Error::Cancelled);
-                publish_compaction_event(journal, || CompactionEvent::Ended {
+                publish_manual_compaction_end(journal, || CompactionEvent::Ended {
                     reason,
                     result: None,
                     aborted,
@@ -392,8 +396,53 @@ impl SessionActivity {
     }
 }
 
+struct ActivityContext {
+    activity: Arc<SessionActivity>,
+    parent: Option<Arc<Self>>,
+    depth: usize,
+}
+
+impl ActivityContext {
+    fn enter(activity: Arc<SessionActivity>) -> Arc<Self> {
+        let parent = Self::current();
+        let depth = parent.as_ref().map_or(0, |parent| parent.depth + 1);
+        Arc::new(Self {
+            activity,
+            parent,
+            depth,
+        })
+    }
+
+    fn current() -> Option<Arc<Self>> {
+        let published = COMPACTION_EVENTS
+            .try_with(|scope| scope.context.clone())
+            .ok();
+        let scoped = SDK_ACTIVITY.try_with(Clone::clone).ok().flatten();
+        // Runs use the existing compaction task-local to keep their future
+        // stack small. Other operations and spawned callbacks use SDK_ACTIVITY.
+        if let Some(scoped) = scoped
+            && published
+                .as_ref()
+                .is_none_or(|published| scoped.depth >= published.depth)
+        {
+            return Some(scoped);
+        }
+        published
+    }
+
+    fn contains(&self, activity: &Arc<SessionActivity>) -> bool {
+        std::iter::successors(Some(self), |context| context.parent.as_deref())
+            .any(|context| Arc::ptr_eq(&context.activity, activity))
+    }
+}
+
 tokio::task_local! {
-    static SDK_ACTIVITY: Arc<SessionActivity>;
+    static SDK_ACTIVITY: Option<Arc<ActivityContext>>;
+}
+
+/// Capture the caller's SDK operations before handing a callback to another task.
+pub(crate) fn inherit_activity<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    SDK_ACTIVITY.scope(ActivityContext::current(), future)
 }
 
 type SessionActivitySlot = Arc<Mutex<Option<Arc<SessionActivity>>>>;
@@ -405,7 +454,9 @@ struct RegisteredActivity {
 
 impl RegisteredActivity {
     async fn scope<F: Future>(&self, future: F) -> F::Output {
-        SDK_ACTIVITY.scope(self.handles.clone(), future).await
+        SDK_ACTIVITY
+            .scope(Some(ActivityContext::enter(self.handles.clone())), future)
+            .await
     }
 }
 
@@ -440,14 +491,16 @@ impl SessionEvents {
     ) -> T {
         COMPACTION_EVENTS
             .scope(
-                RefCell::new(CompactionPublication {
-                    activity: activity.handles.clone(),
-                    manual_activity: None,
-                    sender: self.compaction.clone(),
-                    active: None,
-                    committed: None,
-                    retrying: false,
-                }),
+                CompactionScope {
+                    context: ActivityContext::enter(activity.handles.clone()),
+                    publication: RefCell::new(CompactionPublication {
+                        manual_activity: None,
+                        sender: self.compaction.clone(),
+                        active: None,
+                        committed: None,
+                        retrying: false,
+                    }),
+                },
                 future,
             )
             .await
@@ -1691,16 +1744,8 @@ impl SessionControl {
             let Some(activity) = slot.as_ref().filter(|activity| !activity.is_idle()) else {
                 return Ok(());
             };
-            let same_activity = SDK_ACTIVITY
-                .try_with(|current| Arc::ptr_eq(current, activity))
-                .unwrap_or(false)
-                || COMPACTION_EVENTS
-                    .try_with(|state| {
-                        state
-                            .try_borrow()
-                            .is_ok_and(|state| Arc::ptr_eq(&state.activity, activity))
-                    })
-                    .unwrap_or(false);
+            let same_activity =
+                ActivityContext::current().is_some_and(|context| context.contains(activity));
             if same_activity || self.callback_scope().is_some() {
                 return Err(Error::Config(
                     "cannot wait for idle from an active session callback".into(),
@@ -4364,9 +4409,9 @@ impl AgentSession {
             let _ = send.send(ReloadShutdown { result, retired });
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        tokio::spawn(shutdown);
+        tokio::spawn(inherit_activity(shutdown));
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        wasm_bindgen_futures::spawn_local(shutdown);
+        wasm_bindgen_futures::spawn_local(inherit_activity(shutdown));
 
         self.finish_reload_shutdown().await?;
         if reload.token.is_cancelled() {
@@ -4471,9 +4516,9 @@ impl AgentSession {
                     && let Some(cleanup) = defer_legacy_shutdown(extension, owner, timeout)
                 {
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                    tokio::spawn(cleanup);
+                    tokio::spawn(inherit_activity(cleanup));
                     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-                    wasm_bindgen_futures::spawn_local(cleanup);
+                    wasm_bindgen_futures::spawn_local(inherit_activity(cleanup));
                 }
                 Err("extension shutdown timed out".into())
             }
@@ -6064,16 +6109,18 @@ impl AgentSession {
         }
     }
     pub fn compact(&mut self, compaction: Compaction) -> Result<()> {
+        let context = ActivityContext::current();
         std::thread::scope(|scope| {
             scope
-                .spawn(|| {
+                .spawn(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .map_err(|error| {
                             Error::Config(format!("could not start compaction runtime: {error}"))
                         })?;
-                    let result = runtime.block_on(self.compact_with_hooks(compaction));
+                    let result = runtime
+                        .block_on(SDK_ACTIVITY.scope(context, self.compact_with_hooks(compaction)));
                     // A timed-out extension may have spawned blocking work that
                     // cannot be cancelled. Do not wait forever for it at shutdown.
                     runtime.shutdown_timeout(std::time::Duration::from_millis(100));
@@ -6312,9 +6359,9 @@ impl AgentSession {
                 );
             };
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            tokio::spawn(shutdown);
+            tokio::spawn(inherit_activity(shutdown));
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            wasm_bindgen_futures::spawn_local(shutdown);
+            wasm_bindgen_futures::spawn_local(inherit_activity(shutdown));
         }
 
         let Some(shutdown) = &mut self.close_shutdown else {

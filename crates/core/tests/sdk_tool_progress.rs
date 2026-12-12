@@ -1,11 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use pi_rs_core::{
-    AgentSession, ContextContent, CustomMessage, CustomMessageDelivery, Event, Extension,
-    ExtensionState, InputAction, InputEvent, Message, Model, ModelEvent, ModelRequest, ModelStream,
-    Outcome, Registry, RegistryUpdate, SessionBuilder, SessionEvent, ThinkingLevelBinding,
-    ThinkingLevelCapabilities, Tool, ToolCall, ToolContext, ToolHost, ToolSpec,
+    AgentSession, ContextContent, CustomMessage, CustomMessageDelivery, Error, Event, Extension,
+    ExtensionState, InputAction, InputEvent, LifecycleEvent, Limits, Message, Model, ModelEvent,
+    ModelRequest, ModelStream, Outcome, Registry, RegistryUpdate, SessionBuilder, SessionControl,
+    SessionEvent, ThinkingLevelBinding, ThinkingLevelCapabilities, Tool, ToolCall, ToolContext,
+    ToolHost, ToolSpec,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -80,6 +81,79 @@ impl Tool for ProgressTool {
         }
         Outcome::Succeeded("settled".into())
     }
+}
+
+#[derive(Default)]
+struct IdleProgressHook {
+    control: OnceLock<SessionControl>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl Extension for IdleProgressHook {
+    fn id(&self) -> &str {
+        "idle-progress-fixture"
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(ProgressTool {
+            name: "idle-progress",
+            release: Some(self.release.clone()),
+        })]
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_tool_execution_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_tool_execution_updates(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &LifecycleEvent,
+        _: Option<&ExtensionState>,
+    ) -> pi_rs_core::ExtensionResult<()> {
+        if matches!(event, LifecycleEvent::ToolExecutionUpdate { .. }) {
+            let control = self.control.get().unwrap();
+            assert!(!control.is_idle().unwrap());
+            assert!(matches!(
+                control.wait_for_idle().await,
+                Err(Error::Config(message)) if message.contains("active session callback")
+            ));
+            self.release.notify_one();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn spawned_progress_hook_rejects_waiting_for_its_own_session() {
+    let hook = Arc::new(IdleProgressHook::default());
+    let mut session = SessionBuilder::new(Arc::new(ProgressModel("idle-progress")), "fixture")
+        .limits(Limits {
+            model_timeout: Duration::from_secs(30),
+            ..Limits::default()
+        })
+        .extension(hook.clone())
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    assert!(hook.control.set(session.controls()).is_ok());
+
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        Box::pin(session.prompt("report progress")),
+    )
+    .await
+    .expect("the progress hook waited for its own prompt")
+    .unwrap();
+    assert_eq!(answer, "done");
 }
 
 struct ProgressExtension {
