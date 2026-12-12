@@ -1071,6 +1071,15 @@ continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
 
+### SDK response retry attempt
+
+Pi exposes the current response retry attempt separately from whether the
+session is waiting in backoff. The Rust SDK provides both through
+`SessionControl::retry_attempt()` and `SessionControl::is_retrying()`. The
+attempt is one-based, remains available while the retried response runs, and
+returns to zero after success, failure or cancellation. Compaction and branch
+summarization report their own retries through the existing event APIs.
+
 ### SDK compaction events
 
 The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual
@@ -5142,12 +5151,12 @@ exposure.
 ### SDK queued input inspection
 
 Pi exposes the pending steering and follow-up text and each queue's delivery
-mode. The owned Rust SDK exposes `AgentSession::queued_inputs` and
-`AgentSession::queue_mode` for a host to inspect the active branch. The input
-snapshot preserves queue IDs, kinds and images, including after reopening a
-session. It reflects committed journal state. Input still in the SDK control
-channel appears once committed, and a journal in use returns the same busy error
-as other synchronous snapshots.
+mode. The Rust SDK exposes `AgentSession::queue_snapshot` and
+`SessionControl::queue_snapshot`, returning the selected branch's committed
+IDs, kinds, text and images alongside both queue modes. A cloned control reads
+the snapshot during a model response or an extension callback, even while the
+owner holds the journal. Inputs waiting in the control channel appear when
+committed. The individual owned queue accessors also remain available.
 
 Clearing through idle `AgentSession::clear_queued_inputs` or active
 `SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`

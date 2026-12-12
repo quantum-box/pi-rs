@@ -121,6 +121,14 @@ impl<T: Into<QueuedMessage>> From<T> for AgentInput {
     }
 }
 
+/// The committed steering and follow-up queue of the selected session branch.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SessionQueueSnapshot {
+    pub inputs: Vec<QueuedMessage>,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+}
+
 /// A queued message extends the existing text input without changing its shape.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct QueuedMessage {
