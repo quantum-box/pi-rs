@@ -2065,6 +2065,17 @@ lookups. Retained clients keep their original credentials and exact routes.
 The SDK rebuild is explicit and performs no provider discovery or OAuth
 refresh. See [the embedding guide](sdk-embedding.md#reload-saved-keys-and-model-routes).
 
+### Native SDK model availability
+
+Pi's model registry exposes `getAll` for known models and `getAvailable` for
+its current availability snapshot. Native hosts that supply model
+definitions can use `ModelClientFactory::catalog_availability` to obtain a ready catalog
+and an ordered list of model identities missing an exact provider/endpoint
+credential binding. This covers local configuration for a picker. Provider credential
+validation and availability refresh remain with the host. The strict
+`ModelClientFactory::catalog` build continues to require every binding.
+[Pinned Pi model registry](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/model-registry.ts#L64-L85)
+
 ### Native SDK model file catalogs
 
 Embedded hosts can build an immutable catalog with

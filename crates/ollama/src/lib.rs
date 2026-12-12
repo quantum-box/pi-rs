@@ -211,6 +211,22 @@ impl Ollama {
 
     /// Accept a loopback HTTP service or a TLS-protected relay, without redirects or proxy discovery.
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_cache_preference(endpoint, token, || {
+            std::env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long")
+        })
+    }
+
+    /// Construct an explicit-route client with the default prompt cache retention
+    /// and no environment configuration.
+    pub fn new_without_environment(endpoint: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_cache_preference(endpoint, token, || false)
+    }
+
+    fn new_with_cache_preference(
+        endpoint: &str,
+        token: Option<String>,
+        long_prompt_cache: impl FnOnce() -> bool,
+    ) -> Result<Self> {
         let openai_endpoint = endpoint.contains("api.openai.com");
         let endpoint =
             Url::parse(endpoint).map_err(|_| Error::Config("invalid model endpoint".into()))?;
@@ -243,8 +259,7 @@ impl Ollama {
             headers: HeaderMap::new(),
             cache_retention: CacheRetention::None,
             prompt_cache_key_enabled: openai_endpoint,
-            prompt_cache_long: openai_endpoint
-                && std::env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long"),
+            prompt_cache_long: openai_endpoint && long_prompt_cache(),
             session_cache_key: None,
             reasoning_effort: None,
             template_reasoning_effort: None,
@@ -3042,6 +3057,17 @@ mod content_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn explicit_chat_constructor_keeps_default_openai_cache_retention() {
+        let client = Ollama::new_without_environment(
+            "https://fixture.invalid/api.openai.com/v1/chat/completions",
+            None,
+        )
+        .unwrap();
+        assert!(client.prompt_cache_key_enabled);
+        assert!(!client.prompt_cache_long);
+    }
 
     #[test]
     fn chat_prompt_cache_policy_is_part_of_recovery_identity() {
