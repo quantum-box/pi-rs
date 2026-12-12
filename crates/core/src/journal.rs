@@ -470,6 +470,16 @@ pub struct Record {
     pub event: Event,
 }
 
+/// A user message that a host can select as the starting point for a fork.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkMessage {
+    /// The source journal ID accepted by the SDK's fork operations.
+    pub entry_id: u64,
+    /// The original user text, with image content omitted.
+    pub text: String,
+}
+
 impl Record {
     /// Whether this record and its metadata encode an SDK thinking-only change.
     pub fn is_sdk_thinking_selection(&self, metadata: &serde_json::Value) -> bool {
@@ -744,6 +754,7 @@ impl SessionStore for ClosedStore {
 }
 
 pub struct Session {
+    pub(crate) compaction_status: crate::agent::CompactionStatus,
     auto_compaction: crate::AutoCompactionControl,
     retry: crate::RetryControl,
     pub(crate) live_model: Option<crate::LiveModelControl>,
@@ -768,6 +779,7 @@ impl Session {
     /// independently of the live store.
     pub(crate) fn extension_boundary_snapshot(&self) -> Self {
         Self {
+            compaction_status: Default::default(),
             auto_compaction: self.auto_compaction.clone(),
             retry: self.retry.clone(),
             live_model: None,
@@ -952,6 +964,7 @@ impl Session {
         let head = validated_head(&records)?;
         restore_imported_compaction_prompts(&mut records);
         let mut session = Self {
+            compaction_status: Default::default(),
             auto_compaction: crate::AutoCompactionControl::default(),
             retry: crate::RetryControl::default(),
             live_model: None,
@@ -1592,6 +1605,41 @@ impl Session {
 
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    /// List original, nonempty user text in journal order across all branches.
+    pub fn fork_messages(&self) -> Result<Vec<ForkMessage>> {
+        let conversion_counts = self.validated_pi_conversion_counts()?;
+        let mut converted_through = 0;
+        let mut messages = Vec::new();
+        for record in &self.records {
+            if record.id <= converted_through {
+                continue;
+            }
+            let event = if let Some(&count) = conversion_counts.get(&record.id) {
+                // Use the visible source ID and read its verified native text.
+                // The derived records must not become separate choices.
+                converted_through = record.id + count;
+                if count == 0
+                    || !matches!(&record.event, Event::SourceEntry { entry, .. }
+                        if entry["type"] == "message" && entry["message"]["role"] == "user")
+                {
+                    continue;
+                }
+                &self.records[record.id as usize].event
+            } else {
+                &record.event
+            };
+            if let Event::User { content, .. } | Event::UserWithImages { content, .. } = event
+                && !content.is_empty()
+            {
+                messages.push(ForkMessage {
+                    entry_id: record.id,
+                    text: content.clone(),
+                });
+            }
+        }
+        Ok(messages)
     }
 
     pub fn branch(&self) -> Vec<&Record> {
@@ -2829,12 +2877,20 @@ impl Session {
         ensure_settled(self.operations())
     }
 
-    pub(crate) fn ensure_reloadable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Session(
                 "journal write failed; reopen before continuing".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_idle_extension_work(
+        &self,
+        pending_work_error: &'static str,
+    ) -> Result<()> {
+        self.ensure_writable()?;
         self.ensure_settled()?;
         let interrupted_run = self
             .branch()
@@ -2872,9 +2928,7 @@ impl Session {
             || self.pending_custom_trigger().is_some()
             || crate::agent::resumable_compaction_run(self).is_some()
         {
-            return Err(Error::Session(
-                "resume pending session work before reloading extensions".into(),
-            ));
+            return Err(Error::Session(pending_work_error.into()));
         }
         Ok(())
     }
@@ -3972,11 +4026,7 @@ impl Session {
         if advisory && !self.store.supports_record_metadata() {
             metadata = None;
         }
-        if self.poisoned {
-            return Err(Error::Session(
-                "journal write failed; reopen before continuing".into(),
-            ));
-        }
+        self.ensure_writable()?;
         // Reject unsupported metadata before appending even implicit marker
         // records. No write was attempted, so the journal remains usable.
         if metadata.is_some() && !self.store.supports_record_metadata() {

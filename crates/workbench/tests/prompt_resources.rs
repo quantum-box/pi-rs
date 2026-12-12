@@ -586,6 +586,99 @@ async fn combined_resource_snapshot_reaches_the_model_in_pi_section_order() {
     assert!(error.contains("resource grant must be absolute"));
 }
 
+#[tokio::test]
+async fn reloading_package_resources_installs_the_snapshot_and_preserves_history() {
+    use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let system = root.join("SYSTEM.md");
+    fs::write(&system, "before reload").unwrap();
+    let mut grants = ResourceReadGrants::default();
+    grants.prompts.global = Some(root.to_owned());
+    let before_root = root.join("before");
+    let after_root = root.join("after");
+    for directory in [&before_root, &after_root] {
+        fs::create_dir_all(directory.join("prompts")).unwrap();
+        fs::create_dir_all(directory.join("themes")).unwrap();
+    }
+    fs::write(before_root.join("prompts/before.md"), "old template").unwrap();
+    fs::write(after_root.join("prompts/after.md"), "new template").unwrap();
+    fs::write(
+        before_root.join("themes/dark.json"),
+        include_str!("../assets/themes/dark.json"),
+    )
+    .unwrap();
+    let after_theme = after_root.join("themes/light.json");
+    fs::write(&after_theme, "malformed").unwrap();
+
+    let factory = ResourceFactory::default();
+    let mut active = factory
+        .load_with_package_provenance(&grants, &[], std::slice::from_ref(&before_root))
+        .unwrap();
+    let model = std::sync::Arc::new(Capture::default());
+    let mut session = active
+        .0
+        .resources
+        .apply(
+            pi_rs::SessionBuilder::new(model.clone(), "fixture"),
+            "default",
+            root,
+            None,
+        )
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let id = session.session_id().unwrap();
+    session.prompt("first").await.unwrap();
+    let history = session.messages().unwrap();
+
+    fs::write(system, "after reload").unwrap();
+    assert!(
+        factory
+            .load_with_package_provenance(&grants, &[], std::slice::from_ref(&after_root))
+            .is_err()
+    );
+    assert!(
+        session
+            .configured_system_prompt()
+            .starts_with("before reload")
+    );
+    assert_eq!(active.0.resources.templates[0].body, "old template");
+
+    fs::write(&after_theme, include_str!("../assets/themes/light.json")).unwrap();
+    let mut replacement = factory
+        .load_with_package_provenance(&grants, &[], std::slice::from_ref(&after_root))
+        .unwrap();
+    let update = replacement
+        .0
+        .resources
+        .reload_update(pi_rs::Registry::default(), "default", root, None)
+        .unwrap();
+    session
+        .reload_with_host_state(&update, &mut active, &mut replacement)
+        .await
+        .unwrap();
+    assert_eq!(session.session_id().unwrap(), id);
+    assert_eq!(session.messages().unwrap(), history);
+    assert_eq!(active.0.resources.templates[0].body, "new template");
+    assert_eq!(active.0.resources.themes.themes()[0].path(), after_theme);
+    assert_eq!(
+        active.1.prompts[0].path,
+        after_root.join("prompts/after.md")
+    );
+    assert_eq!(replacement.0.resources.templates[0].body, "old template");
+
+    session.prompt("second").await.unwrap();
+    let requests = model.0.lock().unwrap();
+    for (request, prefix) in requests.iter().zip(["before reload", "after reload"]) {
+        assert!(request.messages.iter().any(
+            |message| matches!(message, pi_rs::Message::System { content } if content.starts_with(prefix))
+        ));
+    }
+    assert_eq!(requests.len(), 2);
+}
+
 #[test]
 fn combined_prompt_distinguishes_empty_append_literals_and_files() {
     use pi_rs_workbench::prompt_resources::{ExplicitPromptResourceFactory, PromptInput};

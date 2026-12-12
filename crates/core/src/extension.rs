@@ -564,6 +564,10 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+    /// Result schemas for callable tools that declare their programmatic output.
+    fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        BTreeMap::new()
+    }
     fn supports_progress(&self) -> bool {
         false
     }
@@ -718,6 +722,10 @@ pub trait ToolHost: Send + Sync {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// JSON Schema for the value the tool returns to a Codemode script.
+    fn script_output_schema(&self) -> Option<Arc<Value>> {
+        None
+    }
     /// Optional owner-supplied presentation for this tool.
     fn tool_renderers(&self) -> Option<crate::ToolRenderers> {
         None
@@ -1823,6 +1831,20 @@ pub trait Extension: Send + Sync {
         Ok(None)
     }
 
+    /// Opt in to display-only transformations of fallback custom-message Markdown.
+    fn handles_custom_markdown_transform(&self) -> bool {
+        false
+    }
+
+    /// Transform the fallback body of a visible custom message for display.
+    async fn transform_custom_markdown(
+        &self,
+        _markdown: &str,
+        _context: &crate::CustomMarkdownTransformContext,
+    ) -> ExtensionResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Opt in to observing HTTP metadata before consuming a provider response body.
     fn handles_after_provider_response(&self) -> bool {
         false
@@ -2594,14 +2616,16 @@ impl Registry {
 
     /// Snapshot Markdown transformers in extension load order.
     pub fn markdown_transformers(&self) -> crate::MarkdownTransformers {
-        crate::MarkdownTransformers {
-            extensions: self
-                .extensions
-                .iter()
-                .filter(|extension| extension.handles_markdown_transform())
-                .cloned()
-                .collect(),
+        let mut transformers = crate::MarkdownTransformers::default();
+        for extension in &self.extensions {
+            if extension.handles_markdown_transform() {
+                transformers.extensions.push(extension.clone());
+            }
+            if extension.handles_custom_markdown_transform() {
+                transformers.custom_extensions.push(extension.clone());
+            }
         }
+        transformers
     }
 
     /// Whether a registered extension without a source path is a host built-in.
@@ -3135,7 +3159,20 @@ impl Registry {
         session: &mut crate::Session,
         timeout: std::time::Duration,
         observer: &mut crate::Observer<'_>,
+        on_error: impl FnMut(&str, &str),
+    ) -> Result<Vec<ExtensionResources>> {
+        self.discover_resources_in_session_scoped(event, session, timeout, observer, on_error, None)
+            .await
+    }
+
+    pub(crate) async fn discover_resources_in_session_scoped(
+        &self,
+        event: &ResourceDiscoveryEvent,
+        session: &mut crate::Session,
+        timeout: std::time::Duration,
+        observer: &mut crate::Observer<'_>,
         mut on_error: impl FnMut(&str, &str),
+        control: Option<(&crate::sdk::SessionControl, &crate::CancellationToken)>,
     ) -> Result<Vec<ExtensionResources>> {
         let states = session.extension_states();
         let mut result = Vec::new();
@@ -3144,22 +3181,37 @@ impl Registry {
             .iter()
             .filter(|item| item.handles_resource_discovery())
         {
-            let (sender, incoming) = tokio::sync::mpsc::channel(32);
-            let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
-            let host = Arc::new(SessionEntryHost {
-                messages: Arc::new(crate::agent::LifecycleMessageHost {
-                    sender,
-                    idle: true,
-                    classifier: self.classifier.clone(),
-                }),
-                entries: entry_sender,
-            });
-            let future = platform_time::timeout(
-                timeout,
-                extension.discover_resources_with_host(event, states.get(extension.id()), host),
-            );
-            let outcome =
-                drive_session_entry_callback(session, observer, incoming, entries, future).await?;
+            let discover = |host| {
+                platform_time::timeout(
+                    timeout,
+                    extension.discover_resources_with_host(event, states.get(extension.id()), host),
+                )
+            };
+            let outcome = if let Some((control, cancellation)) = control {
+                control
+                    .run_scoped_idle_callback(
+                        session,
+                        &states,
+                        self.classifier.clone(),
+                        cancellation,
+                        observer,
+                        discover,
+                    )
+                    .await?
+            } else {
+                let (sender, incoming) = tokio::sync::mpsc::channel(32);
+                let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
+                let host = Arc::new(SessionEntryHost {
+                    messages: Arc::new(crate::agent::LifecycleMessageHost {
+                        sender,
+                        idle: true,
+                        classifier: self.classifier.clone(),
+                    }),
+                    entries: entry_sender,
+                });
+                drive_session_entry_callback(session, observer, incoming, entries, discover(host))
+                    .await?
+            };
             match outcome {
                 Ok(Ok(resources)) => result.push(ExtensionResources {
                     extension_id: extension.id().into(),
