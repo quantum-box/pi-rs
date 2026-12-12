@@ -5589,6 +5589,7 @@ mod estimation_tests {
             .with_model_options(&args, false)
             .unwrap();
         let model = super::super::image_policy::WorkbenchModel {
+            prompt_models: None,
             strict_policy: None,
             client,
             block_images: false,
