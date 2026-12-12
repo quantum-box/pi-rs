@@ -149,6 +149,8 @@ pub struct Line {
     pub spans: Vec<Span>,
     pub background: Option<Color>,
     pub image: Option<super::images::Placement>,
+    // Carried only by live preview rows until the frontend flushes their frame.
+    pub(crate) edit_preview_frame: Option<uuid::Uuid>,
 }
 impl Line {
     pub fn plain(text: &str, color: Color) -> Self {
@@ -156,6 +158,7 @@ impl Line {
             spans: vec![Span::new(text, color)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn themed(text: &str, theme: &Theme, role: &str) -> Self {
@@ -163,6 +166,7 @@ impl Line {
             spans: vec![Span::themed(text, theme, role)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn style_bytes(&mut self, bytes: Range<usize>, style: impl Fn(&mut Span)) {
@@ -385,6 +389,7 @@ pub enum ToolPart {
         text: String,
         is_error: bool,
         omitted: bool,
+        awaiting_frame: Option<uuid::Uuid>,
     },
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
@@ -931,10 +936,11 @@ impl Entry {
                         text,
                         is_error,
                         omitted,
-                    } => Some((text, *is_error, *omitted)),
+                        awaiting_frame,
+                    } => Some((text, *is_error, *omitted, *awaiting_frame)),
                     _ => None,
                 });
-                let role = if let Some((_, is_error, omitted)) = preview.filter(|_| !*finished) {
+                let role = if let Some((_, is_error, omitted, _)) = preview.filter(|_| !*finished) {
                     if omitted {
                         "toolPendingBg"
                     } else if is_error {
@@ -992,18 +998,26 @@ impl Entry {
                 let custom_result = rendered
                     .as_ref()
                     .and_then(|rendered| rendered.result.as_ref());
-                if let Some((text, is_error, omitted)) = preview
-                    && (omitted
+                if let Some((text, is_error, omitted, awaiting_frame)) = preview
+                    && (!*finished
+                        || omitted
+                        || (is_error && custom_result.is_none())
                         || rendered
                             .as_ref()
                             .is_none_or(|rendered| rendered.call.is_none()))
                 {
+                    let first = lines.len();
                     if omitted {
                         lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
                     } else if is_error {
                         lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
                     } else {
                         lines.extend(super::diff::render_numbered(text, theme, inner));
+                    }
+                    if !*finished && awaiting_frame.is_some() {
+                        for line in &mut lines[first..] {
+                            line.edit_preview_frame = awaiting_frame;
+                        }
                     }
                     lines.push(Line::default());
                 }

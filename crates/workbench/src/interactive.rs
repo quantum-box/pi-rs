@@ -4616,6 +4616,7 @@ impl View {
                         text,
                         is_error,
                         omitted,
+                        ..
                     } = &part
                         && (*omitted || *failed)
                     {
@@ -4786,6 +4787,9 @@ render_call_id: None,
                         text: text.to_owned(),
                         is_error: value["isError"] == true,
                         omitted: value["omitted"] == true,
+                        awaiting_frame: (value["awaitFrame"] == true)
+                            .then(|| operation.parse().ok())
+                            .flatten(),
                     });
                 }
             }
@@ -5254,7 +5258,35 @@ render_call_id: None,
         true
     }
 
-    fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
+    fn take_presented_edit_previews(&mut self, lines: &[Line]) -> BTreeSet<uuid::Uuid> {
+        let operations: BTreeSet<_> = lines
+            .iter()
+            .filter_map(|line| line.edit_preview_frame)
+            .collect();
+        if !operations.is_empty() {
+            for entry in &mut self.lines {
+                if let Entry::Tool { parts, .. } = entry {
+                    for part in parts {
+                        if let ToolPart::EditPreview { awaiting_frame, .. } = part
+                            && awaiting_frame
+                                .is_some_and(|operation| operations.contains(&operation))
+                        {
+                            *awaiting_frame = None;
+                        }
+                    }
+                }
+            }
+        }
+        operations
+    }
+
+    fn draw(
+        &mut self,
+        args: &Cli,
+        theme: &Theme,
+        busy: bool,
+        keys: &Keys,
+    ) -> Result<BTreeSet<uuid::Uuid>> {
         let _strike_budget = crate::ui::strike::frame_budget();
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.expand_key = keys.first_binding("app.tools.expand");
@@ -5291,7 +5323,7 @@ render_call_id: None,
                 }
             }
             output.finish()?;
-            return Ok(());
+            return Ok(Default::default());
         }
         self.fullscreen_width = width;
         let scrollbar_mode = args
@@ -5606,7 +5638,7 @@ render_call_id: None,
             }
         }
         out.finish()?;
-        Ok(())
+        Ok(self.take_presented_edit_previews(&lines[start..end]))
     }
     fn finish_regular(&mut self) -> Result<()> {
         if self.regular.started {
@@ -5853,7 +5885,7 @@ render_call_id: None,
         busy: bool,
         keys: &Keys,
         color_mode: ColorMode,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<uuid::Uuid>> {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
         let height = usize::from(height.max(7));
@@ -6138,7 +6170,7 @@ render_call_id: None,
         }
         self.regular.started = true;
         out.finish()?;
-        Ok(())
+        Ok(self.take_presented_edit_previews(&active))
     }
 }
 
@@ -8384,7 +8416,14 @@ pub(super) async fn run(
                     .status_refresh_wait(now, last_frame, frame_interval)
                     .is_zero())
         {
-            view.draw(&args, &theme, busy, &keys)?;
+            let presented = view.draw(&args, &theme, busy, &keys)?;
+            if let Some(active) = &mut worker {
+                for operation in presented {
+                    let _ = active.send(json!({
+                        "type": "edit_preview_presented", "operation_id": operation,
+                    }));
+                }
+            }
             dirty = false;
             last_frame = Instant::now();
             if !radius_startup_checked
@@ -10378,8 +10417,8 @@ fn finish_model_selector(
         );
     }
 
-    let provider =
-        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
+    let provider = super::model_selection::qualified_model(&query, &args.model_profiles)
+        .map(|(provider, _)| provider);
     let mut picker = Picker::select_models(models, presentation, query.clone());
     if let Some(provider) = provider
         && !picker.focus_model_provider(provider.id())
@@ -13477,7 +13516,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let models = vec![
+            "relay/query-v2".to_owned(),
+            "gateway/relay/query".to_owned(),
+        ];
         let mut view = View::default();
         let keys = Keys::default();
 
@@ -13485,12 +13527,16 @@ mod tests {
             ("relay/query", "relay/query-v2"),
             ("query", "gateway/relay/query"),
         ] {
-            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into())
+                .unwrap();
             let picker = view.picker.as_mut().unwrap();
-            assert!(matches!(
-                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
-                Input::Select(Selection::Model(model)) if model == expected
-            ), "{query}");
+            assert!(
+                matches!(
+                    picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                    Input::Select(Selection::Model(model)) if model == expected
+                ),
+                "{query}"
+            );
         }
     }
 
@@ -16799,6 +16845,49 @@ exit {exit}
             None,
         );
         assert_eq!(text(&view, 1, false).matches("match failed").count(), 1);
+    }
+
+    #[test]
+    fn edit_preview_error_survives_a_call_only_renderer() {
+        use super::*;
+
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"edit-op",
+            "text":"edit match failed","isError":true}),
+        );
+        let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+            panic!("expected edit entry")
+        };
+        *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+            call: Some(pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom call".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::Failed("edit match failed".into()),
+            None,
+        );
+        let text = view.lines[0]
+            .render(&Theme::system(), 80, false, true, Default::default())
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("custom call"), "{text}");
+        assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
     }
 
     #[test]

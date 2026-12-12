@@ -7,8 +7,11 @@ use pi_rs::{
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
+use uuid::Uuid;
 
 pub struct Runtime {
     pub auto_compaction: pi_rs::AutoCompactionControl,
@@ -1583,9 +1586,76 @@ async fn load_configured_extensions(
     Ok(extensions)
 }
 
-struct EditPreview {
+#[derive(Default)]
+pub(super) struct EditPreviewFrames {
+    pending: Mutex<BTreeMap<Uuid, oneshot::Sender<()>>>,
+}
+
+impl EditPreviewFrames {
+    pub(super) fn presented(&self, operation: Uuid) {
+        if let Some(sender) = self
+            .pending
+            .lock()
+            .expect("edit preview frames")
+            .remove(&operation)
+        {
+            let _ = sender.send(());
+        }
+    }
+
+    async fn wait_for_frame(
+        &self,
+        operation: Uuid,
+        cancellation: &CancellationToken,
+        emit: impl FnOnce(),
+    ) -> bool {
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .expect("edit preview frames")
+            .insert(operation, sender);
+        let _pending = PendingEditPreviewFrame {
+            frames: self,
+            operation,
+        };
+        emit();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => false,
+            result = tokio::time::timeout(Duration::from_secs(2), receiver) => matches!(result, Ok(Ok(()))),
+        }
+    }
+}
+
+struct PendingEditPreviewFrame<'a> {
+    frames: &'a EditPreviewFrames,
+    operation: Uuid,
+}
+
+impl Drop for PendingEditPreviewFrame<'_> {
+    fn drop(&mut self) {
+        self.frames
+            .pending
+            .lock()
+            .expect("edit preview frames")
+            .remove(&self.operation);
+    }
+}
+
+pub(super) struct EditPreview {
     workspace: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
+    frames: Arc<EditPreviewFrames>,
+}
+
+impl EditPreview {
+    pub(super) fn new(workspace: std::path::PathBuf, frames: Arc<EditPreviewFrames>) -> Self {
+        Self {
+            workspace,
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            frames,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1806,10 +1876,22 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
             }
             PreviewResult::Cancelled => return,
         };
-        output(json!({
-            "type": "internal_edit_preview", "operationId": context.operation_id,
-            "text": text, "isError": is_error, "omitted": omitted,
-        }));
+        let presented = self
+            .frames
+            .wait_for_frame(context.operation_id, &context.cancellation, || {
+                output(json!({
+                    "type": "internal_edit_preview", "operationId": context.operation_id,
+                    "text": text, "isError": is_error, "omitted": omitted, "awaitFrame": true,
+                }));
+            })
+            .await;
+        if !presented && !context.cancellation.is_cancelled() && !omitted {
+            output(json!({
+                "type": "internal_edit_preview", "operationId": context.operation_id,
+                "text": "Edit preview omitted: terminal did not display it before the deadline.",
+                "omitted": true,
+            }));
+        }
     }
 }
 
@@ -1961,12 +2043,6 @@ async fn configure_after(
         } else {
             Vec::new()
         };
-        if args.terminal_managed_worker {
-            registry.set_authorized_tool_preview(Arc::new(EditPreview {
-                workspace: args.workspace.clone(),
-                slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            }));
-        }
         registry.omit_default_tool_timeout(args.tool_timeout_secs.is_none());
         registry.publish_tool_attempts(
             args.terminal_managed_worker
@@ -2370,6 +2446,25 @@ mod session_lifecycle_tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edit_preview_frame_wait_expires_and_cleans_up() {
+        let frames = EditPreviewFrames::default();
+        let cancellation = CancellationToken::new();
+        let operation = Uuid::new_v4();
+        assert!(
+            !frames
+                .wait_for_frame(operation, &cancellation, || {
+                    frames.presented(Uuid::new_v4());
+                })
+                .await
+        );
+        assert!(frames.pending.lock().unwrap().is_empty());
+
+        let waiting = frames.wait_for_frame(operation, &cancellation, || cancellation.cancel());
+        assert!(!waiting.await);
+        assert!(frames.pending.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]

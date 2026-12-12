@@ -3655,22 +3655,28 @@ A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
 
 The local built-in `edit` also shows a pre-execution preview in the interactive
-terminal, following upstream 075bf722. pi-rs computes it after argument
-normalization and authorization and before execution, after preceding sequential
-tools have run. The preview cannot read a target rejected by a policy hook,
-including nested calls in plan mode. It reads the target without write access and uses the same
-replacement and numbered diff logic as execution. Arrays, single objects,
+terminal, matching the layout and theme roles in upstream Pi at `f7513e1f`.
+Upstream computes its preview asynchronously when call arguments are complete.
+pi-rs computes it after argument normalization and authorization, after preceding
+sequential tools have run. The preview cannot read a target rejected by a policy
+hook, including nested calls in plan mode. It reads the target without write
+access and uses the same replacement and numbered diff logic as execution.
+Arrays, single objects,
 JSON-encoded edits and legacy oldText/newText arguments use the same normalization
 as execution. A readable, read-only file can therefore show a diff before execution
 reports the permissions error. Fully formed calls with match errors show the
 diagnostic in the call panel.
 
-The full bounded diff appears with either `expandTools` setting and either
-terminal mode. A successful execution supplies the definitive diff, and an
-identical preview and execution error appears once. Inactive or replaced tools,
-tools excluded from the current turn (including read-only plan mode), RPC,
-JSON and print modes, and resumed history do not compute live previews.
-Preview computation runs in a separate child process with a five-second
+The full bounded diff appears with either `expandTools` setting in regular and
+fullscreen terminal modes, including new edits in an OSC 7577-restored session.
+The worker waits for acknowledgement that the frontend flushed a frame with
+the preview in the visible transcript. If no frame arrives within two seconds,
+the worker reports the preview as omitted and proceeds. Cancellation during the
+wait prevents dispatch. A successful execution supplies the definitive diff.
+An identical preview and execution error still appears once with a call-only
+renderer. Inactive or replaced tools, tools excluded from the current turn
+(including read-only plan mode), RPC, JSON and print modes, and resumed history
+do not compute live previews. Preview computation runs in a separate child process with a five-second
 deadline, independent of the pre-tool hook timeout. Cancellation or timeout
 terminates the child. One preview process runs at a time per terminal worker.
 The child watches its input pipe so it exits when the worker dies. The slot is
@@ -3685,8 +3691,9 @@ and when a custom tool renderer is active. Unlike upstream, a slow
 preview may therefore be omitted. There is no additional file-size limit.
 Validation errors rejected before authorization appear as execution diagnostics.
 
-The PTY regression holds successive edits before execution and checks each
-numbered diff against the latest file contents.
+PTY checks show fast sequential edit previews in regular and restored fullscreen
+sessions. A worker protocol check holds the frame acknowledgement to verify that
+the file has not changed and that cancellation prevents mutation.
 
 ### Terminal input and redraw checkpoint
 
