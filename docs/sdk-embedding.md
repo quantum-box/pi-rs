@@ -319,6 +319,15 @@ The caller chooses whether to store the fork in memory or at a host-approved
 path. Listing choices makes no model calls and leaves the source journal
 untouched.
 
+### Cancelling branch navigation preparation
+
+Keep a clone of `SessionControl` outside the session mutex to expose a
+Tauri cancel command. Call `abort_branch_summary()` to cancel a pending tree
+preparation hook or branch summarization. The cancellation window closes when
+the branch transition starts committing. A cancelled navigation returns
+`Error::Cancelled` and preserves the current branch. Request accounting and
+extension messages already accepted during preparation remain in the journal.
+
 ## Model cycling
 
 Call `AgentSession::cycle_model` with the current ordered snapshot of models

@@ -203,6 +203,7 @@ async fn cancelling_manual_compaction_clears_status() {
 struct TreeHooks {
     preflight: Gate,
     completion: Gate,
+    preparation_token: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 #[async_trait::async_trait]
@@ -223,9 +224,10 @@ impl Extension for TreeHooks {
         &self,
         preparation: &TreePreparation,
         _: Option<&ExtensionState>,
-        _: &CancellationToken,
+        cancellation: &CancellationToken,
     ) -> ExtensionResult<Option<TreeDecision>> {
         assert!(preparation.user_wants_summary);
+        *self.preparation_token.lock().unwrap() = Some(cancellation.clone());
         self.preflight.block().await;
         Ok(None)
     }
@@ -287,6 +289,16 @@ async fn branch_compaction_status_ends_before_the_session_tree_hook() {
 
     hooks.completion.wait(navigation.as_mut()).await;
     assert!(!control.is_compacting().unwrap());
+    control.abort_branch_summary();
+    assert!(
+        !hooks
+            .preparation_token
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_cancelled()
+    );
     hooks.completion.open();
 
     let result = timeout(TIMEOUT, navigation).await.unwrap().unwrap();
@@ -295,6 +307,141 @@ async fn branch_compaction_status_ends_before_the_session_tree_hook() {
         Event::BranchSummary { summary, .. } if summary == "fixture summary"
     ));
     assert!(!control.is_compacting().unwrap());
+}
+
+#[tokio::test]
+async fn branch_summary_abort_preserves_the_branch_and_leaves_later_prompts_running() {
+    for (start_summary, drop_navigation) in [(false, false), (true, false), (true, true)] {
+        let model = Arc::new(Fixture::default());
+        let hooks = Arc::new(TreeHooks::default());
+        let mut session = SessionBuilder::new(model.clone(), "fixture")
+            .extension(hooks.clone())
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        session.prompt("first branch turn").await.unwrap();
+        let selected = session.journal().unwrap().head();
+        session.prompt("abandoned turn").await.unwrap();
+        let messages = session.messages().unwrap();
+        let (head, first_record) = {
+            let journal = session.journal().unwrap();
+            (journal.head(), journal.records().len())
+        };
+        let control = session.controls();
+
+        {
+            let navigation = session.navigate_tree(
+                selected,
+                TreeNavigationOptions {
+                    summary: Some(BranchSummaryOptions {
+                        instructions: None,
+                        reserve_tokens: 1024,
+                    }),
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(navigation);
+            hooks.preflight.wait(navigation.as_mut()).await;
+            if start_summary {
+                hooks.preflight.open();
+                model.summary.wait(navigation.as_mut()).await;
+            }
+            if !drop_navigation {
+                control.abort_branch_summary();
+                assert!(matches!(
+                    timeout(TIMEOUT, navigation).await.unwrap(),
+                    Err(Error::Cancelled)
+                ));
+            }
+        }
+
+        assert_eq!(session.messages().unwrap(), messages);
+        {
+            let journal = session.journal().unwrap();
+            // A dispatched model request can add accounting records to the
+            // same branch even when the branch transition is cancelled.
+            assert!(journal.branch().iter().any(|record| record.id == head));
+            if !start_summary {
+                assert_eq!(journal.head(), head);
+            }
+            assert!(
+                journal.records()[first_record..]
+                    .iter()
+                    .all(|record| !matches!(
+                        record.event,
+                        Event::Checkout { .. } | Event::BranchSummary { .. }
+                    ))
+            );
+        }
+
+        let response = session.prompt("blocked response");
+        tokio::pin!(response);
+        model.response.wait(response.as_mut()).await;
+        control.abort_branch_summary();
+        model.response.open();
+        assert_eq!(
+            timeout(TIMEOUT, response).await.unwrap().unwrap(),
+            "fixture response"
+        );
+    }
+}
+
+#[derive(Default)]
+struct CancellingSummaryPreparation(std::sync::Mutex<Option<pi_rs_core::SessionControl>>);
+
+#[async_trait::async_trait]
+impl Model for CancellingSummaryPreparation {
+    async fn prepare_context<'a>(
+        &'a self,
+        request: &ModelRequest,
+    ) -> pi_rs_core::Result<Option<Arc<dyn Model + 'a>>> {
+        if matches!(request.messages.first(), Some(Message::System { content })
+            if content.starts_with("Summarize the supplied conversation for use as context."))
+        {
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .abort_branch_summary();
+            return Err(Error::Model(
+                "fixture preparation error after cancellation".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+        Fixture::default().stream(request).await
+    }
+}
+
+#[tokio::test]
+async fn accepted_branch_summary_abort_takes_precedence_over_preparation_error() {
+    let model = Arc::new(CancellingSummaryPreparation::default());
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    *model.0.lock().unwrap() = Some(session.controls());
+    session.prompt("first branch turn").await.unwrap();
+    let selected = session.journal().unwrap().head();
+    session.prompt("abandoned turn").await.unwrap();
+    let head = session.journal().unwrap().head();
+
+    let result = session
+        .navigate_tree(
+            selected,
+            TreeNavigationOptions {
+                summary: Some(BranchSummaryOptions {
+                    instructions: None,
+                    reserve_tokens: 1024,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(session.journal().unwrap().head(), head);
 }
 
 #[derive(Default)]
