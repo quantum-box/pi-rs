@@ -27395,10 +27395,17 @@ impl Scheduler {
         let cancel = self.reporter_cancel.clone();
         self.progress_retention = Some(tokio::spawn(async move {
             let mut after = Vec::new();
+            let mut after_orphans = Vec::new();
             while !cancel.is_cancelled() {
                 crate::progress_retention::sweep(
                     reader.owner.store(),
                     &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                crate::progress_retention::sweep_orphaned_observations(
+                    reader.owner.store(),
+                    &mut after_orphans,
                     unix_ms(),
                     retain_ms,
                 )?;

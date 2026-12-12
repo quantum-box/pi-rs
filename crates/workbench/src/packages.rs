@@ -1,5 +1,13 @@
 //! Native Rust package installation and resource discovery.
 use pi_rs_workbench::package_filter::{self, normalize_filter_home, normalize_filter_path};
+use pi_rs_workbench::package_install::cli::{
+    self as package_install, InstallSource, PreparedPackage, Runner, display_source,
+    is_git_commit_prefix, key, resolve_git_commit,
+};
+#[cfg(test)]
+use pi_rs_workbench::package_install::cli::{
+    package_command_failed, run, snapshot_registry_source,
+};
 use pi_rs_workbench::package_manifest::parse_manifest_object;
 use pi_rs_workbench::package_manifest::read_optional_manifest;
 #[cfg(all(test, unix))]
@@ -10,22 +18,22 @@ use pi_rs_workbench::package_manifest::{
     MAX_PACKAGE_MANIFEST_BYTES, read_optional_pi_package_json,
 };
 use pi_rs_workbench::package_manifest::{
-    extension_stem_matches, has_resource_fields, is_native_executable, local_startup_manifest,
-    manifest_pi, resource_patterns, select_resource_with, validate_resource_patterns,
+    extension_stem_matches, has_resource_fields, local_startup_manifest, manifest_pi,
+    resource_patterns, select_resource_with, validate_resource_patterns,
 };
 use pi_rs_workbench::package_pattern::has_path_glob;
-use pi_rs_workbench::process_cleanup::{Children, owns_kill_target};
+use pi_rs_workbench::process_cleanup::Children;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Stdio;
+#[cfg(test)]
 use std::time::Duration;
 
 use clap::Subcommand;
 use pi_rs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{Cli, config, output};
 
@@ -819,25 +827,6 @@ fn source_field(value: &Value) -> Option<&str> {
     value.as_str().or_else(|| value.get("source")?.as_str())
 }
 
-// Git URL userinfo is rejected before invoking Git, but declarations can
-// still contain it. Never print it while reporting or listing a package.
-fn display_source(source: &str) -> String {
-    let Some(git) = source.strip_prefix("git:") else {
-        return source.to_owned();
-    };
-    let Some(scheme_end) = git.find("://") else {
-        return source.to_owned();
-    };
-    let start = "git:".len() + scheme_end + 3;
-    let end = source[start..]
-        .find(['/', '?', '#'])
-        .map_or(source.len(), |i| start + i);
-    let Some(at) = source[start..end].rfind('@') else {
-        return source.to_owned();
-    };
-    format!("{}[redacted]{}", &source[..start], &source[start + at..])
-}
-
 // Updates reconcile each configured revision, including a user declaration
 // shadowed by a project declaration. Project filtering deltas use the user
 // install. Transient CLI packages are not persisted
@@ -1297,10 +1286,6 @@ fn git_reference(source: &str) -> (&str, &str) {
         None => (source, "HEAD"),
     }
 }
-fn is_git_commit_prefix(reference: &str) -> bool {
-    (7..=64).contains(&reference.len()) && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 async fn cached_git_pin_matches(source: &str, cache: &Value, cleanup: Option<&Children>) -> bool {
     let Some(specification) = source.strip_prefix("git:") else {
         return false;
@@ -1320,27 +1305,6 @@ async fn cached_git_pin_matches(source: &str, cache: &Value, cleanup: Option<&Ch
         .is_some_and(|commit| commit.starts_with(&reference.to_ascii_lowercase()))
 }
 
-async fn resolve_git_commit(
-    root: &Path,
-    reference: &str,
-    source: &str,
-    cleanup: Option<&Children>,
-) -> Option<String> {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--verify", "--end-of-options"])
-        .arg(format!("{reference}^{{commit}}"));
-    let output = run(command, source, cleanup).await.ok()?;
-    let commit = std::str::from_utf8(&output).ok()?.trim();
-    (matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| commit.to_ascii_lowercase())
-}
-
-fn key(source: &str) -> String {
-    format!("{:x}", Sha256::digest(source.as_bytes()))
-}
 fn index() -> Result<serde_json::Map<String, Value>> {
     Ok(
         config::read_object(&config::agent_dir().join("packages/index.json"))?
@@ -1367,23 +1331,7 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
         )));
     }
     let directory = config::agent_dir().join("packages").join(key(source));
-    std::fs::create_dir_all(&directory)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(directory.join("install.lock"))?;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(Error::Io(error)),
-        }
-    }
-    let _lock = lock;
+    let _lock = package_install::lock_source(&directory).await?;
     if !remote(source) && Path::new(source).is_file() {
         let executable = PathBuf::from(source);
         pi_rs_extensions::ExecutableExtension::load_async(&executable).await?;
@@ -1403,49 +1351,14 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
         })?;
         return Ok(package);
     }
-    let generation = tempfile::Builder::new()
-        .prefix("install-")
-        .tempdir_in(&directory)?;
-    let mut root = PathBuf::from(source);
-    let mut installed_binaries = Vec::new();
-    if let Some(specification) = source.strip_prefix("cargo:") {
+    let generation = package_install::new_generation(&directory)?;
+    let install_source = if let Some(specification) = source.strip_prefix("cargo:") {
         let (name, version) = specification
             .rsplit_once('@')
             .map_or((specification, None), |(name, version)| {
                 (name, Some(version))
             });
-        let mut command = tokio::process::Command::new("cargo");
-        command
-            .args([
-                "install",
-                name,
-                "--locked",
-                "--force",
-                "--message-format=json",
-                "--root",
-            ])
-            .arg(generation.path().join("cargo"));
-        if let Some(version) = version {
-            command.args(["--version", version]);
-        }
-        let artifacts = run(command, source, cleanup).await?;
-        root = artifacts
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| {
-                let artifact: Value = serde_json::from_slice(line).ok()?;
-                if artifact["reason"] != "compiler-artifact" || !artifact["executable"].is_string()
-                {
-                    return None;
-                }
-                Path::new(artifact["manifest_path"].as_str()?)
-                    .parent()
-                    .map(Path::to_path_buf)
-            })
-            .next_back()
-            .ok_or_else(|| {
-                Error::Config("cargo did not report the installed package source".into())
-            })?;
-        installed_binaries = executable_files(&generation.path().join("cargo/bin"))?;
+        InstallSource::Registry { name, version }
     } else if let Some(specification) = source.strip_prefix("git:") {
         if ambiguous_git_reference(specification) {
             eprintln!(
@@ -1453,136 +1366,24 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
             );
         }
         let (url, reference) = git_reference(specification);
-        if let Ok(parsed) = reqwest::Url::parse(url)
-            && ((parsed.scheme() != "ssh" && !parsed.username().is_empty())
-                || parsed.password().is_some())
-        {
-            return Err(Error::Config(
-                "use a credential helper for git package authentication".into(),
-            ));
-        }
-        root = generation.path().join("source");
-        let abbreviated = is_git_commit_prefix(reference) && !matches!(reference.len(), 40 | 64);
-        let mut command = tokio::process::Command::new("git");
-        command.args(["clone", "--no-checkout"]);
-        if !abbreviated {
-            command.args(["--depth", "1"]);
-        }
-        command.args(["--", url]).arg(&root);
-        run(command, source, cleanup).await?;
-
-        let mut commit = None;
-        if abbreviated {
-            let prefix = reference.to_ascii_lowercase();
-            commit = resolve_git_commit(&root, &prefix, source, cleanup)
-                .await
-                .filter(|commit| commit.starts_with(&prefix));
-        }
-        let target = if let Some(commit) = commit.as_deref() {
-            commit
-        } else {
-            let mut fetch = tokio::process::Command::new("git");
-            fetch
-                .arg("-C")
-                .arg(&root)
-                .args(["fetch", "--depth", "1", "--", "origin", reference]);
-            run(fetch, source, cleanup).await?;
-            "FETCH_HEAD"
-        };
-        let mut checkout = tokio::process::Command::new("git");
-        checkout
-            .arg("-C")
-            .arg(&root)
-            .args(["reset", "--hard", target]);
-        run(checkout, source, cleanup).await?;
-    }
-    if root.is_file() {
-        installed_binaries.push(root.clone());
-        root = root.parent().unwrap_or(Path::new(".")).into();
-    }
-    // Check both files before executable discovery or local/Git Cargo builds.
-    // Registry `cargo install` above has already built the crate in order to
-    // locate its source; it cannot be prevalidated through this path.
-    let pi_bytes = read_optional_manifest(&root, "pi-package.json")?;
-    let cargo_bytes = read_optional_manifest(&root, "Cargo.toml")?;
-    // Validate relevant manifests before the local/Git build below.
-    let (mut manifest, _) = local_startup_manifest(&root)?;
-    let has_pi_manifest = pi_bytes.is_some();
-    let has_cargo_manifest = cargo_bytes.is_some();
-    manifest_pi(&manifest)?;
-    let mut version = manifest
-        .get("version")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if has_cargo_manifest {
-        let mut metadata = tokio::process::Command::new("cargo");
-        metadata
-            .args([
-                "metadata",
-                "--no-deps",
-                "--format-version",
-                "1",
-                "--manifest-path",
-            ])
-            .arg(root.join("Cargo.toml"));
-        let metadata: Value = serde_json::from_slice(&run(metadata, source, cleanup).await?)?;
-        let expected_manifest = root.join("Cargo.toml").canonicalize()?;
-        if let Some(package) = metadata["packages"].as_array().and_then(|packages| {
-            packages.iter().find(|package| {
-                package["manifest_path"].as_str().is_some_and(|path| {
-                    Path::new(path)
-                        .canonicalize()
-                        .is_ok_and(|path| path == expected_manifest)
-                })
-            })
-        }) {
-            if !has_pi_manifest
-                && let Some(pi) = package
-                    .get("metadata")
-                    .and_then(|metadata| metadata.get("pi"))
-            {
-                manifest = json!({"pi":pi});
-                manifest_pi(&manifest)?;
-            }
-            version = package["version"].as_str().map(str::to_owned);
-        }
-        if !source.starts_with("cargo:") {
-            let mut build = tokio::process::Command::new("cargo");
-            build
-                .args([
-                    "build",
-                    "--release",
-                    "--message-format=json",
-                    "--manifest-path",
-                ])
-                .arg(root.join("Cargo.toml"))
-                .arg("--target-dir")
-                .arg(directory.join("target"));
-            if offline {
-                build.arg("--offline");
-            }
-            let artifacts = run(build, source, cleanup).await?;
-            for line in artifacts.split(|byte| *byte == b'\n') {
-                if let Ok(artifact) = serde_json::from_slice::<Value>(line)
-                    && artifact["reason"] == "compiler-artifact"
-                    && let Some(executable) = artifact["executable"].as_str()
-                {
-                    let source = Path::new(executable);
-                    let binaries = generation.path().join("bin");
-                    std::fs::create_dir_all(&binaries)?;
-                    let destination = binaries.join(source.file_name().ok_or_else(|| {
-                        Error::Config("compiled executable has no filename".into())
-                    })?);
-                    std::fs::copy(source, &destination)?;
-                    installed_binaries.push(destination);
-                }
-            }
-        }
-    }
-    if source.starts_with("cargo:") {
-        root = snapshot_registry_source(&root, &directory)?;
-    }
-
+        InstallSource::Git { url, reference }
+    } else {
+        InstallSource::Local(Path::new(source))
+    };
+    let PreparedPackage {
+        root,
+        version,
+        manifest,
+        installed_binaries,
+        ..
+    } = package_install::prepare(
+        install_source,
+        &directory,
+        generation.path(),
+        offline,
+        &Runner::Cli { source, cleanup },
+    )
+    .await?;
     let pi = manifest_pi(&manifest)?;
     let resources = collect_package_resources(&root, pi, installed_binaries)?;
     for executable in &resources.extensions {
@@ -1612,33 +1413,19 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
 fn collect_package_resources(
     root: &Path,
     pi: &Value,
-    mut installed_binaries: Vec<PathBuf>,
+    installed_binaries: Vec<PathBuf>,
 ) -> Result<PackageResources> {
     let explicit = ["extensions", "skills", "prompts", "themes"]
         .iter()
         .any(|name| pi.get(name).is_some());
-    if installed_binaries.is_empty() {
-        installed_binaries = executable_files(&root.join("extensions"))?;
-    }
-    let extensions = if let Some(names) = pi.get("extensions") {
-        let names: Vec<String> = serde_json::from_value(names.clone())?;
-        for name in &names {
-            let path = root.join(name);
-            if path.is_file() && !installed_binaries.contains(&path) {
-                installed_binaries.push(path);
-            }
-        }
-        installed_binaries
-            .into_iter()
-            .filter(|path| extension_selected(path, root, &names))
-            .collect()
-    } else if explicit {
-        Vec::new()
-    } else if !installed_binaries.is_empty() {
-        installed_binaries
-    } else {
-        executable_files(&root.join("extensions"))?
-    };
+    let extensions = package_install::collect_executables(
+        root,
+        pi,
+        explicit,
+        installed_binaries,
+        None,
+        extension_selected,
+    )?;
     let mut resources = PackageResources {
         extensions,
         ..PackageResources::default()
@@ -2061,218 +1848,6 @@ impl PromptGlobPrefix {
             }
         }
     }
-}
-fn snapshot_registry_source(source: &Path, cache: &Path) -> Result<PathBuf> {
-    use std::io::{Read, Write};
-    let bundles = cache.join("sources");
-    std::fs::create_dir_all(&bundles)?;
-    let staging = tempfile::tempdir_in(&bundles)?;
-    let mut digest = Sha256::new();
-    let mut size = 0_u64;
-    let mut count = 0_usize;
-    for entry in ignore::WalkBuilder::new(source)
-        .hidden(false)
-        .parents(false)
-        .ignore(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|entry| !matches!(entry.file_name().to_str(), Some(".git" | "target")))
-        .build()
-    {
-        let entry = entry.map_err(|error| Error::Config(error.to_string()))?;
-        let relative = entry
-            .path()
-            .strip_prefix(source)
-            .map_err(|error| Error::Config(error.to_string()))?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let destination = staging.path().join(relative);
-        let metadata = entry.path().symlink_metadata()?;
-        if metadata.is_dir() {
-            std::fs::create_dir_all(destination)?;
-            continue;
-        }
-        if !metadata.is_file() {
-            return Err(Error::Config(
-                "published package contains a non-regular resource".into(),
-            ));
-        }
-        count += 1;
-        size = size.saturating_add(metadata.len());
-        if count > 20_000 || size > 128 * 1024 * 1024 {
-            return Err(Error::Config(
-                "published package resources exceed the bundle limit".into(),
-            ));
-        }
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        digest.update(relative.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(metadata.len().to_le_bytes());
-        let mut input = std::fs::File::open(entry.path())?;
-        let mut output = std::fs::File::create(&destination)?;
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let read = input.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            output.write_all(&buffer[..read])?;
-            digest.update(&buffer[..read]);
-        }
-        std::fs::set_permissions(&destination, metadata.permissions())?;
-    }
-    let destination = bundles.join(format!("{:x}", digest.finalize()));
-    if !destination.exists() {
-        std::fs::rename(staging.path(), &destination)?;
-    }
-    Ok(destination)
-}
-
-fn executable_files(path: &Path) -> Result<Vec<PathBuf>> {
-    if !path.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(path)? {
-        let path = entry?.path();
-        if let Ok(metadata) = path.metadata()
-            && is_native_executable(&path, &metadata)
-        {
-            files.push(path);
-        }
-    }
-    Ok(files)
-}
-async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> Result<(Vec<u8>, bool)> {
-    let mut output = Vec::new();
-    let mut overflow = false;
-    let mut bytes = [0; 8192];
-    loop {
-        let count = stream.read(&mut bytes).await?;
-        if count == 0 {
-            break;
-        }
-        let available = limit.saturating_sub(output.len());
-        overflow |= count > available;
-        output.extend_from_slice(&bytes[..count.min(available)]);
-    }
-    Ok((output, overflow))
-}
-fn package_command_failed(source: &str, status: &str, stderr: &[u8], git: bool) -> Error {
-    let stderr = String::from_utf8_lossy(stderr);
-    let hint = if git && git_needs_credentials(&stderr) {
-        "\nGit cannot ask for a password or passphrase while pi runs. Set up a Git credential helper or an SSH agent."
-    } else {
-        ""
-    };
-    // Subprocesses can echo the whole URL or just part of its userinfo.
-    // Keep status but never expose their stderr for such sources.
-    if display_source(source) != source {
-        Error::Config(format!(
-            "package command failed ({status}); subprocess output redacted{hint}"
-        ))
-    } else {
-        Error::Config(format!("package command failed ({status}): {stderr}{hint}"))
-    }
-}
-
-fn git_needs_credentials(stderr: &str) -> bool {
-    let stderr = stderr.to_ascii_lowercase();
-    [
-        "terminal prompts disabled",
-        "could not read username",
-        "could not read password",
-        "permission denied (publickey",
-        "host key verification failed",
-        "passphrase",
-    ]
-    .iter()
-    .any(|message| stderr.contains(message))
-}
-
-// Tokio's kill-on-drop only terminates the direct child on Unix. Keep the
-// process-wrap child so cancellation also signals its still-live group.
-struct PackageChildGuard<'a> {
-    child: Option<Box<dyn process_wrap::tokio::ChildWrapper>>,
-    cleanup: Option<&'a Children>,
-}
-
-impl Drop for PackageChildGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take()
-            && owns_kill_target(child.as_ref())
-        {
-            if let Some(cleanup) = self.cleanup {
-                cleanup.adopt(child);
-            } else {
-                let _ = child.start_kill();
-            }
-        }
-    }
-}
-
-async fn run(
-    mut command: tokio::process::Command,
-    source: &str,
-    cleanup: Option<&Children>,
-) -> Result<Vec<u8>> {
-    // Package commands are captured in both the terminal UI and native CLI.
-    // Git and ssh therefore have no prompt the caller can answer.
-    let git = command.as_std().get_program() == "git";
-    if git {
-        command.env("GIT_TERMINAL_PROMPT", "0");
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-        }
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut wrapped = process_wrap::tokio::CommandWrap::from(command);
-    #[cfg(unix)]
-    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(process_wrap::tokio::JobObject);
-    wrapped.wrap(process_wrap::tokio::KillOnDrop);
-    let mut process = PackageChildGuard {
-        child: Some(wrapped.spawn()?),
-        cleanup,
-    };
-    let child = process.child.as_mut().expect("owned child");
-    let stdout = child.stdout().take().expect("stdout");
-    let stderr = child.stderr().take().expect("stderr");
-    let (status, (stdout, overflow), (stderr, _)) =
-        tokio::time::timeout(Duration::from_secs(1200), async {
-            // Keep the group leader unreaped until all inherited output pipes
-            // close. Its reserved PID prevents the process group ID being
-            // reused while a descendant still holds either pipe.
-            let (stdout, stderr) =
-                tokio::try_join!(capture(stdout, 8 * 1024 * 1024), capture(stderr, 64 * 1024))?;
-            let status = child.wait().await.map_err(Error::from)?;
-            Ok::<_, Error>((status, stdout, stderr))
-        })
-        .await
-        .map_err(|_| Error::Config("package command timed out".into()))??;
-    process.child.take();
-    if !status.success() {
-        return Err(package_command_failed(
-            source,
-            &status.to_string(),
-            &stderr,
-            git,
-        ));
-    }
-    if overflow {
-        return Err(Error::Config("package command output exceeds limit".into()));
-    }
-    Ok(stdout)
 }
 fn scaffold(path: &Path, dev_path: Option<&Path>) -> Result<()> {
     if path.exists() {
