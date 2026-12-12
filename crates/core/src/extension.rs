@@ -3383,6 +3383,7 @@ impl Registry {
                 "session_before_tree" => extension.handles_tree_navigation(),
                 "session_before_compact" => extension.handles_before_summary_compaction(),
                 "context_with_system" => extension.handles_context_with_system(),
+                "cache_warming_decision" => extension.handles_cache_warming(),
                 "before_provider_headers" => extension.handles_before_provider_headers(),
                 "after_provider_response" => extension.handles_after_provider_response(),
                 "provider_stream_event" => extension.handles_provider_stream_event(),

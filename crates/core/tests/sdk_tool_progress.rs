@@ -157,6 +157,10 @@ fn registry_queries_keep_independent_event_opt_ins_separate() {
             true
         }
 
+        fn handles_cache_warming(&self) -> bool {
+            true
+        }
+
         fn handles_turn_end_boundary(&self) -> bool {
             true
         }
@@ -184,9 +188,15 @@ fn registry_queries_keep_independent_event_opt_ins_separate() {
 
     let mut registry = Registry::default();
     assert!(!registry.has_extension_handlers("mcp_servers_change"));
+    assert!(!registry.has_extension_handlers("cache_warming_decision"));
     registry.register(Arc::new(Independent)).unwrap();
+    assert_eq!(
+        registry.has_extension_handlers("cache_warming_decision"),
+        registry.has_cache_warming_hooks()
+    );
     for event in [
         "mcp_servers_change",
+        "cache_warming_decision",
         "turn_end",
         "message_start",
         "message_end",
