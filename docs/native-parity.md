@@ -32,6 +32,14 @@ Visible thinking blocks render Markdown with the thinking text style and
 preserve the Markdown theme's explicit colors. As in Pi, Mermaid fences in
 thinking remain code rather than being transformed into diagrams.
 
+During live assistant and visible thinking output, the terminal reuses a
+bounded set of completed Markdown paragraph rows across appends and
+unchanged redraws. Each draw checks the current block boundaries, and the
+active tail still renders from source. Reference definitions, footnotes,
+extension replacements, and a fallback from the frame budget use the ordinary
+rendering path. Reused rows follow the same width and theme as freshly
+rendered paragraphs.
+
 OpenAI Responses streams both reasoning text and reasoning summary text as
 thinking deltas. Completed reasoning items retain their summary when present,
 otherwise their content or streamed text, in the completed turn metadata.
@@ -200,7 +208,7 @@ or custom models through the native fallback.
 | MCP | Existing AIP read-only Linear host integration; local MCP stdio and streamable HTTP clients; user/trusted-project configuration; namespaced tools, resources, URI templates and prompts with per-server resource pagination; deferred tool discovery, codemode exposure and task polling; environment/command credentials; OAuth PKCE login/logout, private credential persistence, refresh, first-use consent, configured clients and interactive scope upgrades; automatic selection of configured hosted client metadata; add/remove/list commands; tool catalog notifications; per-request model-provider bearer forwarding | Live acceptance with a hosted pi-rs client identity |
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
-| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
+| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native package installation and extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
 | Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway or host-supplied session adapter; Web Locks and localStorage recovery; live gateway events; tree navigation, labels, summaries and forks; host tool callbacks with text and image results | Native tools and extensions, built-in provider clients, live-provider acceptance and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
@@ -1063,6 +1071,15 @@ continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
 
 
+### SDK response retry attempt
+
+Pi exposes the current response retry attempt separately from whether the
+session is waiting in backoff. The Rust SDK provides both through
+`SessionControl::retry_attempt()` and `SessionControl::is_retrying()`. The
+attempt is one-based, remains available while the retried response runs, and
+returns to zero after success, failure or cancellation. Compaction and branch
+summarization report their own retries through the existing event APIs.
+
 ### SDK compaction events
 
 The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual
@@ -1532,6 +1549,13 @@ classification, a verbatim tag URI must match without decoding percent escapes.
 The SDK applies these corrections after validation and does not decode binary data.
 Other explicit tags and some numeric spellings can still differ from Pi.
 
+When recovering tab-indented content for a bare document-root string, the SDK
+validates NEL, LS and PS as scalar content, following YAML 1.2. The recovery
+applies to untagged and explicit string roots. The original source retains
+these characters, and the validator still checks the complete YAML document.
+The existing libyaml behavior applies elsewhere, including metadata values and
+other tagged roots.
+
 The SDK preserves serde_yaml's recursion limit: deeply nested frontmatter and
 cyclic aliases are rejected even when Pi can load them. Unlike Pi, it also
 rejects raw NUL characters, which are outside YAML's permitted character set;
@@ -1799,6 +1823,15 @@ Unchanged notified catalogs are reused for up to 30 seconds. Legacy HTTP
 servers and connections without an acknowledged subscription keep polling at
 model request boundaries. Loopback checks covered notifications on both
 transports and changes discovered through legacy HTTP polling.
+
+For a retired connection, pi-rs cancels its rmcp service and gives cleanup up
+to five seconds once it holds the service lock. Catalog refresh closes old
+connections in the background. On Windows, both stdio launch paths use a
+kill-on-close Job Object for the process tree. Upstream Pi's stdio transport
+closes its local output pipes after about 2.5 seconds by default and uses a
+Windows process-tree cleanup hook at host exit.
+[Pi close deadline](https://github.com/earendil-works/pi/commit/11fa0516c3abbc78c00f62109d44adcc3277aa4b)
+[Pi Windows cleanup](https://github.com/earendil-works/pi/commit/06034b15523137598092473f9b1847827dad9357).
 
 OAuth HTTP calls that receive a typed 403 scope challenge can request consent
 in the terminal or RPC UI. After consent, the browser requests the union of
@@ -2102,6 +2135,14 @@ validation and availability refresh remain with the host. The strict
 `ModelClientFactory::catalog` build continues to require every binding.
 [Pinned Pi model registry](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/model-registry.ts#L64-L85)
 
+For file-backed pickers, `ModelFileReadGrants::snapshot_availability_with_api_keys`
+uses the same granted declarations and override selection as the strict
+loader. The result pairs an ordinary snapshot of ready clients with exact
+model identities missing credentials after applying host binding and
+opted-in file key precedence. Ready models retain their file-based thinking
+bindings. Pi queries its current availability snapshot. Native availability
+here describes local bindings and client construction.
+
 ### Native SDK model file catalogs
 
 Embedded hosts can build an immutable catalog with
@@ -2184,8 +2225,14 @@ eligible route, and key commands remain outside this factory.
 
 ### Regular terminal checkpoint
 
-`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages in
-normal terminal scrollback. The fullscreen default remains available. Both
+`--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
+overflowing live text in normal terminal scrollback. If later Markdown
+changes a line above the viewport, regular mode rebuilds the transcript.
+Matching rows are retained when the turn completes. Live overflow stops at
+the first image row, whose placement follows the existing image path.
+Resizing during a live turn with a picker or dialog open rebuilds committed
+history and the modal. Live transcript rows resume when the modal closes.
+The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
 Display options, theme changes and terminal resizing now redraw the retained
@@ -3167,6 +3214,14 @@ final export leaves any earlier input and the destination untouched.
 Repeated `--tools` and `-t` selections use the last value. Each selection is
 checked for mixed names and modifiers or wildcard modifiers, including an
 invalid selection followed by a valid one.
+
+### Terminal cell widths
+
+Terminal wrapping, cursor placement and clipping reserve two cells for a
+regional-indicator grapheme, including an indicator with a combining mark.
+A complete flag occupies two cells even when Markdown styling splits it over
+multiple spans. Mermaid and display math use the same cell widths for their
+internal layout and the terminal fit check.
 
 ### Regular-mode redraw checkpoint
 
@@ -9102,6 +9157,47 @@ The host grants resource access, prepares the registry, validates the settings
 revision, and runs extension resource discovery when needed. The default Pi
 loader owns those settings and discovery steps.
 [Pinned Pi reload](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/agent-session.ts#L3897-L3938)
+
+### Native SDK package installation
+
+The native SDK provides host-approved install and reuse for local Cargo
+packages, pinned Git checkouts, and exact-version registry crates. The host
+selects the cache, approves fetch and build effects, and separately authorizes
+executable loading. Pi's default SDK resource loader can install missing
+configured packages while resolving their resources. Native installation is an
+explicit call. npm acquisition and JavaScript extension loading remain specific
+to upstream Pi. [Pinned Pi package manager](https://github.com/earendil-works/pi/blob/0483b4a8b3fb5188731ffc6c953a319cb372638a/packages/coding-agent/src/core/package-manager.ts#L1464)
+
+### Native SDK configured package preparation
+
+`plan_configured_packages` combines host-admitted settings with approved
+local directories and exact native install sources. Project precedence
+is resolved before acquisition. A project delta uses its matching user
+base, and relative resource and executable selections remain effective
+across later versions of that package. Git identity and Cargo names group
+declarations. Install permission is bound separately to the declaration's
+scope, exact repository spelling and commit or crate version. Both the CLI
+and the SDK preserve Git's SSH shorthand. The package identity groups
+equivalent declarations for precedence. Absolute shorthand paths keep a
+separate identity in SDK settings. Each installation uses its approved
+spelling and full commit ID so a home-relative path stays relative.
+The native SDK also requires the host's SSH command on a cache miss.
+
+`prepare_configured_packages` installs or reuses exact host-approved sources.
+It requires host approval of resource reads after acquisition, then
+`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
+filters manifest and receipt candidates.
+`ResourceFactory::load_with_prepared_package_resource_provenance` combines
+the same prepared package resources with direct and approved extension grants
+and reports the winning grant of each loaded skill, template and theme.
+Package records identify the approved root that contributed the file.
+Executable candidates still require separate authorization. After comparing
+the session identity and settings revision, a host can use
+`AgentSession::reload_with_host_state` to apply its authorized registry and
+swap the snapshot and loaded-file records together at reload acceptance.
+The native SDK delegates settings access, tool permissions, symlink-target
+reads, and executable authorization to the host.
+[Pinned Pi package resolution and reload inputs](https://github.com/earendil-works/pi/blob/82edea440bb6a49224ea92cad8bf2fdd1caee2f1/packages/coding-agent/src/core/package-manager.ts#L1464-L1569)
 
 ### Native SDK package resources
 

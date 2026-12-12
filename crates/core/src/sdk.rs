@@ -1524,6 +1524,15 @@ impl SessionControl {
         self.with_retry_control(crate::RetryControl::is_retrying)
     }
 
+    /// Read the current model-response retry attempt without locking the journal.
+    ///
+    /// The one-based attempt remains visible through backoff and the retried
+    /// request. This returns zero outside a response retry, including during
+    /// compaction or branch-summary retries.
+    pub fn retry_attempt(&self) -> Result<u32> {
+        self.with_retry_control(crate::RetryControl::response_attempt)
+    }
+
     pub fn abort_retry(&self) -> Result<()> {
         self.with_retry_control(crate::RetryControl::abort)
     }
@@ -19010,6 +19019,7 @@ mod tests {
                 max_agent_delay_ms: 80_000,
             })
             .unwrap();
+        assert_eq!(control.retry_attempt().unwrap(), 0);
         assert!(!control.retry_settings().unwrap().enabled);
         assert!(!control.is_retrying().unwrap());
         control.set_auto_retry_enabled(true).unwrap();
@@ -19031,6 +19041,7 @@ mod tests {
                     }
                 }
                 assert!(control.is_retrying().unwrap());
+                assert_eq!(control.retry_attempt().unwrap(), 1);
                 control.set_auto_retry_enabled(false).unwrap();
                 let settings = control.retry_settings().unwrap();
                 assert!(!settings.enabled);
@@ -19049,13 +19060,127 @@ mod tests {
         .await
         .expect("the host should cancel the backoff");
         assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(control.retry_attempt().unwrap(), 0);
         assert!(!control.is_retrying().unwrap());
         assert_eq!(model.0.load(Ordering::SeqCst), 1);
 
         session.close().await.unwrap();
         assert!(control.is_retrying().is_err());
+        assert!(control.retry_attempt().is_err());
         assert!(control.retry_settings().is_err());
         assert!(control.set_auto_retry_enabled(true).is_err());
+    }
+
+    struct RetryAttemptModel {
+        calls: std::sync::atomic::AtomicU32,
+        entered_retry: mpsc::UnboundedSender<u32>,
+        release_retry: tokio::sync::Semaphore,
+        last_attempt_succeeds: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for RetryAttemptModel {
+        async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+            let attempt = self.calls.fetch_add(1, Ordering::Relaxed);
+            if attempt != 0 {
+                self.entered_retry.send(attempt).unwrap();
+                self.release_retry.acquire().await.unwrap().forget();
+            }
+            if attempt < 2 || !self.last_attempt_succeeds {
+                return Err(Error::RetryableModel("retry".into()));
+            }
+            Ok(Box::pin(futures_util::stream::iter([Ok(
+                ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                },
+            )])))
+        }
+    }
+
+    fn retry_attempt_fixture(
+        last_attempt_succeeds: bool,
+    ) -> (
+        AgentSession,
+        Arc<RetryAttemptModel>,
+        mpsc::UnboundedReceiver<u32>,
+    ) {
+        let (entered_retry, observed_retry) = mpsc::unbounded_channel();
+        let model = Arc::new(RetryAttemptModel {
+            calls: std::sync::atomic::AtomicU32::new(0),
+            entered_retry,
+            release_retry: tokio::sync::Semaphore::new(0),
+            last_attempt_succeeds,
+        });
+        let session = SessionBuilder::new(model.clone(), "retry fixture")
+            .in_memory()
+            .unwrap();
+        session
+            .controls()
+            .set_retry_settings(crate::RetrySettings {
+                enabled: true,
+                max_retries: 2,
+                base_delay_ms: 0,
+                max_agent_delay_ms: 0,
+            })
+            .unwrap();
+        (session, model, observed_retry)
+    }
+
+    #[tokio::test]
+    async fn sdk_retry_attempt_remains_visible_during_reissued_requests() {
+        for succeeds in [true, false] {
+            let (mut session, model, mut observed_retry) = retry_attempt_fixture(succeeds);
+            let control = session.controls();
+            let mut ended_successfully = false;
+            let mut observe = |notification: Notification<'_>| {
+                if let Notification::Retry(crate::RetryEvent::End {
+                    success: true,
+                    attempt,
+                    ..
+                }) = notification
+                {
+                    assert_eq!(control.retry_attempt().unwrap(), attempt);
+                    ended_successfully = true;
+                }
+            };
+            let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(
+                    session.prompt_with_observer("response retry", &mut observe),
+                    async {
+                        for attempt in 1..=2 {
+                            assert_eq!(observed_retry.recv().await, Some(attempt));
+                            assert_eq!(control.retry_attempt().unwrap(), attempt);
+                            assert!(!control.is_retrying().unwrap());
+                            model.release_retry.add_permits(1);
+                        }
+                    }
+                )
+            })
+            .await
+            .expect("both retries should reach the model");
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(ended_successfully, succeeds);
+            assert_eq!(control.retry_attempt().unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_retry_attempt_clears_when_the_prompt_future_is_dropped() {
+        let (mut session, _model, mut observed_retry) = retry_attempt_fixture(true);
+        let control = session.controls();
+        let mut prompt = Box::pin(session.prompt("drop during retry"));
+        platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                attempt = observed_retry.recv() => assert_eq!(attempt, Some(1)),
+                result = &mut prompt => panic!("retry did not pause at the model: {result:?}"),
+            }
+        })
+        .await
+        .expect("the first retry should reach the model");
+        assert_eq!(control.retry_attempt().unwrap(), 1);
+        drop(prompt);
+        assert_eq!(control.retry_attempt().unwrap(), 0);
     }
 
     struct PrepareRetryModel(AtomicUsize);

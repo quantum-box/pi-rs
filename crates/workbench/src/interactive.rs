@@ -2,7 +2,7 @@
 mod autocomplete;
 mod radius_intro;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -22,8 +22,8 @@ use crate::ui::{
         TreeFilter,
     },
     render::{
-        CustomEntryPresentation, Entry, Line, SummaryKind, ToolPart, TranscriptMarkdown,
-        TranscriptOptions,
+        CustomEntryPresentation, Entry, Line, StreamingMarkdownCache, SummaryKind, ToolPart,
+        TranscriptMarkdown, TranscriptOptions,
     },
     theme::{Theme, ThemeWatcher},
     transcript_search::Search,
@@ -45,9 +45,11 @@ use pi_rs::{Error, Result, Session};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 use super::{Cli, Provider, TuiMode, changelog, process::Worker, radius_auth, sessions};
+use crate::ui::cell_width::{grapheme_width, text_width};
 
 mod durable;
 pub(super) use durable::run as run_durable;
@@ -702,12 +704,27 @@ struct RegularLayout {
 struct RegularState {
     committed: usize,
     committed_rows: usize,
+    // Text already written above the mutable region, but still subject to
+    // streaming Markdown, tool updates, or changes to the layout.
+    live_prefix: Vec<Line>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
     started: bool,
     redraw: bool,
     layout: Option<RegularLayout>,
+}
+
+impl RegularState {
+    fn live_prefix_matches(&self, rows: &[Line]) -> bool {
+        rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
+            prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
+                row.image.is_none()
+                    && row.background == previous.background
+                    && row.spans == previous.spans
+            })
+        })
+    }
 }
 
 enum LocalEditor {
@@ -1661,6 +1678,8 @@ struct View {
     markdown_pending: Option<MarkdownPending>,
     markdown_assistant: Option<TranscriptMarkdown>,
     markdown_thinking: Option<TranscriptMarkdown>,
+    assistant_markdown_cache: RefCell<StreamingMarkdownCache>,
+    thinking_markdown_cache: RefCell<StreamingMarkdownCache>,
     picker: Option<Picker>,
     theme_settings: Option<ThemeSettings>,
     theme_refresh_requested: bool,
@@ -1732,7 +1751,7 @@ fn append_indexed(
     consistent: &mut bool,
     index: u64,
     delta: &str,
-) {
+) -> bool {
     let append = *consistent
         && items
             .last_key_value()
@@ -1744,6 +1763,7 @@ fn append_indexed(
         *combined = items.values().cloned().collect();
         *consistent = true;
     }
+    append
 }
 
 impl View {
@@ -2486,13 +2506,12 @@ impl View {
         }
         let model = self.model_display(args);
         let usage = if fullscreen {
-            let model_width = UnicodeWidthStr::width(model.as_str());
+            let model_width = text_width(&model);
             let usage = clip(
                 &format!("↑↓ 確定 {} tokens", self.tokens),
                 width.saturating_sub(model_width + 1),
             );
-            let padding =
-                width.saturating_sub(UnicodeWidthStr::width(usage.as_str()) + model_width);
+            let padding = width.saturating_sub(text_width(&usage) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
             format!("↑↓ {} tokens · {model}", self.tokens)
@@ -2632,7 +2651,7 @@ impl View {
             let _ = write!(suffix, "· {label}で取消 ");
         }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
-            let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+            let suffix_width = text_width(&suffix);
             if suffix_width > width {
                 return String::new();
             }
@@ -2641,7 +2660,7 @@ impl View {
                 return suffix;
             }
             if let Some((overflow, _)) = label.grapheme_indices(true).find(|(_, grapheme)| {
-                let size = UnicodeWidthStr::width(*grapheme);
+                let size = grapheme_width(grapheme);
                 if size > columns {
                     return true;
                 }
@@ -2709,7 +2728,7 @@ impl View {
             other.push_str(message);
             other.push(' ');
         }
-        let remaining = width.saturating_sub(UnicodeWidthStr::width(other.as_str()));
+        let remaining = width.saturating_sub(text_width(&other));
         let working = self.working_status(
             busy,
             fullscreen,
@@ -3270,7 +3289,13 @@ impl View {
         }
     }
 
+    fn clear_streaming_markdown_cache(&mut self) {
+        self.assistant_markdown_cache.get_mut().clear();
+        self.thinking_markdown_cache.get_mut().clear();
+    }
+
     fn clear_markdown_renderings(&mut self) -> bool {
+        self.clear_streaming_markdown_cache();
         self.markdown_pending = None;
         let assistant = self.markdown_assistant.take();
         let thinking = self.markdown_thinking.take();
@@ -3494,6 +3519,34 @@ impl View {
             .filter(|cached| cached.original == *text)
             .cloned()
             .unwrap_or_else(|| text.clone().into())
+    }
+
+    fn render_live_markdown(
+        &self,
+        args: &Cli,
+        theme: &Theme,
+        width: usize,
+        thinking: bool,
+    ) -> Vec<Line> {
+        let text = self.streaming_markdown(thinking);
+        let (entry, cache) = if thinking {
+            (
+                Entry::Thinking {
+                    text,
+                    expanded: self.thinking_expanded,
+                },
+                &self.thinking_markdown_cache,
+            )
+        } else {
+            (Entry::Assistant(text), &self.assistant_markdown_cache)
+        };
+        entry.render_streaming(
+            theme,
+            width,
+            !self.hide_thinking,
+            self.transcript_options(args, true),
+            &mut cache.borrow_mut(),
+        )
     }
 
     fn set_shell_progress_notice(tool_name: &str, update: &Value, parts: &mut Vec<ToolPart>) {
@@ -3801,6 +3854,7 @@ impl View {
 
     fn set_hide_thinking(&mut self, hidden: bool) {
         self.hide_thinking = hidden;
+        self.thinking_markdown_cache.get_mut().clear();
         self.thinking_expanded = None;
         for entry in &mut self.lines {
             if let Entry::Thinking { expanded, .. } = entry {
@@ -4690,6 +4744,7 @@ render_call_id: None,
             }
             Some("summary_request_start") => {
                 self.summarizing = true;
+                self.clear_streaming_markdown_cache();
                 self.thinking.clear();
                 self.thinking_expanded = None;
                 self.thinking_items.clear();
@@ -4725,7 +4780,9 @@ render_call_id: None,
             Some("reasoning_delta") if !self.summarizing => {
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if let Some(index) = value["reasoningIndex"].as_u64() {
-                    append_indexed(&mut self.thinking_items, &mut self.thinking, &mut self.thinking_items_consistent, index, delta);
+                    if !append_indexed(&mut self.thinking_items, &mut self.thinking, &mut self.thinking_items_consistent, index, delta) {
+                        self.thinking_markdown_cache.get_mut().clear();
+                    }
                 } else { self.thinking.push_str(delta); self.thinking_items_consistent = false; }
             }
             Some("reasoning_item_start") if !self.summarizing => {
@@ -4734,7 +4791,11 @@ render_call_id: None,
             Some("reasoning_item_end") if !self.summarizing => {
                 if let (Some(index), Some(content)) = (value["index"].as_u64(), value["content"].as_str()) {
                     self.thinking_items.insert(index, content.to_owned());
-                    self.thinking = self.thinking_items.values().cloned().collect();
+                    let thinking = self.thinking_items.values().cloned().collect();
+                    if self.thinking != thinking {
+                        self.thinking_markdown_cache.get_mut().clear();
+                        self.thinking = thinking;
+                    }
                     self.thinking_items_consistent = true;
                 }
             }
@@ -4742,21 +4803,29 @@ render_call_id: None,
                 if let Some(index) = value["index"].as_u64() { self.text_items.entry(index).or_default(); }
             }
             Some("text_item_delta") if !self.summarizing => {
-                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str()) {
-                    append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta);
+                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str())
+                    && !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta)
+                {
+                    self.assistant_markdown_cache.get_mut().clear();
                 }
             }
             Some("text_item_end") if !self.summarizing => {
                 if let (Some(index), Some(content)) = (value["index"].as_u64(), value["content"].as_str()) {
                     self.text_items.insert(index, content.to_owned());
-                    self.streaming = self.text_items.values().cloned().collect();
+                    let streaming = self.text_items.values().cloned().collect();
+                    if self.streaming != streaming {
+                        self.assistant_markdown_cache.get_mut().clear();
+                        self.streaming = streaming;
+                    }
                     self.text_items_consistent = true;
                 }
             }
             Some("text_delta") if !self.summarizing => {
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if let Some(index) = value["textIndex"].as_u64() {
-                    append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta);
+                    if !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta) {
+                        self.assistant_markdown_cache.get_mut().clear();
+                    }
                 } else { self.streaming.push_str(delta); self.text_items_consistent = false; }
             }
             Some("mcp_server") => self.append(&format!(
@@ -4787,6 +4856,7 @@ render_call_id: None,
                         }
                     }
                     Some("model_requested") => {
+                        self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
                         self.markdown_assistant = None;
                         self.markdown_thinking = None;
@@ -4797,6 +4867,7 @@ render_call_id: None,
                         self.phase = Some("モデル応答待ち");
                     }
                     Some("assistant") => {
+                        self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
                         self.streaming.clear();
                         self.text_items.clear();
@@ -4890,6 +4961,7 @@ render_call_id: None,
         }
     }
     fn settle(&mut self) {
+        self.clear_streaming_markdown_cache();
         self.summarizing = false;
         self.thinking_items.clear();
         self.text_items.clear();
@@ -5068,25 +5140,7 @@ render_call_id: None,
     fn cache_links(&mut self, lines: &[Line], start_row: usize, width: usize) {
         self.link_rows.clear();
         for (row, line) in lines.iter().enumerate() {
-            let mut col = 0;
-            let mut links = Vec::new();
-            for span in &line.spans {
-                let mut end = col;
-                for grapheme in span.text.graphemes(true) {
-                    let cells = UnicodeWidthStr::width(grapheme);
-                    if end + cells > width {
-                        break;
-                    }
-                    end += cells;
-                }
-                if let Some(url) = &span.hyperlink
-                    && !url.starts_with('-')
-                    && col < end
-                {
-                    links.push((col..end, url.clone()));
-                }
-                col = end;
-            }
+            let links = line.link_ranges(width);
             if !links.is_empty() {
                 self.link_rows.push(((row + start_row) as u16, links));
             }
@@ -5302,19 +5356,7 @@ render_call_id: None,
         }
         if !self.thinking.is_empty() {
             let start = lines.len();
-            lines.extend(
-                Entry::Thinking {
-                    text: self.streaming_markdown(true),
-                    expanded: self.thinking_expanded,
-                }
-                .render(
-                    theme,
-                    body_width,
-                    false,
-                    !self.hide_thinking,
-                    self.transcript_options(args, true),
-                ),
-            );
+            lines.extend(self.render_live_markdown(args, theme, body_width, true));
             if lines.len() > start {
                 panels.push((
                     start..lines.len().saturating_sub(1),
@@ -5323,13 +5365,7 @@ render_call_id: None,
             }
         }
         if !self.streaming.is_empty() {
-            lines.extend(Entry::Assistant(self.streaming_markdown(false)).render(
-                theme,
-                body_width,
-                false,
-                true,
-                self.transcript_options(args, true),
-            ));
+            lines.extend(self.render_live_markdown(args, theme, body_width, false));
         }
         for entry in self.streaming_tool_entries() {
             lines.extend(entry.render(
@@ -5475,7 +5511,7 @@ render_call_id: None,
             &format!(
                 "{}{}",
                 status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
+                "─".repeat(width.saturating_sub(text_width(&status)))
             ),
             theme,
             "border",
@@ -5815,6 +5851,7 @@ render_call_id: None,
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
         let redraw = stale_iterm2
+            || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
                     || self.regular.layout.as_ref() != Some(&layout)
@@ -5855,36 +5892,19 @@ render_call_id: None,
         } else {
             self.regular.committed
         };
-        let pending = || {
-            self.lines[self.regular.committed..commit_end]
-                .iter()
-                .flat_map(render_entry)
-        };
+        // Use one rendering for the comparison, shrink check, and output.
+        // A time-bounded Markdown renderer may produce different rows on retry.
+        let pending: Vec<_> = self.lines[self.regular.committed..commit_end]
+            .iter()
+            .flat_map(render_entry)
+            .collect();
         let mut active: Vec<_> = self.lines[commit_end..]
             .iter()
             .flat_map(render_entry)
             .collect();
         if !committing {
-            active.extend(
-                Entry::Thinking {
-                    text: self.streaming_markdown(true),
-                    expanded: self.thinking_expanded,
-                }
-                .render(
-                    theme,
-                    width,
-                    false,
-                    !self.hide_thinking,
-                    self.transcript_options(args, true),
-                ),
-            );
-            active.extend(Entry::Assistant(self.streaming_markdown(false)).render(
-                theme,
-                width,
-                false,
-                true,
-                self.transcript_options(args, true),
-            ));
+            active.extend(self.render_live_markdown(args, theme, width, true));
+            active.extend(self.render_live_markdown(args, theme, width, false));
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
@@ -5899,22 +5919,51 @@ render_call_id: None,
             }
         }
         let dialog_height = height - editor_region - below.len();
-        let modal_cursor = if let Some(dialog) = self.dialog() {
+        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
             active = dialog.render(theme, width, dialog_height, keys);
-            dialog.cursor(width, dialog_height)
+            (0, Vec::new(), dialog.cursor(width, dialog_height))
         } else {
             let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             widgets.truncate(dialog_height);
             let keep = dialog_height.saturating_sub(widgets.len());
             let hidden = active.len().saturating_sub(keep);
-            active.drain(..hidden);
-            active.extend(widgets);
-            self.picker
+            let cursor = self
+                .picker
                 .as_ref()
                 .and_then(|picker| picker.input_cursor(width, dialog_height))
                 .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep)
+                .filter(|(row, _)| *row < keep);
+            (hidden, widgets, cursor)
         };
+        // Compare against the untrimmed rows: offscreen Markdown changes still
+        // need a redraw, even if the editor now leaves more room for the body.
+        let transcript = if committing { &pending } else { &active };
+        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let mut live_prefix_len = 0;
+        if !modal && !committing {
+            // Leave multi-row images in the existing active-image path.
+            live_prefix_len = active[..hidden]
+                .iter()
+                .take_while(|line| line.image.is_none())
+                .count();
+        }
+        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_rows =
+            self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
+        let redraw = redraw
+            || live_prefix_changed
+            || (args.settings.clear_terminal_on_shrink()
+                && !modal
+                && projected_rows < self.regular.max_rows);
+        if !redraw && !modal && !committing {
+            // More room under a shorter editor does not invalidate matching
+            // rows already in scrollback. Keep the mutable region after them.
+            let already_written = self.regular.live_prefix.len();
+            hidden = hidden.max(already_written);
+            live_prefix_len = live_prefix_len.max(already_written);
+        }
+        let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
             && let Some(line) = active.get_mut(row)
@@ -5922,15 +5971,6 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
-        let rows_to_match = self
-            .regular
-            .max_rows
-            .saturating_sub(self.regular.committed_rows + region_height);
-        let redraw = redraw
-            || (args.settings.clear_terminal_on_shrink()
-                && !modal
-                && rows_to_match > 0
-                && (!committing || pending().take(rows_to_match).count() < rows_to_match));
         let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
             stdout.lock(),
@@ -5961,6 +6001,7 @@ render_call_id: None,
         }
         if redraw {
             self.regular.committed_rows = 0;
+            self.regular.live_prefix.clear();
             for line in self.lines[..self.regular.committed]
                 .iter()
                 .flat_map(render_entry)
@@ -5973,16 +6014,26 @@ render_call_id: None,
             }
         }
         if committing {
-            for line in pending() {
+            let already_written = self.regular.live_prefix.len();
+            for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
+            self.regular.committed_rows += already_written;
+            self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+        } else if !modal {
+            for line in &live_prefix[self.regular.live_prefix.len()..] {
+                line.draw(&mut out, width, color_mode)?;
+                queue!(out, Print("\r\n"))?;
+            }
+            self.regular.live_prefix = live_prefix;
         }
-        let total_rows = self.regular.committed_rows + region_height;
+        let total_rows =
+            self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
             total_rows
         } else {
@@ -6003,7 +6054,7 @@ render_call_id: None,
             &format!(
                 "{}{}",
                 status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
+                "─".repeat(width.saturating_sub(text_width(&status)))
             ),
             theme,
             "border",
@@ -13181,7 +13232,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let mut line = String::new();
         let mut columns = 0;
         for grapheme in logical.graphemes(true) {
-            let size = UnicodeWidthStr::width(grapheme);
+            let size = grapheme_width(grapheme);
             if columns + size > width && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 columns = 0;
@@ -14895,6 +14946,42 @@ mod tests {
         assert_eq!(view.thinking, "summaryother");
         view.settle();
         assert!(view.thinking_items.is_empty());
+    }
+
+    #[test]
+    fn streaming_markdown_isolated_by_role_and_cleared_on_session_restore() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let mut view = View::default();
+        let prefix = "First *stable* paragraph\n\n\nSecond *stable* paragraph\n\n\nTail";
+        view.receive(&json!({"type": "text_delta", "delta": prefix}));
+        view.receive(&json!({"type": "reasoning_delta", "delta": prefix}));
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
+        view.receive(&json!({"type": "text_delta", "delta": " continues"}));
+        view.receive(&json!({"type": "reasoning_delta", "delta": " develops"}));
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
+
+        view.receive(&json!({"type": "text_item_end", "index": 0, "content": "Replacement"}));
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::open(directory.path().join("another.jsonl")).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 0);
     }
 
     #[test]

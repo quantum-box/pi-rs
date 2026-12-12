@@ -143,14 +143,9 @@ impl ModelClientFactory {
                 });
                 continue;
             }
-            let client: Arc<dyn Model> = match api {
-                NativeModelApi::OpenAiChat => Arc::new(self.chat_client_using(
-                    provider,
-                    endpoint,
-                    pi_rs::ollama::Ollama::new_without_environment,
-                )?),
-                _ => self.client(api, provider, endpoint)?,
-            };
+            let client = self
+                .route_client_without_environment(api, provider, endpoint)?
+                .model();
             register_catalog_definition(&mut ready, definition, client)?;
         }
         Ok(ModelCatalogAvailability {
@@ -218,6 +213,24 @@ impl ModelClientFactory {
                 endpoint,
                 &bedrock_endpoint_region(endpoint)?,
             )?))),
+        }
+    }
+
+    pub(crate) fn route_client_without_environment(
+        &self,
+        api: NativeModelApi,
+        provider: &str,
+        endpoint: &str,
+    ) -> Result<NativeRouteClient> {
+        match api {
+            NativeModelApi::OpenAiChat => {
+                Ok(NativeRouteClient::Chat(Arc::new(self.chat_client_using(
+                    provider,
+                    endpoint,
+                    pi_rs::ollama::Ollama::new_without_environment,
+                )?)))
+            }
+            _ => self.route_client(api, provider, endpoint),
         }
     }
 

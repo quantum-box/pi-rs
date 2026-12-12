@@ -1170,6 +1170,7 @@ name = "durable-store"
 version = "0.1.0"
 dependencies = [
  "durable-task-schema",
+ "flate2",
  "libc",
  "rusqlite",
  "serde",
@@ -3149,6 +3150,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "base64 0.22.1",
+ "cap-std",
  "chrono",
  "clap",
  "crossterm",
