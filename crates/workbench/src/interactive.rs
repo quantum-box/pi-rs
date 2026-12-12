@@ -5933,11 +5933,16 @@ render_call_id: None,
                 dialog.cursor(width, dialog_height),
             )
         } else if let Some(picker) = &self.picker {
-            let mut rows = picker.render_in_terminal(theme, width, dialog_height, height, keys);
+            let picker_height = if picker.is_session_picker() {
+                keep
+            } else {
+                dialog_height
+            };
+            let mut rows = picker.render_in_terminal(theme, width, picker_height, height, keys);
             let clipped = rows.len().saturating_sub(keep);
             rows.drain(..clipped);
             let cursor = picker
-                .input_cursor(width, dialog_height)
+                .input_cursor(width, picker_height)
                 .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
                 .filter(|(row, _)| *row < keep);
             (rows, cursor)
@@ -7797,35 +7802,28 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     view.model_list = None;
-                    if let ModelListIntent::Select { query } = &intent
-                        && super::model_selection::qualified_model(query, &args.model_profiles)
-                            .is_some()
-                    {
-                        let models = view.available_models.clone();
-                        if let Err(error) = finish_model_selector(
-                            &mut args,
-                            &mut view,
-                            worker.as_mut(),
-                            models,
-                            query.clone(),
-                        ) {
-                            view.append(&error.to_string());
-                        }
-                    } else if let Some(mut state) = view.thinking_settings.take() {
-                        state.parent.show_feedback(Err(error.to_string()));
-                        view.picker = Some(state.parent);
-                    } else {
-                        view.append(&error.to_string());
-                    }
+                    model_discovery_failed(
+                        &mut args,
+                        &mut view,
+                        worker.as_mut(),
+                        &intent,
+                        &error.to_string(),
+                    );
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
-                        state
-                            .parent
-                            .show_feedback(Err("Model discovery stopped".into()));
-                        view.picker = Some(state.parent);
+                    if view.thinking_settings.is_some()
+                        || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
+                    {
+                        model_discovery_failed(
+                            &mut args,
+                            &mut view,
+                            worker.as_mut(),
+                            &intent,
+                            "Model discovery stopped",
+                        );
+                        dirty = true;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -9141,23 +9139,12 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Save(selection) => {
-                            let result = match selection {
-                                Selection::Model(model) => select_model_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &model,
-                                    true,
-                                ),
-                                Selection::Thinking(thinking) => select_thinking_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &thinking,
-                                    true,
-                                ),
-                                _ => Ok(()),
-                            };
+                            let result = save_picker_selection(
+                                selection,
+                                &mut args,
+                                &mut view,
+                                worker.as_mut(),
+                            );
                             if let Err(error) = result {
                                 picker.show_feedback(Err(error.to_string()));
                                 view.picker = Some(picker);
@@ -10385,6 +10372,32 @@ fn exact_model_query(
     Ok(Some((first.0, first.1.to_owned())))
 }
 
+fn model_discovery_failed(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    intent: &ModelListIntent,
+    failure: &str,
+) {
+    let has_scope = !args.model_scope.is_empty();
+    if let ModelListIntent::Select { query } = intent
+        && (has_scope
+            || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+    {
+        let models = view.available_models.clone();
+        if let Err(error) = finish_model_selector(args, view, worker, models, query.clone()) {
+            view.append(&error.to_string());
+        } else if has_scope && let Some(picker) = &mut view.picker {
+            picker.show_feedback(Err(failure.to_owned()));
+        }
+    } else if let Some(mut state) = view.thinking_settings.take() {
+        state.parent.show_feedback(Err(failure.to_owned()));
+        view.picker = Some(state.parent);
+    } else {
+        view.append(failure);
+    }
+}
+
 fn finish_model_selector(
     args: &mut Cli,
     view: &mut View,
@@ -10433,6 +10446,42 @@ fn finish_model_selector(
     }
     view.picker = Some(picker);
     Ok(())
+}
+
+fn save_picker_selection(
+    selection: Selection,
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+) -> Result<()> {
+    match selection {
+        Selection::Model(model) => select_model_row(args, view, worker, &model, true),
+        Selection::Thinking(thinking) => select_thinking_input(args, view, worker, &thinking, true),
+        _ => Ok(()),
+    }
+}
+
+fn select_model_row(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    reference: &str,
+    save_default: bool,
+) -> Result<()> {
+    let (provider, model) =
+        super::model_selection::qualified_model(reference, &view.model_choice(args).model_profiles)
+            .ok_or_else(|| Error::Config(format!("Unknown model provider in {reference:?}")))?;
+    select_model(
+        args,
+        view,
+        worker,
+        provider,
+        super::model_selection::Choice {
+            model: model.to_owned(),
+            thinking: None,
+        },
+        save_default,
+    )
 }
 
 fn select_model_input(
@@ -12061,7 +12110,7 @@ fn select(
             slash(&format!("/fork {id}"), args, view, Some(worker))?;
         }
         Selection::Model(model) => {
-            select_model_input(args, view, worker.as_mut(), &model, false)?;
+            select_model_row(args, view, worker.as_mut(), &model, false)?;
         }
         Selection::Completion {
             range,
@@ -13644,6 +13693,141 @@ mod tests {
             expected_scope
         );
         assert_eq!(args.model, "current");
+    }
+
+    #[test]
+    fn model_picker_enter_and_save_keep_unlisted_literal_tags() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_TEST_LITERAL_PICKER_ROW";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::model_picker_enter_and_save_keep_unlisted_literal_tags",
+                ])
+                .env("PI_RS_HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = super::super::config::agent_dir();
+        let keys = Keys::default();
+        for (action, save) in [("tui.select.confirm", false), ("app.models.save", true)] {
+            let mut args = Cli::parse_from([
+                "pi",
+                "--offline",
+                "--provider",
+                "ollama",
+                "--model",
+                "before",
+            ]);
+            args.workspace = home.clone();
+            args.session = home.join(if save { "save.jsonl" } else { "enter.jsonl" });
+            args.model_scope = vec![super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "example:high".into(),
+                thinking: None,
+            }];
+            let mut view = View::default();
+            finish_model_selector(
+                &mut args,
+                &mut view,
+                None,
+                vec!["ollama/example".into()],
+                String::new(),
+            )
+            .unwrap();
+            let mut picker = view.picker.take().unwrap();
+            let input = picker.input(keys.first_binding(action).unwrap(), &keys);
+            match (input, save) {
+                (Input::Select(selection), false) => select(
+                    selection,
+                    &mut args,
+                    &mut view,
+                    &mut Theme::system(),
+                    &mut None,
+                )
+                .unwrap(),
+                (Input::Save(selection), true) => {
+                    save_picker_selection(selection, &mut args, &mut view, None).unwrap()
+                }
+                _ => panic!("model picker did not dispatch {action}"),
+            }
+            assert_eq!(args.provider, super::super::Provider::Ollama);
+            assert_eq!(args.model, "example:high");
+            let settings = home.join("settings.json");
+            if save {
+                let value: Value =
+                    serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+                assert_eq!(value["defaultProvider"], "ollama");
+                assert_eq!(value["defaultModel"], "example:high");
+            } else {
+                assert!(!settings.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn model_discovery_failure_opens_the_running_scope() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider: super::super::Provider::Ollama,
+            model: "scoped-only".into(),
+            thinking: None,
+        }];
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let tab = keys.first_binding("tui.input.tab").unwrap();
+        for catalog in [vec![], vec!["ollama/cached".to_owned()]] {
+            let mut view = View {
+                available_models: catalog.clone(),
+                ..View::default()
+            };
+            model_discovery_failed(
+                &mut args,
+                &mut view,
+                None,
+                &ModelListIntent::Select {
+                    query: String::new(),
+                },
+                "catalog unavailable",
+            );
+            let mut picker = view.picker.take().unwrap();
+            assert!(
+                picker
+                    .render(&Theme::system(), 80, 10, &keys)
+                    .iter()
+                    .any(|line| line
+                        .spans
+                        .iter()
+                        .any(|span| span.text == "catalog unavailable"))
+            );
+            assert!(
+                matches!(picker.input(enter, &keys), Input::Select(Selection::Model(model)) if model == "ollama/scoped-only")
+            );
+            picker.input(tab, &keys);
+            match (picker.input(enter, &keys), catalog.first()) {
+                (Input::Continue, None) => (),
+                (Input::Select(Selection::Model(model)), Some(cached)) => {
+                    assert_eq!(&model, cached)
+                }
+                _ => panic!("fallback picker did not preserve the cached catalog"),
+            }
+        }
     }
 
     #[test]

@@ -726,6 +726,10 @@ impl Picker {
             ..Self::new("Resume session", items).with_input_query(String::new())
         }
     }
+    pub(crate) fn is_session_picker(&self) -> bool {
+        self.active_session.is_some()
+    }
+
     pub fn set_session_documents(
         &mut self,
         documents: std::collections::BTreeMap<PathBuf, super::session_search::Document>,
@@ -1477,8 +1481,13 @@ impl Picker {
         let (prefix, editor) = self.input_field()?;
         let text = InputText::new(editor);
         if width.saturating_sub(text_width(&prefix)) < text.minimum_width().max(2) {
+            let minimum = if self.is_session_picker() && self.session_action.is_none() {
+                2
+            } else {
+                1
+            };
             let title =
-                (height > 1).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
+                (height > minimum).then(|| clip_completion(prefix.trim_end_matches(" · "), width));
             let (input, cursor) = text.window("", width);
             Some(FieldHeading {
                 title,
@@ -1521,6 +1530,11 @@ impl Picker {
         terminal_height: usize,
         keys: &Keys,
     ) -> Vec<Line> {
+        let sessions = self.is_session_picker();
+        if sessions && height == 0 {
+            self.mouse_layout.set((0, 0, 0, 0));
+            return Vec::new();
+        }
         let hint = |action| keys.hint(action);
         let field = self.field_heading(width, height);
         if let Some(action) = &self.session_action {
@@ -1650,13 +1664,16 @@ impl Picker {
                 prefixes[row.index] = row.prefix;
             }
         }
-        let mut available = height
-            .saturating_sub(
-                2 + items_row
-                    + usize::from(self.feedback.is_some())
-                    + usize::from(self.active_session.is_some())
-                    + description_lines.len(),
-            )
+        // A short session picker needs room for the query and result rows before its hints.
+        let room = height.saturating_sub(items_row);
+        let feedback = self.feedback.as_ref().filter(|_| !sessions || room > 1);
+        let minimum_session_rows = items.len().clamp(1, 2);
+        let session_hints = room
+            .saturating_sub(minimum_session_rows + usize::from(feedback.is_some()))
+            .min(2);
+        let hints = if sessions { session_hints } else { 2 };
+        let mut available = room
+            .saturating_sub(hints + usize::from(feedback.is_some()) + description_lines.len())
             .max(1);
         if let Some(limit) = self.completion_limit {
             available = available.min(limit);
@@ -1666,7 +1683,7 @@ impl Picker {
         }
         const SETTINGS_MAX_ROWS: usize = 10;
         let scrolling = (settings && items.len() > available.min(SETTINGS_MAX_ROWS))
-            || (self.active_session.is_some() && items.len() > available);
+            || (sessions && items.len() > available && available > minimum_session_rows);
         if scrolling {
             available = available.saturating_sub(1).max(1);
         }
@@ -1902,14 +1919,14 @@ impl Picker {
             ));
         }
         lines.extend(description_lines);
-        if let Some(feedback) = &self.feedback {
+        if let Some(feedback) = feedback {
             let (message, role) = match feedback {
                 Ok(message) => (message, "dim"),
                 Err(message) => (message, "error"),
             };
             lines.push(Line::themed(message, theme, role));
         }
-        if self.active_session.is_some() {
+        if sessions && session_hints == 2 {
             lines.push(Line::themed(
                 &format!(
                     "{} · {} · Tab scope · Ctrl+N named · Ctrl+P paths",
@@ -2003,7 +2020,9 @@ impl Picker {
                 hint("tui.select.cancel"),
             )
         };
-        lines.push(Line::themed(&hint, theme, "dim"));
+        if !sessions || session_hints > 0 {
+            lines.push(Line::themed(&hint, theme, "dim"));
+        }
         lines
     }
 }
@@ -3062,6 +3081,42 @@ mod tests {
         picker.input(keys::parse("ctrl+-").unwrap(), &keys);
         assert_eq!(picker.query.text, "axb");
         assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn short_resume_picker_keeps_the_search_cursor_and_selected_row() {
+        let mut picker = resume_fixture();
+        let keys = Keys::default();
+        let theme = Theme::system();
+        picker.paste("axb");
+        picker.input(keys::parse("down").unwrap(), &keys);
+        picker.input(keys::parse("left").unwrap(), &keys);
+
+        for height in [2, 3, 4] {
+            let mut lines = picker.render_in_terminal(&theme, 16, height, 7, &keys);
+            assert!(lines.len() <= height);
+            let (row, column) = picker.input_cursor(16, height).unwrap();
+            assert_eq!(column, 2);
+            lines[row].mark_cursor(column);
+            assert!(
+                lines[row]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "b")
+            );
+            assert!(lines.iter().skip(row + 1).any(|line| {
+                line.background == Some(theme.color("selectedBg"))
+                    && line
+                        .spans
+                        .iter()
+                        .any(|span| span.text.contains("axb-second"))
+            }));
+            assert!(!lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.text.contains("(2/2)") || span.text.contains("Tab scope"))
+            }));
+        }
     }
 
     #[test]

@@ -3404,7 +3404,9 @@ In `/resume`, Up and Down stop at the list boundaries. The search field
 supports editing at the cursor, paste and undo. Cursor movement leaves the
 highlighted session in place. A changed, nonblank query highlights the best
 match. Session actions retain precedence over editing shortcuts, including
-Ctrl+D opening the selected session's deletion confirmation.
+Ctrl+D opening the selected session's deletion confirmation. In a short
+terminal the picker keeps the search field, caret and selected row visible
+by omitting the count and key hints as needed.
 [Pi session picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/session-selector.ts#L589-L665)
 
 With configured scoped models, `/model` starts with that ordered list. The
@@ -3415,8 +3417,12 @@ thinking overrides, or saved settings. A qualified native model query can
 open the all-model list when its provider has a match there and none in
 scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
-the picker.
-[Pi model scope toggle](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L96-L112)
+the picker. If model discovery fails, the picker uses the running scope and
+any cached catalog. Confirming or saving a row uses its exact provider and
+model ID, including tags that resemble thinking levels.
+[Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)
+· [Pi row confirmation](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L410-L428)
+· [Pi model scope toggle](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L96-L112)
 · [Pi model scope styling and selection](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L253-L281)
 · [Pi scoped model search](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/scoped-models-selector.ts#L391-L400)
 
