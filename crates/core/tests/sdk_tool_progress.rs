@@ -54,6 +54,10 @@ impl Tool for ProgressTool {
         }
     }
 
+    fn script_output_schema(&self) -> Option<Arc<Value>> {
+        (self.name == "child").then(|| Arc::new(json!({"type":"string"})))
+    }
+
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         unreachable!("fixture requires a tool host")
     }
@@ -66,6 +70,13 @@ impl Tool for ProgressTool {
         host: Arc<dyn ToolHost>,
     ) -> Outcome {
         if self.name == "parent" {
+            let names: Vec<_> = host.tools().into_iter().map(|tool| tool.name).collect();
+            assert_eq!(names, ["child", "parent"]);
+            assert_eq!(host.script_output_schemas().len(), 1);
+            assert_eq!(
+                *host.script_output_schemas()["child"],
+                json!({"type":"string"})
+            );
             return host.call("child", json!({"value":9})).await;
         }
         assert!(host.supports_progress());
@@ -241,7 +252,15 @@ async fn thinking_change_preserves_progress_results_and_assistant_reply() {
 #[tokio::test]
 async fn nested_progress_in_triggered_run() {
     let release = Arc::new(Notify::new());
-    let session = progress_session(Some(release.clone()), true);
+    let mut session = progress_session(Some(release.clone()), true);
+    session.set_active_tools(["parent".into()]).unwrap();
+    assert_eq!(session.active_tool_names(), ["parent"]);
+    assert_eq!(session.callable_tool_names(), ["child", "parent"]);
+    assert_eq!(session.script_output_schemas().len(), 1);
+    assert_eq!(
+        *session.script_output_schemas()["child"],
+        json!({"type":"string"})
+    );
     let control = session.controls();
     let mut progress = session.subscribe_tool_progress();
     let read = async {
