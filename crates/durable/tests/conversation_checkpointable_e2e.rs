@@ -120,28 +120,90 @@ impl DurableAsyncTool for LiveChildrenTool {
     }
 }
 
+struct CrashOrdinaryRoot(std::path::PathBuf);
+#[async_trait]
+impl Tool for CrashOrdinaryRoot {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "root".into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+    async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+        unreachable!()
+    }
+    async fn invoke_with_host(
+        &self,
+        _: Value,
+        _: ToolContext,
+        _: Option<&pi_rs_core::ExtensionState>,
+        host: Arc<dyn pi_rs_core::ToolHost>,
+    ) -> Outcome {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.join("parent-effects"))
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let results = host
+            .call_batch(vec![
+                ("leaf".into(), json!({"value":"left"})),
+                ("leaf".into(), json!({"value":"right"})),
+            ])
+            .await;
+        assert_eq!(
+            results,
+            [
+                Outcome::Succeeded("left".into()),
+                Outcome::Succeeded("right".into())
+            ]
+        );
+        Outcome::Succeeded("left+right".into())
+    }
+}
+
+enum LiveChildrenParent {
+    Checkpointable { unsafe_parent: bool },
+    OrdinaryUnsafe,
+}
+
 fn live_children_setup(
     entered: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Semaphore>,
     journal: Option<std::path::PathBuf>,
     hold_after_results: bool,
     unsafe_children: bool,
-    unsafe_parent: bool,
+    parent: LiveChildrenParent,
     expect_uncertain_child: bool,
 ) -> (Options, Registry) {
+    let ordinary_root = matches!(parent, LiveChildrenParent::OrdinaryUnsafe);
+    let unsafe_parent = match parent {
+        LiveChildrenParent::Checkpointable { unsafe_parent } => unsafe_parent,
+        LiveChildrenParent::OrdinaryUnsafe => true,
+    };
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
     let mut children = Vec::new();
     for name in ["leaf", "root"] {
-        let tool = Arc::new(LiveChildrenTool {
-            name,
-            entered: entered.clone(),
-            release: release.clone(),
-            journal: journal.clone(),
-            hold_after_results,
-            expect_uncertain_child,
-            expected_outputs: ["left".into(), "right".into()],
-        });
+        let tool: Arc<dyn DurableAsyncTool> = if ordinary_root && name == "root" {
+            pi_rs_durable::async_task_tool::checkpointable_tool(
+                Arc::new(CrashOrdinaryRoot(journal.clone().unwrap())),
+                Duration::from_secs(15),
+            )
+        } else {
+            Arc::new(LiveChildrenTool {
+                name,
+                entered: entered.clone(),
+                release: release.clone(),
+                journal: journal.clone(),
+                hold_after_results,
+                expect_uncertain_child,
+                expected_outputs: ["left".into(), "right".into()],
+            })
+        };
         let adapter = if (name == "leaf" && unsafe_children) || (name == "root" && unsafe_parent) {
             register_conversation_unsafe_durable_tool(
                 &mut registry,
@@ -239,6 +301,7 @@ async fn replay_safe_checkpointable_parent_awaits_live_generic_task_tools() {
         ],
         false,
         None,
+        false,
     )
     .await;
 }
@@ -297,11 +360,28 @@ async fn replay_safe_checkpointable_parent_calls_an_ordinary_registered_leaf() {
         UnsafeDurableAuthorization::interruption_requires_reconciliation(),
     )
     .unwrap();
-    exercise_registered_leaf(registry, leaf, ["left".into(), "right".into()], true, None).await;
+    exercise_registered_leaf(
+        registry,
+        leaf,
+        ["left".into(), "right".into()],
+        true,
+        None,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn ordinary_tool_host_calls_registered_children_in_order() {
+    exercise_ordinary_tool_host(false).await;
+}
+
+#[tokio::test]
+async fn unsafe_ordinary_tool_host_calls_registered_children_in_order() {
+    exercise_ordinary_tool_host(true).await;
+}
+
+async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
     struct OrdinaryParent;
     #[async_trait]
     impl Tool for OrdinaryParent {
@@ -380,6 +460,7 @@ async fn ordinary_tool_host_calls_registered_children_in_order() {
         ["left".into(), "right".into()],
         false,
         Some(parent),
+        unsafe_parent,
     )
     .await;
 }
@@ -390,27 +471,40 @@ async fn exercise_registered_leaf(
     expected_outputs: [String; 2],
     reports_progress: bool,
     parent: Option<Arc<dyn DurableAsyncTool>>,
+    unsafe_parent: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let leaf_registration = leaf.register();
-    let parent = register_conversation_replay_safe_durable_tool(
-        &mut registry,
-        parent.unwrap_or_else(|| {
-            Arc::new(LiveChildrenTool {
-                name: "root",
-                entered: Arc::new(tokio::sync::Semaphore::new(0)),
-                release: Arc::new(tokio::sync::Semaphore::new(0)),
-                journal: None,
-                hold_after_results: false,
-                expect_uncertain_child: false,
-                expected_outputs,
-            })
-        }),
-        "live-generic-parent",
-        1,
-        vec![leaf],
-        ReplaySafeAuthorization::host_attests_replay_safe(),
-    )
+    let parent = parent.unwrap_or_else(|| {
+        Arc::new(LiveChildrenTool {
+            name: "root",
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            journal: None,
+            hold_after_results: false,
+            expect_uncertain_child: false,
+            expected_outputs,
+        })
+    });
+    let parent = if unsafe_parent {
+        register_conversation_unsafe_durable_tool(
+            &mut registry,
+            parent,
+            "live-generic-parent",
+            1,
+            vec![leaf],
+            UnsafeDurableAuthorization::interruption_requires_reconciliation(),
+        )
+    } else {
+        register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            parent,
+            "live-generic-parent",
+            1,
+            vec![leaf],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+    }
     .unwrap();
     let mut scheduler = Scheduler::open(
         dir.path().join("db"),
@@ -503,7 +597,7 @@ async fn exercise_immediately_admitted_siblings(
         None,
         false,
         unsafe_children,
-        unsafe_parent,
+        LiveChildrenParent::Checkpointable { unsafe_parent },
         false,
     );
     let mut scheduler = Scheduler::open(&path, options).unwrap();
@@ -597,6 +691,7 @@ async fn immediately_admitted_siblings_crash_worker() {
     let dir = std::path::PathBuf::from(dir);
     let unsafe_children = std::env::var_os("PI_IMMEDIATE_CHILD_UNSAFE").is_some();
     let unsafe_parent = std::env::var_os("PI_IMMEDIATE_PARENT_UNSAFE").is_some();
+    let ordinary_root = std::env::var_os("PI_IMMEDIATE_ORDINARY_PARENT").is_some();
     let (options, registry) = live_children_setup(
         Arc::new(tokio::sync::Semaphore::new(0)),
         Arc::new(tokio::sync::Semaphore::new(
@@ -609,7 +704,11 @@ async fn immediately_admitted_siblings_crash_worker() {
         Some(dir.clone()),
         true,
         unsafe_children,
-        unsafe_parent,
+        if ordinary_root {
+            LiveChildrenParent::OrdinaryUnsafe
+        } else {
+            LiveChildrenParent::Checkpointable { unsafe_parent }
+        },
         false,
     );
     let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
@@ -628,20 +727,29 @@ async fn immediately_admitted_siblings_crash_worker() {
 
 #[tokio::test]
 async fn immediately_admitted_siblings_reuse_results_after_process_loss() {
-    exercise_live_children_recovery(false, false).await;
+    exercise_live_children_recovery(false, false, false).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_live_children_are_never_replayed() {
-    exercise_live_children_recovery(true, false).await;
+    exercise_live_children_recovery(true, false, false).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_parent_does_not_restart_its_immediate_children() {
-    exercise_live_children_recovery(false, true).await;
+    exercise_live_children_recovery(false, true, false).await;
 }
 
-async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: bool) {
+#[tokio::test]
+async fn interrupted_unsafe_ordinary_parent_does_not_replay_children_or_parent() {
+    exercise_live_children_recovery(false, true, true).await;
+}
+
+async fn exercise_live_children_recovery(
+    unsafe_children: bool,
+    unsafe_parent: bool,
+    ordinary_root: bool,
+) {
     use std::process::{Child, Command};
     struct Kill(Child);
     impl Drop for Kill {
@@ -660,6 +768,9 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
     }
     if unsafe_parent {
         command.env("PI_IMMEDIATE_PARENT_UNSAFE", "1");
+    }
+    if ordinary_root {
+        command.env("PI_IMMEDIATE_ORDINARY_PARENT", "1");
     }
     let mut worker = Kill(command.spawn().unwrap());
     let reached_boundary = || {
@@ -681,17 +792,58 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
     .expect("children did not reach the expected crash boundary");
     worker.0.kill().unwrap();
     worker.0.wait().unwrap();
-    let conversation = std::fs::read_to_string(dir.path().join("conversation"))
+    let conversation: uuid::Uuid = std::fs::read_to_string(dir.path().join("conversation"))
         .unwrap()
         .parse()
         .unwrap();
+    let prior_ids = if unsafe_parent {
+        use pi_rs_durable::task::TaskOwner;
+        let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+        let records = pi_rs_durable::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap();
+        assert_eq!(records.len(), 3);
+        let roots: Vec<_> = records
+            .iter()
+            .filter(|record| record.task.owner() == &TaskOwner::Conversation(conversation))
+            .collect();
+        assert_eq!(roots.len(), 1);
+        let root = &roots[0].task;
+        assert!(!root.replay_safe());
+        assert_eq!(root.state(), &TaskState::Running);
+        let root_id = root.id();
+        let children: Vec<_> = records
+            .iter()
+            .filter(|record| record.task.owner() == &TaskOwner::Task(root_id))
+            .collect();
+        assert_eq!(children.len(), 2);
+        let mut values: Vec<_> = children
+            .iter()
+            .map(|record| {
+                assert!(record.task.replay_safe());
+                assert_eq!(record.task.state(), &TaskState::Running);
+                record.task.input()["value"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, ["left", "right"]);
+        let mut child_ids: Vec<_> = children.iter().map(|record| record.task.id()).collect();
+        child_ids.sort();
+        Some((root_id, child_ids))
+    } else {
+        None
+    };
     let (options, registry) = live_children_setup(
         Arc::new(tokio::sync::Semaphore::new(0)),
         Arc::new(tokio::sync::Semaphore::new(2)),
         Some(dir.path().to_owned()),
         false,
         unsafe_children,
-        unsafe_parent,
+        if ordinary_root {
+            LiveChildrenParent::OrdinaryUnsafe
+        } else {
+            LiveChildrenParent::Checkpointable { unsafe_parent }
+        },
         unsafe_children,
     );
     let mut scheduler = Scheduler::open(dir.path().join("db"), options).unwrap();
@@ -708,14 +860,30 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
             .list()
             .unwrap();
         assert_eq!(records.len(), 3);
-        for record in records {
-            if record.task.replay_safe() {
-                assert_eq!(record.task.state(), &TaskState::Cancelled);
-            } else {
-                assert!(
-                    matches!(record.task.state(), TaskState::Failed(reason) if reason.contains("requires reconciliation"))
-                );
-            }
+        let (root_id, child_ids) = prior_ids.unwrap();
+        let root = records
+            .iter()
+            .find(|record| record.task.id() == root_id)
+            .unwrap();
+        assert_eq!(
+            root.task.owner(),
+            &pi_rs_durable::task::TaskOwner::Conversation(conversation)
+        );
+        assert!(!root.task.replay_safe());
+        assert!(
+            matches!(root.task.state(), TaskState::Failed(reason) if reason.contains("requires reconciliation"))
+        );
+        for id in child_ids {
+            let child = records
+                .iter()
+                .find(|record| record.task.id() == id)
+                .unwrap();
+            assert_eq!(
+                child.task.owner(),
+                &pi_rs_durable::task::TaskOwner::Task(root_id)
+            );
+            assert!(child.task.replay_safe());
+            assert_eq!(child.task.state(), &TaskState::Cancelled);
         }
         assert!(state.tool_results.is_empty());
     } else if unsafe_children {
@@ -739,8 +907,23 @@ async fn exercise_live_children_recovery(unsafe_children: bool, unsafe_parent: b
     for key in ["left", "right"] {
         assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
     }
+    if ordinary_root {
+        assert_eq!(
+            std::fs::read(dir.path().join("parent-effects")).unwrap(),
+            b"x"
+        );
+    }
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
+    for key in ["left", "right"] {
+        assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
+    }
+    if ordinary_root {
+        assert_eq!(
+            std::fs::read(dir.path().join("parent-effects")).unwrap(),
+            b"x"
+        );
+    }
 }
 
 struct StreamingTool {
@@ -877,6 +1060,7 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
         "inherited",
         "explicit",
         "bounded",
+        "published-retention",
         "abort",
         "wake",
         "diagnostics",
@@ -922,6 +1106,14 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
             uncertain_policy: UncertainPolicy::RequireReconciliation,
         };
         let mut scheduler = Scheduler::open(&path, options.clone()).unwrap();
+        if mode == "published-retention" {
+            scheduler
+                .start_published_checkpointable_progress_retention(
+                    Duration::from_millis(75),
+                    Duration::from_millis(10),
+                )
+                .unwrap();
+        }
         let driver = scheduler.start_tasks(registry).unwrap();
         let id = scheduler
             .create_conversation(Config {
@@ -955,6 +1147,22 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
                 .prune_finished_checkpointable_progress(task, NonZeroUsize::MIN)
                 .is_err()
         );
+        if mode == "published-retention" {
+            assert!(
+                scheduler
+                    .progress_history(&progress_cursor, NonZeroUsize::new(32).unwrap())
+                    .unwrap()
+                    .records
+                    .iter()
+                    .flat_map(|record| &record.changes)
+                    .any(|change| matches!(
+                        change,
+                        pi_rs_durable::runtime::ProgressHistoryChange::CheckpointableTool {
+                            task: reported, progress, ..
+                        } if *reported == task && progress.text == "first"
+                    ))
+            );
+        }
         if mode == "abort" {
             tokio::time::timeout(Duration::from_secs(15), scheduler.abort_and_wait(id))
                 .await
@@ -1066,7 +1274,7 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
                 .is_none()
         );
         let published = scheduler.conversation(id).unwrap().messages;
-        let fork = (mode == "bounded").then(|| {
+        let fork = matches!(mode, "bounded" | "published-retention").then(|| {
             let id = scheduler.fork(id).unwrap();
             (id, scheduler.conversation(id).unwrap().messages)
         });
@@ -1099,6 +1307,54 @@ async fn checkpointable_stream_is_live_and_fills_only_omitted_success_output() {
                 deleted += count;
             }
             assert_eq!(deleted, if mode == "wake" { 2 } else { 1 });
+        }
+        if mode == "published-retention" {
+            let is_expired = |change: &pi_rs_durable::runtime::ProgressHistoryChange| {
+                matches!(
+                    change,
+                    pi_rs_durable::runtime::ProgressHistoryChange::ExpiredCheckpointableTool {
+                        task: reported, ..
+                    } if *reported == task
+                )
+            };
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let page = scheduler
+                        .progress_history(&progress_cursor, NonZeroUsize::new(32).unwrap())
+                        .unwrap();
+                    if page
+                        .records
+                        .iter()
+                        .flat_map(|record| &record.changes)
+                        .filter(|change| is_expired(change))
+                        .count()
+                        >= 2
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retention worker expired both published reports");
+            assert_eq!(scheduler.conversation(id).unwrap().messages, published);
+            watch.close();
+            driver.shutdown().unwrap();
+            scheduler.shutdown().await.unwrap();
+            let (fork, messages) = fork.unwrap();
+            let reopened = Scheduler::open(&path, options).unwrap();
+            assert_eq!(reopened.conversation(fork).unwrap().messages, messages);
+            assert!(
+                reopened
+                    .progress_history(&progress_cursor, NonZeroUsize::new(32).unwrap())
+                    .unwrap()
+                    .records
+                    .iter()
+                    .flat_map(|record| &record.changes)
+                    .any(is_expired)
+            );
+            reopened.shutdown().await.unwrap();
+            continue;
         }
         let recorded: Vec<_> = scheduler
             .progress_history(&progress_cursor, NonZeroUsize::new(100).unwrap())

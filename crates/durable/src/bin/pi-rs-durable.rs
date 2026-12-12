@@ -38,6 +38,9 @@ struct Args {
         conflicts_with = "conversation"
     )]
     model: Option<String>,
+    /// Enable local read, write, edit and bash in this workspace. Use the same directory on resume.
+    #[arg(long, value_name = "WORKSPACE")]
+    coding_tools: Option<PathBuf>,
     /// Conversation ID printed when the conversation was created.
     #[arg(long)]
     conversation: Option<Uuid>,
@@ -50,6 +53,12 @@ struct Args {
     /// Accept RPC commands over stdin and return session events on stdout.
     #[arg(long, conflicts_with_all = ["prompt", "request_id"])]
     rpc: bool,
+    /// Enable foreground subagents using the conversation's model.
+    #[arg(long)]
+    foreground_subagent: bool,
+    /// Allow this coding tool in foreground children; repeat for each tool.
+    #[arg(long, value_parser = ["read", "write", "edit", "bash"], requires = "coding_tools")]
+    foreground_child_tool: Vec<String>,
     #[arg(required_unless_present = "rpc")]
     prompt: Option<String>,
 }
@@ -58,6 +67,7 @@ struct RoutedModel {
     client: Arc<dyn Model>,
     suffix: String,
     has_image_adapter: bool,
+    has_coding_tools: bool,
 }
 
 impl RoutedModel {
@@ -67,7 +77,7 @@ impl RoutedModel {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| {
                 pi_rs_core::Error::Config(
-                    "durable conversation uses a different provider route".into(),
+                    "durable conversation uses a different provider route or coding tools workspace".into(),
                 )
             })
     }
@@ -98,10 +108,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     // Persist only a route fingerprint in the model identifier. Recovery checks
     // it on every request before forwarding the original model name.
-    let suffix = format!(
+    let mut suffix = format!(
         "|openai-responses:{:x}",
         Sha256::digest(args.endpoint.as_bytes())
     );
+    let tools = if let Some(workspace) = &args.coding_tools {
+        let workspace = workspace.canonicalize()?;
+        if !workspace.is_dir() {
+            return Err("coding tools workspace must be a directory".into());
+        }
+        // Include the execution profile in the saved route so recovery never
+        // silently changes the working directory or enables tools.
+        suffix.push_str(&format!(
+            "|coding-tools-v1:{:x}",
+            Sha256::digest(workspace.as_os_str().as_encoded_bytes())
+        ));
+        pi_rs_durable::coding_tools::local(&workspace)?
+    } else {
+        Vec::new()
+    };
+    if !args.foreground_child_tool.is_empty() {
+        suffix.push_str(&format!(
+            "|foreground-child-tools-v1:{:x}",
+            Sha256::digest(serde_json::to_vec(&args.foreground_child_tool)?)
+        ));
+    }
     let adapter = OpenAiResponsesAdapter::new(&args.endpoint, key)
         .ok()
         .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())));
@@ -109,47 +140,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client,
         suffix,
         has_image_adapter: adapter.is_some(),
+        has_coding_tools: !tools.is_empty(),
     });
     let options = Options {
         model: model.clone(),
-        tools: Vec::new(),
+        tools,
         restart_limit: 3,
-        max_turns: 1,
+        // Restored foreground subagents also need multiple turns; coding tools need more.
+        max_turns: if model.has_coding_tools { 32 } else { 4 },
         uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
-    let mut scheduler = match adapter {
-        Some(adapter) => Scheduler::open_paused_with_provider_adapter(&args.db, options, adapter)?,
-        None => Scheduler::open_paused(&args.db, options)?,
+    let mut scheduler = match (args.conversation, adapter) {
+        (Some(id), adapter) => Scheduler::open_paused_validating_conversation(
+            &args.db,
+            options,
+            adapter.map(|adapter| adapter as Arc<dyn pi_rs_durable::model::ProviderAdapter>),
+            id,
+            |state| {
+                model
+                    .provider_model(&state.config.model)
+                    .map(|_| ())
+                    .map_err(|error| pi_rs_durable::runtime::Error::Invalid(error.to_string()))
+            },
+        )?,
+        (None, Some(adapter)) => {
+            Scheduler::open_paused_with_provider_adapter(&args.db, options, adapter)?
+        }
+        (None, None) => Scheduler::open_paused(&args.db, options)?,
     };
 
-    let result = run(&mut scheduler, &model, args).await;
-    let shutdown = scheduler.shutdown().await;
-    result?;
-    shutdown?;
-    Ok(())
-}
-
-async fn run(
-    scheduler: &mut Scheduler,
-    model: &RoutedModel,
-    args: Args,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Args {
-        model: new_model,
-        conversation,
-        request_id,
-        prompt,
-        json: json_output,
-        rpc,
-        ..
-    } = args;
-    let id = match conversation {
-        Some(id) => {
-            model.provider_model(&scheduler.conversation(id)?.config.model)?;
-            id
-        }
+    let id = match args.conversation {
+        Some(id) => id,
         None => {
-            let provider_model = new_model
+            let provider_model = args
+                .model
+                .as_deref()
                 .filter(|name| !name.trim().is_empty())
                 .ok_or("a model is required")?;
             scheduler.create_conversation(Config {
@@ -159,6 +184,52 @@ async fn run(
             })?
         }
     };
+    let state = scheduler.conversation(id)?;
+    model.provider_model(&state.config.model)?;
+    let foreground = pi_rs_durable::foreground_subagent::extension_name(id);
+    let already_selected = state.extensions.contains(&foreground);
+    let driver =
+        if args.foreground_subagent || already_selected || !args.foreground_child_tool.is_empty() {
+            let driver = scheduler.start_foreground_subagent(
+                id,
+                state.config,
+                Some(args.foreground_child_tool.clone()),
+            )?;
+            if !already_selected {
+                let mut extensions = state.extensions;
+                extensions.push(foreground);
+                scheduler.select_extensions(id, extensions)?;
+            }
+            Some(driver)
+        } else {
+            None
+        };
+
+    let result = run(&mut scheduler, id, &model, args).await;
+    let shutdown = scheduler.shutdown().await;
+    let driver_shutdown = match driver {
+        Some(driver) => tokio::task::spawn_blocking(move || driver.shutdown()).await?,
+        None => Ok(()),
+    };
+    result?;
+    shutdown?;
+    driver_shutdown?;
+    Ok(())
+}
+
+async fn run(
+    scheduler: &mut Scheduler,
+    id: Uuid,
+    model: &RoutedModel,
+    args: Args,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Args {
+        request_id,
+        prompt,
+        json: json_output,
+        rpc,
+        ..
+    } = args;
     if rpc {
         return text_rpc::run(scheduler, id, model).await;
     }

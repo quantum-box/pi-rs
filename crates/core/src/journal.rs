@@ -470,6 +470,16 @@ pub struct Record {
     pub event: Event,
 }
 
+/// A user message that a host can select as the starting point for a fork.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkMessage {
+    /// The source journal ID accepted by the SDK's fork operations.
+    pub entry_id: u64,
+    /// The original user text, with image content omitted.
+    pub text: String,
+}
+
 impl Record {
     /// Whether this record and its metadata encode an SDK thinking-only change.
     pub fn is_sdk_thinking_selection(&self, metadata: &serde_json::Value) -> bool {
@@ -744,6 +754,7 @@ impl SessionStore for ClosedStore {
 }
 
 pub struct Session {
+    pub(crate) compaction_status: crate::agent::CompactionStatus,
     auto_compaction: crate::AutoCompactionControl,
     retry: crate::RetryControl,
     pub(crate) live_model: Option<crate::LiveModelControl>,
@@ -768,6 +779,7 @@ impl Session {
     /// independently of the live store.
     pub(crate) fn extension_boundary_snapshot(&self) -> Self {
         Self {
+            compaction_status: Default::default(),
             auto_compaction: self.auto_compaction.clone(),
             retry: self.retry.clone(),
             live_model: None,
@@ -952,6 +964,7 @@ impl Session {
         let head = validated_head(&records)?;
         restore_imported_compaction_prompts(&mut records);
         let mut session = Self {
+            compaction_status: Default::default(),
             auto_compaction: crate::AutoCompactionControl::default(),
             retry: crate::RetryControl::default(),
             live_model: None,
@@ -1592,6 +1605,41 @@ impl Session {
 
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    /// List original, nonempty user text in journal order across all branches.
+    pub fn fork_messages(&self) -> Result<Vec<ForkMessage>> {
+        let conversion_counts = self.validated_pi_conversion_counts()?;
+        let mut converted_through = 0;
+        let mut messages = Vec::new();
+        for record in &self.records {
+            if record.id <= converted_through {
+                continue;
+            }
+            let event = if let Some(&count) = conversion_counts.get(&record.id) {
+                // Use the visible source ID and read its verified native text.
+                // The derived records must not become separate choices.
+                converted_through = record.id + count;
+                if count == 0
+                    || !matches!(&record.event, Event::SourceEntry { entry, .. }
+                        if entry["type"] == "message" && entry["message"]["role"] == "user")
+                {
+                    continue;
+                }
+                &self.records[record.id as usize].event
+            } else {
+                &record.event
+            };
+            if let Event::User { content, .. } | Event::UserWithImages { content, .. } = event
+                && !content.is_empty()
+            {
+                messages.push(ForkMessage {
+                    entry_id: record.id,
+                    text: content.clone(),
+                });
+            }
+        }
+        Ok(messages)
     }
 
     pub fn branch(&self) -> Vec<&Record> {
@@ -2829,12 +2877,20 @@ impl Session {
         ensure_settled(self.operations())
     }
 
-    pub(crate) fn ensure_reloadable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Session(
                 "journal write failed; reopen before continuing".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_idle_extension_work(
+        &self,
+        pending_work_error: &'static str,
+    ) -> Result<()> {
+        self.ensure_writable()?;
         self.ensure_settled()?;
         let interrupted_run = self
             .branch()
@@ -2872,9 +2928,7 @@ impl Session {
             || self.pending_custom_trigger().is_some()
             || crate::agent::resumable_compaction_run(self).is_some()
         {
-            return Err(Error::Session(
-                "resume pending session work before reloading extensions".into(),
-            ));
+            return Err(Error::Session(pending_work_error.into()));
         }
         Ok(())
     }
@@ -3972,11 +4026,7 @@ impl Session {
         if advisory && !self.store.supports_record_metadata() {
             metadata = None;
         }
-        if self.poisoned {
-            return Err(Error::Session(
-                "journal write failed; reopen before continuing".into(),
-            ));
-        }
+        self.ensure_writable()?;
         // Reject unsupported metadata before appending even implicit marker
         // records. No write was attempted, so the journal remains usable.
         if metadata.is_some() && !self.store.supports_record_metadata() {
@@ -4849,6 +4899,24 @@ pub(crate) struct SystemPromptState {
 }
 
 impl SystemPromptState {
+    /// Insert the generated section in Pi's order or replace the previous value.
+    pub(crate) fn set_model_section(&mut self, text: String) -> bool {
+        if let Some((_, previous)) = self.sections.iter_mut().find(|(name, _)| name == "model") {
+            if *previous == text {
+                return false;
+            }
+            *previous = text;
+        } else {
+            let index = self
+                .sections
+                .iter()
+                .position(|(name, _)| name == "cwd")
+                .unwrap_or(self.sections.len());
+            self.sections.insert(index, ("model".into(), text));
+        }
+        true
+    }
+
     pub(crate) fn apply_sections(&mut self, changes: &[(String, Option<String>)]) {
         for (name, value) in changes {
             match (self.sections.iter().position(|(key, _)| key == name), value) {
@@ -4941,6 +5009,39 @@ pub(crate) fn resolve_system_context(
     (prompt, tools)
 }
 
+pub(crate) const MODEL_PROMPT_CHECKPOINT: &str = "pi-rs:model-prompt";
+
+pub(crate) fn model_prompt_checkpoints<'a>(
+    history: &[&'a Record],
+) -> impl Iterator<Item = (u64, &'a str)> {
+    let start = history
+        .iter()
+        .rposition(|record| {
+            matches!(
+                record.event,
+                Event::Compacted {
+                    system_prompt: Some(_),
+                    ..
+                }
+            )
+        })
+        .map_or(0, |index| index + 1);
+    history[start..].windows(2).filter_map(|pair| {
+        let [checkpoint, request] = pair else {
+            unreachable!("two records per window");
+        };
+        // A crash before ModelRequested can leave a checkpoint without a request.
+        if checkpoint.run_id == request.run_id
+            && matches!(request.event, Event::ModelRequested { .. })
+            && let Event::SourceEntry { format, entry } = &checkpoint.event
+            && format == MODEL_PROMPT_CHECKPOINT
+        {
+            return entry.as_str().map(|text| (checkpoint.id, text));
+        }
+        None
+    })
+}
+
 /// System checkpoints projected onto the request before provider serialization.
 pub(crate) struct SystemTranscript {
     leading: String,
@@ -4952,9 +5053,38 @@ pub(crate) struct SystemTranscriptFallback {
     collapsed: String,
     projected: Vec<String>,
     insertions: Vec<usize>,
+    pub(crate) empty_leading_append_only: bool,
 }
 
 impl SystemTranscript {
+    pub(crate) fn from_model_checkpoints(
+        checkpoints: &[(u64, &str)],
+        prompt: &SystemPromptState,
+        conversation: &[(u64, Message)],
+        conversation_start: usize,
+    ) -> Option<Self> {
+        let start = conversation.first().map_or(u64::MAX, |(id, _)| *id);
+        let baseline = checkpoints
+            .partition_point(|(source, _)| *source < start)
+            .saturating_sub(1);
+        let ((_, first), updates) = checkpoints.get(baseline..)?.split_first()?;
+        let mut leading = prompt.clone();
+        leading.set_model_section((*first).into());
+        let mut transcript = Self {
+            leading: leading.render(),
+            updates: Vec::new(),
+        };
+        for (source, text) in updates {
+            transcript.append_section_update(
+                *source,
+                &[("model".into(), Some((*text).into()))],
+                conversation,
+                conversation_start,
+            );
+        }
+        Some(transcript)
+    }
+
     pub(crate) fn append_section_update(
         &mut self,
         source: u64,
@@ -4995,15 +5125,36 @@ impl SystemTranscript {
             collapsed,
             projected: system_messages(messages).map(str::to_owned).collect(),
             insertions,
+            empty_leading_append_only: false,
         })
     }
 }
 
-fn system_messages(messages: &[Message]) -> impl Iterator<Item = &str> {
+pub(crate) fn system_messages(messages: &[Message]) -> impl Iterator<Item = &str> {
     messages.iter().filter_map(|message| match message {
         Message::System { content } => Some(content.as_str()),
         _ => None,
     })
+}
+
+/// A hook may retain the projected system messages and append to the leading one.
+/// An empty prefix cannot distinguish an append from a replacement without hook intent.
+pub(crate) fn leading_system_addendum<'a, 'b>(
+    messages: &'a [Message],
+    mut projected: impl Iterator<Item = &'b str>,
+    empty_leading_append_only: bool,
+) -> Option<&'a str> {
+    let Some(Message::System { content }) = messages.first() else {
+        return None;
+    };
+    let leading = projected.next()?;
+    if leading.is_empty() && !content.is_empty() && !empty_leading_append_only {
+        return None;
+    }
+    let suffix = content.strip_prefix(leading)?;
+    system_messages(&messages[1..])
+        .eq(projected)
+        .then_some(suffix)
 }
 
 fn system_checkpoint_text(content: &str, sections: &[(String, Option<String>)]) -> String {
@@ -5019,6 +5170,27 @@ fn system_checkpoint_text(content: &str, sections: &[(String, Option<String>)]) 
 }
 
 impl SystemTranscriptFallback {
+    pub(crate) fn append_model_update(
+        transcript: &mut Option<Self>,
+        messages: &mut Vec<Message>,
+        text: String,
+        collapsed: String,
+    ) {
+        let transcript = transcript.get_or_insert_with(|| Self {
+            collapsed: String::new(),
+            projected: system_messages(messages).map(str::to_owned).collect(),
+            insertions: Vec::new(),
+            empty_leading_append_only: false,
+        });
+        let update = system_checkpoint_text("", &[("model".into(), Some(text))]);
+        transcript.collapsed = collapsed;
+        transcript.projected.push(update.clone());
+        transcript
+            .insertions
+            .push(messages.len() - transcript.insertions.len());
+        messages.push(Message::System { content: update });
+    }
+
     pub(crate) fn inserted_count(&self) -> usize {
         self.insertions.len()
     }
@@ -5039,10 +5211,14 @@ impl SystemTranscriptFallback {
         if model.supports_mid_conversation_system_messages(&request.model) {
             return true;
         }
-        let unchanged =
-            system_messages(&request.messages).eq(self.projected.iter().map(String::as_str));
-        let content = if unchanged {
-            self.collapsed
+        let addendum = leading_system_addendum(
+            &request.messages,
+            self.projected.iter().map(String::as_str),
+            self.empty_leading_append_only,
+        );
+        let append_only = addendum.is_some();
+        let content = if let Some(suffix) = addendum {
+            self.collapsed + suffix
         } else {
             // Explicit hook edits replace the journal's resolved instructions.
             system_messages(&request.messages)
@@ -5053,7 +5229,7 @@ impl SystemTranscriptFallback {
         request
             .messages
             .retain(|message| !matches!(message, Message::System { .. }));
-        if unchanged || !content.is_empty() {
+        if append_only || !content.is_empty() {
             request.messages.insert(0, Message::System { content });
         }
         false
@@ -5065,6 +5241,7 @@ pub(crate) fn system_transcript(
     conversation: &[(u64, Message)],
     conversation_start: usize,
     fallback: &str,
+    model_checkpoints: &[(u64, &str)],
 ) -> Option<SystemTranscript> {
     let compacted = path
         .iter()
@@ -5109,18 +5286,29 @@ pub(crate) fn system_transcript(
             _ => None,
         })
         .peekable();
-    let (first_source, _, _) = *checkpoints.peek()?;
+    if checkpoints.peek().is_none() && model_checkpoints.is_empty() && compacted.is_none() {
+        return None;
+    }
+    let retained_start = retained.first().map_or(u64::MAX, |record| record.id);
+    let (earlier_models, retained_models) = model_checkpoints
+        .split_at(model_checkpoints.partition_point(|(id, _)| *id < retained_start));
     let mut boundaries = conversation
         .iter()
         .enumerate()
         .filter(|(_, (_, message))| !matches!(message, Message::Tool { .. }))
         .peekable();
     let leading = if compacted.is_some() {
-        system_context(&path[..start], fallback, Vec::new()).0
+        let (mut leading, _) = resolve_system_context(&path[..start], fallback, Vec::new(), None);
+        if let Some((_, text)) = earlier_models.last() {
+            leading.set_model_section((*text).into());
+        }
+        leading.render()
     } else if conversation_start == 1
-        && boundaries
-            .peek()
-            .is_none_or(|(_, (source, _))| first_source < *source)
+        && checkpoints.peek().is_some_and(|(first, _, _)| {
+            boundaries
+                .peek()
+                .is_none_or(|(_, (source, _))| first < source)
+        })
     {
         let (_, content, sections) = checkpoints.next().expect("first checkpoint");
         std::iter::once(content.as_str())
@@ -5131,14 +5319,24 @@ pub(crate) fn system_transcript(
     } else {
         fallback.to_owned()
     };
-    let updates = checkpoints
-        .filter_map(|(source, content, sections)| {
+    let mut updates: Vec<_> = checkpoints
+        .map(|(source, content, sections)| (source, system_checkpoint_text(content, sections)))
+        .chain(retained_models.iter().map(|(source, text)| {
+            (
+                *source,
+                system_checkpoint_text("", &[("model".into(), Some((*text).into()))]),
+            )
+        }))
+        .collect();
+    updates.sort_by_key(|(source, _)| *source);
+    let updates = updates
+        .into_iter()
+        .filter_map(|(source, content)| {
             // A checkpoint in the middle of a tool batch follows its results.
             while boundaries.next_if(|(_, (id, _))| *id < source).is_some() {}
             let position = boundaries
                 .peek()
                 .map_or(conversation.len(), |(index, _)| *index);
-            let content = system_checkpoint_text(content, sections);
             (!content.is_empty())
                 .then_some((conversation_start + position, Message::System { content }))
         })
@@ -7080,7 +7278,7 @@ mod system_checkpoint_tests {
         ];
         messages.extend(conversation.iter().map(|(_, message)| message.clone()));
         assert!(
-            system_transcript(&path, &conversation, 2, "fallback")
+            system_transcript(&path, &conversation, 2, "fallback", &[])
                 .unwrap()
                 .apply(&mut messages)
                 .is_some()
@@ -7132,7 +7330,8 @@ mod system_checkpoint_tests {
                 content: "first".into(),
             },
         )];
-        let transcript = system_transcript(&[&checkpoint], &conversation, 1, "fallback").unwrap();
+        let transcript =
+            system_transcript(&[&checkpoint], &conversation, 1, "fallback", &[]).unwrap();
         assert_eq!(transcript.leading, "fallback");
         assert_eq!(
             transcript.updates,
@@ -7195,7 +7394,7 @@ mod system_checkpoint_tests {
         ];
         messages.extend(conversation.iter().map(|(_, message)| message.clone()));
         assert!(
-            system_transcript(&path, &conversation, 2, "fallback")
+            system_transcript(&path, &conversation, 2, "fallback", &[])
                 .unwrap()
                 .apply(&mut messages)
                 .is_some()

@@ -1,7 +1,7 @@
 //! Styled, terminal-safe transcript rendering shared by all themes.
 use std::io::Write;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crossterm::{
     queue,
@@ -17,6 +17,8 @@ use syntect::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::backend::TranscriptMarkdownKind;
 
 use super::{color::ColorMode, theme::Theme};
 
@@ -35,7 +37,18 @@ pub struct Span {
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
-    pub hyperlink: Option<String>,
+    blink: bool,
+    hidden: bool,
+    pub(super) ansi_fg: bool,
+    pub(super) ansi_bg: bool,
+    pub hyperlink: Option<Arc<str>>,
+    osc8: Option<Arc<Osc8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Osc8 {
+    params: String,
+    terminator: &'static str,
 }
 impl Span {
     pub(super) fn new(text: impl Into<String>, color: Color) -> Self {
@@ -54,7 +67,12 @@ impl Span {
             underline: false,
             inverse: false,
             strikethrough: false,
+            blink: false,
+            hidden: false,
+            ansi_fg: false,
+            ansi_bg: false,
             hyperlink: None,
+            osc8: None,
         }
     }
     pub(super) fn searchable(&self) -> &str {
@@ -70,9 +88,12 @@ impl Span {
             if target == self.text.len() {
                 return raw.len();
             }
+            if target == 0 {
+                return 0;
+            }
             let mut visible = 0;
             for (offset, character) in raw.char_indices() {
-                if visible == target {
+                if visible == target && character != '\u{85}' {
                     return offset;
                 }
                 if character != '\u{85}' {
@@ -84,6 +105,29 @@ impl Span {
         let result = &raw[boundary(range.start)..boundary(range.end)];
         result.contains('\u{85}').then(|| result.to_owned())
     }
+    fn fragment(&self, text: String, search_text: Option<String>) -> Self {
+        Self {
+            text,
+            search_text,
+            base_text: self.base_text,
+            thinking_link: self.thinking_link,
+            color: self.color,
+            background: self.background,
+            bold: self.bold,
+            dim: self.dim,
+            italic: self.italic,
+            underline: self.underline,
+            inverse: self.inverse,
+            strikethrough: self.strikethrough,
+            blink: self.blink,
+            hidden: self.hidden,
+            ansi_fg: self.ansi_fg,
+            ansi_bg: self.ansi_bg,
+            hyperlink: self.hyperlink.clone(),
+            osc8: self.osc8.clone(),
+        }
+    }
+
     pub(super) fn themed(text: impl Into<String>, theme: &Theme, role: &str) -> Self {
         let mut span = Self::new(text, theme.color(role));
         span.base_text = role == "text";
@@ -183,17 +227,42 @@ impl Line {
             SetBackgroundColor(background)
         )?;
         let mut used = 0;
+        let mut active_link: Option<(&Arc<str>, Option<&Arc<Osc8>>)> = None;
         for span in &self.spans {
-            if let Some(url) = &span.hyperlink {
-                queue!(out, Print(format!("\x1b]8;;{url}\x1b\\")))?;
+            let link = span.hyperlink.as_ref().map(|url| (url, span.osc8.as_ref()));
+            if link != active_link {
+                if let Some((_, metadata)) = active_link {
+                    let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+                    queue!(out, Print("\x1b]8;;"), Print(terminator))?;
+                }
+                if let Some((url, metadata)) = link {
+                    let params = metadata.map_or("", |meta| meta.params.as_str());
+                    let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+                    queue!(
+                        out,
+                        Print("\x1b]8;"),
+                        Print(params),
+                        Print(";"),
+                        Print(url),
+                        Print(terminator)
+                    )?;
+                }
+                active_link = link;
             }
             queue!(
                 out,
-                SetForegroundColor(mode.encode(span.color)),
-                SetBackgroundColor(
-                    span.background
-                        .map_or(background, |color| mode.encode(color))
-                ),
+                SetForegroundColor(if span.ansi_fg {
+                    span.color
+                } else {
+                    mode.encode(span.color)
+                }),
+                SetBackgroundColor(span.background.map_or(background, |color| {
+                    if span.ansi_bg {
+                        color
+                    } else {
+                        mode.encode(color)
+                    }
+                })),
                 SetAttribute(Attribute::NormalIntensity),
                 SetAttribute(if span.bold {
                     Attribute::Bold
@@ -228,6 +297,12 @@ impl Line {
                     Attribute::NotCrossedOut
                 })
             )?;
+            if span.blink {
+                queue!(out, SetAttribute(Attribute::SlowBlink))?;
+            }
+            if span.hidden {
+                queue!(out, SetAttribute(Attribute::Hidden))?;
+            }
             for grapheme in span.text.graphemes(true) {
                 let size = UnicodeWidthStr::width(grapheme);
                 if used + size > width {
@@ -236,9 +311,16 @@ impl Line {
                 queue!(out, Print(grapheme))?;
                 used += size;
             }
-            if span.hyperlink.is_some() {
-                queue!(out, Print("\x1b]8;;\x1b\\"))?;
+            if span.blink {
+                queue!(out, SetAttribute(Attribute::NoBlink))?;
             }
+            if span.hidden {
+                queue!(out, SetAttribute(Attribute::NoHidden))?;
+            }
+        }
+        if let Some((_, metadata)) = active_link {
+            let terminator = metadata.map_or("\x1b\\", |meta| meta.terminator);
+            queue!(out, Print("\x1b]8;;"), Print(terminator))?;
         }
         queue!(
             out,
@@ -340,7 +422,7 @@ pub enum Entry {
     CustomMessage {
         id: u64,
         custom_type: String,
-        text: String,
+        text: TranscriptMarkdown,
         images: Vec<std::sync::Arc<super::images::InlineAttachment>>,
         rendered: Option<pi_rs::RenderedCustomMessage>,
     },
@@ -428,8 +510,8 @@ impl Entry {
     pub fn markdown(
         &self,
         show_thinking: bool,
-    ) -> Option<(pi_rs::MarkdownMessageType, &TranscriptMarkdown)> {
-        use pi_rs::MarkdownMessageType::{Assistant, AssistantThinking, User};
+    ) -> Option<(TranscriptMarkdownKind, &TranscriptMarkdown)> {
+        use TranscriptMarkdownKind::{Assistant, AssistantThinking, Custom, User};
         match self {
             Self::User(text) => Some((User, text)),
             Self::Skill {
@@ -439,13 +521,21 @@ impl Entry {
             Self::Thinking { text, expanded } if expanded.unwrap_or(show_thinking) => {
                 Some((AssistantThinking, text))
             }
+            Self::CustomMessage {
+                text,
+                rendered: None,
+                ..
+            } => Some((Custom, text)),
             _ => None,
         }
     }
 
     pub fn markdown_mut(&mut self) -> Option<&mut TranscriptMarkdown> {
         match self {
-            Self::User(text) | Self::Assistant(text) | Self::Thinking { text, .. } => Some(text),
+            Self::User(text)
+            | Self::Assistant(text)
+            | Self::Thinking { text, .. }
+            | Self::CustomMessage { text, .. } => Some(text),
             Self::Skill { user, .. } => user.as_mut(),
             _ => None,
         }
@@ -610,7 +700,8 @@ impl Entry {
                     label.bold = true;
                     lines.extend(wrap(&[label], inner));
                     lines.push(Line::default());
-                    let mut body = transcript_markdown(text, theme, inner, options, false);
+                    let mut body =
+                        transcript_markdown(text.at_width(inner), theme, inner, options, false);
                     custom_message_base_style(&mut body, theme);
                     lines.extend(body);
                     lines.push(Line::default());
@@ -1108,6 +1199,10 @@ fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     let mut used = 0;
     let mut full = false;
     for span in spans {
+        if span.text.is_empty() && span.search_text.is_some() {
+            lines.last_mut().unwrap().spans.push(span.clone());
+            continue;
+        }
         let mut fragment = span.clone();
         fragment.text.clear();
         fragment.search_text = span.search_text.as_ref().map(|_| String::new());
@@ -1160,27 +1255,69 @@ fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     lines
 }
 
+// Advances monotonically through one span, mapping visible byte offsets to
+// search text without rescanning the prefix for each wrapped row.
+struct SearchCursor<'a> {
+    source: Option<&'a str>,
+    raw_offset: usize,
+    visible_offset: usize,
+}
+
+impl<'a> SearchCursor<'a> {
+    fn new(span: &'a Span) -> Self {
+        Self {
+            source: span.search_text.as_deref(),
+            raw_offset: 0,
+            visible_offset: 0,
+        }
+    }
+
+    fn take(&mut self, end: usize) -> Option<&'a str> {
+        let source = self.source?;
+        let start = self.raw_offset;
+        while self.raw_offset < source.len() {
+            let ch = source[self.raw_offset..].chars().next().unwrap();
+            if self.visible_offset >= end && ch != '\u{85}' {
+                break;
+            }
+            self.raw_offset += ch.len_utf8();
+            if ch != '\u{85}' {
+                self.visible_offset += ch.len_utf8();
+            }
+        }
+        Some(&source[start..self.raw_offset])
+    }
+}
+
 /// Wrap styled prose at word boundaries and at literal source breaks.
 pub(super) fn wrap_words(spans: &[Span], width: usize) -> Vec<Line> {
-    if spans.iter().any(|span| span.searchable() != span.text) {
-        return wrap(spans, width);
-    }
     if !spans.iter().any(|span| span.text.contains('\n')) {
         return wrap_word_row(spans, width);
     }
     let mut output = Vec::new();
     let mut row = Vec::new();
     for span in spans {
+        let mut cursor = SearchCursor::new(span);
+        let mut offset = 0;
         for (index, text) in span.text.split('\n').enumerate() {
+            let mut leading = "";
             if index > 0 {
                 output.extend(wrap_word_row(&row, width));
                 row.clear();
+                leading = cursor
+                    .take(offset)
+                    .unwrap_or("")
+                    .strip_prefix('\n')
+                    .unwrap_or("");
             }
-            if !text.is_empty() {
-                let mut fragment = span.clone();
-                fragment.text = text.to_owned();
-                row.push(fragment);
+            let end = offset + text.len();
+            let raw = cursor.take(end).unwrap_or("");
+            if !text.is_empty() || !leading.is_empty() || raw.contains('\u{85}') {
+                let search = (leading.contains('\u{85}') || raw.contains('\u{85}'))
+                    .then(|| format!("{leading}{raw}"));
+                row.push(span.fragment(text.to_owned(), search));
             }
+            offset = end + 1;
         }
     }
     output.extend(wrap_word_row(&row, width));
@@ -1193,38 +1330,69 @@ fn javascript_whitespace(ch: char) -> bool {
 
 fn wrap_word_row(spans: &[Span], width: usize) -> Vec<Line> {
     let text: String = spans.iter().map(|span| span.text.as_str()).collect();
-    // Preserve the existing source mapping for search-only controls and
-    // the existing behavior for raw rows that contain an embedded break.
-    if width < 2 || text.contains(['\n', '\r', '\t']) || text.width() <= width {
+    // Keep control-only spans and embedded breaks in the existing wrapper.
+    if width < 2
+        || spans
+            .iter()
+            .any(|span| span.text.is_empty() && span.search_text.is_some())
+        || text.contains(['\n', '\r', '\t'])
+        || text.width() <= width
+    {
         return wrap(spans, width);
     }
     let Some(ranges) = wrapped_ranges(&text, width) else {
         return wrap(spans, width);
     };
+    let mut index = 0;
     let mut span_start = 0;
-    let mut remaining = spans.iter().peekable();
-    ranges
-        .into_iter()
-        .map(|range| {
-            let mut line = Line::default();
-            while let Some(span) = remaining.peek() {
-                let span_end = span_start + span.text.len();
-                let start = range.start.max(span_start);
-                let end = range.end.min(span_end);
-                if start < end {
-                    let mut piece = (*span).clone();
-                    piece.text = span.text[start - span_start..end - span_start].into();
-                    line.spans.push(piece);
-                }
-                if span_end > range.end {
-                    break;
-                }
-                remaining.next();
+    let mut cursor = spans.first().map(SearchCursor::new);
+    let mut position = 0;
+    let mut consume = |end: usize, visible: bool, output: &mut Vec<Span>| {
+        let mut omitted = String::new();
+        while position < end {
+            let span = &spans[index];
+            let span_end = span_start + span.text.len();
+            if position == span_end {
+                index += 1;
                 span_start = span_end;
+                cursor = spans.get(index).map(SearchCursor::new);
+                continue;
             }
-            line
-        })
-        .collect()
+            let chunk_end = end.min(span_end);
+            let local = position - span_start..chunk_end - span_start;
+            let raw = cursor.as_mut().and_then(|cursor| cursor.take(local.end));
+            if visible {
+                let search = raw
+                    .filter(|source| source.contains('\u{85}'))
+                    .map(str::to_owned);
+                output.push(span.fragment(span.text[local].to_owned(), search));
+            } else {
+                omitted.push_str(raw.unwrap_or(&span.text[local]));
+            }
+            position = chunk_end;
+        }
+        if omitted.contains('\u{85}') {
+            let span = &spans[index];
+            output.push(span.fragment(String::new(), Some(omitted)));
+        }
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for range in ranges {
+        let mut omitted = Vec::new();
+        consume(range.start, false, &mut omitted);
+        if let Some(previous) = lines.last_mut() {
+            previous.spans.extend(omitted);
+        }
+        let mut line = Line::default();
+        consume(range.end, true, &mut line.spans);
+        lines.push(line);
+    }
+    let mut omitted = Vec::new();
+    consume(text.len(), false, &mut omitted);
+    if let Some(last) = lines.last_mut() {
+        last.spans.extend(omitted);
+    }
+    lines
 }
 
 // Pi's Text component wraps on spaces and CJK graphemes. Advance by
@@ -1627,7 +1795,7 @@ fn safe_hyperlink(url: &str) -> bool {
     !url.is_empty() && !url.chars().any(char::is_control)
 }
 
-fn osc8_destination(enabled: bool, url: &str) -> Option<String> {
+fn osc8_destination(enabled: bool, url: &str) -> Option<Arc<str>> {
     // Wrapping opens the destination again on each line. Use Pi's UTF-16
     // length limit before attaching it to any span that could be wrapped.
     const MAX_HYPERLINK_URL_LENGTH: usize = 8192;
@@ -1638,7 +1806,7 @@ fn osc8_destination(enabled: bool, url: &str) -> Option<String> {
             .count()
             <= MAX_HYPERLINK_URL_LENGTH
         && safe_hyperlink(url))
-    .then(|| url.to_owned())
+    .then(|| Arc::from(url))
 }
 
 // Parser formatting can split a local part across text events. Do not link a
@@ -2475,6 +2643,320 @@ fn insert_list_math(
     output
 }
 
+// Pi unescapes punctuation in the info string but displays entity references literally.
+fn fence_info(source: &str) -> String {
+    let opening = source.lines().next().unwrap_or("");
+    let Some(marker @ ('`' | '~')) = opening.chars().next() else {
+        return String::new();
+    };
+    let info = super::math_parser::trim_js(opening.trim_start_matches(marker));
+    let mut chars = info.chars().peekable();
+    let mut label = String::with_capacity(info.len());
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            label.extend(chars.next());
+        } else {
+            label.push(ch);
+        }
+    }
+    label
+}
+
+// Keep raw terminal operations out of the transcript. Like Pi's ANSI wrapper,
+// style and hyperlinks carry across the words and rows that use them.
+fn fence_label(info: &str, theme: &Theme, hyperlinks: bool) -> Vec<Span> {
+    const ESCAPES: [char; 7] = [
+        '\x1b', '\u{9b}', '\u{9d}', '\u{9f}', '\u{90}', '\u{98}', '\u{9e}',
+    ];
+    let Some(start) = info.find(ESCAPES) else {
+        return vec![Span::themed(
+            format!("```{info}"),
+            theme,
+            "mdCodeBlockBorder",
+        )];
+    };
+
+    let prefix = Span::themed(format!("```{}", &info[..start]), theme, "mdCodeBlockBorder");
+    let mut style = prefix.fragment(String::new(), None);
+    let mut spans = vec![prefix];
+    let mut remaining = &info[start..];
+    while !remaining.is_empty() {
+        let (kind, payload, tail) = fence_escape(remaining);
+        match kind {
+            'm' => apply_fence_sgr(&mut style, payload),
+            ']' => {
+                if let Some((params, url)) =
+                    payload.strip_prefix("8;").and_then(|s| s.split_once(';'))
+                {
+                    style.hyperlink = osc8_destination(hyperlinks, url);
+                    let terminator = if remaining[..remaining.len() - tail.len()].ends_with('\x07')
+                    {
+                        "\x07"
+                    } else {
+                        "\x1b\\"
+                    };
+                    // Long parameters are repeated on every wrapped row.
+                    // Keep the destination usable while bounding that output.
+                    const MAX_OSC8_PARAMS_BYTES: usize = 256;
+                    style.osc8 = style.hyperlink.as_ref().and_then(|_| {
+                        (!params.chars().any(char::is_control)).then(|| {
+                            Arc::new(Osc8 {
+                                params: if params.len() <= MAX_OSC8_PARAMS_BYTES {
+                                    params.to_owned()
+                                } else {
+                                    String::new()
+                                },
+                                terminator,
+                            })
+                        })
+                    });
+                    if style.osc8.is_none() {
+                        style.hyperlink = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let end = tail.find(ESCAPES).unwrap_or(tail.len());
+        style.set_source(&tail[..end]);
+        if !style.text.is_empty() {
+            spans.push(style.clone());
+        } else if let Some(raw) = &style.search_text {
+            // A style change around a search-only control must not create an
+            // empty span that bypasses word wrapping.
+            let previous = spans.last_mut().unwrap();
+            let source = previous
+                .search_text
+                .get_or_insert_with(|| previous.text.clone());
+            source.push_str(raw);
+        }
+        remaining = &tail[end..];
+    }
+    join_split_graphemes(spans)
+}
+
+// A terminal grapheme can contain an escape between its code points. Apply
+// the style at its first code point to the complete grapheme, so both wrapping
+// and drawing measure the same cells.
+fn join_split_graphemes(spans: Vec<Span>) -> Vec<Span> {
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut boundaries = spans
+        .iter()
+        .scan(0, |offset, span| {
+            *offset += span.text.len();
+            Some(*offset)
+        })
+        .peekable();
+    let mut crossing = Vec::new();
+    for (start, glyph) in text.grapheme_indices(true) {
+        let end = start + glyph.len();
+        while boundaries.peek().is_some_and(|boundary| *boundary <= start) {
+            boundaries.next();
+        }
+        if boundaries.peek().is_some_and(|boundary| *boundary < end) {
+            crossing.push(start..end);
+        }
+    }
+    if crossing.is_empty() {
+        return spans;
+    }
+    let mut output = Vec::new();
+    let mut index = 0;
+    let mut span_start = 0;
+    let mut position = 0;
+    let mut cursor = SearchCursor::new(&spans[0]);
+    let mut consume = |end: usize, merge: bool| {
+        let mut merged: Option<Span> = None;
+        while position < end {
+            let span = &spans[index];
+            let span_end = span_start + span.text.len();
+            if position == span_end {
+                index += 1;
+                span_start = span_end;
+                cursor = SearchCursor::new(&spans[index]);
+                continue;
+            }
+            let chunk_end = end.min(span_end);
+            let range = position - span_start..chunk_end - span_start;
+            let raw = cursor.take(range.end);
+            let piece = &span.text[range];
+            if merge {
+                let current = merged.get_or_insert_with(|| span.fragment(String::new(), None));
+                if raw.is_some_and(|source| source.contains('\u{85}'))
+                    && current.search_text.is_none()
+                {
+                    current.search_text = Some(current.text.clone());
+                }
+                if let Some(source) = &mut current.search_text {
+                    source.push_str(raw.unwrap_or(piece));
+                }
+                current.text.push_str(piece);
+            } else {
+                output.push(
+                    span.fragment(
+                        piece.to_owned(),
+                        raw.filter(|source| source.contains('\u{85}'))
+                            .map(str::to_owned),
+                    ),
+                );
+            }
+            position = chunk_end;
+        }
+        if let Some(span) = merged {
+            output.push(span);
+        }
+    };
+    for range in crossing {
+        consume(range.start, false);
+        consume(range.end, true);
+    }
+    consume(text.len(), false);
+    output
+}
+
+// Recognize complete CSI and control strings even when they have no visual
+// effect. Discard an unfinished sequence at the end of a streamed label.
+fn fence_escape(source: &str) -> (char, &str, &str) {
+    let mut chars = source.chars();
+    let kind = match chars.next().unwrap() {
+        '\u{9b}' => '[',
+        '\u{9d}' => ']',
+        '\u{9f}' => '_',
+        '\u{90}' => 'P',
+        '\u{98}' => 'X',
+        '\u{9e}' => '^',
+        _ => match chars.next() {
+            Some(kind @ ('[' | ']' | '_' | 'P' | 'X' | '^')) => kind,
+            _ => {
+                let tail = &source[1..];
+                let end = tail
+                    .bytes()
+                    .take_while(|b| (0x20..=0x2f).contains(b))
+                    .count();
+                let final_byte = usize::from(
+                    tail.as_bytes()
+                        .get(end)
+                        .is_some_and(|b| (0x30..=0x7e).contains(b)),
+                );
+                return ('\0', "", &tail[end + final_byte..]);
+            }
+        },
+    };
+    let body = chars.as_str();
+    if kind == '[' {
+        let end = body
+            .bytes()
+            .take_while(|b| (0x20..=0x3f).contains(b))
+            .count();
+        if let Some(&byte @ (0x40..=0x7e)) = body.as_bytes().get(end) {
+            let kind = if byte == b'm' { 'm' } else { '\0' };
+            return (kind, &body[..end], &body[end + 1..]);
+        }
+        return ('\0', "", &body[end..]);
+    }
+    for (offset, ch) in body.char_indices() {
+        match ch {
+            '\x07' | '\u{9c}' => return (kind, &body[..offset], &body[offset + ch.len_utf8()..]),
+            '\x1b' => {
+                return if let Some(tail) = body[offset..].strip_prefix("\x1b\\") {
+                    (kind, &body[..offset], tail)
+                } else {
+                    ('\0', "", &body[offset..])
+                };
+            }
+            _ => {}
+        }
+    }
+    ('\0', "", "")
+}
+
+fn apply_fence_sgr(style: &mut Span, params: &str) {
+    let mut normalized = String::new();
+    for (index, part) in params.split(';').enumerate() {
+        if index > 0 {
+            normalized.push(';');
+        }
+        if part.contains(':') {
+            let fields: Vec<_> = part.split(':').collect();
+            match fields.as_slice() {
+                [channel @ ("38" | "48"), "2", r, g, b]
+                | [channel @ ("38" | "48"), "2", "", r, g, b] => {
+                    normalized.push_str(&format!("{channel};2;{r};{g};{b}"));
+                }
+                [channel @ ("38" | "48"), "5", value] => {
+                    normalized.push_str(&format!("{channel};5;{value}"));
+                }
+                _ => return,
+            }
+        } else {
+            normalized.push_str(part);
+        }
+    }
+    if !normalized.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        return;
+    }
+    let mut params = normalized
+        .split(';')
+        .map(|p| if p.is_empty() { Ok(0) } else { p.parse::<u8>() });
+    while let Some(code) = params.next() {
+        let Ok(code) = code else { continue };
+        match code {
+            0 => {
+                let hyperlink = style.hyperlink.take();
+                let osc8 = style.osc8.take();
+                *style = Span::new("", Color::Reset);
+                style.hyperlink = hyperlink;
+                style.osc8 = osc8;
+            }
+            1 => style.bold = true,
+            2 => style.dim = true,
+            3 => style.italic = true,
+            4 => style.underline = true,
+            5 | 6 => style.blink = true,
+            7 => style.inverse = true,
+            8 => style.hidden = true,
+            9 => style.strikethrough = true,
+            21 => style.bold = false,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            23 => style.italic = false,
+            24 => style.underline = false,
+            25 => style.blink = false,
+            27 => style.inverse = false,
+            28 => style.hidden = false,
+            29 => style.strikethrough = false,
+            30..=37 => style.color = Color::AnsiValue(code - 30),
+            39 => style.color = Color::Reset,
+            40..=47 => style.background = Some(Color::AnsiValue(code - 40)),
+            49 => style.background = Some(Color::Reset),
+            90..=97 => style.color = Color::AnsiValue(code - 90 + 8),
+            100..=107 => style.background = Some(Color::AnsiValue(code - 100 + 8)),
+            38 | 48 => {
+                let color = match params.next() {
+                    Some(Ok(5)) => params.next().and_then(Result::ok).map(Color::AnsiValue),
+                    Some(Ok(2)) => match (params.next(), params.next(), params.next()) {
+                        (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) => Some(Color::Rgb { r, g, b }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(color) = color {
+                    if code == 38 {
+                        style.color = color;
+                        style.ansi_fg = true;
+                    } else {
+                        style.background = Some(color);
+                        style.ansi_bg = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // The parser treats a short closing fence as code until its final marker
 // arrives. Ignore that last display row only at the end of the document.
 fn trim_partial_closing_fence(source: &str, code: &mut String) {
@@ -2516,7 +2998,7 @@ fn markdown_plain_at_depth(
     let mut strikethrough = 0usize;
     let mut heading = 0usize;
     let mut quote_skip = 0usize;
-    let mut code: Option<(String, bool)> = None;
+    let mut code: Option<(String, String, bool)> = None;
     let mut code_text = String::new();
     let mut tilde_indent = None;
     let mut lists: Vec<(Option<u64>, bool, bool)> = Vec::new();
@@ -2821,14 +3303,15 @@ fn markdown_plain_at_depth(
                 .filter(|&(_, indent)| indent != 0);
                 code = Some(match kind {
                     CodeBlockKind::Fenced(language) => (
-                        language.split_whitespace().next().unwrap_or("").to_owned(),
+                        fence_info(&text[range.clone()]),
+                        language.into_string(),
                         true,
                     ),
-                    CodeBlockKind::Indented => (String::new(), false),
+                    CodeBlockKind::Indented => (String::new(), String::new(), false),
                 });
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((language, fenced)) = code.take() {
+                if let Some((info, parsed_info, fenced)) = code.take() {
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
@@ -2839,7 +3322,10 @@ fn markdown_plain_at_depth(
                     }
                     let (art, warning) = if depth == 0
                         && lists.is_empty()
-                        && language.eq_ignore_ascii_case("mermaid")
+                        && parsed_info
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
                     {
                         super::mermaid::render(&code_text, theme, width, mermaid)
                     } else {
@@ -2850,25 +3336,23 @@ fn markdown_plain_at_depth(
                         code_text.clear();
                         continue;
                     }
-                    lines.extend(wrap(
-                        &[Span::themed(
-                            format!("```{language}"),
-                            theme,
-                            "mdCodeBlockBorder",
-                        )],
+                    lines.extend(wrap_words(
+                        &fence_label(&info, theme, hyperlinks),
                         block_width,
                     ));
                     // Syntect's bundled grammars omit TypeScript and TSX. Use
                     // its JavaScript grammar for their shared syntax.
                     let syntax_language = if matches!(
-                        language.to_ascii_lowercase().as_str(),
+                        info.to_ascii_lowercase().as_str(),
                         "ts" | "typescript" | "tsx"
                     ) {
                         "javascript"
                     } else {
-                        &language
+                        &info
                     };
-                    let syntax = SYNTAXES.find_syntax_by_token(syntax_language);
+                    let syntax = (!syntax_language.chars().any(javascript_whitespace))
+                        .then(|| SYNTAXES.find_syntax_by_token(syntax_language))
+                        .flatten();
                     let mut highlighter =
                         syntax.map(|syntax| HighlightLines::new(syntax, &SYNTAX_THEME));
                     if list_code_start.is_some_and(|(_, _, unclosed)| unclosed) {
@@ -4827,6 +5311,629 @@ mod tests {
                 .any(|span| span.hyperlink.as_deref() == Some("https://example.com"))
         );
     }
+    #[test]
+    fn fenced_code_preserves_full_info_string_and_uses_plain_fallback() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        for (source, expected, body) in [
+            (
+                "~~~  rust title=\"demo\"  \nfn main() {}\n~~~",
+                ["```rust title=\"demo\"", "  fn main() {}", "```"],
+                "fn main() {}",
+            ),
+            (
+                "> ```txt example &amp; a\\+b\n> text\n> ```",
+                ["│ ```txt example &amp; a+b", "│   text", "│ ```"],
+                "text",
+            ),
+            (
+                "- ```text example\n  content\n  ```",
+                ["- ```text example", "    content", "  ```"],
+                "content",
+            ),
+        ] {
+            let lines = markdown(source, &theme, 80);
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, expected, "{source}");
+            assert!(
+                lines[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.starts_with("```")
+                        && span.color == theme.color("mdCodeBlockBorder"))
+            );
+            assert!(
+                lines[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text == body && span.color == theme.color("mdCodeBlock"))
+            );
+        }
+    }
+
+    #[test]
+    fn fence_info_wraps_and_selects_syntax_like_pi() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let rows = markdown("```rust title=demo\nhello\n```", &theme, 12);
+        let first_rows: Vec<String> = rows
+            .iter()
+            .take(2)
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(first_rows, ["```rust", "title=demo"]);
+        assert!(
+            rows.iter()
+                .take(2)
+                .flat_map(|line| &line.spans)
+                .all(|span| span.color == theme.color("mdCodeBlockBorder"))
+        );
+
+        for (info, highlighted) in [
+            ("rust", true),
+            ("\u{feff}rust\u{feff}", true),
+            ("\u{0085}rust\u{0085}", false),
+            ("rust title=demo", false),
+            ("Bourne Again Shell (bash)", false),
+        ] {
+            let source = format!("```{info}\nfn main() {{}}\n```");
+            let lines = markdown(&source, &theme, 80);
+            let body = &lines[1].spans;
+            if highlighted {
+                assert!(body.iter().any(|span| span.text == "fn"
+                    && span.color == theme.color("syntaxKeyword")), "{info:?}: {body:?}");
+            } else {
+                assert!(
+                    body.iter().any(|span| span.text == "fn main() {}"
+                        && span.color == theme.color("mdCodeBlock")),
+                    "{info:?}: {body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_empty_sgr_parameters_reset_attributes() {
+        let theme = Theme::system();
+        for (parameters, expected_color, bold, background) in [
+            (";31", Color::AnsiValue(1), false, None),
+            (";;31", Color::AnsiValue(1), false, None),
+            ("1;;31", Color::AnsiValue(1), false, None),
+            (";1;31", Color::AnsiValue(1), true, None),
+            ("31;", Color::Reset, false, None),
+            (";", Color::Reset, false, None),
+            (";38:2::1:2:3", Color::Rgb { r: 1, g: 2, b: 3 }, false, None),
+        ] {
+            let source = format!("```x \x1b[1;44mA\x1b[{parameters}mB\nbody\n```");
+            for width in [1, 80] {
+                let lines = markdown(&source, &theme, width);
+                let spans = || lines.iter().flat_map(|line| &line.spans);
+                let first = spans().find(|span| span.text == "A").unwrap();
+                assert!(first.bold);
+                assert_eq!(first.background, Some(Color::AnsiValue(4)));
+                let second = spans().find(|span| span.text == "B").unwrap();
+                assert_eq!(
+                    (second.color, second.bold, second.background),
+                    (expected_color, bold, background),
+                    "{parameters} at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_osc8_bounds_parameters_and_preserves_links() {
+        let theme = Theme::system();
+        for (params, retained) in [
+            ("id=".to_owned() + &"p".repeat(253), true),
+            ("id=".to_owned() + &"p".repeat(254), false),
+            ("id=".to_owned() + &"界".repeat(85), false),
+        ] {
+            for terminator in ["\x07", "\x1b\\"] {
+                let source = format!(
+                    "```x \x1b]8;{params};https://example.test{terminator}hello world\x1b]8;;{terminator}\nbody\n```"
+                );
+                let lines = markdown_at_depth(
+                    &source,
+                    &theme,
+                    8,
+                    0,
+                    super::super::mermaid::Mermaid::Off,
+                    true,
+                    false,
+                );
+                let linked: Vec<_> = lines
+                    .iter()
+                    .filter(|line| line.spans.iter().any(|span| span.hyperlink.is_some()))
+                    .collect();
+                assert_eq!(linked.len(), 2);
+                for line in linked {
+                    let mut bytes = Vec::new();
+                    line.draw(&mut bytes, 8, ColorMode::TrueColor).unwrap();
+                    let output = String::from_utf8(bytes).unwrap();
+                    let expected_params = if retained { params.as_str() } else { "" };
+                    assert!(
+                        output.contains(&format!(
+                            "\x1b]8;{expected_params};https://example.test{terminator}"
+                        )),
+                        "{output:?}"
+                    );
+                    assert!(output.contains(&format!("\x1b]8;;{terminator}")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fence_osc8_large_parameters_scale_linearly() {
+        let theme = Theme::system();
+        let mut sizes = Vec::new();
+        for length in [10_000, 20_000, 40_000] {
+            let source = format!(
+                "```x \x1b]8;id={};https://example.test\x07{}\x1b]8;;\x07\nbody\n```",
+                "p".repeat(length),
+                "a".repeat(length)
+            );
+            let start = std::time::Instant::now();
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                80,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let mut output = Vec::new();
+            for line in &lines {
+                line.draw(&mut output, 80, ColorMode::TrueColor).unwrap();
+            }
+            eprintln!(
+                "label length={length}, rows={}, output={} bytes, elapsed={:?}",
+                lines.len(),
+                output.len(),
+                start.elapsed()
+            );
+            assert!(output.len() < length * 8);
+            assert!(
+                output
+                    .windows(b"https://example.test".len())
+                    .any(|part| part == b"https://example.test")
+            );
+            assert!(
+                !output
+                    .windows(64)
+                    .any(|part| part.iter().all(|byte| *byte == b'p'))
+            );
+            sizes.push(output.len());
+        }
+        assert!(sizes[1] < sizes[0] * 3);
+        assert!(sizes[2] < sizes[1] * 3);
+    }
+
+    #[test]
+    fn fence_ansi_keeps_emoji_graphemes_across_escape_sequences() {
+        let theme = Theme::system();
+        for escape in ["\x1b[31m", "\x1b[2J"] {
+            let input = format!("```a👩{escape}\u{200d}💻\nbody\n```");
+            for width in [6, 7] {
+                let lines = markdown(&input, &theme, width);
+                let label: String = lines[0]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(label, "```a👩‍💻", "{escape:?} width {width}");
+                let mut output = Vec::new();
+                lines[0]
+                    .draw(&mut output, width, ColorMode::TrueColor)
+                    .unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.contains("👩‍💻"));
+                assert!(!output.contains("\x1b[2J"));
+                let mut search = super::super::transcript_search::Search::default();
+                search.paste("👩‍💻");
+                assert_eq!(search.update(&lines, 0), Some(0..1));
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_reuses_osc8_url_and_preserves_original_terminator() {
+        let theme = Theme::system();
+        let url = format!("https://example.test/{}", "x".repeat(8192 - 21));
+        assert_eq!(url.len(), 8192);
+        let mut input = format!("```x \x1b]8;id=fixture;{url}\x07");
+        for index in 0..8000 {
+            input.push_str(if index % 2 == 0 {
+                "\x1b[31ma"
+            } else {
+                "\x1b[32mb"
+            });
+        }
+        input.push_str("\x1b]8;;\x07\nbody\n```");
+        let lines = markdown_at_depth(
+            &input,
+            &theme,
+            9000,
+            0,
+            super::super::mermaid::Mermaid::Off,
+            true,
+            false,
+        );
+        let links: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter_map(|span| span.hyperlink.as_ref())
+            .collect();
+        assert_eq!(links.len(), 8000);
+        assert!(links.iter().all(|link| Arc::ptr_eq(links[0], link)));
+        let mut output = Vec::new();
+        lines[0]
+            .draw(&mut output, 9000, ColorMode::TrueColor)
+            .unwrap();
+        eprintln!("8000 styled spans: {} rendered bytes", output.len());
+        assert!(output.len() < 1_000_000, "output bytes {}", output.len());
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("\x1b]8;id=fixture;").count(), 1);
+        assert!(output.contains(&format!("\x1b]8;id=fixture;{url}\x07")));
+        assert!(output.contains("\x1b]8;;\x07"));
+
+        for terminator in ["\x07", "\x1b\\"] {
+            let source = format!(
+                "```x \x1b]8;id=fixture;https://example.test{terminator}\x1b[31mhello world\x1b]8;;{terminator}\nbody\n```"
+            );
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                8,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let linked: Vec<_> = lines
+                .iter()
+                .filter(|line| line.spans.iter().any(|span| span.hyperlink.is_some()))
+                .collect();
+            assert_eq!(linked.len(), 2);
+            for line in linked {
+                let mut output = Vec::new();
+                line.draw(&mut output, 8, ColorMode::TrueColor).unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert!(
+                    output.contains(&format!(
+                        "\x1b]8;id=fixture;https://example.test{terminator}"
+                    )),
+                    "{output:?}"
+                );
+                assert!(
+                    output.contains(&format!("\x1b]8;;{terminator}")),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fence_ansi_colon_rgb_remains_truecolor_in_indexed_mode() {
+        let theme = Theme::system();
+        for sgr in [
+            "38:2::1:2:3;48:2::4:5:6",
+            "38:2:1:2:3;48:2:4:5:6",
+            "38;2;1;2;3;48;2;4;5;6",
+        ] {
+            let source = format!("```x \x1b[{sgr}mcolor\x1b[0m\nbody\n```");
+            let lines = markdown(&source, &theme, 80);
+            let span = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == "color")
+                .unwrap();
+            assert_eq!(span.color, Color::Rgb { r: 1, g: 2, b: 3 });
+            assert_eq!(span.background, Some(Color::Rgb { r: 4, g: 5, b: 6 }));
+            let mut output = Vec::new();
+            lines[0].draw(&mut output, 80, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                output.contains(&SetForegroundColor(Color::Rgb { r: 1, g: 2, b: 3 }).to_string())
+            );
+            assert!(
+                output.contains(&SetBackgroundColor(Color::Rgb { r: 4, g: 5, b: 6 }).to_string())
+            );
+            let mut lines = lines;
+            let mut search = super::super::transcript_search::Search::default();
+            search.paste("color");
+            assert!(search.update(&lines, 0).is_some());
+            search.highlight(&mut lines, 0..1, &theme);
+            let matched = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.text == "color")
+                .unwrap();
+            assert!(!matched.ansi_fg && !matched.ansi_bg);
+        }
+    }
+
+    #[test]
+    fn fence_ansi_preserves_style_wrap_and_search() {
+        use super::super::transcript_search::Search;
+        let theme = Theme::system();
+        let source = "```rust \x1b[1;31;48;5;24mtitle=日本語\x1b[0m end\nbody\n```";
+        let mut lines = markdown(source, &theme, 12);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(rows, ["```rust", "title=日本語", "end", "  body", "```"]);
+        for span in &lines[1].spans {
+            assert_eq!(span.color, Color::AnsiValue(1));
+            assert_eq!(span.background, Some(Color::AnsiValue(24)));
+            assert!(span.bold);
+        }
+        assert_eq!(lines[2].spans[0].color, Color::Reset);
+        assert!(!lines[2].spans[0].bold);
+
+        let mut output = Vec::new();
+        lines[1]
+            .draw(&mut output, 12, ColorMode::TrueColor)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(&SetForegroundColor(Color::AnsiValue(1)).to_string()));
+        assert!(output.contains(&SetBackgroundColor(Color::AnsiValue(24)).to_string()));
+        assert!(output.contains("\x1b[1m"));
+
+        let mut search = Search::default();
+        search.paste("rust title=日本語");
+        assert_eq!(search.update(&lines, 0), Some(0..2));
+        search.highlight(&mut lines, 0..2, &theme);
+        assert!(lines[1].spans.iter().all(|span| span.inverse));
+        for residue in ["[1;31", "[0m"] {
+            let mut search = Search::default();
+            search.paste(residue);
+            assert_eq!(search.update(&lines, 0), None);
+        }
+    }
+
+    #[test]
+    fn fence_ansi_handles_osc_apc_csi_and_streamed_prefixes() {
+        let theme = Theme::system();
+        for terminator in ["\x07", "\x1b\\"] {
+            let source = format!(
+                "```rust \x1b]8;id=fixture;https://example.test{terminator}\x1b[38;2;1;2;3mhello world\x1b]8;;{terminator}\x1b[39m\x1b]0;ignored{terminator}\x1b_ignored{terminator}\x1b[2J end\nbody\n```"
+            );
+            let lines = markdown_at_depth(
+                &source,
+                &theme,
+                10,
+                0,
+                super::super::mermaid::Mermaid::Off,
+                true,
+                false,
+            );
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, ["```rust", "hello", "world end", "  body", "```"]);
+            for (row, word) in [(1, "hello"), (2, "world")] {
+                let span = lines[row]
+                    .spans
+                    .iter()
+                    .find(|span| span.text == word)
+                    .unwrap();
+                assert_eq!(span.color, Color::Rgb { r: 1, g: 2, b: 3 });
+                assert_eq!(span.hyperlink.as_deref(), Some("https://example.test"));
+            }
+            assert!(lines[2].spans.last().unwrap().hyperlink.is_none());
+            let mut output = Vec::new();
+            lines[2]
+                .draw(&mut output, 10, ColorMode::TrueColor)
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                output.contains(&SetForegroundColor(Color::Rgb { r: 1, g: 2, b: 3 }).to_string())
+            );
+            assert!(!output.contains("\x1b[2J"));
+            assert!(!output.contains("ignored"));
+        }
+
+        for suffix in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[31",
+            "\x1b]8;;https://example.test",
+            "\x1b_ignored",
+        ] {
+            let lines = markdown(&format!("```rust {suffix}"), &theme, 20);
+            let label: String = lines[0].spans.iter().map(Span::searchable).collect();
+            assert_eq!(label, "```rust ", "{suffix:?}");
+        }
+    }
+
+    #[test]
+    fn fence_ansi_keeps_search_only_whitespace_at_the_wrap() {
+        use super::super::transcript_search::Search;
+        let theme = Theme::system();
+        let mut lines = markdown(
+            "```rust  \x1b[31m\u{85}\x1b[39m  verylongtitle=demo\nbody\n```",
+            &theme,
+            20,
+        );
+        let visible: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(visible, "```rust");
+        let mut search = Search::default();
+        search.paste("rust \u{85}");
+        assert_eq!(search.update(&lines, 0), Some(0..1));
+        search.highlight(&mut lines, 0..1, &theme);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "rust" && span.bold)
+        );
+        let mut search = Search::default();
+        search.paste("rust\u{85}");
+        assert_eq!(search.update(&lines, 0), None);
+    }
+
+    #[test]
+    fn fence_info_wraps_search_only_controls_at_word_boundaries() {
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        for (width, info, expected) in [
+            (12, "rust\u{85} title=demo", vec!["```rust", "title=demo"]),
+            (12, "rust\u{feff} title=demo", vec!["```rust", "title=demo"]),
+            (12, "rust\u{85}   title=demo", vec!["```rust", "title=demo"]),
+            (
+                12,
+                "rust  \u{85}  title=demo",
+                vec!["```rust", "title=demo"],
+            ),
+            (
+                12,
+                "rust\u{85} 日本語 test",
+                vec!["```rust 日本", "語 test"],
+            ),
+            (12, "rust\u{85} 👩‍💻 test", vec!["```rust 👩‍💻", "test"]),
+            (
+                8,
+                "rust\u{85} title=demo",
+                vec!["```rust", "title=de", "mo"],
+            ),
+            (20, "rust\u{85} title=demo", vec!["```rust title=demo"]),
+            (12, "\u{85}rust title=demo", vec!["```rust", "title=demo"]),
+            (12, "rust title=demo\u{85}", vec!["```rust", "title=demo"]),
+        ] {
+            let source = format!("```{info}\nbody\n```");
+            let lines = markdown(&source, &theme, width);
+            let label = &lines[..expected.len()];
+            let actual: Vec<String> = label
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(actual, expected, "{info:?} at {width}");
+            assert!(
+                label
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| span.color == theme.color("mdCodeBlockBorder"))
+            );
+            if info.contains('\u{85}') {
+                let searchable: String = label
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(Span::searchable)
+                    .collect();
+                assert_eq!(
+                    searchable.matches('\u{85}').count(),
+                    1,
+                    "{info:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_fence_keeps_search_only_spaces_invisible() {
+        let theme = Theme::system();
+        let lines = markdown(
+            "- ```rust  \u{85}  verylongtitle=demo\n  body\n  ```",
+            &theme,
+            22,
+        );
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(&rows[..2], ["- ```rust", "  verylongtitle=demo"]);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.text.is_empty() && span.searchable() == "  \u{85}  ")
+        );
+    }
+
+    #[test]
+    fn word_wrap_preserves_search_text_and_styles_across_spans() {
+        let first = Span::new("alpha\u{85} beta", Color::Red);
+        let second = Span::new(" gamma", Color::Blue);
+        let lines = wrap_words(&[first, second], 7);
+        let visible: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+            .collect();
+        assert_eq!(visible, ["alpha", "beta", "gamma"]);
+        let searchable: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(Span::searchable).collect())
+            .collect();
+        assert_eq!(searchable, ["alpha\u{85}", "beta", "gamma"]);
+        assert_eq!(lines[0].spans[0].color, Color::Red);
+        assert_eq!(lines[1].spans[0].color, Color::Red);
+        assert_eq!(lines[2].spans[0].color, Color::Blue);
+    }
+
+    #[test]
+    #[ignore = "manual performance measurement"]
+    fn long_searchable_word_wrap_measurement() {
+        let theme = Theme::system();
+        for (size, control) in [(80_000, true), (160_000, false), (160_000, true)] {
+            let mut text = "x".repeat(size);
+            if control {
+                text.insert(size / 2, '\u{85}');
+            }
+            let span = Span::new(text.clone(), Color::Red);
+            let start = std::time::Instant::now();
+            let lines = wrap_words(&[span], 80);
+            eprintln!(
+                "{size} characters, control={control}: wrap {:?}, {} lines",
+                start.elapsed(),
+                lines.len()
+            );
+            assert_eq!(lines.len(), size / 80);
+
+            let entry = Entry::Assistant(text.into());
+            let start = std::time::Instant::now();
+            let lines = entry.render(&theme, 80, false, true, TranscriptOptions::default());
+            eprintln!(
+                "{size} characters, control={control}: transcript {:?}, {} lines",
+                start.elapsed(),
+                lines.len()
+            );
+            assert!(lines.len() >= size / 80);
+        }
+    }
+
+    #[test]
+    fn mermaid_fence_uses_decoded_parser_info() {
+        use super::super::mermaid::Mermaid;
+        let theme = Theme::system();
+        for (info, diagram) in [
+            ("mermaid", true),
+            ("mermaid&#32;title=demo", true),
+            ("mermaidish&#32;title=demo", false),
+        ] {
+            let source = format!("```{info}\nflowchart LR\nA[Build] --> B[Ship]\n```");
+            let lines = markdown_at_depth(&source, &theme, 80, 0, Mermaid::Final, false, false);
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(
+                rows.iter().any(|row| row.contains("flowchart LR")),
+                !diagram,
+                "{info}: {rows:?}"
+            );
+            assert_eq!(rows[0].starts_with("```"), !diagram, "{info}: {rows:?}");
+        }
+    }
+
     #[test]
     fn markdown_partial_closing_fences_keep_their_rows_when_completed() {
         let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();

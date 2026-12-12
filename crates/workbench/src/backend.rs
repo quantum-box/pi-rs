@@ -16,9 +16,43 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{Cli, observe, output, rpc_messages::MetadataSource, runtime};
+use super::{
+    Cli, observe, operation_models::LlamaCachePolicy, output, rpc_messages::MetadataSource, runtime,
+};
 
 mod queue;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum TranscriptMarkdownKind {
+    User,
+    Assistant,
+    AssistantThinking,
+    Custom,
+}
+
+impl TranscriptMarkdownKind {
+    fn normal(self) -> Option<pi_rs::MarkdownMessageType> {
+        match self {
+            Self::User => Some(pi_rs::MarkdownMessageType::User),
+            Self::Assistant => Some(pi_rs::MarkdownMessageType::Assistant),
+            Self::AssistantThinking => Some(pi_rs::MarkdownMessageType::AssistantThinking),
+            Self::Custom => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TranscriptMarkdownContext {
+    pub(super) message_type: TranscriptMarkdownKind,
+    pub(super) is_streaming: bool,
+    pub(super) available_width: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) timestamp: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -36,14 +70,7 @@ enum Request {
         reported_reasoning: Option<bool>,
         session: PathBuf,
     },
-    SelectLiveModel {
-        id: Uuid,
-        provider: String,
-        model: String,
-        thinking: Option<String>,
-        reported_reasoning: Option<bool>,
-        reported_thinking: bool,
-    },
+    SelectLiveModel(LiveModelRequest),
     CacheWarmingChanged,
     TransportChanged,
     RenderChrome {
@@ -89,7 +116,7 @@ enum Request {
     TransformTranscriptMarkdown {
         id: Uuid,
         markdown: String,
-        context: pi_rs::MarkdownTransformContext,
+        context: TranscriptMarkdownContext,
     },
     CheckSessionTransition {
         id: Uuid,
@@ -115,6 +142,8 @@ enum Request {
         #[serde(default)]
         rpc: bool,
         id: Option<serde_json::Value>,
+        #[serde(default, rename = "_rpc_operation")]
+        rpc_operation: Option<u64>,
     },
     Extension {
         extension_id: String,
@@ -130,6 +159,8 @@ enum Request {
         #[serde(default)]
         rpc: bool,
         id: Option<serde_json::Value>,
+        #[serde(default, rename = "_rpc_operation")]
+        rpc_operation: Option<u64>,
     },
     BranchSummary {
         selected: u64,
@@ -218,6 +249,9 @@ enum Request {
         state: serde_json::Value,
     },
     Cancel,
+    CancelRpc {
+        operation: u64,
+    },
     Shutdown {
         #[serde(default)]
         force: bool,
@@ -225,6 +259,17 @@ enum Request {
         target_session_file: Option<PathBuf>,
     },
 }
+impl Request {
+    fn rpc_operation(&self) -> Option<u64> {
+        match self {
+            Self::Prompt { rpc_operation, .. } | Self::Compact { rpc_operation, .. } => {
+                *rpc_operation
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ToolRenderRecords {
     pub invocation: u64,
@@ -265,9 +310,20 @@ struct ReaderControls {
     registry: pi_rs::Registry,
     lifecycle_timeout: std::time::Duration,
     rpc_selection_hooks: Option<RpcSelectionHooks>,
+    rpc_phase: Option<Arc<super::process::RpcPhase>>,
     trace: bool,
     terminal_managed: bool,
     shell: ShellRunner,
+}
+
+#[derive(Deserialize)]
+struct LiveModelRequest {
+    id: Uuid,
+    provider: String,
+    model: String,
+    thinking: Option<String>,
+    reported_reasoning: Option<bool>,
+    reported_thinking: bool,
 }
 
 type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
@@ -302,9 +358,26 @@ struct ControlState {
     token: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
+    pending_rpc_cancels: std::collections::HashSet<u64>,
+    queued_rpc_operations: std::collections::HashSet<u64>,
+    rpc_operation: Option<u64>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
+}
+
+impl ControlState {
+    fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
+        if self.rpc_operation == Some(operation) {
+            if let Some(cancel) = &self.token {
+                cancel.cancel();
+            }
+        } else if self.queued_rpc_operations.contains(&operation)
+            || (self.token.is_none() && self.queued > 0 && phase == Some(operation))
+        {
+            self.pending_rpc_cancels.insert(operation);
+        }
+    }
 }
 
 struct SessionSnapshot {
@@ -1039,6 +1112,11 @@ async fn run_worker(
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
     let active = Arc::new(Mutex::new(ControlState::default()));
+    let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
+        super::process::RpcPhase::open()?.map(Arc::new)
+    } else {
+        None
+    };
     let stopping = Arc::new(AtomicBool::new(false));
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
@@ -1076,6 +1154,7 @@ async fn run_worker(
             registry: runtime.registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
             rpc_selection_hooks: rpc_selection_hooks.cloned(),
+            rpc_phase: rpc_phase.clone(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
             shell: ShellRunner {
@@ -1149,6 +1228,7 @@ async fn run_worker(
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
         let entries = runtime.registry.custom_entry_renderers();
+        let markdown = runtime.registry.markdown_transformers();
         output(json!({
             "type":"backend_ready",
             "extension_packages":if matches!(startup_reason, SessionStartReason::Startup) {
@@ -1159,7 +1239,8 @@ async fn run_worker(
             "custom_message_renderers":messages.types().collect::<Vec<_>>(),
             "custom_entry_renderers":entries.types().collect::<Vec<_>>(),
             "tool_rendering":true,
-            "markdown_transformers":!runtime.registry.markdown_transformers().is_empty()
+            "markdown_transformers":!markdown.is_empty(),
+            "custom_markdown_transformers":markdown.has_custom()
         }));
     } else {
         output(json!({"type":"backend_ready"}));
@@ -1217,14 +1298,14 @@ async fn run_worker(
                         }
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None }, false),
+                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
                             Ok((false, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None }, false),
+                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
             }
         };
         cache.clear(&args.session, "conversation context changed");
@@ -1400,7 +1481,12 @@ async fn run_worker(
                 )
                 .await;
             }
+            let model_changed = args.model != model;
             args.model = model;
+            if model_changed && args.provider.id() == "llama.cpp" {
+                args.load_llama_chat_catalog(LlamaCachePolicy::ReadWrite)
+                    .await;
+            }
             args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
                 .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
             args.thinking = thinking;
@@ -1479,6 +1565,8 @@ async fn run_worker(
             &request,
             Request::BranchSummary { .. } | Request::Compact { .. }
         );
+        #[cfg(debug_assertions)]
+        let test_pause_after_trigger = matches!(&request, Request::TriggerCustom { .. });
         let resume_queued = matches!(
             &request,
             Request::Prompt { .. }
@@ -1502,9 +1590,36 @@ async fn run_worker(
         let mut agent_preflight = false;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
-        let live_model = {
+        let (live_model, rpc_operation) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
+            let reserved = request.rpc_operation();
+            state.rpc_operation = rpc_phase.as_ref().map(|phase| {
+                if let Some(operation) = reserved {
+                    phase.activate(operation);
+                    operation
+                } else if scheduled
+                    && matches!(
+                        &request,
+                        Request::Prompt { rpc: true, .. } | Request::Compact { rpc: true, .. }
+                    )
+                    && phase.snapshot().0 != 0
+                {
+                    // Direct serve clients predating reservation IDs can
+                    // still supply the current shared operation.
+                    let operation = phase.snapshot().0;
+                    phase.activate(operation);
+                    operation
+                } else {
+                    phase.begin()
+                }
+            });
+            if let Some(operation) = state.rpc_operation {
+                state.queued_rpc_operations.remove(&operation);
+                if state.pending_rpc_cancels.remove(&operation) {
+                    cancel.cancel();
+                }
+            }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
             .then(|| LiveModelRun::new(&args, rpc_agent));
@@ -1514,13 +1629,16 @@ async fn run_worker(
             if std::mem::take(&mut state.pending_cancel) {
                 cancel.cancel();
             }
-            state.live_model.as_ref().map(|run| run.control.clone())
+            (
+                state.live_model.as_ref().map(|run| run.control.clone()),
+                state.rpc_operation,
+            )
         };
         if rpc_agent {
-            output(json!({"type":"agent_preparing"}));
+            output(json!({"type":"agent_preparing","_rpc_operation":rpc_operation}));
         } else {
             output(
-                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}),
+                json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}),
             );
         }
         let mut completed_shells = Vec::new();
@@ -1530,7 +1648,7 @@ async fn run_worker(
             matches!(&request, Request::Prompt { .. }),
             cache.clone(),
         );
-        let mut operation = Box::pin(async {
+        let operation = async {
             if !rpc_agent
                 && matches!(
                     &request,
@@ -1613,7 +1731,7 @@ async fn run_worker(
                         &mut |_| {
                             if rpc_agent && !started {
                                 started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
                         },
                         &mut |event| match event {
@@ -1767,7 +1885,7 @@ async fn run_worker(
                                     );
                                 }
                                 started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off")}));
+                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
                         },
                         &mut |event| match event {
@@ -1986,7 +2104,16 @@ async fn run_worker(
                 _ => return Err(Error::Config("invalid worker operation".into())),
             }
             Ok::<(), Error>(())
-        });
+        };
+        let operation_phase = rpc_phase.clone();
+        let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
+            move |active| {
+                if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
+                    phase.set_phase(operation, if active { 1 } else { 2 });
+                }
+            },
+            operation,
+        ));
         let mut pending_usage = None;
         let mut result = loop {
             tokio::select! {
@@ -2015,6 +2142,12 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.rpc_operation = None;
+            if compact_response.is_none()
+                && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
+            {
+                phase.set_phase(operation, 0);
+            }
             state.live_model.take()
         };
         let adopted = if let Some(live) = live {
@@ -2082,10 +2215,29 @@ async fn run_worker(
             output(json!({"type":"error","message":error.to_string()}));
         }
         output(
-            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight}),
+            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
         );
+        #[cfg(debug_assertions)]
+        if test_pause_after_trigger
+            && let Some(path) = std::env::var_os("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE")
+        {
+            let path = PathBuf::from(path);
+            let _ = std::fs::write(path.join("trigger-settled"), "");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !path.join("release-trigger").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         if let Some(id) = compact_response {
-            control_response("compact", id, result.map(|_| compact_result));
+            if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation) {
+                phase.set_phase(operation, 0);
+            }
+            control_response_with_operation(
+                "compact",
+                id,
+                result.map(|_| compact_result),
+                rpc_operation,
+            );
         }
     }
     while let Ok(request) = requests.try_recv() {
@@ -2445,6 +2597,32 @@ where
 }
 
 #[cfg(test)]
+#[test]
+fn rpc_cancellation_does_not_cross_operation_boundaries() {
+    let token = CancellationToken::new();
+    let mut state = ControlState {
+        token: Some(token.clone()),
+        rpc_operation: Some(2),
+        ..Default::default()
+    };
+    state.queued_rpc_operations.insert(1);
+    state.cancel_rpc(1, Some(2));
+    assert!(!token.is_cancelled());
+    assert!(state.pending_rpc_cancels.remove(&1));
+    state.cancel_rpc(2, Some(2));
+    assert!(token.is_cancelled());
+
+    let mut queued = ControlState {
+        queued: 1,
+        ..Default::default()
+    };
+    queued.cancel_rpc(1, Some(2));
+    assert!(queued.pending_rpc_cancels.is_empty());
+    queued.cancel_rpc(2, Some(2));
+    assert!(queued.pending_rpc_cancels.contains(&2));
+}
+
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn autocomplete_cancel_aborts_only_the_matching_worker_task() {
     let (started, running) = oneshot::channel();
@@ -2496,6 +2674,7 @@ fn read_requests(
         registry,
         lifecycle_timeout,
         rpc_selection_hooks,
+        rpc_phase,
         trace,
         terminal_managed,
         snapshot,
@@ -2528,6 +2707,25 @@ fn read_requests(
     let markdown_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let (queue_requests, queue) = mpsc::channel(32);
     let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
+    // Discovery can wait on the router. Keep selection in FIFO order without
+    // stopping the input reader from receiving interrupts or queued messages.
+    let (live_selections, mut selections) = mpsc::channel::<(Uuid, LiveModelRequest)>(32);
+    let selection_task = {
+        let active = active.clone();
+        let hooks = processor.rpc_selection_hooks.clone();
+        runtime.spawn(async move {
+            while let Some((run_id, request)) = selections.recv().await {
+                let id = request.id;
+                match select_live_model(&active, run_id, request, hooks.as_ref()).await {
+                    Ok(true) => {}
+                    Ok(false) => live_model_unavailable(id),
+                    Err(error) => {
+                        control_response("select_live_model", Some(json!(id)), Err(error))
+                    }
+                }
+            }
+        })
+    };
     std::thread::spawn(move || {
         let mut autocomplete: Option<AutocompleteTask> = None;
         for line in std::io::stdin().lock().lines() {
@@ -2743,21 +2941,40 @@ fn read_requests(
                     markdown,
                     context,
                 } => {
-                    if render_transcript
-                        && !markdown_transformers.is_empty()
-                        && let Ok(slot) = markdown_slots.clone().try_acquire_owned()
-                    {
+                    let normal_kind = context.message_type.normal();
+                    let enabled = render_transcript
+                        && if normal_kind.is_some() {
+                            !markdown_transformers.is_empty()
+                        } else {
+                            markdown_transformers.has_custom()
+                        };
+                    if enabled && let Ok(slot) = markdown_slots.clone().try_acquire_owned() {
                         let transformers = markdown_transformers.clone();
                         runtime.spawn(async move {
-                            let transformed = transformers
-                                .transform(&markdown, &context, std::time::Duration::from_secs(1))
-                                .await;
+                            let timeout = std::time::Duration::from_secs(1);
+                            let transformed = if let Some(message_type) = normal_kind {
+                                let context = pi_rs::MarkdownTransformContext {
+                                    message_type,
+                                    is_streaming: context.is_streaming,
+                                    available_width: context.available_width,
+                                    message_id: context.message_id,
+                                    timestamp: context.timestamp,
+                                };
+                                transformers.transform(&markdown, &context, timeout).await
+                            } else {
+                                let context = pi_rs::CustomMarkdownTransformContext {
+                                    available_width: context.available_width,
+                                    message_id: context.message_id,
+                                    timestamp: context.timestamp,
+                                };
+                                transformers.transform_custom(&markdown, &context, timeout).await
+                            };
                             drop(slot);
                             output(json!({"type":"transcript_markdown_transformed","id":id,"transformed":transformed}));
                         });
                     } else {
                         output(
-                            json!({"type":"transcript_markdown_transformed","id":id,"retry":render_transcript && !markdown_transformers.is_empty()}),
+                            json!({"type":"transcript_markdown_transformed","id":id,"retry":enabled}),
                         );
                     }
                 }
@@ -2927,33 +3144,24 @@ fn read_requests(
                     auto_compaction.set_enabled(enabled);
                     control_response("set_auto_compaction", id, Ok(serde_json::Value::Null));
                 }
-                Request::SelectLiveModel {
-                    id,
-                    provider,
-                    model,
-                    thinking,
-                    reported_reasoning,
-                    reported_thinking,
-                } => {
-                    match select_live_model(
-                        &active,
-                        id,
-                        &provider,
-                        model,
-                        thinking,
-                        reported_reasoning,
-                        reported_thinking,
-                        &processor,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => output(json!({
-                            "type":"response", "command":"select_live_model", "id":id,
-                            "success":false, "retryWhenIdle":true,
-                            "error":"No active prompt can change models",
-                        })),
-                        Err(error) => {
-                            control_response("select_live_model", Some(json!(id)), Err(error))
+                Request::SelectLiveModel(request) => {
+                    let run_id = active
+                        .lock()
+                        .expect("worker control")
+                        .live_model
+                        .as_ref()
+                        .map(|live| live.id);
+                    if let Some(run_id) = run_id {
+                        let id = request.id;
+                        if live_selections.try_send((run_id, request)).is_err() {
+                            control_response(
+                                "select_live_model",
+                                Some(json!(id)),
+                                Err(Error::Config("Model selection is still pending".into())),
+                            );
                         }
+                    } else {
+                        live_model_unavailable(request.id);
                     }
                 }
                 Request::ExtensionUiThemeClaim { id } => {
@@ -2984,6 +3192,13 @@ fn read_requests(
                         state.pending_cancel = true;
                     }
                 }
+                Request::CancelRpc { operation } => {
+                    let mut state = active.lock().expect("worker control");
+                    state.cancel_rpc(
+                        operation,
+                        rpc_phase.as_ref().map(|phase| phase.snapshot().0),
+                    );
+                }
                 Request::Shutdown {
                     force,
                     reason,
@@ -3005,13 +3220,22 @@ fn read_requests(
                             | Request::SessionInfoChanged { .. }
                             | Request::SelectionChanged { .. }
                     );
+                    let rpc_operation = request.rpc_operation();
                     if counted {
-                        active.lock().expect("worker control").queued += 1;
+                        let mut state = active.lock().expect("worker control");
+                        state.queued += 1;
+                        if let Some(operation) = rpc_operation {
+                            state.queued_rpc_operations.insert(operation);
+                        }
                     }
                     if let Err(error) = commands.try_send(request) {
                         if counted {
                             let mut state = active.lock().expect("worker control");
                             state.queued = state.queued.saturating_sub(1);
+                            if let Some(operation) = rpc_operation {
+                                state.queued_rpc_operations.remove(&operation);
+                                state.pending_rpc_cancels.remove(&operation);
+                            }
                         }
                         let message = "operation queue is full or closed";
                         if let Request::Prompt { rpc: true, id, .. } = error.into_inner() {
@@ -3024,6 +3248,7 @@ fn read_requests(
             }
         }
         drop(autocomplete);
+        selection_task.abort();
         if let Some(queue) = queue {
             queue.abort();
         }
@@ -3080,30 +3305,48 @@ fn settle_live_model(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn select_live_model(
+fn live_model_unavailable(id: Uuid) {
+    output(json!({
+        "type":"response", "command":"select_live_model", "id":id,
+        "success":false, "retryWhenIdle":true,
+        "error":"No active prompt can change models",
+    }));
+}
+
+async fn select_live_model(
     active: &Mutex<ControlState>,
-    request_id: Uuid,
-    provider: &str,
-    model: String,
-    thinking: Option<String>,
-    reported_reasoning: Option<bool>,
-    reported_thinking: bool,
-    processor: &queue::Processor,
+    run_id: Uuid,
+    request: LiveModelRequest,
+    hooks: Option<&RpcSelectionHooks>,
 ) -> Result<bool> {
-    let (id, mut args) = {
+    let LiveModelRequest {
+        id: request_id,
+        provider,
+        model,
+        thinking,
+        reported_reasoning,
+        reported_thinking,
+    } = request;
+    let mut args = {
         let state = active.lock().expect("worker control");
-        let Some(live) = state.live_model.as_ref() else {
+        let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
         };
-        (live.id, live.args.clone())
+        live.args.clone()
     };
     let provider = args
         .model_profiles
-        .provider(provider)
+        .provider(&provider)
         .ok_or_else(|| Error::Config("Unknown model provider".into()))?;
+    let model_changed = args.provider != provider || args.model != model;
     args.activate_provider(provider, Some(&model))?;
     args.model = model;
+    if model_changed && args.provider.id() == "llama.cpp" {
+        // The originating run can settle during discovery. Keep the result
+        // local until its run ID is checked and leave the shared file alone.
+        args.load_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
+            .await;
+    }
     args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
         .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
     args.thinking = thinking;
@@ -3123,7 +3366,7 @@ fn select_live_model(
         },
     });
     let mut state = active.lock().expect("worker control");
-    let Some(live) = state.live_model.as_mut().filter(|live| live.id == id) else {
+    let Some(live) = state.live_model.as_mut().filter(|live| live.id == run_id) else {
         return Ok(false);
     };
     if let Some(adopted) = &live.rpc_adopted {
@@ -3138,7 +3381,7 @@ fn select_live_model(
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
         let adopted = adopted.clone();
-        let hooks = processor.rpc_selection_hooks.clone();
+        let hooks = hooks.cloned();
         live.control.submit_thinking(selection, move |result| {
             control_response(
                 "select_live_model",
@@ -3285,7 +3528,19 @@ fn control_response(
     id: Option<serde_json::Value>,
     result: Result<serde_json::Value>,
 ) {
+    control_response_with_operation(command, id, result, None);
+}
+
+fn control_response_with_operation(
+    command: &str,
+    id: Option<serde_json::Value>,
+    result: Result<serde_json::Value>,
+    operation: Option<u64>,
+) {
     let mut response = json!({"type":"response","command":command,"success":result.is_ok()});
+    if let Some(operation) = operation {
+        response["_rpc_operation"] = json!(operation);
+    }
     if let Some(id) = id {
         response["id"] = id;
     }

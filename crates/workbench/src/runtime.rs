@@ -233,7 +233,7 @@ impl Runtime {
             }
         }
         let servers = self.catalog.servers();
-        let (selection, _, hidden) = tool_discovery(args, &servers)?;
+        let (selection, _, hidden) = tool_discovery(args, &self.registry, &servers)?;
         self.system_prompt = select_tools(
             &mut self.registry,
             &selection,
@@ -1243,7 +1243,7 @@ impl LiveMcpCatalog {
         registry: &mut Registry,
         servers: &[Arc<pi_rs_workbench::mcp::McpExtension>],
     ) -> Result<String> {
-        let (selection, documents, hidden) = tool_discovery(&self.args, servers)?;
+        let (selection, documents, hidden) = tool_discovery(&self.args, registry, servers)?;
         if self.builtin_tool_search {
             registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
                 documents,
@@ -1346,6 +1346,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         // Refresh only the transports installed in the request snapshot.
         // A same-name replacement becomes callable on the next model request.
         let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
+        report_mcp_demotions(&previous.servers, &catalog);
         self.state.lock().expect("MCP catalog").servers = catalog;
         Ok(Some(prepared.update))
     }
@@ -1444,6 +1445,7 @@ impl LiveMcpCatalog {
                     .iter()
                     .any(|adopted| Arc::ptr_eq(server, adopted))
             });
+            report_mcp_demotions(&previous.servers, &prepared.servers);
             *self.state.lock().expect("MCP catalog") = McpCatalogState {
                 declarations,
                 servers: prepared.servers,
@@ -1765,7 +1767,7 @@ async fn configure_after(
         for connection in &mcp_connections[configured_count..] {
             registry.register(connection.clone())?;
         }
-        let (selection, documents, hidden) = tool_discovery(args, &mcp_connections)?;
+        let (selection, documents, hidden) = tool_discovery(args, &registry, &mcp_connections)?;
         if builtin_tool_search {
             registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
                 documents,
@@ -1779,6 +1781,7 @@ async fn configure_after(
             args,
             &mcp_connections,
         )?;
+        report_mcp_demotions(&[], &mcp_connections);
         let catalog = Arc::new(LiveMcpCatalog {
             args: args.clone(),
             builtin_tool_search,
@@ -1919,12 +1922,17 @@ pub(super) fn model_client(
     });
     Ok(super::image_policy::WorkbenchModel {
         strict_policy,
+        prompt_models: Some(Arc::new(super::image_policy::PromptModels {
+            profiles: args.model_profiles.clone(),
+            provider: args.provider.clone(),
+        })),
         client: if observe { client.observe() } else { client },
         block_images: args.settings.block_model_images(),
         supports_images: args
             .model_profiles
             .model(&args.provider, &args.model)
-            .and_then(|model| model.supports_images()),
+            .and_then(|model| model.supports_images())
+            .or_else(|| args.llama_chat_model().map(|model| model.images)),
         price: args
             .model_profiles
             .model(&args.provider, &args.model)
@@ -1937,8 +1945,33 @@ pub(super) fn model_client(
     })
 }
 
+fn report_mcp_demotions(
+    previous: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+    current: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+) {
+    for server in current {
+        let old = previous
+            .iter()
+            .find(|old| old.server_name == server.server_name);
+        let demoted = server
+            .demoted_direct_tools()
+            .iter()
+            .filter(|name| old.is_none_or(|old| !old.demoted_direct_tools().contains(*name)))
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>();
+        if !demoted.is_empty() {
+            eprintln!(
+                "MCP {} requires Codemode for {} because model APIs reject names in the input schema.",
+                server.server_name,
+                demoted.join(", ")
+            );
+        }
+    }
+}
+
 fn tool_discovery(
     args: &Cli,
+    registry: &Registry,
     mcp_connections: &[Arc<pi_rs_workbench::mcp::McpExtension>],
 ) -> Result<(
     super::tool_selection::Selection,
@@ -1955,6 +1988,7 @@ fn tool_discovery(
                 connection
                     .tools()
                     .into_iter()
+                    .filter(|tool| tool.is_model_declarable())
                     .map(|tool| tool.spec())
                     .collect()
             };
@@ -1981,6 +2015,7 @@ fn tool_discovery(
     if mcp_connections
         .iter()
         .any(|connection| connection.has_codemode())
+        && registry.tool_reaches_tools("codemode")
         && mcp_config::auto_enable_codemode(args)?
     {
         selection.enable_automatic("codemode");
@@ -2483,6 +2518,43 @@ mod resource_origin_tests {
     use super::*;
 
     #[test]
+    fn native_model_prompt_uses_the_catalog_name_on_the_bound_provider() {
+        use clap::Parser;
+        use pi_rs::Model;
+
+        for (provider, api, path, name) in [
+            ("first", "openai-responses", "v1", "Catalog name"),
+            ("second", "anthropic-messages", "v1/messages", "Other name"),
+        ] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            let endpoint = format!("http://127.0.0.1:1234/{path}");
+            args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+                "providers": {(provider): {
+                    "api": api,
+                    "baseUrl": endpoint,
+                    "models": [{"id": "same-id", "name": name}]
+                }}
+            }))
+            .unwrap();
+            args.provider = args.model_profiles.provider(provider).unwrap();
+            args.model = "same-id".into();
+            args.endpoint = endpoint;
+            args.api_key = Some("fixture".into());
+            let adapter = model_client(&args, false, false).unwrap();
+            let known = adapter.system_prompt_identity("same-id").unwrap();
+            assert_eq!(
+                (known.provider.as_str(), known.name.as_str()),
+                (provider, name)
+            );
+            let unknown = adapter.system_prompt_identity("unlisted").unwrap();
+            assert_eq!(
+                (unknown.provider.as_str(), unknown.name.as_str()),
+                (provider, "unlisted")
+            );
+        }
+    }
+
+    #[test]
     fn runtime_final_strict_policy_tracks_adapter_support() {
         use clap::Parser;
         for (api, path, expected) in [
@@ -2516,6 +2588,36 @@ mod resource_origin_tests {
                 .strict_policy
                 .is_some()
         );
+    }
+
+    #[test]
+    fn runtime_preserves_explicit_llama_image_capabilities() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        args.model_profiles =
+            super::super::model_profiles::Profiles::parse(&json!({"providers":{"llama.cpp":{
+                "api":"openai-completions", "baseUrl":"http://127.0.0.1:1234/v1",
+                "models":[{"id":"text","input":["text"]},
+                          {"id":"vision","input":["text","image"]},
+                          {"id":"unspecified"}]
+            }}}))
+            .unwrap();
+        args.provider = args.model_profiles.provider("llama.cpp").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.api_key = Some("fixture-key".into());
+        for (model, expected) in [
+            ("text", Some(false)),
+            ("vision", Some(true)),
+            ("unspecified", Some(false)),
+            ("unconfigured", None),
+        ] {
+            args.model = model.into();
+            assert_eq!(
+                model_client(&args, false, false).unwrap().supports_images,
+                expected
+            );
+        }
     }
 
     struct InlineCommand;

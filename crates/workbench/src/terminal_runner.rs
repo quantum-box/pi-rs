@@ -701,6 +701,17 @@ pub(super) fn run(mut cases: Vec<Case>) {
     let mut pending = selected.into_iter();
     let mut active: Vec<ActiveCase> = Vec::new();
     let mut exit_order = super::terminal_exit_order::ExitOrder::new();
+    let order_fixture = matches!(
+        std::env::var("PI_RS_RUNNER_SCENARIO").as_deref(),
+        Ok("order" | "order-reversed")
+    )
+    .then(|| {
+        std::path::PathBuf::from(
+            std::env::var_os(super::native_libtest::FIXTURE_DIR).expect("fixture directory"),
+        )
+    });
+    let disable_exit_watch =
+        order_fixture.is_some() && std::env::var_os("PI_RS_TEST_DISABLE_EXIT_WATCH").is_some();
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
@@ -785,7 +796,15 @@ pub(super) fn run(mut cases: Vec<Case>) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 }
-                running.exit_token = exit_order.watch(running.child.id());
+                if !disable_exit_watch {
+                    running.exit_token = exit_order.watch(running.child.id());
+                    if let Some(directory) = &order_fixture
+                        && running.exit_token.is_some()
+                    {
+                        std::fs::write(directory.join(format!("watched-{name}")), b"")
+                            .expect("record exit watcher registration");
+                    }
+                }
                 if let Err(error) = running.start() {
                     let _ = running.child.kill();
                     let _ = running.child.wait();
@@ -800,7 +819,11 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 let directory = std::path::PathBuf::from(
                     std::env::var_os("PI_RS_LIBTEST_FIXTURE_DIR").expect("fixture directory"),
                 );
-                std::fs::write(directory.join("watch_registered"), b"").unwrap();
+                let watched_both = active
+                    .iter()
+                    .all(|(_, case)| case.as_ref().is_ok_and(|case| case.exit_token.is_some()));
+                let status = if watched_both { "watched" } else { "fallback" };
+                std::fs::write(directory.join("watch_registered"), status).unwrap();
                 unsafe { libc::raise(libc::SIGSTOP) };
             }
         }

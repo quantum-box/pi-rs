@@ -497,6 +497,20 @@ when the transcript is forked at an older entry. `Initial` leaves the child's
 address absent until it is first edited. Migration keeps the fork policy and
 incarnation. Updates replace the current payload, and retirement reclaims the
 payload while preserving definition metadata.
+`watch_latest_document` uses the same current-value watch as session
+documents. It follows the specified conversation and address through retirement
+and recreation without following a fork's independent copy. A delivered
+current value includes a Chord root replacement, and a retirement with no
+replacement returns the last value and no operations. Local commits wake the
+watch immediately. The polling interval also covers writes through other
+SQLite connections.
+
+The unified history cursor also advances on changes to latest-only conversation
+documents and shared session documents, including retirements. The
+`latest_document_changes` and `session_document_changes` fields contain
+addresses to refresh through the document APIs. They carry no saved payload or
+operation batch. Shared addresses are visible only for commits during the
+conversation's current membership, including changes made by other members.
 
 Nested tool calls are journaled by parent operation and call order. The standalone
 `NestedHost::call_keyed` API also accepts explicit caller-scoped keys and reuses
@@ -530,6 +544,15 @@ watch to a listed ID. The Durable RPC stream sends
 `get_foreground_subagent` request takes a tool-owned foreground `conversationId` of the parent, including
 a settled child, and returns
 up to 32 recent native messages with the child's live model and tool output.
+Start the text CLI or RPC companion with `--foreground-subagent` to select
+the built-in `subagent` tool on the conversation. The child uses the same
+provider route and model and starts with an empty tool allowlist. Reopening the
+conversation restores the selection before resuming work. If the parent was
+waiting for a foreground child when the process stopped, the companion resumes
+the original child conversation and delivers its settlement to the parent. A
+separate foreground session can start while that child is parked. The companion
+restores the parked task’s registration using its saved binding and schedules
+its child when the owning conversation is reopened.
 
 Ordinary nested calls support `ToolHost::call_with_cancellation`. Cancelling a
 new call during preparation records a skipped result at its original position.
@@ -1656,11 +1679,19 @@ identities. The identities must cover the provider, account or tenant and
 request-ID settlement namespace, and change when replay semantics change.
 Legacy or mismatched operations are blocked and listed by
 `blocked_summary_recovery`. Public operations automatically resume completed or
-pending placement after reopen. Discovery fails before dispatch if there are
-more than 128 total summary records or any record exceeds 4 MiB, including
-terminal records. Public admission rejects a full store; there is currently no
-retention policy. The store materializes each record
-before checking its size. Busy compaction admission is not exposed. Usage
+pending placement after reopen. Discovery validates one SQLite snapshot before
+starting workers and admits at most 128 unfinished operations. Applied, stale,
+aborted, and declined records remain addressable and do not consume that limit.
+Each summary key and value is checked before allocation, with a 4 MiB record
+limit. The first scan validates the full history. Later scans verify live keys
+and use recorded put versions to validate changed records in one read snapshot.
+A gap in the version history triggers a complete scan. Admission counts
+validated live keys without rereading their values. Historical records have no
+retention policy, so the first or fallback scan grows with history, and later
+scans grow with the recorded put range. Long read snapshots can retain SQLite
+WAL pages. An earlier scheduler's summary recovery constructor rejects
+databases with more than 128 total summary records; existing operation storage
+uses the same format. Busy compaction admission is not exposed. Usage
 settlement requires request-ID idempotence; interrupted attempts are reported
 unconfirmed.
 Hook errors are retained in the extension report log and available through the

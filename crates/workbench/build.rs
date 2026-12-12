@@ -23,6 +23,7 @@ fn main() {
         probe.set_extension("exe");
     }
     let host = std::env::var_os("HOST").expect("HOST");
+    let native = std::env::var_os("TARGET").as_ref() == Some(&host);
     // Let Cargo apply host target configuration and compiler wrappers.
     let project = probe.with_file_name("native-libtest-project");
     std::fs::create_dir_all(project.join("src")).expect("create probe project");
@@ -32,11 +33,16 @@ fn main() {
     ).expect("write probe manifest");
     std::fs::copy(PROBE, project.join("src/main.rs")).expect("copy probe source");
     let mut cargo = Command::new(std::env::var_os("CARGO").expect("CARGO"));
+    if !native {
+        // Cargo exports the outer target's effective rustflags to build scripts.
+        // Let nested Cargo resolve flags for its own (host) target.
+        cargo
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTFLAGS");
+    }
     // Cargo exposes the effective target linker to build scripts, including
     // values supplied through its --config command-line option.
-    if std::env::var_os("TARGET").as_ref() == Some(&host)
-        && let Some(linker) = std::env::var_os("RUSTC_LINKER")
-    {
+    if native && let Some(linker) = std::env::var_os("RUSTC_LINKER") {
         let key = format!(
             "CARGO_TARGET_{}_LINKER",
             host.to_string_lossy()
@@ -61,7 +67,7 @@ fn main() {
     // During cross builds Cargo exposes the target linker, but not host
     // linker settings supplied by --config. If the host has no usable default
     // linker, retry with an explicitly configured host C compiler.
-    if !output.status.success() && std::env::var_os("TARGET").as_ref() != Some(&host) {
+    if !output.status.success() && !native {
         let key = format!(
             "CARGO_TARGET_{}_LINKER",
             host.to_string_lossy()
@@ -110,7 +116,7 @@ fn main() {
         }
     }
 
-    if std::env::var_os("TARGET").as_ref() == Some(&host) {
+    if native {
         println!("cargo:rustc-env=PI_RS_NATIVE_LIBTEST={}", probe.display());
     }
 }

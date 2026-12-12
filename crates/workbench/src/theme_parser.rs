@@ -71,10 +71,14 @@ pub fn resolve(
     variables: &BTreeMap<String, Value>,
     seen: &mut BTreeSet<String>,
 ) -> Result<Color> {
-    if let Some(index) = value.as_u64() {
-        return u8::try_from(index)
-            .map(Color::AnsiValue)
-            .map_err(|_| Error::Config("color index must be 0..255".into()));
+    if let Some(index) = value.as_f64() {
+        // Pi validates the number's value independently of its JSON spelling.
+        if (0.0..=255.0).contains(&index) && index.fract() == 0.0 {
+            return Ok(Color::AnsiValue(index as u8));
+        }
+        return Err(Error::Config(
+            "color index must be an integer in 0..=255".into(),
+        ));
     }
     let text = value
         .as_str()

@@ -15,10 +15,10 @@ const PAGE_ROWS: usize = 16;
 const MARKER_BYTES: usize = 256;
 
 #[derive(Deserialize, Serialize)]
-struct TerminalObservation {
-    task_version: u64,
-    progress_version: u64,
-    observed_ms: u64,
+pub(crate) struct TerminalObservation {
+    pub task_version: u64,
+    pub progress_version: u64,
+    pub observed_ms: u64,
 }
 
 fn parse_progress_key(key: &[u8]) -> Result<(Uuid, Uuid), Error> {
@@ -77,6 +77,34 @@ fn expire_one(
     retain_ms: u64,
 ) -> Result<(), Error> {
     let (id, _) = parse_progress_key(&key)?;
+    expire_report(
+        store,
+        id,
+        ReportExpiry {
+            key,
+            payload: progress,
+            checks: Vec::new(),
+            mutations: Vec::new(),
+        },
+        now_ms,
+        retain_ms,
+    )
+}
+
+pub(crate) struct ReportExpiry {
+    pub key: Vec<u8>,
+    pub payload: Entry,
+    pub checks: Vec<Check>,
+    pub mutations: Vec<Mutation>,
+}
+
+pub(crate) fn expire_report(
+    store: &Store,
+    id: Uuid,
+    expiry: ReportExpiry,
+    now_ms: u64,
+    retain_ms: u64,
+) -> Result<(), Error> {
     let Some(task) = TaskStore::new(store)
         .load(id)
         .map_err(crate::task_scheduler::Error::from)?
@@ -84,16 +112,33 @@ fn expire_one(
     else {
         return Ok(());
     };
+    expire_after_terminal(store, task_key(id), task.version, expiry, now_ms, retain_ms)
+}
+
+pub(crate) fn expire_after_terminal(
+    store: &Store,
+    terminal_key: Vec<u8>,
+    terminal_version: u64,
+    expiry: ReportExpiry,
+    now_ms: u64,
+    retain_ms: u64,
+) -> Result<(), Error> {
+    let ReportExpiry {
+        key,
+        payload: progress,
+        mut checks,
+        mut mutations,
+    } = expiry;
     let marker = observation_key(&key);
     let prior = store.get_bounded(&marker, MARKER_BYTES)?;
     let observation = prior
         .as_ref()
         .map(|entry| serde_json::from_slice::<TerminalObservation>(&entry.value))
         .transpose()?;
-    let checks = [
+    checks.extend([
         Check {
-            key: task_key(id),
-            expected: Expected::Version(task.version),
+            key: terminal_key,
+            expected: Expected::Version(terminal_version),
         },
         Check {
             key: key.clone(),
@@ -105,19 +150,18 @@ fn expire_one(
                 .as_ref()
                 .map_or(Expected::Missing, |e| Expected::Version(e.version)),
         },
-    ];
+    ]);
     if let Some(observation) = observation.filter(|entry| {
-        entry.task_version == task.version && entry.progress_version == progress.version
+        entry.task_version == terminal_version && entry.progress_version == progress.version
     }) {
         if now_ms.saturating_sub(observation.observed_ms) >= retain_ms {
-            store.commit(
-                &checks,
-                &[Mutation::Delete { key }, Mutation::Delete { key: marker }],
-            )?;
+            mutations.push(Mutation::Delete { key });
+            mutations.push(Mutation::Delete { key: marker });
+            store.commit(&checks, &mutations)?;
         }
     } else {
         let value = serde_json::to_vec(&TerminalObservation {
-            task_version: task.version,
+            task_version: terminal_version,
             progress_version: progress.version,
             observed_ms: now_ms,
         })?;

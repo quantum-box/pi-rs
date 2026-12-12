@@ -324,6 +324,15 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 
 pub(crate) fn read_optional_resource(path: &Path, kind: &str) -> Result<Option<String>> {
+    Ok(read_optional_utf8_resource(path, kind)?.map(|mut text| {
+        if text.starts_with('\u{feff}') {
+            text.drain(..'\u{feff}'.len_utf8());
+        }
+        text
+    }))
+}
+
+pub(crate) fn read_optional_utf8_resource(path: &Path, kind: &str) -> Result<Option<String>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     // Opening a FIFO for reading otherwise waits indefinitely for a writer.
@@ -354,7 +363,5 @@ pub(crate) fn read_optional_resource(path: &Path, kind: &str) -> Result<Option<S
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| Error::Config(format!("{kind} is not UTF-8: {}", path.display())))?;
-    Ok(Some(
-        text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
-    ))
+    Ok(Some(text))
 }
