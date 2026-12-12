@@ -12,8 +12,14 @@ const { once } = require('node:events');
   const manual = chrome === '--manual';
   const outcome = Promise.withResolvers();
   const requests = [];
+  const promptImages = [
+    { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', mimeType: 'image/png' },
+    { data: 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', mimeType: 'image/gif' },
+  ];
   let aborted = false;
   let resumeRequests = 0;
+  let finishStream;
+  let streamAborted = false;
   const summaryRequests = [];
   let summaryAborted = false;
   const api = http.createServer((req, res) => {
@@ -23,7 +29,8 @@ const { once } = require('node:events');
     if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
     let body = ''; req.on('data', b => body += b); req.on('end', () => {
       const request = JSON.parse(body); request._auth = req.headers.authorization; requests.push(request);
-      const last = request.messages.filter(m => m.role === 'user').at(-1)?.content;
+      const user = request.messages.filter(m => ['user', 'user_with_images'].includes(m.role)).at(-1);
+      const last = user?.content;
       if (last?.startsWith('<conversation>') && last.includes('browser-summary-')) {
         summaryRequests.push(request);
         if (last.endsWith('browser-summary-hold')) {
@@ -36,8 +43,55 @@ const { once } = require('node:events');
         }
       }
       else if (last === 'test tool') { const tool = request.messages.find(m => m.role === 'tool'); res.end(JSON.stringify(tool ? {text:'result ' + tool.content} : {text:'',calls:[{id:'call-1',name:'add_numbers',arguments:'{\"a\":2,\"b\":3}'}]})); }
+      else if (last === 'stream me') {
+        res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
+        const deltas = Buffer.from(
+          JSON.stringify({type:'reasoning', delta:'thinking'}) + '\r\n' +
+          JSON.stringify({type:'text', delta:'Hello 🌅'}) + '\n'
+        );
+        const split = deltas.indexOf(Buffer.from('🌅')) + 1;
+        finishStream = () => res.end(
+          JSON.stringify({type:'text', delta:' world'}) + '\n' +
+          JSON.stringify({type:'complete', usage:{input_tokens:4, output_tokens:5}}) + '\n'
+        );
+        res.write(deltas.subarray(0, split));
+        setTimeout(() => { if (!res.destroyed) res.write(deltas.subarray(split)); }, 25);
+      }
+      else if (last === 'truncated stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.end(JSON.stringify({type:'text', delta:'partial'}) + '\n');
+      }
+      else if (last === 'stream tool') {
+        const tool = request.messages.find(m => m.role === 'tool');
+        if (tool) res.end(JSON.stringify({text:'streamed result ' + tool.content}));
+        else {
+          res.setHeader('content-type', 'application/x-ndjson');
+          const call = {id:'streamed-call', name:'add_numbers', arguments:JSON.stringify({a:3, b:4})};
+          res.end(JSON.stringify({type:'complete', calls:[call]}) + '\n');
+        }
+      }
+      else if (last === 'unterminated stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        const call = {id:'unframed-call', name:'add_numbers', arguments:JSON.stringify({a:2, b:3})};
+        res.end(JSON.stringify({type:'complete', calls:[call]}));
+      }
+      else if (last === 'cancel stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.on('close', () => { if (!res.writableEnded) streamAborted = true; });
+        res.write(JSON.stringify({type:'text', delta:'waiting for cancellation'}) + '\n');
+      }
+      else if (last === 'invalid stream') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        const call = {id:'invalid-call', name:'add_numbers', arguments:JSON.stringify({a:2, b:3})};
+        res.end(
+          JSON.stringify({type:'tool_call_delta', index:0, ...call}) + '\n' +
+          JSON.stringify({type:'complete', calls:[call]}) + '\n' +
+          JSON.stringify({type:'text', delta:'invalid trailer'}) + '\n'
+        );
+      }
       else if (last === 'resume me' && ++resumeRequests === 1) { setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({text:'too late'})); }, 5000); }
       else if (last === 'resume me') { res.end(JSON.stringify({text:'resumed'})); }
+      else if (user?.role === 'user_with_images') { res.end(JSON.stringify({text:'images received'})); }
       else if (last === 'malformed') { res.end('{}'); }
       else if (last === 'fail me') { res.writeHead(403).end('private'); }
       else if (last === 'tree original') { res.end(JSON.stringify({text:'original branch answer'})); }
@@ -61,6 +115,14 @@ const report = async result => {
   await fetch('/outcome', { method: 'POST', body: result });
 };
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
+const promptImages = ${JSON.stringify(promptImages)};
+const imagesWithPiType = promptImages.map(image => ({ type: 'image', ...image }));
+const assertImageMessages = session => {
+  const images = JSON.parse(session.messages()).filter(m => m.role === 'user_with_images');
+  assert(images.length === 2, 'image messages missing');
+  assert(images[0].content === 'look at these' && JSON.stringify(images[0].images) === JSON.stringify(promptImages), 'mixed prompt did not retain image data and order');
+  assert(images[1].content === '' && JSON.stringify(images[1].images) === JSON.stringify(promptImages.slice(0, 1)), 'image-only prompt not retained');
+};
 const holdForkLock = key => {
   const originalRequest = LockManager.prototype.request;
   let acquired;
@@ -107,6 +169,10 @@ try {
     const restoredMessages = JSON.parse(branch.messages());
     assert(restoredMessages.some(m => m.content === 'original branch answer') && !restoredMessages.some(m => m.content === 'tree revised'), 'selected context restored after page reload');
     await branch.close(); branch.free();
+    const images = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
+    assertImageMessages(images);
+    assert(await images.prompt('image history') === 'answer two', 'text prompt after restored images');
+    await images.close(); images.free();
     const child = await BrowserSession.open('fork-at', base + '/gateway', 'test-model', 'secret', 1500);
     assert(child.tree() === sessionStorage.getItem('fork-tree'), 'fork IDs and history restored after page reload');
     assert(JSON.parse(child.messages()).some(m => m.content === 'tree child continuation'), 'fork accepted its own prompt');
@@ -288,6 +354,310 @@ try {
   assert(branch.tree() === samePosition, 'fork operations changed the source journal');
   sessionStorage.setItem('tree-head', returned.headId);
   await branch.close(); branch.free();
+  const imageSession = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
+  const originalJournal = localStorage.getItem('pi-rs:session:images');
+  await reject(imageSession.prompt_with_images('invalid shape', { images: promptImages }), 'invalid image attachments');
+  await reject(imageSession.prompt_with_images('invalid image entry', [null]), 'invalid image attachments');
+  await reject(imageSession.prompt_with_images('invalid MIME', [{ ...promptImages[0], mimeType: 'image/svg+xml' }]), 'invalid or oversized image content');
+  await reject(imageSession.prompt_with_images('invalid base64', [{ ...promptImages[0], data: 'abc?' }]), 'invalid or oversized image content');
+  const largeImage = { mimeType: 'image/png', data: 'A'.repeat(3 * 1024 * 1024) };
+  await reject(imageSession.prompt_with_images('oversized image batch', [largeImage, largeImage, largeImage]), 'image attachments exceed size limit');
+  const cancelledImage = imageSession.prompt_with_images('never sent image', imagesWithPiType);
+  imageSession.cancel();
+  await reject(cancelledImage, 'cancel');
+  assert(localStorage.getItem('pi-rs:session:images') === originalJournal, 'invalid or cancelled image mutated journal');
+  assert(await imageSession.prompt_with_images('look at these', imagesWithPiType) === 'images received', 'multimodal answer');
+  assert(await imageSession.prompt_with_images('', imagesWithPiType.slice(0, 1)) === 'images received', 'image-only answer');
+  assertImageMessages(imageSession);
+  await imageSession.close(); imageSession.free();
+  const standardFetch = globalThis.fetch;
+  const scopedEndpoint = base + '/scoped-gateway';
+  let scopedRequests = 0, startScopedRequest, abortScopedRequest;
+  const scopedRequestStarted = new Promise(resolve => { startScopedRequest = resolve; });
+  const scopedRequestAborted = new Promise(resolve => { abortScopedRequest = resolve; });
+  const withDemo = await BrowserSession.open_demo_with_fetch('scoped-a', scopedEndpoint, 'provider-a', 'scoped-secret', 3000, async request => {
+    scopedRequests++;
+    assert(request instanceof Request && request.url === scopedEndpoint && request.method === 'POST', 'scoped fetch receives a POST Request');
+    assert(request.credentials === 'omit' && request.redirect === 'error', 'scoped fetch request safety');
+    assert(request.headers.get('Authorization') === 'Bearer scoped-secret', 'scoped fetch request authentication');
+    const body = await request.json();
+    assert(body.model === 'provider-a' && body.tools.some(tool => tool.name === 'add_numbers'), 'scoped model request');
+    const lastUser = body.messages.filter(message => message.role === 'user').at(-1);
+    if (lastUser.content === 'abort scoped fetch') {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          abortScopedRequest();
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, {once:true});
+        startScopedRequest();
+      });
+    }
+    const tool = body.messages.find(message => message.role === 'tool');
+    return Response.json(tool ? {text:'scoped tool result ' + tool.content} : {calls:[{id:'scoped-call', name:'add_numbers', arguments:'{\"a\":4,\"b\":6}'}]});
+  });
+  const withoutDemo = await BrowserSession.open_with_fetch('scoped-b', scopedEndpoint, 'provider-b', '', 3000, async request => {
+    assert(!request.headers.has('Authorization'), 'scoped fetch leaked another session credential');
+    const body = await request.json();
+    assert(body.model === 'provider-b' && body.tools.length === 0, 'scoped sessions use separate fetch functions');
+    return Response.json({text:'provider b'});
+  });
+  const scopedAnswers = await Promise.all([withDemo.prompt('use scoped tool'), withoutDemo.prompt('other scoped model')]);
+  assert(scopedAnswers[0] === 'scoped tool result 10' && scopedAnswers[1] === 'provider b' && scopedRequests === 2, 'scoped fetch round trips');
+  assert(!localStorage.getItem('pi-rs:session:scoped-a').includes('scoped-secret'), 'scoped token persisted');
+  const scopedPending = withDemo.prompt('abort scoped fetch');
+  await Promise.race([scopedRequestStarted, scopedPending]);
+  withDemo.cancel();
+  await reject(scopedPending, 'cancel');
+  await Promise.race([scopedRequestAborted, new Promise((_, reject) => setTimeout(() => reject(Error('scoped fetch was not aborted')), 2000))]);
+  await Promise.all([withDemo.close(), withoutDemo.close()]); withDemo.free(); withoutDemo.free();
+  assert(globalThis.fetch === standardFetch, 'session fetch changed global Fetch');
+  const throwing = await BrowserSession.open_with_fetch('scoped-c', scopedEndpoint, 'provider-c', '', 3000, () => { throw Error('private adapter detail'); });
+  let fetchError;
+  try { await throwing.prompt('fail'); } catch (error) { fetchError = String(error); }
+  assert(fetchError?.includes('gateway request failed') && !fetchError.includes('private adapter detail'), 'scoped errors must be sanitized');
+  await throwing.close(); throwing.free();
+  const hostContent = [
+    {type:'text', text:'One red pixel'},
+    {type:'image', ...promptImages[0]},
+  ];
+  const hostInvocations = [];
+  const hostRequests = [];
+  let hostCancellation;
+  const interruptedModes = ['cancel', 'ignore-cancel', 'timeout'];
+  const unusableResults = {
+    throw:'browser host tool callback failed',
+    reject:'browser host tool callback failed',
+    invalid:'invalid browser host tool result',
+    oversized:'browser host tool result exceeds size limit',
+  };
+  const confirmedFailure = 'Fixture confirmed that no image result committed';
+  const explicitFailure = 'Synthetic image explicitly unavailable';
+  const hostSpec = {
+    name:'synthetic_image',
+    description:'Return one fixed synthetic image',
+    parameters:{type:'object', properties:{mode:{enum:['success','known-failure',...Object.keys(unusableResults),...interruptedModes,'after-recovery']}}, required:['mode']},
+  };
+  const hostTool = {...hostSpec, parameters:JSON.stringify(hostSpec.parameters), execute(args, signal, operationId) {
+    assert(/^[0-9a-f-]{36}$/.test(operationId), 'host invocation operation ID unavailable');
+    assert(signal instanceof AbortSignal && !signal.aborted, 'missing host tool AbortSignal');
+    hostInvocations.push({mode:args.mode, operationId});
+    if (args.mode === 'known-failure') return {isError:true, content:[{type:'text', text:explicitFailure}]};
+    if (args.mode === 'throw') throw Error('private synchronous callback detail');
+    if (args.mode === 'reject') return Promise.reject(Error('private asynchronous callback detail'));
+    if (args.mode === 'invalid') return {content:[{type:'image', mimeType:'image/svg+xml', data:'private invalid callback image payload'}]};
+    if (args.mode === 'oversized') {
+      const large = {type:'image', mimeType:'image/png', data:'A'.repeat(700000)};
+      return {content:[large, large]};
+    }
+    if (interruptedModes.includes(args.mode)) {
+      const {started, aborted, outcome} = hostCancellation;
+      signal.addEventListener('abort', () => {
+        aborted.resolve();
+        if (args.mode === 'cancel') outcome.reject(new DOMException('Aborted', 'AbortError'));
+      }, {once:true});
+      started.resolve(operationId);
+      return outcome.promise;
+    }
+    return Promise.resolve({content:hostContent, private:'ignored host metadata'});
+  }};
+  const sameImageResult = blocks => blocks?.length === 2 &&
+    blocks[0].type === 'text' && blocks[0].text === hostContent[0].text &&
+    blocks[1].type === 'image' && blocks[1].mimeType === hostContent[1].mimeType &&
+    blocks[1].data === hostContent[1].data;
+  const hostGateway = async request => {
+    const body = await request.json();
+    const spec = body.tools[0];
+    assert(body.model === 'host-tool-fixture' && body.tools.length === 1 &&
+      spec.name === hostSpec.name && spec.description === hostSpec.description &&
+      JSON.stringify(spec.parameters) === JSON.stringify(hostSpec.parameters), 'missing registered model tool');
+    hostRequests.push(body);
+    const mode = body.messages.filter(m => m.role === 'user').at(-1).content;
+    const id = 'host-' + mode;
+    const result = body.messages.find(m => m.role === 'tool' && m.call_id === id);
+    if (!result) return Response.json({calls:[{id, name:hostSpec.name, arguments:JSON.stringify({mode})}]});
+    if (mode === 'success' || mode === 'after-recovery') {
+      assert(result.is_structured && !result.is_error && sameImageResult(JSON.parse(result.content).data.content), 'model request lost structured tool image');
+      assert(!result.content.includes('ignored host metadata'), 'host callback metadata escaped');
+    } else if (mode === 'invalid-args') {
+      assert(result.is_error, 'unvalidated arguments reached host tool');
+    } else if (mode === 'known-failure') {
+      const failure = JSON.parse(result.content).data;
+      assert(result.is_structured && result.is_error && failure.isError === true &&
+        failure.content[0].text === explicitFailure, 'explicit host failure was not terminal');
+    } else {
+      assert(result.is_error && result.content.includes(confirmedFailure), 'reconciliation did not supply the known outcome');
+    }
+    return Response.json({text:'observed ' + mode});
+  };
+  for (const tools of [
+    [hostTool, hostTool],
+    [{...hostTool, parameters:hostSpec.parameters}],
+    [{...hostTool, parameters:'{'}],
+    [{...hostTool, parameters:' '.repeat(65536) + hostTool.parameters}],
+  ]) {
+    await reject(BrowserSession.open_with_tools('bad-host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000,
+      tools, hostGateway), 'invalid browser host tool registration');
+    assert(localStorage.getItem('pi-rs:session:bad-host-tool') === null, 'invalid tool registration created a journal');
+  }
+  const availableAfterInvalid = await BrowserSession.open('bad-host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000);
+  await availableAfterInvalid.close(); availableAfterInvalid.free();
+  const hostToolSession = await BrowserSession.open_with_tools('host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool], hostGateway);
+  const hostEvents = [];
+  const stopHostEvents = hostToolSession.subscribe(event => hostEvents.push(event));
+  for (const mode of ['success', 'known-failure', 'invalid-args']) {
+    assert(await hostToolSession.prompt(mode) === 'observed ' + mode, 'invalid host tool round trip for ' + mode);
+  }
+  assert(hostInvocations.map(call => call.mode).join(',') === 'success,known-failure', 'arguments were not validated before execution');
+  const finished = hostEvents.find(e => e.type === 'entry_appended' && e.entry.event.type === 'tool_finished' &&
+    e.entry.event.outcome.status === 'structured');
+  assert(sameImageResult(finished?.entry.event.outcome.detail.data.content), 'committed tool image was missing from browser event');
+  const attemptedReconcile = (session, id, evidence) =>
+    Promise.resolve().then(() => session.reconcile_tool(id, false, evidence));
+  const drainEvents = () => new Promise(resolve => setTimeout(resolve, 0));
+  const rejectReconcile = async (session, id, evidence, reason, events = hostEvents) => {
+    await drainEvents();
+    const before = events.length;
+    await reject(attemptedReconcile(session, id, evidence), reason);
+    await drainEvents();
+    assert(events.length === before, 'rejected reconciliation emitted a session event');
+  };
+  const reconcileWithEvent = async operationId => {
+    await drainEvents();
+    const before = hostEvents.length;
+    hostToolSession.reconcile_tool(operationId, false, confirmedFailure);
+    const committed = JSON.parse(hostToolSession.tree()).entries.at(-1);
+    assert(committed?.event.type === 'tool_reconciled' && committed.event.operation_id === operationId,
+      'missing committed reconciliation');
+    await drainEvents();
+    const events = hostEvents.slice(before);
+    assert(events.length === 1 && events[0].type === 'entry_appended' &&
+      JSON.stringify(events[0].entry) === JSON.stringify(committed),
+      'subscriber did not receive exactly the committed reconciliation');
+  };
+  const recordedOutcome = operationId => JSON.parse(hostToolSession.tree()).entries.find(e =>
+    e.event.type === 'tool_finished' && e.event.operation_id === operationId)?.event.outcome;
+  const uncertainOperations = [];
+  const knownFailureId = hostInvocations.find(call => call.mode === 'known-failure').operationId;
+  await rejectReconcile(hostToolSession, knownFailureId, confirmedFailure, 'needs an uncertain operation');
+  for (const [mode, reason] of Object.entries(unusableResults)) {
+    const requestCount = hostRequests.length;
+    await reject(hostToolSession.prompt(mode), 'requires reconciliation');
+    const call = hostInvocations.at(-1);
+    assert(call?.mode === mode, 'failed callback did not execute');
+    const unknown = recordedOutcome(call.operationId);
+    assert(unknown?.status === 'unknown' && unknown.detail === reason, 'unexpected callback failure disposition');
+    assert(!hostToolSession.tree().includes('private'), 'private callback data leaked into journal');
+    await reject(hostToolSession.resume(), 'requires reconciliation');
+    assert(hostRequests.length === requestCount + 1, 'gateway continued with an uncertain tool result');
+    uncertainOperations.push(call.operationId);
+    await reconcileWithEvent(call.operationId);
+    assert(await hostToolSession.resume() === 'observed ' + mode, 'failed to resume after reconciling callback result');
+  }
+  for (const mode of interruptedModes) {
+    const started = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    const outcome = Promise.withResolvers();
+    hostCancellation = {started, aborted, outcome};
+    const originalSetTimeout = globalThis.setTimeout;
+    if (mode === 'timeout') {
+      // Expedite the standard tool deadline for the pending synthetic callback.
+      globalThis.setTimeout = (callback, ms, ...args) =>
+        originalSetTimeout(callback, ms === 30000 ? 100 : ms, ...args);
+    }
+    let operationId;
+    try {
+      const pending = hostToolSession.prompt(mode);
+      operationId = await Promise.race([started.promise, pending]);
+      await reject(attemptedReconcile(hostToolSession, operationId, confirmedFailure), 'session busy');
+      if (mode !== 'timeout') hostToolSession.cancel();
+      await reject(pending, 'requires reconciliation');
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+    uncertainOperations.push(operationId);
+    const halted = recordedOutcome(operationId);
+    const reason = mode === 'timeout' ? 'tool timed out' : 'cancelled after dispatch was committed';
+    assert(halted?.status === 'unknown' && halted.detail === reason, 'unexpected dispatch interruption reason');
+    await Promise.race([aborted.promise, new Promise((_, reject) => setTimeout(() => reject(Error('host tool abort not delivered')), 2000))]);
+    outcome.resolve({content:[{type:'text', text:'late host result must be discarded'}]});
+    await reject(hostToolSession.prompt('unconfirmed host operation'), 'requires reconciliation');
+    await reject(hostToolSession.resume(), 'requires reconciliation');
+    await rejectReconcile(hostToolSession, 'bad ID', confirmedFailure, 'invalid tool operation ID');
+    await rejectReconcile(hostToolSession, crypto.randomUUID(), confirmedFailure, 'no matching browser host tool');
+    await rejectReconcile(hostToolSession, operationId, '   ', 'requires authoritative evidence');
+    await rejectReconcile(hostToolSession, operationId, 'x'.repeat(16385), 'requires authoritative evidence');
+    await reconcileWithEvent(operationId);
+    await rejectReconcile(hostToolSession, operationId, confirmedFailure, 'needs an uncertain operation');
+    assert(await hostToolSession.resume() === 'observed ' + mode, 'failed to resume after host-confirmed failure');
+  }
+  assert(await hostToolSession.prompt('after-recovery') === 'observed after-recovery', 'next prompt stalled after reconciliation');
+  stopHostEvents();
+  await hostToolSession.close(); hostToolSession.free();
+  const restoredToolSession = await BrowserSession.open_with_tools('host-tool', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool]);
+  const restoredToolMessages = restoredToolSession.messages();
+  const restoredResult = JSON.parse(restoredToolMessages).find(m => m.role === 'tool' && m.call_id === 'host-success');
+  assert(sameImageResult(JSON.parse(restoredResult?.content).data.content), 'tool image result was lost on reopening');
+  const reconciliations = JSON.parse(restoredToolSession.tree()).entries.filter(e => e.event.type === 'tool_reconciled');
+  for (const operationId of uncertainOperations) {
+    assert(reconciliations.some(e => e.event.operation_id === operationId && e.event.outcome.detail === confirmedFailure),
+      'host reconciliation did not survive reopen');
+  }
+  assert(!restoredToolMessages.includes('private') && !restoredToolMessages.includes('late host result'), 'discarded host result was persisted');
+  await restoredToolSession.close(); restoredToolSession.free();
+  const separateHostSession = await BrowserSession.open_with_tools('separate-host-key', scopedEndpoint, 'host-tool-fixture', '', 3000, [hostTool]);
+  const separateEvents = [];
+  const stopSeparateEvents = separateHostSession.subscribe(event => separateEvents.push(event));
+  await rejectReconcile(separateHostSession, uncertainOperations[0], confirmedFailure,
+    'no matching browser host tool', separateEvents);
+  stopSeparateEvents();
+  await separateHostSession.close(); separateHostSession.free();
+
+  const streaming = await BrowserSession.open_demo('streaming', base + '/gateway', 'test-model', 'secret', 5000);
+  const events = [];
+  let callsBeforeUnsubscribing = 0;
+  const stopAfterFirst = streaming.subscribe(() => {
+    callsBeforeUnsubscribing++;
+    stopAfterFirst();
+    throw Error('test listener exception');
+  });
+  const stop = streaming.subscribe(event => events.push(event));
+  const pendingStream = streaming.prompt('stream me');
+  const streamDeadline = Date.now() + 3000;
+  while (!events.some(e => e.type === 'text_delta') && Date.now() < streamDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(events.some(e => e.type === 'text_delta' && e.delta === 'Hello 🌅'), 'missing live split UTF-8 text delta: ' + JSON.stringify(events));
+  assert(events.some(e => e.type === 'reasoning_delta' && e.delta === 'thinking'), 'missing live reasoning delta');
+  assert(!events.some(e => e.type === 'run_ended'), 'run ended before server completion');
+  assert(callsBeforeUnsubscribing === 1, 'unsubscribe from listener did not stop delivery');
+  await fetch('/finish-stream', {method:'POST'});
+  assert(await pendingStream === 'Hello 🌅 world', 'wrong assembled streamed response');
+  await reject(streaming.prompt('truncated stream'), 'gateway stream ended without completion');
+  await reject(streaming.prompt('invalid stream'), 'gateway stream has data after completion');
+  await reject(streaming.prompt('unterminated stream'), 'gateway stream ended within a frame');
+  const cancellableStream = streaming.prompt('cancel stream');
+  const cancelStreamDeadline = Date.now() + 3000;
+  while (!events.some(e => e.type === 'text_delta' && e.delta === 'waiting for cancellation') && Date.now() < cancelStreamDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(events.some(e => e.type === 'text_delta' && e.delta === 'waiting for cancellation'), 'missing delta before stream cancellation');
+  streaming.cancel();
+  await reject(cancellableStream, 'cancel');
+  assert(await streaming.prompt('stream tool') === 'streamed result 7', 'streamed completed call did not round trip');
+  assert(JSON.parse(streaming.messages()).every(m => !['invalid-call', 'unframed-call'].includes(m.call_id)), 'invalid stream stored a tool result');
+  assert(events.some(e => e.type === 'tool_call_delta' && e.call.id === 'invalid-call'), 'tool generation progress missing');
+  assert(events.some(e => e.type === 'entry_appended' && e.entry.event), 'committed records not observed');
+  assert(events.some(e => e.type === 'run_ended' && e.succeeded), 'successful settlement not observed');
+  stop();
+  stop();
+  const count = events.length;
+  assert(await streaming.prompt('after stream failures') === 'answer two', 'run after stream failure');
+  assert(events.length === count, 'events after unsubscribe');
+  let closed = false;
+  streaming.subscribe(event => { if (event.type === 'closed') closed = true; });
+  await streaming.close();
+  assert(closed, 'missing close event');
+  streaming.free();
   const metadata = await BrowserSession.open_demo('tree-metadata', base + '/gateway', 'test-model', 'secret', 5000);
   await metadata.prompt('metadata shared history');
   await metadata.prompt('metadata selected draft');
@@ -354,14 +724,20 @@ try {
       return;
     }
     if (req.url === '/contend') {
-      res.setHeader('content-type', 'text/html');
+      res.setHeader('content-type', 'text/html; charset=utf-8');
       res.end(`<!doctype html><script type="module">import init,{BrowserSession} from '/pkg/pi_rs_browser_sdk.js'; try { await init(); const session = await BrowserSession.open('test', ${JSON.stringify(origin)} + '/gateway', 'test-model', '', 1500); await session.close(); session.free(); parent.postMessage('unexpected', location.origin); } catch (e) { parent.postMessage(String(e).includes('already open') ? 'locked' : String(e), location.origin); }</script>`);
+      return;
+    }
+    if (req.url === '/finish-stream' && req.method === 'POST') {
+      finishStream();
+      finishStream = undefined;
+      res.writeHead(204).end();
       return;
     }
     if (req.url === '/resume-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(resumeRequests > 0)); return; }
     if (req.url === '/cancel-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(requests.some(r => r.messages.some(m => m.content === 'cancel me')))); return; }
     if (req.url === '/summary-started') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(summaryRequests.some(r => r.messages.some(m => m.content.endsWith('browser-summary-hold'))))); return; }
-    if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.end(html); return; }
+    if (req.url === '/') { res.setHeader('content-type', 'text/html; charset=utf-8'); res.end(html); return; }
     const name = path.basename(req.url);
     const file = req.url.includes('/snippets/') ? path.join(dir, req.url.slice('/pkg/'.length)) : path.join(dir, name);
     if (!['pi_rs_browser_sdk.js', 'pi_rs_browser_sdk_bg.wasm', 'inline0.js'].includes(name)) { res.writeHead(404).end(); return; }
@@ -394,6 +770,18 @@ try {
     const result = await outcome.promise;
     if (result !== 'PASS') throw Error(`browser failed: ${result}`);
     if (requests.some(r => r.messages.some(m => m.content === 'never sent'))) throw Error('pre-start cancellation dispatched a request');
+    if (requests.some(r => r.messages.some(m => m.role === 'tool' && ['invalid-call', 'unframed-call'].includes(m.call_id)))) throw Error('malformed stream dispatched an unauthorized tool call');
+    const imageRequests = requests.filter(r => r.messages.some(m => m.role === 'user_with_images'));
+    if (imageRequests.length !== 3) throw Error('unexpected number of image requests');
+    const imageHistory = imageRequests[2].messages.filter(m => m.role === 'user_with_images');
+    if (imageHistory.length !== 2 || imageHistory[0].content !== 'look at these' ||
+        JSON.stringify(imageHistory[0].images) !== JSON.stringify(promptImages) ||
+        imageHistory[1].content !== '' || JSON.stringify(imageHistory[1].images) !== JSON.stringify(promptImages.slice(0, 1))) {
+      throw Error('restored images were not transmitted to gateway');
+    }
+    const rejectedImageInputs = ['invalid shape', 'invalid image entry', 'invalid MIME', 'invalid base64', 'oversized image batch', 'never sent image'];
+    if (requests.some(r => r.messages.some(m => rejectedImageInputs.includes(m.content)))) throw Error('invalid or cancelled image dispatched a request');
+    if (requests.some(r => r.model.startsWith('provider-'))) throw Error('scoped fetch reached the network gateway');
     if (resumeRequests !== 2) throw Error('interrupted request was not resumed exactly once');
     if (requests.some(r => r._auth !== 'Bearer secret')) throw Error('gateway authorization header missing');
     if (requests.length < 4 || !requests[1].messages.some(m => m.content === 'first') || !requests[1].messages.some(m => m.content === 'answer one')) throw Error('restored context was not sent to gateway');
@@ -408,7 +796,8 @@ try {
     if (!afterSummary?.messages.some(m => m.content.includes('Abandoned browser work summary')) || afterSummary.messages.some(m => m.content === 'metadata abandoned history' || m.content === 'metadata selected draft')) throw Error('restored summary did not replace the abandoned branch context');
     if (requests.some(r => r.messages.some(m => m.call_id === 'unauthorized-summary-call'))) throw Error('summary executed a tool call');
     if (!aborted) throw Error('cancel did not abort network request');
-    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, lock, cancellation, Fetch, tree navigation, forks, labels and summaries)`);
+    if (!streamAborted) throw Error('cancel did not close the NDJSON stream');
+    console.log(`browser SDK ${manual ? 'manual-browser' : 'Chrome'} integration passed (restore, image prompts, lock, cancellation, Fetch, scoped adapters, live events, tree navigation, forks, labels, summaries and host tool results)`);
   } finally {
     clearTimeout(timer);
     if (child) {
