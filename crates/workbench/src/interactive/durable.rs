@@ -681,6 +681,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     let mut deferred_input = VecDeque::new();
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
+    let mut last_retry_seconds = None;
     let outcome = (|| -> Result<()> {
         loop {
             loop {
@@ -697,6 +698,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 dirty = true;
             }
             dirty |= view.poll_clipboard();
+            // The companion reports changes to the window, not each tick.
+            let retry_seconds = view.durable_retry_seconds();
+            dirty |= retry_seconds != last_retry_seconds;
+            last_retry_seconds = retry_seconds;
             if last_theme_check.elapsed() >= Duration::from_millis(500) {
                 dirty |= poll_theme(&mut watcher, &mut theme, &mut view);
                 last_theme_check = Instant::now();

@@ -1253,6 +1253,77 @@ sys.stdin.read()
     });
 }
 
+fn durable_retry_countdown_updates_without_input_or_rpc_events() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup": true, "theme": "dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(
+            &companion,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+for command in ('get_state', 'get_messages'):
+    assert json.loads(sys.stdin.readline())['type'] == command
+now = int(time.time() * 1000)
+for command, data in [
+    ('get_state', {'isStreaming':True, 'durableModelRetry':{'from':now,'at':now+30000}}),
+    ('get_messages', {'messages':[]}),
+]:
+    print(json.dumps(dict(type='response', command=command, success=True, data=data)), flush=True)
+sys.stdin.read()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("a decreasing retry countdown in {mode} mode"),
+            |output| {
+                let mut first = None;
+                for frame in output.split("\x1b[?2026h").skip(1) {
+                    let Some((frame, _)) = frame.split_once("\x1b[?2026l") else {
+                        continue;
+                    };
+                    let text = completion_terminal_text(frame);
+                    let Some((_, status)) = text.split_once("再試行待ち ") else {
+                        continue;
+                    };
+                    let Some((seconds, _)) = status.split_once('s') else {
+                        continue;
+                    };
+                    if let Ok(seconds) = seconds.parse::<u64>()
+                        && seconds < *first.get_or_insert(seconds)
+                    {
+                        return true;
+                    }
+                }
+                false
+            },
+            String::new,
+        );
+    }
+}
+
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -10372,6 +10443,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
+        durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_empty_snapshot_keeps_overtaking_events,
         hotkeys_keeps_active_bindings_until_reload,

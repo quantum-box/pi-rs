@@ -2611,6 +2611,15 @@ impl View {
         }
     }
 
+    fn durable_retry_seconds(&self) -> Option<u128> {
+        let deadline = self.durable_retry_deadline_ms?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Some(u128::from(deadline).saturating_sub(now_ms).div_ceil(1_000))
+    }
+
     fn working_status(
         &self,
         busy: bool,
@@ -2646,12 +2655,7 @@ impl View {
         };
         let separator = if frame.is_empty() { "" } else { " " };
         let mut label = format!("{frame}{separator}{message}");
-        let mut suffix = if let Some(deadline) = self.durable_retry_deadline_ms {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let seconds = u128::from(deadline).saturating_sub(now_ms).div_ceil(1_000);
+        let mut suffix = if let Some(seconds) = self.durable_retry_seconds() {
             format!("{seconds}s ")
         } else {
             format!("{:.1}s ", elapsed.as_secs_f32())
