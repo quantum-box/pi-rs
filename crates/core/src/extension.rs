@@ -364,6 +364,15 @@ pub struct RecordedUsageCost {
     pub total_from_provider: Option<bool>,
 }
 
+impl RecordedUsageCost {
+    /// Cost used in session accounting. The original value remains in the wire record.
+    pub fn reported_total(&self) -> Option<f64> {
+        self.total
+            .as_f64()
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    }
+}
+
 pub(crate) enum SessionAppend {
     Custom(CustomEntry),
     Usage(Box<UsageRecord>),

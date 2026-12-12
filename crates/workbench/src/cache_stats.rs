@@ -132,7 +132,7 @@ impl Tracker {
                         prompt_tokens: usage.usage.input_with_cache(),
                         reported_cache: true,
                     },
-                    usage.usage.cost.total.as_f64(),
+                    usage.usage.cost.reported_total(),
                     usage.note.as_deref(),
                 ));
             }

@@ -221,7 +221,7 @@ fn statistics<'a>(
                     usage.cache_read,
                     usage.cache_write,
                 );
-                accounting.record_billing(record, tokens, usage.cost.total.as_f64());
+                accounting.record_billing(record, tokens, usage.cost.reported_total());
             }
             Event::CacheWarm {
                 usage, metadata, ..

@@ -3711,15 +3711,15 @@ impl View {
 
         match self.cache_stats.observe(record, &args.model_profiles) {
             Some(Notice::Warm { cost, note }) => {
-                let index = self.lines.len().saturating_sub(1);
+                let tail_is_mutable = self.lines.len() > self.regular.committed
+                    || !args.settings.notices().shows(NoticeKind::CacheWarming);
                 if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
                     self.lines.last_mut()
                     && previous_note.as_deref() == note
+                    && tail_is_mutable
                 {
                     if let Some(cost) = cost {
                         *previous_cost = Some(previous_cost.unwrap_or_default() + cost);
-                        self.regular.redraw |= index < self.regular.committed
-                            && args.settings.notices().shows(NoticeKind::CacheWarming);
                     }
                 } else {
                     self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
@@ -4155,7 +4155,7 @@ impl View {
                             .tokens
                             .saturating_add(record.usage.input_with_cache())
                             .saturating_add(record.usage.output);
-                        self.usage_cost += record.usage.cost.total.as_f64().unwrap_or_default();
+                        self.usage_cost += record.usage.cost.reported_total().unwrap_or_default();
                     }
                     pi_rs::Event::CacheWarm { metadata, .. }
                     | pi_rs::Event::ModelFinished {
@@ -5885,10 +5885,12 @@ render_call_id: None,
             entry.render(theme, width, self.expand_tools, !self.hide_thinking, output)
         };
         let committing = !busy && !modal;
-        // A trailing status can still be replaced by another status.
-        let trailing_status = matches!(self.lines.last(), Some(Entry::Status(_)));
+        // A status can be replaced and a cache warming receipt can accumulate cost.
+        let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
+            && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
+        let mutable_tail = trailing_warm || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
-            (self.lines.len() - usize::from(trailing_status)).max(self.regular.committed)
+            (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
         } else {
             self.regular.committed
         };
@@ -5898,10 +5900,14 @@ render_call_id: None,
             .iter()
             .flat_map(render_entry)
             .collect();
-        let mut active: Vec<_> = self.lines[commit_end..]
-            .iter()
-            .flat_map(render_entry)
-            .collect();
+        let mut active = Vec::new();
+        let mut warm_start = None;
+        for (offset, entry) in self.lines[commit_end..].iter().enumerate() {
+            if trailing_warm && commit_end + offset + 1 == self.lines.len() {
+                warm_start = Some(active.len());
+            }
+            active.extend(render_entry(entry));
+        }
         if !committing {
             active.extend(
                 Entry::Thinking {
@@ -5960,7 +5966,8 @@ render_call_id: None,
         let mut live_prefix_len = 0;
         if !modal && !committing {
             // Leave multi-row images in the existing active-image path.
-            live_prefix_len = active[..hidden]
+            let stable_rows = hidden.min(warm_start.unwrap_or(hidden));
+            live_prefix_len = active[..stable_rows]
                 .iter()
                 .take_while(|line| line.image.is_none())
                 .count();
@@ -13661,6 +13668,17 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
         );
+
+        let negative = session.append_usage(serde_json::from_value(json!({
+            "kind":"subagent","provider":"fixture","model":"child",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+        })).unwrap()).unwrap();
+        view.receive_worker(json!({"type":"record","record":negative}), &mut args);
+        assert_eq!(view.usage_cost, 3.0);
+        assert_eq!(session.statistics().cost, None);
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.usage_cost, 3.0);
     }
 
     #[tokio::test]
