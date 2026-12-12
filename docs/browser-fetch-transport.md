@@ -5,9 +5,8 @@
 body, read bounded byte chunks, and abort an in-flight request or response
 stream. The package remains independent of the native workspace.
 
-This transport alone is not a provider adapter or persistence backend. The
-browser SDK adds a text gateway and session storage; consult its documentation
-for the tested browser behavior and the native SDK features it does not expose.
+The browser SDK uses this transport to send text and image prompts through a
+gateway. Its documentation covers session storage and tested browser behavior.
 
 The caller supplies an absolute HTTP(S) URL, body and headers. URL userinfo is
 rejected, ambient credentials are omitted, and redirects fail instead of

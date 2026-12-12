@@ -95,7 +95,7 @@ fn input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Result<P
     plain_input_with_policy(value.strip_prefix('@').unwrap_or(&value), home, remote)
 }
 
-fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
     plain_input_with_policy(value, home, false)
 }
 
