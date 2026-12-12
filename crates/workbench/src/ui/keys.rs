@@ -303,8 +303,16 @@ impl Keys {
         &self,
         matches_dispatch: impl Fn(KeyEvent) -> bool,
     ) -> Option<KeyEvent> {
+        self.matching_binding("app.interrupt", matches_dispatch)
+    }
+
+    pub fn matching_binding(
+        &self,
+        action: &str,
+        matches_dispatch: impl Fn(KeyEvent) -> bool,
+    ) -> Option<KeyEvent> {
         self.bindings
-            .get("app.interrupt")?
+            .get(action)?
             .iter()
             .copied()
             .find(|key| matches_dispatch(*key))

@@ -1753,6 +1753,7 @@ struct View {
     durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
+    durable_queue: durable::InputQueue,
 }
 fn append_indexed(
     items: &mut std::collections::BTreeMap<u64, String>,
@@ -5364,6 +5365,15 @@ render_call_id: None,
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             above.truncate(widget_space - below.len());
+            if !modal && !searching {
+                self.durable_queue.append(
+                    &mut above,
+                    theme,
+                    self.durable_queue.dequeue_binding(self, args, keys),
+                    width,
+                    widget_space - below.len(),
+                );
+            }
             (above, below)
         };
         let output = self.transcript_options(args, false);
@@ -5961,6 +5971,15 @@ render_call_id: None,
             self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor)
         };
         widgets.truncate(dialog_height);
+        if !modal {
+            self.durable_queue.append(
+                &mut widgets,
+                theme,
+                self.durable_queue.dequeue_binding(self, args, keys),
+                width,
+                dialog_height.saturating_sub(1),
+            );
+        }
         let keep = dialog_height - widgets.len();
         let (overlay, modal_cursor) = if let Some(dialog) = self.dialog() {
             (
