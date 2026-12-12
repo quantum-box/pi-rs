@@ -8092,11 +8092,12 @@ impl CallbackWrite {
                             | crate::CustomMessageDelivery::TriggerTurn
                     ) =>
             {
-                session.append_custom_message(input.message).map(|()| {
-                    observer(Notification::Committed(
-                        session.records().last().expect("appended custom message"),
-                    ))
-                })
+                let before = session.records().len();
+                session.append_custom_message(input.message)?;
+                for record in &session.records()[before..] {
+                    observer(Notification::Committed(record));
+                }
+                Ok(())
             }
             Self::Message(input) => queue_custom_message(session, input, observer),
         }
@@ -14046,6 +14047,53 @@ mod tree_tests {
         .unwrap();
         record.note = note;
         record
+    }
+
+    #[test]
+    fn idle_callback_reports_compatibility_marker_before_message_and_usage() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session.append(Event::SourceEntry {
+            format: "pi".into(),
+            entry: serde_json::json!({
+                "type":"message","id":"imported","parentId":null,
+                "message":{"role":"custom","customType":"imported","content":"legacy","display":false}
+            }),
+        }).unwrap();
+        let previous = session.records().len();
+        let mut committed = Vec::new();
+        let mut observer = |event: Notification<'_>| {
+            if let Notification::Committed(record) = event {
+                committed.push(record.id);
+            }
+        };
+        CallbackWrite::Message(crate::QueuedCustomMessage {
+            id: Uuid::new_v4(),
+            delivery: crate::CustomMessageDelivery::AfterTurn,
+            message: crate::CustomMessage {
+                custom_type: "native".into(),
+                content: crate::ContextContent::Text("immediate".into()),
+                display: false,
+                details: None,
+            },
+        })
+        .persist(&mut session, &mut observer, true)
+        .unwrap();
+        CallbackWrite::usage(command_usage(None), None)
+            .persist(&mut session, &mut observer, true)
+            .unwrap();
+
+        assert_eq!(
+            committed,
+            [
+                previous as u64 + 1,
+                previous as u64 + 2,
+                previous as u64 + 3
+            ]
+        );
+        assert!(matches!(
+            &session.records()[previous].event,
+            Event::SourceEntry { format, .. } if format == "pi-rs:native-custom-message"
+        ));
     }
 
     #[test]

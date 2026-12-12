@@ -15080,6 +15080,8 @@ else:
         result={'action':'handled'}
     elif request.get('event',{}).get('type')=='session_start' and not os.getenv('PI_USAGE_FIXTURE_SKIP_STARTUP'):
         note='startup'
+    elif request.get('event',{}).get('type')=='session_shutdown' and os.getenv('PI_USAGE_FIXTURE_RECORD_SHUTDOWN'):
+        note='shutdown'
     if note:
         assert frame['has_usage_records']
         print(json.dumps({'type':'append_usage','record':{**record,'note':note}}),flush=True)
@@ -15095,19 +15097,19 @@ else:
             "command",
             "json",
             &["extension", "usage-fixture", "account"][..],
-            &["startup", "discovery", "command"][..],
+            &["startup", "discovery", "command", "shutdown"][..],
         ),
         (
             "input",
             "json",
             &["handled prompt"][..],
-            &["startup", "discovery", "input"][..],
+            &["startup", "discovery", "input", "shutdown"][..],
         ),
         (
             "command_then_run",
             "json",
             &["extension", "usage-fixture", "account_and_run"][..],
-            &["startup", "discovery", "command", "discovery"][..],
+            &["startup", "discovery", "command", "discovery", "shutdown"][..],
         ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
         ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
@@ -15177,6 +15179,9 @@ else:
         };
         if name == "rpc_recovery" {
             command.env("PI_USAGE_FIXTURE_SKIP_STARTUP", "1");
+        }
+        if mode == "json" {
+            command.env("PI_USAGE_FIXTURE_RECORD_SHUTDOWN", "1");
         }
         command
             .current_dir(root.path())

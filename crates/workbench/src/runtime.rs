@@ -979,12 +979,16 @@ impl Runtime {
                 }
                 startup?;
             } else {
+                let mut usage_entries = super::backend::JsonUsageEntries::new(args);
                 pi_rs::notify_extension_lifecycle_in_session(
                     &self.registry,
                     session,
                     event,
                     args.tool_timeout(),
-                    &mut observer,
+                    &mut |notification| {
+                        usage_entries.observe(args, &notification);
+                        observer(notification);
+                    },
                 )
                 .await?;
             }
