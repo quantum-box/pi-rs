@@ -1783,6 +1783,16 @@ pub trait Extension: Send + Sync {
         Ok(None)
     }
 
+    /// Render a displayed message with its journal timestamp when available.
+    /// By default this calls the existing layout-only renderer.
+    async fn render_custom_message_with_context(
+        &self,
+        message: &CustomMessage,
+        context: &crate::CustomMessageRenderContext<'_>,
+    ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
+        self.render_custom_message(message, context.options).await
+    }
+
     /// Observe when an extension starts and stops waiting on a native UI prompt.
     fn handles_ui_prompt_lifecycle(&self) -> bool {
         false

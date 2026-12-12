@@ -3276,6 +3276,8 @@ impl AgentSession {
         self.registry.tool_renderers()
     }
     /// Snapshot configured custom-message renderers for the host presentation.
+    /// Use [`CustomMessageRenderers::render_with_context`](crate::CustomMessageRenderers::render_with_context)
+    /// to supply the timestamp from the displayed journal record.
     pub fn custom_message_renderers(&self) -> crate::CustomMessageRenderers {
         self.registry.custom_message_renderers()
     }
