@@ -543,6 +543,7 @@ struct DriveStart {
 struct RunCompletion {
     settlement: Option<crate::RunSettlement>,
     settled_triggers: Vec<Uuid>,
+    provider_reply_failed: bool,
 }
 
 fn run_state(result: &Result<String>) -> RunState {
@@ -1074,8 +1075,7 @@ impl Agent<'_> {
                 on_started,
                 observer,
                 tool_call_sink,
-                &mut completion.settlement,
-                &mut completion.settled_triggers,
+                &mut completion,
             )
             .await;
         drop(activity);
@@ -1189,6 +1189,7 @@ impl Agent<'_> {
             };
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
             let mut completion = RunCompletion::default();
+            let trigger_start = session.records().len();
             let trigger_result = branch_agent
                 .run_turns(
                     session,
@@ -1199,8 +1200,7 @@ impl Agent<'_> {
                     on_started,
                     observer,
                     tool_call_sink,
-                    &mut completion.settlement,
-                    &mut completion.settled_triggers,
+                    &mut completion,
                 )
                 .await;
             drop(activity);
@@ -1232,7 +1232,20 @@ impl Agent<'_> {
             });
             restoration?;
             if trigger_result.is_err() {
-                break;
+                // A settled provider failure consumes this trigger. Finish its
+                // handoff FIFO without retrying it or bypassing a fatal error.
+                let continue_handoff = scoped.is_some()
+                    && !handoff_triggers.is_empty()
+                    && completion.provider_reply_failed
+                    && matches!(&trigger_result, Err(Error::Model(_) | Error::RetryableModel(_)))
+                    && completion.settlement.is_some_and(|settled| !settled.aborted)
+                    && session.records()[trigger_start..].iter().any(|record| {
+                        record.run_id == Some(trigger_id)
+                            && matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == trigger_id)
+                    });
+                if !continue_handoff {
+                    break;
+                }
             }
         }
         result
@@ -1249,8 +1262,7 @@ impl Agent<'_> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
-        settlement: &mut Option<crate::RunSettlement>,
-        settled_triggers: &mut Vec<Uuid>,
+        completion: &mut RunCompletion,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
@@ -1264,7 +1276,7 @@ impl Agent<'_> {
         };
         let lifecycle = crate::lifecycle::enabled(self.registry);
         if let Some(RecoveredBoundary::Stop(result)) = recovered {
-            *settlement = self
+            completion.settlement = self
                 .finish_run(
                     session,
                     run_id,
@@ -1273,7 +1285,7 @@ impl Agent<'_> {
                     true,
                     None,
                     observer,
-                    settled_triggers,
+                    &mut completion.settled_triggers,
                 )
                 .await?
                 .filter(|_| session.ensure_settled().is_ok());
@@ -1413,6 +1425,7 @@ impl Agent<'_> {
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
             let mut replayed_reply = false;
+            let mut reply_failed = false;
             let mut result = match start {
                 Ok(()) => {
                     if !in_process_continuation {
@@ -1448,6 +1461,7 @@ impl Agent<'_> {
                             cancel,
                             &mut retry_observer,
                             tool_call_sink,
+                            &mut reply_failed,
                         )))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
@@ -1562,7 +1576,7 @@ impl Agent<'_> {
                     ended,
                     Some(cancel),
                     observer,
-                    settled_triggers,
+                    &mut completion.settled_triggers,
                 )
                 .await;
             let finished = if preflight_failed {
@@ -1574,7 +1588,9 @@ impl Agent<'_> {
             } else {
                 finish?
             };
-            *settlement = finished.filter(|_| settled && (!replayed_reply || result.is_err()));
+            completion.settlement =
+                finished.filter(|_| settled && (!replayed_reply || result.is_err()));
+            completion.provider_reply_failed = reply_failed;
             return result;
         }
     }
@@ -2092,6 +2108,7 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        provider_reply_failed: &mut bool,
     ) -> Result<DriveReply> {
         let DriveStart {
             input,
@@ -3163,7 +3180,12 @@ impl Agent<'_> {
                     waited?;
                     continue;
                 }
-                let reply = result?;
+                let reply = result.inspect_err(|error| {
+                    // Reply bookkeeping and automatic retries have finished here.
+                    *provider_reply_failed = matches!(error,
+                        Error::Model(message) | Error::RetryableModel(message)
+                            if !crate::retry::context_overflow_error(message));
+                })?;
                 if retry_attempt > 0 {
                     observer(Notification::Retry(crate::RetryEvent::End {
                         success: true,

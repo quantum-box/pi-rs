@@ -784,9 +784,12 @@ both runs finish. During a temporary tree handoff, the SDK runs these triggers
 on the branch where the hook queued them, using that branch's model and
 restoring the selected branch after each run. The drain follows journal order.
 If a hook queues A and B and A's settled hook queues C, the runs start in the
-order A, B, C. A journal error entering or restoring a handoff is returned to
-the caller. If the drain is interrupted, reopening restores the selected
-branch and pending hook triggers remain reachable from their owning branch.
+order A, B, C. If A was delivered and settles after an ordinary provider
+reply failure, B and C still run in order. Pre-delivery failures, usage
+settlement errors, and unresolved work stop the drain. A journal error
+entering or restoring a handoff is returned to the caller. If the drain is
+interrupted, reopening restores the selected branch and pending hook
+triggers remain reachable from their owning branch.
 
 After a run-wide abort, a trigger queued by a settled hook
 stays in the journal for a later SDK operation. The current waiter is released
