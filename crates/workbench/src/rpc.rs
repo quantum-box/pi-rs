@@ -2978,7 +2978,7 @@ fn response(request: &Value, result: Result<Option<Value>>) -> Result<()> {
     emit(response_value(request, result))
 }
 
-fn response_value(request: &Value, result: Result<Option<Value>>) -> Value {
+pub(super) fn response_value(request: &Value, result: Result<Option<Value>>) -> Value {
     let mut value = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         value["command"] = command.clone();
