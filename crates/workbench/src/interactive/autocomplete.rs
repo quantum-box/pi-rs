@@ -100,7 +100,10 @@ pub(super) fn slash_name(prefix: &str) -> bool {
 pub(super) fn slash_submission(input: &str) -> Option<(&str, &str)> {
     let command = input.trim_matches(pi_whitespace);
     let name = command.split(pi_whitespace).next()?;
-    slash_name(name).then_some((name, command))
+    // Picking a multi-component path only edits the draft. Submitting it
+    // explicitly still consults the worker, which owns extension commands
+    // whose names may contain a slash.
+    name.starts_with('/').then_some((name, command))
 }
 
 pub(super) fn command_completion_rank(query: &[String], value: &str) -> Option<(bool, f64)> {
@@ -947,8 +950,14 @@ mod tests {
                 Some(("/model", "/model\u{feff}fixture")),
             ),
             ("  \u{feff}ordinary message  ", None),
-            (" \u{feff}/tmp/report.md  ", None),
-            ("/tmp/report.md", None),
+            (
+                " \u{feff}/ops/status  ",
+                Some(("/ops/status", "/ops/status")),
+            ),
+            (
+                "/ops/status probe",
+                Some(("/ops/status", "/ops/status probe")),
+            ),
             (" \u{feff} \t", None),
         ] {
             assert_eq!(slash_submission(draft), expected, "{draft:?}");
@@ -965,21 +974,34 @@ mod tests {
         let mut view = View::default();
         view.editor.replace("/mo".into());
         let draft = view.autocomplete_draft();
-        let id = set_pending(&mut view, AutocompleteCall::GetSuggestions { draft, force: false });
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::GetSuggestions {
+                draft,
+                force: false,
+            },
+        );
         let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
         pending.command = true;
         pending.fallback = Some(AutocompleteReply::Suggestions {
             prefix: "/mo".into(),
-            items: ["/skill:mo", "/model"].into_iter().map(|value| UiAutocompleteItem {
-                value: value.into(),
-                label: None,
-                description: None,
-            }).collect(),
+            items: ["/skill:mo", "/model"]
+                .into_iter()
+                .map(|value| UiAutocompleteItem {
+                    value: value.into(),
+                    label: None,
+                    description: None,
+                })
+                .collect(),
         });
-        assert!(view.receive_dynamic_autocomplete(&args, None, &json!({
-            "id": id,
-            "native_fallback": true,
-        })));
+        assert!(view.receive_dynamic_autocomplete(
+            &args,
+            None,
+            &json!({
+                "id": id,
+                "native_fallback": true,
+            })
+        ));
         let selection = view.picker.as_mut().unwrap().input(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
             &crate::ui::keys::Keys::default(),

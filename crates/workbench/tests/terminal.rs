@@ -5614,6 +5614,41 @@ if event['type'] == 'session_start':
     }
 }
 
+fn submitted_multi_component_extension_commands_reach_the_worker_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"nested-command","dependencies":[],"commands":["ops/status"],"tools":[],
+              "command_effects":True}
+elif request["type"] == "command_effects":
+    assert request["name"] == "ops/status"
+    result = {"actions":[{"type":"message","message":{
+        "customType":"nested-command","content":"Extension received " + request["arguments"],"display":True
+    }}]}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        for (prefix, argument) in [("", "plain"), ("\u{feff}", "normalized")] {
+            write!(master, "\x1b[200~{prefix}/ops/status {argument}\x1b[201~\r").unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                &format!("Extension received {argument}"),
+            );
+        }
+    }
+}
+
 fn bom_prefixed_slash_completion_submits_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         for wrapped in [false, true] {
@@ -5669,8 +5704,11 @@ def autocomplete(request):
             }
 
             master.write_all(b"\x1b").unwrap();
+            // The editor draws its own cursor with the hardware cursor hidden.
+            // Wait for a complete editor frame after dismissing the picker.
             wait_for_widget_frame(&mut master, |frame| {
-                !frame.contains("Select model") && frame.contains("\x1b[?25h")
+                !frame.contains("Select model")
+                    && completion_terminal_text(frame).contains("0 tokens")
             });
 
             master
@@ -11535,6 +11573,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         theme_requests_finish_during_selection_callbacks,
         mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
+        submitted_multi_component_extension_commands_reach_the_worker_in_both_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
         native_dynamic_completion_and_widget_share_the_editor_in_both_modes,
