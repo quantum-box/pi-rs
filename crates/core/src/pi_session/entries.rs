@@ -42,9 +42,14 @@ pub fn project_entries(session: &Session) -> Result<(Vec<Value>, Option<String>)
 pub(super) fn project_selected_entries(
     session: &Session,
     branch: &[&Record],
-) -> Result<(Vec<Value>, Option<String>)> {
-    let mut cursor = Cursor::default();
-    cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
+    conversion_counts: &std::collections::BTreeMap<u64, u64>,
+) -> (Vec<Value>, Option<String>) {
+    let mut cursor = Cursor {
+        selected_only: true,
+        ..Cursor::default()
+    };
+    cursor.set_verified_counts(conversion_counts);
+    let legacy_images = crate::journal::legacy_user_images(branch);
     let mut entries = Vec::new();
     // Keep native record IDs for the wire projection while preventing sibling
     // requests, tool results and source IDs from entering its lookup tables.
@@ -52,17 +57,25 @@ pub(super) fn project_selected_entries(
         cursor
             .positions
             .resize(record.id as usize, Position::default());
-        entries.extend(cursor.append(
+        let mut projected = cursor.append(
             session.records(),
             record,
             Some(MetadataSource::Session(session)),
             None,
-        ));
+        );
+        if let Some(images) = legacy_images.get(&record.id)
+            && let Event::User { content, .. } = &record.event
+            && let Some(entry) = projected.first_mut()
+        {
+            // Imported Pi user entries already carry their own content blocks.
+            entry["message"]["content"] = super::wire::user_content(content, images);
+        }
+        entries.extend(projected);
     }
-    Ok((
+    (
         entries,
         wire_id(cursor.positions[session.head() as usize].visible),
-    ))
+    )
 }
 
 pub struct Cursor {
@@ -71,6 +84,7 @@ pub struct Cursor {
     messages: Projection,
     conversion_counts: HashMap<u64, u64>,
     invalid: bool,
+    selected_only: bool,
 }
 
 impl Default for Cursor {
@@ -81,6 +95,7 @@ impl Default for Cursor {
             messages: Projection::default(),
             conversion_counts: HashMap::new(),
             invalid: false,
+            selected_only: false,
         }
     }
 }
@@ -161,6 +176,13 @@ impl Cursor {
             record.sdk_model_binding_thinking(record_metadata(id)?)
         };
         let mut entries = Vec::new();
+        // For branch export, a physically adjacent completion is evidence only
+        // when it is the summary's parent. Explicit billing is already bound.
+        let billing_records = if self.selected_only && record.parent != record.id.checked_sub(1) {
+            &[][..]
+        } else {
+            records
+        };
         self.messages.record(record);
         let parent = record
             .parent
@@ -487,7 +509,7 @@ impl Cursor {
                         entry["fromHook"] = json!(true);
                     }
                 }
-                add_summary_usage(&mut entry, records, record);
+                add_summary_usage(&mut entry, billing_records, record);
                 Some(entry)
             }
             Event::BranchSummary {
@@ -515,7 +537,7 @@ impl Cursor {
                             .remove("details");
                     }
                 }
-                add_summary_usage(&mut entry, records, record);
+                add_summary_usage(&mut entry, billing_records, record);
                 if let Some(model) = fallback_model {
                     let summary_id = format!("{}-summary", record.id);
                     let model_id = format!("{}-model", record.id);

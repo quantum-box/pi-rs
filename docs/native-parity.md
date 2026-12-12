@@ -3156,7 +3156,12 @@ The Core and SDK `export_jsonl` methods also publish complete native journals.
 `AgentSession::export_branch_jsonl()` and the browser SDK's
 `export_branch_jsonl()` return the committed selected branch as Pi v3 JSONL.
 They reuse the native share entry projection, retain imported Pi IDs and leave
-the destination to the host.
+the destination to the host. Legacy image sidecars are combined with their
+user messages on the selected branch. When a private extension-state checkpoint
+is the compaction boundary, the export advances the boundary to the first
+emitted entry in the retained history, or to the compaction itself when none
+precede it. The export retains recorded summary billing and infers legacy
+model summary billing only from a matching completion on the selected branch.
 [Pi branch serializer](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/session-export.ts#L8-L44).
 
 `--export <input> [output]` exports native or imported Pi sessions to HTML and

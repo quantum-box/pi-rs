@@ -790,6 +790,333 @@ mod tests {
         assert!(!sibling.contains("native projection"));
     }
 
+    struct BranchExportModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for BranchExportModel {
+        async fn stream(&self, _: pi_rs::ModelRequest) -> pi_rs::Result<pi_rs::ModelStream> {
+            unreachable!("export never invokes a model");
+        }
+    }
+
+    fn branch_export_session(
+        events: impl IntoIterator<Item = (u64, pi_rs::Event)>,
+    ) -> pi_rs::AgentSession {
+        let base = pi_rs::Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        let mut records = base.records().to_vec();
+        let version = records[0].version;
+        for (parent, event) in events {
+            records.push(pi_rs::Record {
+                id: records.len() as u64 + 1,
+                parent: Some(parent),
+                version,
+                event,
+                run_id: None,
+                timestamp: None,
+            });
+        }
+        pi_rs::SessionBuilder::new(std::sync::Arc::new(BranchExportModel), "fixture")
+            .build(pi_rs::Session::from_records(records).unwrap())
+            .unwrap()
+    }
+
+    fn export_entries(sdk: &pi_rs::AgentSession) -> (String, Vec<serde_json::Value>) {
+        let output = sdk.export_branch_jsonl().unwrap();
+        let entries = output
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (output, entries)
+    }
+
+    fn export_user(content: &str) -> pi_rs::Event {
+        pi_rs::Event::User {
+            content: content.into(),
+            input_id: None,
+        }
+    }
+
+    #[test]
+    fn sdk_branch_export_keeps_summary_billing_with_its_own_completion() {
+        use super::*;
+        use pi_rs::{ExtensionTreeSummary, ModelMetadata, Usage, UsageReport};
+
+        let usage = Usage {
+            input_tokens: 40,
+            output_tokens: 5,
+        };
+        let completion = |cache, cost| Event::ModelFinished {
+            request_id: uuid::Uuid::new_v4(),
+            metadata: ModelMetadata {
+                cached_input_tokens: Some(cache),
+                cost_usd: serde_json::Number::from_f64(cost),
+                ..Default::default()
+            },
+            usage: UsageReport::Measured { usage },
+            failure: None,
+            partial: String::new(),
+            reply: None,
+        };
+        let sdk = branch_export_session([
+            (1, export_user("selected branch")),
+            (2, completion(9, 0.125)),
+            (
+                3,
+                Event::BranchSummary {
+                    summary: "selected model summary".into(),
+                    fallback_model: None,
+                    extension_summary: None,
+                    from: Some(2),
+                    target: None,
+                    usage: Some(usage),
+                    usage_metadata: None,
+                    read_files: Vec::new(),
+                    modified_files: Vec::new(),
+                },
+            ),
+            (4, Event::Checkout { target: 2 }),
+            (2, export_user("sibling private prompt")),
+            (6, completion(27, 0.875)),
+            (
+                4,
+                Event::BranchSummary {
+                    summary: "selected extension summary".into(),
+                    fallback_model: None,
+                    extension_summary: Some(ExtensionTreeSummary { details: None }),
+                    from: Some(6),
+                    target: Some(4),
+                    usage: Some(usage),
+                    usage_metadata: None,
+                    read_files: Vec::new(),
+                    modified_files: Vec::new(),
+                },
+            ),
+        ]);
+
+        let (output, entries) = export_entries(&sdk);
+        assert_eq!(entries[1]["usage"]["cacheRead"], 9);
+        assert_eq!(entries[1]["usage"]["cost"]["total"], 0.125);
+        assert_eq!(entries[2]["fromHook"], true);
+        assert_eq!(entries[2]["usage"]["input"], 40);
+        assert_eq!(entries[2]["usage"]["output"], 5);
+        assert_eq!(entries[2]["usage"]["cacheRead"], 0);
+        assert_eq!(entries[2]["usage"]["cost"]["total"], 0.0);
+        assert!(!output.contains("sibling private prompt"));
+    }
+
+    #[test]
+    fn sdk_branch_export_advances_compaction_across_private_checkpoints() {
+        use super::*;
+        use pi_rs::{ExtensionState, Message};
+
+        for retained in [Some("kept before compaction"), None] {
+            let checkpoint = |index| Event::ExtensionStates {
+                states: [(
+                    "fixture".into(),
+                    ExtensionState {
+                        version: 1,
+                        data: json!({"private-checkpoint": index}),
+                    },
+                )]
+                .into(),
+            };
+            let mut events = vec![
+                (1, export_user("summarized prefix")),
+                (2, checkpoint(0)),
+                (3, export_user("inactive sibling")),
+                (4, Event::Checkout { target: 3 }),
+                (3, checkpoint(1)),
+            ];
+            let mut head = 6;
+            if let Some(text) = retained {
+                events.push((head, export_user(text)));
+                events.push((head + 1, export_user("also kept before compaction")));
+                head += 2;
+            }
+            events.push((
+                head,
+                Event::Compacted {
+                    summary: "prefix summary".into(),
+                    system_prompt: None,
+                    retain_from: Some(3),
+                    tokens_before: Some(18),
+                    states: Default::default(),
+                    usage: None,
+                    usage_metadata: None,
+                },
+            ));
+            events.push((head + 1, export_user("appended after compaction")));
+            let sdk = branch_export_session(events);
+
+            let (output, entries) = export_entries(&sdk);
+            assert!(!output.contains("private-checkpoint"));
+            assert!(!output.contains("inactive sibling"));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("selected.jsonl");
+            std::fs::write(&path, output).unwrap();
+            let reimported = crate::session_import::read(&path).unwrap();
+            let messages = reimported.current_messages();
+            assert_eq!(messages, sdk.messages().unwrap());
+            let text: Vec<_> = messages
+                .iter()
+                .map(|message| match message {
+                    Message::User { content } => content.as_str(),
+                    _ => panic!("unexpected message {message:?}"),
+                })
+                .collect();
+            assert!(text[0].contains("prefix summary"));
+            assert_eq!(
+                &text[1..],
+                if retained.is_some() {
+                    &[
+                        "kept before compaction",
+                        "also kept before compaction",
+                        "appended after compaction",
+                    ][..]
+                } else {
+                    &["appended after compaction"][..]
+                }
+            );
+            let compaction = &entries[entries.len() - 2];
+            assert_eq!(compaction["type"], "compaction");
+            assert_eq!(compaction["firstKeptEntryId"], entries[1]["id"]);
+            assert_eq!(entries[1]["parentId"], entries[0]["id"]);
+            let reexported =
+                pi_rs::SessionBuilder::new(std::sync::Arc::new(BranchExportModel), "fixture")
+                    .build(reimported)
+                    .unwrap();
+            assert_eq!(export_entries(&reexported).1, entries);
+        }
+    }
+
+    #[test]
+    fn sdk_branch_export_resolves_numeric_compaction_ids_in_the_pi_namespace() {
+        use super::*;
+
+        for (sibling, checkpoint, expected) in
+            [("9", "checkpoint", "compact"), ("sibling", "9", "kept")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("original.jsonl");
+            let input = [
+                json!({"type":"session","version":3,"id":uuid::Uuid::nil()}),
+                json!({"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"root"}}),
+                json!({"type":"message","id":sibling,"parentId":"root","message":{"role":"user","content":"inactive sibling"}}),
+                json!({"type":"custom","id":checkpoint,"parentId":"root","customType":"pi-rs:extension-states","data":{"private-checkpoint":true}}),
+                json!({"type":"message","id":"kept","parentId":checkpoint,"message":{"role":"user","content":"maybe retained"}}),
+                json!({"type":"compaction","id":"compact","parentId":"kept","firstKeptEntryId":"9","summary":"summary","tokensBefore":2}),
+            ];
+            std::fs::write(
+                &path,
+                input
+                    .iter()
+                    .map(|entry| format!("{entry}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+            let session = crate::session_import::read(&path).unwrap();
+            let (projected, _) = project_entries(&session).unwrap();
+            let private_checkpoint = projected
+                .iter()
+                .find(|entry| entry["customType"] == "pi-rs:extension-states")
+                .unwrap();
+            // The raw target "9" means either the sibling or this selected
+            // checkpoint, even though the checkpoint projects as "9" in both.
+            assert_eq!(private_checkpoint["id"], "9");
+            let sdk = pi_rs::SessionBuilder::new(std::sync::Arc::new(BranchExportModel), "fixture")
+                .build(session)
+                .unwrap();
+            let (output, entries) = export_entries(&sdk);
+            assert_eq!(entries.last().unwrap()["firstKeptEntryId"], expected);
+            assert!(!output.contains("inactive sibling"));
+            assert!(!output.contains("private-checkpoint"));
+            std::fs::write(&path, output).unwrap();
+            let reimported = crate::session_import::read(&path).unwrap();
+            assert_eq!(reimported.current_messages(), sdk.messages().unwrap());
+        }
+    }
+
+    #[test]
+    fn sdk_branch_export_attaches_legacy_images_from_the_selected_path() {
+        use super::*;
+        use pi_rs::ImageContent;
+
+        let sdk = branch_export_session([
+            (1, export_user("image question")),
+            (
+                2,
+                Event::SourceEntry {
+                    format: "fixture:metadata".into(),
+                    entry: Value::Null,
+                },
+            ),
+            (
+                3,
+                Event::UserImages {
+                    images: vec![
+                        ImageContent {
+                            mime_type: "image/png".into(),
+                            data: "aQ==".into(),
+                        },
+                        ImageContent {
+                            mime_type: "image/jpeg".into(),
+                            data: "ag==".into(),
+                        },
+                    ],
+                },
+            ),
+            (4, Event::Checkout { target: 2 }),
+            (
+                2,
+                Event::UserImages {
+                    images: vec![ImageContent {
+                        mime_type: "image/gif".into(),
+                        data: "aw==".into(),
+                    }],
+                },
+            ),
+        ]);
+        // RPC's entry codec still reports the original native user entry.
+        let (rpc_entries, _) = project_entries(&sdk.journal().unwrap()).unwrap();
+        assert_eq!(rpc_entries.len(), 1);
+        assert_eq!(
+            rpc_entries[0]["message"]["content"],
+            json!([{"type":"text","text":"image question"}])
+        );
+
+        sdk.journal().unwrap().checkout(4).unwrap();
+        let (output, entries) = export_entries(&sdk);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "2");
+        assert_eq!(
+            entries[0]["message"]["content"],
+            json!([
+                {"type":"text","text":"image question"},
+                {"type":"image","mimeType":"image/png","data":"aQ=="},
+                {"type":"image","mimeType":"image/jpeg","data":"ag=="}
+            ])
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.jsonl");
+        std::fs::write(&path, output).unwrap();
+        let reimported = crate::session_import::read(&path).unwrap();
+        assert_eq!(reimported.current_messages(), sdk.messages().unwrap());
+        let reexported =
+            pi_rs::SessionBuilder::new(std::sync::Arc::new(BranchExportModel), "fixture")
+                .build(reimported)
+                .unwrap();
+        assert_eq!(export_entries(&reexported).1, entries);
+
+        sdk.journal().unwrap().checkout(6).unwrap();
+        assert_eq!(
+            export_entries(&sdk).1[0]["message"]["content"],
+            json!([{"type":"text","text":"image question"},{"type":"image","mimeType":"image/gif","data":"aw=="}])
+        );
+        sdk.journal().unwrap().checkout(2).unwrap();
+        assert_eq!(export_entries(&sdk).1, rpc_entries);
+    }
+
     #[test]
     fn native_compaction_system_prompt_survives_pi_projection_and_import() {
         use super::*;

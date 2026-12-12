@@ -21,6 +21,16 @@ pub fn session_header_at(session: &Session, cwd: &str, timestamp: &str) -> Value
 
 /// Walk the selected projection and omit private extension-state checkpoints.
 pub fn projected_branch<'a>(values: &'a [Value], leaf: Option<&str>) -> Result<Vec<&'a Value>> {
+    let mut branch = projected_path(values, leaf)?;
+    branch.retain(|entry| !private_checkpoint(entry));
+    Ok(branch)
+}
+
+fn private_checkpoint(entry: &Value) -> bool {
+    entry["customType"] == "pi-rs:extension-states"
+}
+
+fn projected_path<'a>(values: &'a [Value], leaf: Option<&str>) -> Result<Vec<&'a Value>> {
     let by_id: HashMap<_, _> = values
         .iter()
         .map(|entry| (entry["id"].as_str().expect("projected entry ID"), entry))
@@ -33,9 +43,7 @@ pub fn projected_branch<'a>(values: &'a [Value], leaf: Option<&str>) -> Result<V
             .get(id)
             .filter(|_| visited.insert(id))
             .ok_or_else(|| Error::Session("invalid projected session branch".into()))?;
-        if entry["customType"] != "pi-rs:extension-states" {
-            branch.push(*entry);
-        }
+        branch.push(*entry);
         next = entry["parentId"].as_str();
     }
     branch.reverse();
@@ -57,8 +65,23 @@ pub(crate) fn export_branch_jsonl(session: &Session) -> Result<String> {
             _ => None,
         })
         .unwrap_or(".");
-    let (entries, leaf) = entries::project_selected_entries(session, &native_branch)?;
-    let branch = projected_branch(&entries, leaf.as_deref())?;
+    let conversion_counts = session.validated_pi_conversion_counts()?;
+    let (entries, leaf) =
+        entries::project_selected_entries(session, &native_branch, &conversion_counts);
+    let mut branch = projected_path(&entries, leaf.as_deref())?;
+    let mut checkpoint_successors = HashMap::new();
+    let mut next_emitted = None;
+    for entry in branch.iter().rev() {
+        let id = entry["id"].as_str().expect("projected entry ID");
+        if private_checkpoint(entry) {
+            if let Some(next) = next_emitted {
+                checkpoint_successors.insert(id, next);
+            }
+        } else {
+            next_emitted = Some(id);
+        }
+    }
+    branch.retain(|entry| !private_checkpoint(entry));
     let ids = export_ids(session, &branch);
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut jsonl = serde_json::to_string(&session_header_at(session, cwd, &timestamp))?;
@@ -71,13 +94,36 @@ pub(crate) fn export_branch_jsonl(session: &Session) -> Result<String> {
         let original = original_entry(session, projected_id);
         if let Some(field) = entry_reference(&entry)
             && let Some(reference) = entry[field].as_str()
-            && let Some(mapped) = ids.get(reference)
         {
-            // A raw reference outside the selected branch can look like a
-            // native numeric ID. Only rebind references the codec resolved.
-            if field == "firstKeptEntryId"
-                || original.and_then(|entry| entry[field].as_str()) != Some(reference)
+            if field == "firstKeptEntryId" {
+                // A verified imported compaction projects its native boundary
+                // (or itself for no retention), even if the raw ID is numeric.
+                if original.is_some()
+                    && !projected_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| conversion_counts.get(&id))
+                        .is_some_and(|&count| count > 0)
+                {
+                    return Err(Error::Session(
+                        "unverified imported Pi compaction boundary".into(),
+                    ));
+                }
+                // The boundary is inclusive. Advance past omitted checkpoints,
+                // using the compaction itself when it retained no earlier entries.
+                let target = checkpoint_successors
+                    .get(reference)
+                    .copied()
+                    .unwrap_or(reference);
+                let mapped = ids.get(target).ok_or_else(|| {
+                    Error::Session("compaction boundary is outside the projected branch".into())
+                })?;
+                entry[field] = json!(mapped);
+            } else if original.and_then(|entry| entry[field].as_str()) != Some(reference)
+                && let Some(mapped) = ids.get(reference)
             {
+                // A raw reference outside the selected branch can look like a
+                // native numeric ID. Only rebind references the codec resolved.
                 entry[field] = json!(mapped);
             }
         }

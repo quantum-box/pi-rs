@@ -491,7 +491,7 @@ impl Record {
             && self.sdk_model_binding_thinking(metadata).is_some()
     }
 
-    /// Read current summary billing, or recover it from an older journal's adjacent completion.
+    /// Read explicit summary billing, or recover legacy model summary billing from an adjacent completion.
     pub fn summary_usage(&self, records: &[Self]) -> Option<(Usage, Option<SummaryUsageMetadata>)> {
         let (usage, metadata) = match &self.event {
             Event::Compacted {
@@ -507,6 +507,15 @@ impl Record {
             _ => return None,
         };
         let metadata = metadata.as_deref().cloned().or_else(|| {
+            if matches!(
+                self.event,
+                Event::BranchSummary {
+                    extension_summary: Some(_),
+                    ..
+                }
+            ) {
+                return None;
+            }
             let previous = records.get(self.id.checked_sub(2)? as usize)?;
             let (measured, metadata) = SummaryUsageMetadata::from_completion(&previous.event)?;
             (usage == measured).then_some(metadata)
@@ -5419,7 +5428,22 @@ pub(crate) fn conversation_entries_unrepaired(
     path: &[&Record],
     operations: Vec<(Invocation, OperationState)>,
 ) -> Vec<(u64, Message)> {
-    conversation_entries_since_inner(path, operations, retained_message_floor(path), false)
+    conversation_entries_since_inner(path, operations, retained_message_floor(path), false, None)
+}
+
+/// Identify the original user messages augmented by legacy image records.
+/// This projection covers all selected history, before any context edits.
+pub(crate) fn legacy_user_images<'a>(
+    path: &[&'a Record],
+) -> BTreeMap<u64, &'a [crate::ImageContent]> {
+    let mut sources = BTreeMap::new();
+    if path
+        .iter()
+        .any(|record| matches!(record.event, Event::UserImages { .. }))
+    {
+        conversation_entries_since_inner(path, operations(path), 0, true, Some(&mut sources));
+    }
+    sources
 }
 
 fn context_edits<'a>(path: &[&'a Record]) -> BTreeMap<u64, &'a Option<crate::ContextContent>> {
@@ -5577,14 +5601,15 @@ fn conversation_entries_since(
     operations: Vec<(Invocation, OperationState)>,
     retain_from: u64,
 ) -> Vec<(u64, Message)> {
-    conversation_entries_since_inner(path, operations, retain_from, true)
+    conversation_entries_since_inner(path, operations, retain_from, true, None)
 }
 
-fn conversation_entries_since_inner(
-    path: &[&Record],
+fn conversation_entries_since_inner<'a>(
+    path: &[&'a Record],
     operations: Vec<(Invocation, OperationState)>,
     retain_from: u64,
     repair: bool,
+    mut legacy_images: Option<&mut BTreeMap<u64, &'a [crate::ImageContent]>>,
 ) -> Vec<(u64, Message)> {
     let repair_operations = if !repair {
         let assistants: BTreeSet<_> = path
@@ -5644,7 +5669,11 @@ fn conversation_entries_since_inner(
             _ => None,
         })
         .collect();
-    let mut edits = context_edits(path);
+    let mut edits = if legacy_images.is_some() {
+        BTreeMap::new()
+    } else {
+        context_edits(path)
+    };
     if !edits.is_empty() {
         // Previous versions wrote retry omissions as edits to display-only
         // completions. Explicit edits to those partials also stay in display.
@@ -5672,6 +5701,7 @@ fn conversation_entries_since_inner(
                 repair_operations.expect("unrepaired projection"),
                 retain_from,
                 true,
+                None,
             ) {
                 if let (
                     Some(calls),
@@ -5780,7 +5810,10 @@ fn conversation_entries_since_inner(
                 },
             )),
             Event::UserImages { images } => {
-                if let Some((_, message @ Message::User { .. })) = messages.last_mut() {
+                if let Some((source, message @ Message::User { .. })) = messages.last_mut() {
+                    if let Some(legacy_images) = legacy_images.as_deref_mut() {
+                        legacy_images.insert(*source, images);
+                    }
                     let Message::User { content } = message else {
                         unreachable!()
                     };
