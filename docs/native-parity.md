@@ -1459,7 +1459,10 @@ settings, or packages are discovered implicitly. Directory scans are bounded,
 non-recursive and sorted, including hidden `.md` files and symlinks to files. The
 snapshot retains source paths, frontmatter description and argument hint, and
 Pi-style fallback descriptions. The SDK strips a leading BOM before detecting
-frontmatter. The SDK validates frontmatter with serde_yaml. For supported
+frontmatter. It also strips a single BOM at the start of the fenced YAML stream.
+Anchor normalization, tab recovery, and scalar span checks use that same UTF-8
+stream and byte offsets. A BOM inside a quoted value remains part of that value.
+For supported
 unindented `description` and `argument-hint` keep-chomp scalars at the closing
 fence, its newline adjustment covers trailing ASCII-space-only lines. That
 adjustment has limited support for escaped keys and tags before the scalar marker.
@@ -1509,6 +1512,8 @@ local names to avoid serde_yaml alias ID collisions. It preserves the original
 name width when an unused name of that width is available. It rewrites only
 verified libyaml anchor and alias tokens and rejects a rewrite that changes how
 libyaml parses the document, for example at its implicit key length limit.
+After tab recovery, it applies the same rules to the repaired validation input
+before parsing the whole document.
 Malformed original YAML retains serde_yaml's syntax diagnostic. The SDK
 retains its earlier behavior for the ambiguous `*key:` spelling that Pi
 rejects. Duplicate keys after alias resolution, non-ASCII anchor names, tagged

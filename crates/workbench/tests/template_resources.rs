@@ -296,6 +296,79 @@ fn template_frontmatter_handles_keep_scalars_and_bom_at_the_fence() {
 }
 
 #[test]
+fn template_frontmatter_removes_one_bom_inside_the_opening_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    for newline in ["\n", "\r\n", "\r"] {
+        let text = "\u{feff}---\n\u{feff}\"é 🍰\": prefix\ndescription: |1 # |1# in comment\n \tfirst\nargument-hint: \"\u{feff}hint\"\n---\n  Body  "
+            .replace('\n', newline);
+        std::fs::write(&path, text).unwrap();
+        let templates = grants.load().unwrap();
+        assert_eq!(templates[0].description, "\tfirst\n");
+        assert_eq!(templates[0].argument_hint.as_deref(), Some("\u{feff}hint"));
+        assert_eq!(templates[0].body, "Body");
+    }
+
+    std::fs::write(&path, "---\n\u{feff}description: |+1\n x\n \n---\nBody").unwrap();
+    assert_eq!(grants.load().unwrap()[0].description, "x\n");
+
+    for yaml in [
+        "\u{feff}description: |1#invalid\n \tword",
+        "\u{feff}description: \"raw\0nul\"",
+        "key: value\n\u{feff}description: invalid",
+    ] {
+        std::fs::write(&path, format!("---\n{yaml}\n---\nBody")).unwrap();
+        assert!(grants.load().is_err(), "{yaml:?}");
+    }
+
+    for bom in ["", "\u{feff}"] {
+        let yaml = "other: |\n \tword\ndescription: |1#invalid\n \tmore";
+        std::fs::write(&path, format!("---\n{bom}{yaml}\n---\nBody")).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(
+            error.contains("block scalar header comment requires whitespace"),
+            "{error}"
+        );
+    }
+
+    std::fs::write(
+        &path,
+        "---\n\u{feff}\u{feff}\"description\": hidden\n---\nBody",
+    )
+    .unwrap();
+    assert_eq!(grants.load().unwrap()[0].description, "Body");
+}
+
+#[test]
+fn combined_yaml_repairs_share_bom_normalized_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("combined.md");
+    let grants = TemplateReadGrants {
+        files: vec![path.clone()],
+    };
+    let yaml = "\u{feff}\"é 🍰\": prefix\nfirst: &item before\ndescription: *item\nsecond: &item |- # spaced\n          \tword\nextra: &other unrelated\nargument-hint: *item";
+    for newline in ["\n", "\r\n", "\r"] {
+        let text = format!("\u{feff}---\n{yaml}\n---\nBody").replace('\n', newline);
+        std::fs::write(&path, text).unwrap();
+        let templates = grants.load().unwrap();
+        assert_eq!(templates[0].description, "before");
+        assert_eq!(templates[0].argument_hint.as_deref(), Some("\tword"));
+
+        let invalid =
+            format!("---\n{yaml}\nother: |1#attached\n \tmore\n---\nBody").replace('\n', newline);
+        std::fs::write(&path, invalid).unwrap();
+        let error = grants.load().unwrap_err().to_string();
+        assert!(
+            error.contains("block scalar header comment requires whitespace"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn template_metadata_uses_scalar_syntax_and_resolves_anchors() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("review.md");
