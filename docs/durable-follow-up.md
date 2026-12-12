@@ -80,6 +80,8 @@ SDK の `Scheduler::start_inline_generation_retention` は、既存形式で保�
 
 SDK の `Scheduler::start_inline_tool_progress_retention` は、通常ツールの試行が完了・中止した記録、またはチェックポイント対応タスクの終了記録を確認してから、インライン途中出力に保存期間を適用する。統合履歴と試行単位の監視履歴の両方を回収し、回収後も元の位置でツールや試行の識別子を読める。最後の途中出力を含む終了チェックポイント、ツールの結果、フォーク参照は維持する。
 
+Unix ではスケジューラーとその他の書き込み元を停止してから `cargo run -p durable-store --bin durable-store-reclaim -- DATABASE.sqlite` を実行する。SDK では `durable_store::owner::OwnedStore::reclaim_unused_sqlite_pages` を使える。期限切れの回収などで空きページができていれば DB を再構築し、履歴カーソル、コミット、文書リビジョンとフォークの参照を保つ。結果は前後のページ数と WAL の切り詰め結果を返す。読み取り接続が WAL を保持している場合は、その接続が終了してから再試行できる。再構築に必要な作業容量を確保し、v4 の DB には対応する実験ビルドを使う。
+
 ### マージ後のCI確認
 
 - 初回マージ後の検証は Windows が成功、macOS が失敗、Linux が取り消しになった。[実行結果](https://github.com/quantum-box/pi-rs/actions/runs/45543611515)
