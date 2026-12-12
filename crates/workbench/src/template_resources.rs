@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use pi_rs::{Error, Result};
 
+use crate::resource_factory::SelectedResourceGrant;
+
 mod scalar_events;
 
 const MAX_FILES: usize = 128;
@@ -33,13 +35,29 @@ impl TemplateReadGrants {
     /// explicitly granted directory. Directory order follows the caller's
     /// list; entries within a directory are sorted by path. Hidden files and
     /// symlinks to files are included. Nested directories are never traversed.
+    /// A path already selected as a file or by an earlier directory is skipped.
     /// The grant follows symlinks and is not a filesystem sandbox. A read or
     /// scan failure rejects the whole snapshot, as do duplicate names and limits.
     pub fn load_with_directories(&self, directories: &[PathBuf]) -> Result<Vec<PromptTemplate>> {
+        self.load_with_selection(directories, |_, _| {})
+    }
+
+    pub(crate) fn load_with_selection(
+        &self,
+        directories: &[PathBuf],
+        mut selected: impl FnMut(&Path, SelectedResourceGrant<'_>),
+    ) -> Result<Vec<PromptTemplate>> {
         if directories.len() > MAX_FILES || self.files.len() > MAX_FILES {
             return Err(Error::Config("too many prompt template paths".into()));
         }
         let mut files = self.files.clone();
+        let mut seen: HashSet<_> = files
+            .iter()
+            .map(|path| {
+                selected(path, SelectedResourceGrant::File(path));
+                path.clone()
+            })
+            .collect();
         let mut examined = 0usize;
         for directory in directories {
             let mut entries = Vec::new();
@@ -64,10 +82,11 @@ impl TemplateReadGrants {
                 } else {
                     kind.is_file()
                 };
-                if is_file {
+                if is_file && seen.insert(path.clone()) {
                     if files.len() + entries.len() >= MAX_FILES {
                         return Err(Error::Config("too many prompt templates".into()));
                     }
+                    selected(&path, SelectedResourceGrant::Directory(directory));
                     entries.push(path);
                 }
             }
@@ -125,18 +144,36 @@ fn parse_template(path: &Path, name: &str, text: &str) -> Result<PromptTemplate>
         .and_then(|rest| rest.find("\n---"))
         .map(|index| index + 3)
     {
-        let source = normalized.get(4..end).unwrap_or_default();
+        let fenced = normalized.get(4..=end).unwrap_or_default();
+        // Use the same UTF-8 stream for parser input and scalar source marks.
+        let fenced = match fenced.strip_prefix('\u{feff}') {
+            Some(rest) if !rest.starts_with('\u{feff}') => rest,
+            _ => fenced,
+        };
+        let source = fenced.strip_suffix('\n').unwrap_or(fenced);
         if source.contains('\0') {
             return Err(Error::Config(
                 "invalid template frontmatter: raw NUL character".into(),
             ));
         }
-        let yaml = yaml_at_fence(normalized.get(4..=end).unwrap_or_default());
-        let yaml = scalar_events::normalize_anchors(&yaml)
+        let yaml = yaml_at_fence(fenced);
+        let normalized_yaml = scalar_events::normalize_anchors(&yaml)
             .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
-        let value: serde_yaml::Value = serde_yaml::from_str(&yaml)
-            .map_err(|error| Error::Config(format!("invalid template frontmatter: {error}")))?;
-        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(source);
+        let invalid = |error| Error::Config(format!("invalid template frontmatter: {error}"));
+        let (value, source) = match serde_yaml::from_str::<serde_yaml::Value>(&normalized_yaml) {
+            Ok(value) => (value, Cow::Borrowed(source)),
+            Err(error) => {
+                let (repaired, source) =
+                    scalar_events::repair_implicit_tab_indent(&yaml, source, &error)
+                        .ok_or_else(|| invalid(error))?;
+                let repaired = scalar_events::normalize_anchors(&repaired).map_err(|error| {
+                    Error::Config(format!("invalid template frontmatter: {error}"))
+                })?;
+                let value = serde_yaml::from_str(&repaired).map_err(invalid)?;
+                (value, Cow::Owned(source))
+            }
+        };
+        let [description_adjustment, hint_adjustment] = scalar_events::adjustments(&source)?;
         description = template_metadata(&value, "description", description_adjustment);
         argument_hint = template_metadata(&value, "argument-hint", hint_adjustment);
         normalized[end + 4..].trim_matches(is_js_space).to_owned()

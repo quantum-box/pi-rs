@@ -28,6 +28,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 const PREFIX: &[u8] = b"durable/observer/";
+pub(crate) const PROGRESS_HISTORY_PREFIX: &[u8] = b"durable/progress-history/";
+pub(crate) const TOOL_PROGRESS_EVENTS_PREFIX: &[u8] = b"durable/tool-progress-events/";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -63,6 +65,19 @@ pub struct Page {
     /// Cursor after the last returned record, or the input cursor if empty.
     pub next: Cursor,
     /// Whether this snapshot contains more records after `next`.
+    pub has_more: bool,
+}
+
+// Internal snapshot records retain the store version associated with their
+// bytes; callers must not re-read a mutable value to recover that version.
+pub(crate) struct EntryRecord {
+    pub cursor: Cursor,
+    pub entry: durable_store::Entry,
+}
+
+pub(crate) struct EntryPage {
+    pub records: Vec<EntryRecord>,
+    pub next: Cursor,
     pub has_more: bool,
 }
 
@@ -113,7 +128,7 @@ impl<'a> Observer<'a> {
         Self {
             store,
             stream,
-            prefix: b"durable/tool-progress-events/",
+            prefix: TOOL_PROGRESS_EVENTS_PREFIX,
         }
     }
 
@@ -121,7 +136,7 @@ impl<'a> Observer<'a> {
         Self {
             store,
             stream: conversation,
-            prefix: b"durable/progress-history/",
+            prefix: PROGRESS_HISTORY_PREFIX,
         }
     }
 
@@ -229,6 +244,28 @@ impl<'a> Observer<'a> {
 
     /// Read up to `limit` records strictly after `after` from one snapshot.
     pub fn read(&self, after: Cursor, limit: NonZeroUsize) -> Result<Page, Error> {
+        let page = self.read_entries(after, limit)?;
+        Ok(Page {
+            records: page
+                .records
+                .into_iter()
+                .map(|record| {
+                    Ok(Record {
+                        cursor: record.cursor,
+                        value: serde_json::from_slice(&record.entry.value)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
+            next: page.next,
+            has_more: page.has_more,
+        })
+    }
+
+    pub(crate) fn read_entries(
+        &self,
+        after: Cursor,
+        limit: NonZeroUsize,
+    ) -> Result<EntryPage, Error> {
         // Display-fork validation may inspect an arbitrary number of records,
         // but should hold only one record and its lookahead at a time.
         let limit = if crate::transcript::bounded_fork_reads() {
@@ -266,9 +303,9 @@ impl<'a> Observer<'a> {
                 return Err(Error::Corrupt);
             }
             if records.len() < limit.get() {
-                records.push(Record {
+                records.push(EntryRecord {
                     cursor: Cursor(seq),
-                    value: serde_json::from_slice(&entry.value)?,
+                    entry,
                 });
             } else {
                 has_more = true;
@@ -278,7 +315,7 @@ impl<'a> Observer<'a> {
             return Err(Error::Corrupt);
         }
         let next = records.last().map_or(after, |r| r.cursor);
-        Ok(Page {
+        Ok(EntryPage {
             records,
             next,
             has_more,

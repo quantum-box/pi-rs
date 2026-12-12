@@ -26,6 +26,7 @@ pub use coding_paths::windows_shell_path;
 pub use coding_paths::{normalize_plain as normalize_path, normalize_session_directory};
 #[doc(hidden)]
 pub mod diff_sequence;
+pub mod extension_resources;
 mod file_search;
 pub mod image_profile;
 mod locale;
@@ -52,6 +53,9 @@ mod models_json;
 pub mod native_pi_messages;
 #[doc(hidden)]
 pub mod oauth_callback;
+#[doc(hidden)]
+pub mod package_filter;
+pub mod package_install;
 #[doc(hidden)]
 pub mod package_manifest;
 #[doc(hidden)]
@@ -174,15 +178,13 @@ impl Extension for ProjectInstructions {
         request: &mut pi_rs::ContextRequest<'_>,
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs::ContextChange> {
-        let Some(content) = request.system_content_mut() else {
+        let guidance = self
+            .resources
+            .context(&self.skills)
+            .map_err(|error| error.to_string())?;
+        if !request.append_system_content(&guidance) {
             return Err("system message missing".into());
-        };
-        content.push_str(
-            &self
-                .resources
-                .context(&self.skills)
-                .map_err(|error| error.to_string())?,
-        );
+        }
         Ok(pi_rs::ContextChange::Changed)
     }
 }
@@ -221,11 +223,9 @@ impl Extension for WorkbenchContext {
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs::ContextChange> {
         if let Some(instruction) = &self.instruction {
-            let Some(content) = request.system_content_mut() else {
+            if !request.append_system_content(&format!("\n\n{instruction}")) {
                 return Err("system message missing".into());
-            };
-            content.push_str("\n\n");
-            content.push_str(instruction);
+            }
             return Ok(pi_rs::ContextChange::Changed);
         }
         Ok(pi_rs::ContextChange::Unchanged)
