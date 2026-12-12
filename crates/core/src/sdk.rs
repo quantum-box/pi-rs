@@ -506,15 +506,14 @@ impl SessionEvents {
             .await
     }
 
-    async fn with_run_events<T>(
+    fn with_run_events<T>(
         &self,
         activity: &RegisteredActivity,
         future: impl Future<Output = T>,
-    ) -> T {
-        // Keep the nested run future off the browser's limited WASM stack.
-        #[cfg(target_arch = "wasm32")]
-        let future = Box::pin(future);
-        self.with_compaction_events(activity, future).await
+    ) -> impl Future<Output = T> {
+        // Box before returning the scoped future so it only carries a pointer
+        // when a callback polls another SDK session on the same stack.
+        self.with_compaction_events(activity, Box::pin(future))
     }
 
     fn assistant_content_target(
