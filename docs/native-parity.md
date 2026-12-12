@@ -5567,7 +5567,11 @@ Model cycling leaves the current selection intact for lists with fewer than
 two choices. If the current model is outside the list, forward and backward
 cycling start from the first slot, as in Pi.
 
-The Rust SDK also supports standalone thinking changes on the active
+The Rust SDK exposes the active branch's effective level with
+`AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
+It checks the session's exact registered client binding before reporting the
+selection and uses `off` when the branch has no explicit level.
+The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
 binding and emits only the thinking selection hook. Native journals preserve a

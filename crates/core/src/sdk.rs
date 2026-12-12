@@ -3430,16 +3430,34 @@ impl AgentSession {
     /// model or client binding is unavailable, or direct journal changes have
     /// not been reconciled. This is a point-in-time check, not an authorization grant.
     pub fn model_provider(&self) -> Result<Option<&str>> {
+        self.registered_model_level(&*self.journal()?)?;
+        Ok(self.model_provider.as_deref())
+    }
+
+    /// Read the effective thinking level of the selected model on this branch.
+    ///
+    /// An unset level is `off`. Returns an error if the session is closed, the
+    /// journal is busy or restoring a branch, or the model binding needs to be
+    /// resolved or reconciled. This makes no provider calls.
+    pub fn thinking_level(&self) -> Result<String> {
+        self.ensure_open()?;
         let journal = self.journal()?;
-        let matches_selection =
-            journal
-                .model_identity_at(journal.head())
-                .is_none_or(|(provider, name, _)| {
-                    provider.as_deref() == self.model_provider.as_deref() && name == self.model_name
-                });
+        if journal.pending_tree_trigger_handoff().is_some() {
+            return Err(Error::Session("session is restoring a branch".into()));
+        }
+        Ok(self
+            .registered_model_level(&journal)?
+            .unwrap_or_else(|| "off".into()))
+    }
+
+    fn registered_model_level(&self, journal: &Session) -> Result<Option<String>> {
+        let selection = journal.model_identity_at(journal.head());
+        let matches_selection = selection.as_ref().is_none_or(|(provider, name, _)| {
+            provider.as_deref() == self.model_provider.as_deref() && *name == self.model_name
+        });
         let registered = selected_branch_client(
             &self.registry,
-            &journal,
+            journal,
             journal.head(),
             self.model_provider.as_deref(),
             &self.model_name,
@@ -3450,7 +3468,7 @@ impl AgentSession {
                 "current session model is not registered or reconciled".into(),
             ));
         }
-        Ok(self.model_provider.as_deref())
+        Ok(selection.and_then(|(_, _, level)| level))
     }
 
     /// Supply a client for a historical model name in this session.
@@ -7354,6 +7372,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(changed.as_deref(), Some("high"));
+        assert_eq!(session.thinking_level().unwrap(), "high");
         assert_eq!(observed.lock().unwrap().len(), 4);
     }
 
@@ -7397,11 +7416,14 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(session.thinking_level().unwrap(), "off");
         assert_eq!(session.journal().unwrap().records().len(), before);
         assert_eq!(session.model_provider().unwrap(), Some("fixture"));
 
         let holder = session.session.clone();
         let guard = holder.lock().await;
+        let read_error = session.thinking_level().unwrap_err();
+        assert!(read_error.to_string().contains("journal is in use"));
         let error = session
             .cycle_thinking_level(capabilities, |_, _, _| panic!("busy"))
             .await
@@ -7409,6 +7431,8 @@ mod tests {
         assert!(error.to_string().contains("journal is in use"));
         drop(guard);
         session.close().await.unwrap();
+        let read_error = session.thinking_level().unwrap_err();
+        assert!(read_error.to_string().contains("session is closed"));
         let error = session
             .set_thinking_level(capabilities, "high", |_, _, _| panic!("closed"))
             .await
@@ -7428,6 +7452,7 @@ mod tests {
                 .unwrap()
         };
         let mut session = builder().registry(registry.clone()).open(&path).unwrap();
+        assert_eq!(session.thinking_level().unwrap(), "off");
         let capabilities = thinking_capabilities(&["off", "high", "low"]);
         let mut targets = Vec::new();
         let mut bindings = std::collections::BTreeMap::new();
@@ -7446,6 +7471,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(session.thinking_level().unwrap(), level);
             let journal = session.journal().unwrap();
             let target = journal.head();
             let binding_id = journal.model_binding_id_at(target).unwrap();
@@ -7477,6 +7503,8 @@ mod tests {
         };
         assert_eq!(session.prompt("checkout").await.unwrap(), "old-low");
         let mut fork = session.fork_to(targets[1], &fork_path).unwrap();
+        assert_eq!(fork.thinking_level().unwrap(), "high");
+        assert_eq!(session.thinking_level().unwrap(), "low");
         {
             let journal = fork.journal().unwrap();
             let binding_id = journal.model_binding_id_at(journal.head()).unwrap();
@@ -7484,6 +7512,7 @@ mod tests {
         }
         assert_eq!(fork.prompt("fork").await.unwrap(), "high");
         fork.checkout(targets[0]).unwrap();
+        assert_eq!(fork.thinking_level().unwrap(), "low");
         assert_eq!(fork.prompt("fork history").await.unwrap(), "old-low");
         fork.close().await.unwrap();
         drop(fork);
@@ -7491,6 +7520,7 @@ mod tests {
         drop(session);
 
         let mut unresolved = builder().open(&path).unwrap();
+        assert!(unresolved.thinking_level().is_err());
         assert!(unresolved.prompt("missing exact client").await.is_err());
         drop(unresolved);
         let mut reopened = builder()
@@ -7509,6 +7539,7 @@ mod tests {
                 journal.model_binding_id_at(targets[0])
             );
         }
+        assert_eq!(reopened.thinking_level().unwrap(), "low");
         assert_eq!(
             reopened.prompt("reopened old low").await.unwrap(),
             "reauthorized-old-low"
@@ -7544,6 +7575,8 @@ mod tests {
             .unwrap()
             .build(journal)
             .unwrap();
+        let read_error = session.thinking_level().unwrap_err();
+        assert!(read_error.to_string().contains("restoring a branch"));
         let capabilities = thinking_capabilities(&["off", "high", "low"]);
         let wrong = ThinkingLevelCapabilities {
             provider: "temporary",
@@ -7578,6 +7611,7 @@ mod tests {
             .unwrap();
         assert_eq!(changed.as_deref(), Some("low"));
         assert_eq!(session.model_provider().unwrap(), Some("fixture"));
+        assert_eq!(session.thinking_level().unwrap(), "low");
         let journal = session.journal().unwrap();
         assert!(journal.pending_tree_trigger_handoff().is_none());
         assert!(journal.branch().iter().any(|record| record.id == selected));
@@ -8265,6 +8299,7 @@ mod tests {
             let mut legacy = builder().open(&path).unwrap();
             assert!(matches!(legacy.checkout(invalid), Err(Error::Session(message)) if message.contains("invalid SDK cycle binding")));
             assert_eq!(legacy.model_provider().unwrap(), None);
+            assert_eq!(legacy.thinking_level().unwrap(), "low");
             assert_eq!(legacy.prompt("ordinary history").await.unwrap(), "legacy");
         }
 
