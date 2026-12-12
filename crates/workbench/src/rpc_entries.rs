@@ -77,7 +77,7 @@ impl Entries {
     pub(super) fn usage_breakdown(&self, summary: &super::sessions::SessionSummary) -> Vec<ModelUsageTotal> {
         let mut indices = HashMap::new();
         let mut totals: Vec<ModelUsageTotal> = Vec::new();
-        for (index, entry) in self.values.iter().enumerate() {
+        for (entry_index, entry) in self.values.iter().enumerate() {
             let Some((key, usage)) = attributed_usage(entry) else {
                 continue;
             };
@@ -95,7 +95,7 @@ impl Entries {
                     sum.saturating_add(usage[field].as_u64().unwrap_or_default())
                 })
             };
-            let tokens = if self.native_codemode_results.contains(&index) {
+            let tokens = if self.native_codemode_results.contains(&entry_index) {
                 usage["totalTokens"].as_u64().unwrap_or_else(components)
             } else {
                 components()

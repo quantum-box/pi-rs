@@ -14054,7 +14054,7 @@ mod tree_tests {
         assert_eq!(memory.head(), memory_head);
         memory.append_usage(command_usage(None)).unwrap();
         memory
-            .export_jsonl(&directory.path().join("export.jsonl"))
+            .export_jsonl(directory.path().join("export.jsonl"))
             .unwrap();
 
         session.append_usage(command_usage(None)).unwrap();
