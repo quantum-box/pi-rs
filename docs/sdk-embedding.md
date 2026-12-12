@@ -780,11 +780,15 @@ callbacks. Automatic retries, compaction, and continuations inside a run share
 one settlement. A settled callback can schedule a separate run. The first
 settlement is published before that run starts, and the triggered run has its
 own ID and settlement. A waiter registered while busy can remain pending until
-both runs finish. After a run-wide abort, a trigger queued by a settled hook
-stays in the journal for a later SDK operation. The current waiter is released
-without starting that trigger. If a trigger itself is aborted before delivery,
-startup can resume its original ID. Its settlement is deferred while that ID
-stays pending, and the abort still releases idle waiters. Replaying a completed
+both runs finish. During a temporary tree handoff, the SDK runs these triggers
+on the branch where the hook queued them, using that branch's model and
+restoring the selected branch after each run. If the drain is interrupted,
+reopening restores the selected branch and pending hook triggers remain
+reachable from their owning branch. After a run-wide abort, the current waiter
+is released without starting triggers queued by the settled hook. If a trigger
+itself is aborted before delivery, startup can resume its original ID. Its
+settlement is deferred while that ID stays pending, and the abort still releases
+idle waiters. Replaying a completed
 run's saved reply with `run(None, run_id, ...)` emits no new settlement.
 A call that processes a queued follow-up or completes interrupted work can
 still publish settlement for that ID. Use `SessionControl::wait_for_idle()`

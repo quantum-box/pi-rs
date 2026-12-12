@@ -534,6 +534,12 @@ struct DriveStart {
     check_turn_continuation: bool,
 }
 
+#[derive(Default)]
+struct RunCompletion {
+    settlement: Option<crate::RunSettlement>,
+    settled_triggers: Vec<Uuid>,
+}
+
 fn run_state(result: &Result<String>) -> RunState {
     match result {
         Ok(_) => RunState::Completed,
@@ -1052,7 +1058,7 @@ impl Agent<'_> {
         };
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
         let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
-        let mut settlement = None;
+        let mut completion = RunCompletion::default();
         let mut result = branch_agent
             .run_turns(
                 session,
@@ -1063,17 +1069,28 @@ impl Agent<'_> {
                 on_started,
                 observer,
                 tool_call_sink,
-                &mut settlement,
+                &mut completion.settlement,
+                &mut completion.settled_triggers,
             )
             .await;
         drop(activity);
         session.set_run_id(None);
-        if let Some((return_to, _)) = handoff
-            && let Err(error) = finish_tree_handoff(session, return_to, observer)
-        {
-            result = Err(error);
+        let mut handoff_head = session.head();
+        let mut handoff_triggers = VecDeque::new();
+        let mut handoff_restored = true;
+        if let Some((return_to, _)) = handoff {
+            if completion
+                .settlement
+                .is_some_and(|settled| !settled.aborted)
+            {
+                handoff_triggers.extend(completion.settled_triggers);
+            }
+            if let Err(error) = finish_tree_handoff(session, return_to, observer) {
+                result = Err(error);
+                handoff_restored = false;
+            }
         }
-        if let (Some(events), Some(settlement)) = (run_events, settlement) {
+        if let (Some(events), Some(settlement)) = (run_events, completion.settlement) {
             events.publish_settlement(settlement);
         }
         let error = result.as_ref().err().map(ToString::to_string);
@@ -1083,16 +1100,25 @@ impl Agent<'_> {
             error: error.as_deref(),
         });
         // A run-wide abort leaves any callback-triggered work queued.
-        while !cancel.is_cancelled()
+        while handoff_restored
+            && !cancel.is_cancelled()
             && ensure_settled(session.operations()).is_ok()
             && !(result.is_err() && resumable_compaction_run(session).is_some())
         {
-            let Some(trigger_id) = session.pending_custom_trigger() else {
+            // Only triggers committed by a settled hook during this drain can
+            // follow a temporary branch across its restoration.
+            let scoped = handoff_triggers.pop_front();
+            let Some(trigger_id) = scoped.or_else(|| session.pending_custom_trigger()) else {
                 break;
             };
             let selected_provider = session.model_provider().map(str::to_owned);
             let selected_cycle = session.cycled_model_at(session.head())?;
-            let handoff = match session.begin_tree_trigger_handoff(trigger_id) {
+            let handoff = if scoped.is_some() {
+                session.begin_tree_trigger_handoff_to(trigger_id, handoff_head)
+            } else {
+                session.begin_tree_trigger_handoff(trigger_id)
+            };
+            let handoff = match handoff {
                 Ok(Some((return_to, records))) => {
                     for record in &records {
                         observer(Notification::Committed(record));
@@ -1160,7 +1186,7 @@ impl Agent<'_> {
                     .unwrap_or_else(|| self.limits.clone()),
             };
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
-            let mut settlement = None;
+            let mut completion = RunCompletion::default();
             let mut trigger_result = branch_agent
                 .run_turns(
                     session,
@@ -1171,17 +1197,25 @@ impl Agent<'_> {
                     on_started,
                     observer,
                     tool_call_sink,
-                    &mut settlement,
+                    &mut completion.settlement,
+                    &mut completion.settled_triggers,
                 )
                 .await;
             drop(activity);
             session.set_run_id(None);
-            if let Some(return_to) = handoff
-                && let Err(error) = finish_tree_handoff(session, return_to, observer)
-            {
-                trigger_result = Err(error);
+            if let Some(return_to) = handoff {
+                handoff_head = session.head();
+                if completion
+                    .settlement
+                    .is_some_and(|settled| !settled.aborted)
+                {
+                    handoff_triggers.extend(completion.settled_triggers);
+                }
+                if let Err(error) = finish_tree_handoff(session, return_to, observer) {
+                    trigger_result = Err(error);
+                }
             }
-            if let (Some(events), Some(settlement)) = (run_events, settlement) {
+            if let (Some(events), Some(settlement)) = (run_events, completion.settlement) {
                 events.publish_settlement(settlement);
             }
             let trigger_error = trigger_result.as_ref().err().map(ToString::to_string);
@@ -1209,6 +1243,7 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
         settlement: &mut Option<crate::RunSettlement>,
+        settled_triggers: &mut Vec<Uuid>,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
@@ -1223,7 +1258,16 @@ impl Agent<'_> {
         let lifecycle = crate::lifecycle::enabled(self.registry);
         if let Some(RecoveredBoundary::Stop(result)) = recovered {
             *settlement = self
-                .finish_run(session, run_id, &result, lifecycle, true, None, observer)
+                .finish_run(
+                    session,
+                    run_id,
+                    &result,
+                    lifecycle,
+                    true,
+                    None,
+                    observer,
+                    settled_triggers,
+                )
                 .await?
                 .filter(|_| session.ensure_settled().is_ok());
             return result;
@@ -1489,6 +1533,7 @@ impl Agent<'_> {
                     ended,
                     Some(cancel),
                     observer,
+                    settled_triggers,
                 )
                 .await;
             let finished = if preflight_failed {
@@ -1515,6 +1560,7 @@ impl Agent<'_> {
         ended: bool,
         run_cancellation: Option<&CancellationToken>,
         observer: &mut Observer<'_>,
+        settled_triggers: &mut Vec<Uuid>,
     ) -> Result<Option<crate::RunSettlement>> {
         let state = run_state(result);
         let terminal = matches!(
@@ -1540,6 +1586,7 @@ impl Agent<'_> {
         if lifecycle && terminal {
             session.run_status.settle();
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+            let before_hooks = session.records().len();
             crate::lifecycle::notify_idle_with_host(
                 self.registry,
                 session,
@@ -1548,6 +1595,16 @@ impl Agent<'_> {
                 observer,
             )
             .await?;
+            settled_triggers.extend(session.records()[before_hooks..].iter().filter_map(
+                |record| match &record.event {
+                    Event::CustomMessageQueued { input }
+                        if input.delivery == crate::CustomMessageDelivery::TriggerTurn =>
+                    {
+                        Some(input.id)
+                    }
+                    _ => None,
+                },
+            ));
         }
         // An undelivered trigger can resume under the same ID on startup.
         let pending_trigger = cancelled && session.is_pending_custom_trigger(run_id);

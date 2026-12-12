@@ -6731,6 +6731,12 @@ checkout, reopening, and an exported fork, and are consumed once across branch
 switches. If a tree-triggered run was started on another branch, recovery uses
 a journaled temporary handoff to resume there, then restores the selected branch
 on success, failure, or cancellation. Reopening repairs an interrupted handoff.
+A trigger accepted by an `agent_settled` hook during a handoff starts a
+separate run on the same temporary branch after settlement is published.
+The drain carries only the triggers queued by the settled hook. Pending
+ordinary triggers remain local to their journal branch.
+[Pi settled callback ordering](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+
 The current branch's operations must be settled before the handoff. Branch
 extension state is refreshed at both boundaries. If the originating branch
 selected a different model, the host must register its model instance with
