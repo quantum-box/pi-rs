@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{TranscriptMarkdownContext, TranscriptMarkdownKind};
 use crate::config::NoticeKind;
@@ -1750,6 +1750,7 @@ struct View {
     history_index: Option<usize>,
     request_started: Option<Instant>,
     phase: Option<&'static str>,
+    durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
 }
@@ -2587,6 +2588,9 @@ impl View {
         }
     }
     fn working_phase(&self) -> &'static str {
+        if self.durable_retry_deadline_ms.is_some() {
+            return "再試行待ち";
+        }
         match (
             self.tree_navigation.map(|(_, summarize)| summarize),
             self.phase,
@@ -2604,6 +2608,7 @@ impl View {
         !self.shell_running
             && self.tree_navigation.is_none()
             && !self.summarizing
+            && self.durable_retry_deadline_ms.is_none()
             && self.phase != Some("再試行待ち")
     }
 
@@ -2615,6 +2620,15 @@ impl View {
         } else {
             working.animation_started = None;
         }
+    }
+
+    fn durable_retry_seconds(&self) -> Option<u128> {
+        let deadline = self.durable_retry_deadline_ms?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Some(u128::from(deadline).saturating_sub(now_ms).div_ceil(1_000))
     }
 
     fn working_status(
@@ -2652,7 +2666,11 @@ impl View {
         };
         let separator = if frame.is_empty() { "" } else { " " };
         let mut label = format!("{frame}{separator}{message}");
-        let mut suffix = format!("{:.1}s ", elapsed.as_secs_f32());
+        let mut suffix = if let Some(seconds) = self.durable_retry_seconds() {
+            format!("{seconds}s ")
+        } else {
+            format!("{:.1}s ", elapsed.as_secs_f32())
+        };
         if let Some(key) = interrupt {
             use std::fmt::Write;
             let label = crate::ui::keys::binding_hint(Some(key));
@@ -2745,6 +2763,16 @@ impl View {
             keys.interrupt_binding(|key| self.draft_receives_interrupt(args, keys, key)),
         );
         format!("{working}{other}")
+    }
+
+    fn input_border(&self, status: &str, width: usize, theme: &Theme) -> Line {
+        let rule = "─".repeat(width.saturating_sub(text_width(status)));
+        if self.durable_retry_deadline_ms.is_none() {
+            return Line::themed(&format!("{status}{rule}"), theme, "border");
+        }
+        let mut line = Line::themed(status, theme, "warning");
+        line.spans.extend(Line::themed(&rule, theme, "border").spans);
+        line
     }
 
     fn status_refresh_wait(
@@ -5515,16 +5543,8 @@ render_call_id: None,
         }
         let border_row = height - prompt_height - 2 - footer.len() - below.len();
         queue!(out, MoveTo(0, border_row as u16))?;
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(text_width(&status)))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         for (row, line) in prompt.iter().enumerate() {
             queue!(out, MoveTo(0, (border_row + 1 + row) as u16))?;
             let mut line = Line::themed(line, theme, "text");
@@ -6073,16 +6093,8 @@ render_call_id: None,
             queue!(out, Print("\r\n"))?;
         }
         let status = self.border_status(args, busy, Instant::now(), width, keys);
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(text_width(&status)))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         queue!(out, Print("\r\n"))?;
         for (row, line) in prompt.iter().enumerate() {
             let mut line = Line::themed(line, theme, "text");
