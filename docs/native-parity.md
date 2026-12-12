@@ -9085,14 +9085,32 @@ include, exclude and exact-override precedence as CLI package settings.
 An `autoload: false` delta contributes only its matching votes. The first
 vote for an equal path wins when the host supplies overlapping grants.
 Repeated grants with the same root spelling reuse discovered candidates.
-Absolute filters match against the candidate spelling produced by that root.
-On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
+Absolute filters try the spelling produced by that root first, then a safe
+lexical alias of the candidate when available. Reads and provenance keep the
+host's spelling. On Windows, drive and UNC paths that allow both ordinary and verbatim spellings
 compare equivalently. Provenance retains the original spelling. Package filters
 leave direct file grants independent. Home-relative filters use the optional
 directory the host provides. Matching filters is lexical.
-The host resolves declarations to approved local roots and authorizes
-extension execution independently.
+The host authorizes extension execution independently.
 [Pi package filter implementation](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts)
+
+`resolve_local_package_grants` plans directory grants from explicit user
+and optional project declaration arrays, their absolute bases, an optional
+home and the host's approved roots. It follows Pi's lexical local source
+identity and project-first ordering. Later project duplicates replace their
+first slot, and project deltas retain the matching user declarations after
+the project grants. The plan retains the host's approved root spelling for
+each grant and lists unsupported sources, home-relative sources without a
+supplied home, and unmatched approvals by layer and declaration index. For
+Windows case-sensitive directories, the SDK keeps case in identity and
+approval matching. Pi folds case on Windows. Windows namespace paths without
+a safe ordinary spelling require an exact match and cannot resolve relative
+sources.
+Missing or invalid source fields and invalid filters on retained declarations
+are configuration errors. The planner does no filesystem access or settings
+discovery. Installed remote-source lookup, acquisition, single-file extensions
+and session reload policy remain host-owned.
+[Pi package identity and ordering](https://github.com/earendil-works/pi/blob/574ed1e87e07c7a5ac7d2ab08b50f0c6da4cbb94/packages/coding-agent/src/core/package-manager.ts#L1931-L1974)
 
 Discovery shares the native CLI's manifest
 precedence of `pi-package.json`, Cargo metadata and Pi `package.json`. Explicit
