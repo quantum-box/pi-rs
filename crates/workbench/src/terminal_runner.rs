@@ -191,11 +191,23 @@ type CompletionCandidate = (usize, bool, Option<CompletionTime>);
 type FinishedCase = std::io::Result<(RunningCase, ExitStatus)>;
 type ActiveCase = (&'static str, std::io::Result<RunningCase>);
 
+struct ActiveCases(Vec<ActiveCase>);
+
+impl Drop for ActiveCases {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            // A write to a closed output pipe can unwind the runner.
+            cancel_cases(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
 fn next_finished(
     active: &mut Vec<ActiveCase>,
     exit_order: &mut super::terminal_exit_order::ExitOrder,
+    poll_gate: &mut Option<std::path::PathBuf>,
 ) -> Option<(&'static str, FinishedCase)> {
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
@@ -267,7 +279,19 @@ fn next_finished(
                     }
                     match case.status {
                         Some(status) => !status.success(),
-                        None => continue,
+                        None => {
+                            if index == 0
+                                && let Some(directory) = poll_gate.take()
+                            {
+                                std::fs::write(directory.join("first_polled"), b"").unwrap();
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                while !directory.join("allow_poll").exists() {
+                                    assert!(Instant::now() < deadline, "poll release timed out");
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                            continue;
+                        }
                     }
                 }
                 Err(_) => true,
@@ -276,25 +300,34 @@ fn next_finished(
             finished.push((index, failed, completed_at));
         }
         exit_order.collect();
-        let watched = finished.iter().all(|(index, _, _)| {
-            active[*index]
-                .1
+        let observed_order = |case: &ActiveCase| {
+            case.1
                 .as_ref()
                 .ok()
                 .and_then(|case| case.exit_token.and_then(|token| exit_order.order(token)))
-                .is_some()
-        });
+        };
+        // An exit can arrive after its status was polled. Include that case
+        // before reporting a later completion or starting another case.
+        if active.iter().enumerate().any(|(index, case)| {
+            observed_order(case).is_some()
+                && finished
+                    .binary_search_by_key(&index, |&(index, _, _)| index)
+                    .is_err()
+        }) {
+            continue;
+        }
+        let watched = finished
+            .iter()
+            .all(|(index, _, _)| observed_order(&active[*index]).is_some());
         let all_timed = finished.iter().all(|(_, _, time)| time.is_some());
         let next = if all_timed {
             finished
                 .into_iter()
                 .min_by_key(|(index, _, time)| (*time, *index))
         } else if watched {
-            finished.into_iter().min_by_key(|(index, _, _)| {
-                exit_order
-                    .order(active[*index].1.as_ref().unwrap().exit_token.unwrap())
-                    .unwrap()
-            })
+            finished
+                .into_iter()
+                .min_by_key(|(index, _, _)| observed_order(&active[*index]).unwrap())
         } else {
             // Preserve the previous fallback where OS exit notifications are
             // unavailable or a process could not be registered.
@@ -397,18 +430,31 @@ fn handled_signals() -> impl Iterator<Item = libc::c_int> {
         })
 }
 
-fn install_signal_handlers() -> Vec<signal_hook_registry::SigId> {
+fn install_signal_handlers() -> Vec<(libc::c_int, signal_hook_registry::SigId)> {
     handled_signals()
         .map(|signal| {
             // Atomic stores are safe in signal handlers.
-            unsafe {
+            let handler = unsafe {
                 signal_hook_registry::register(signal, move || {
                     INTERRUPTED.store(signal, Ordering::Relaxed)
                 })
             }
-            .expect("register terminal runner signal handler")
+            .expect("register terminal runner signal handler");
+            (signal, handler)
         })
         .collect()
+}
+
+fn finish_signal_handlers(handlers: Vec<(libc::c_int, signal_hook_registry::SigId)>) {
+    for (signal, handler) in handlers {
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+        signal_hook_registry::unregister(handler);
+    }
+    let signal = INTERRUPTED.load(Ordering::Relaxed);
+    if signal != 0 {
+        unsafe { libc::raise(signal) };
+        std::process::exit(128 + signal);
+    }
 }
 
 pub(super) fn run(mut cases: Vec<Case>) {
@@ -702,7 +748,8 @@ pub(super) fn run(mut cases: Vec<Case>) {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
         .min(count.max(1));
     let mut pending = selected.into_iter();
-    let mut active: Vec<ActiveCase> = Vec::new();
+    let mut active_cases = ActiveCases(Vec::new());
+    let active = &mut active_cases.0;
     let mut exit_order = super::terminal_exit_order::ExitOrder::new();
     let order_fixture = matches!(
         std::env::var("PI_RS_RUNNER_SCENARIO").as_deref(),
@@ -715,6 +762,9 @@ pub(super) fn run(mut cases: Vec<Case>) {
     });
     let disable_exit_watch =
         order_fixture.is_some() && std::env::var_os("PI_RS_TEST_DISABLE_EXIT_WATCH").is_some();
+    let mut poll_gate = order_fixture
+        .clone()
+        .filter(|_| std::env::var_os("PI_RS_TEST_PAUSE_AFTER_POLL").is_some());
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
@@ -830,32 +880,25 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 unsafe { libc::raise(libc::SIGSTOP) };
             }
         }
-        if INTERRUPTED.load(Ordering::Relaxed) != 0 {
-            cancel_cases(std::mem::take(&mut active));
-            let signal = INTERRUPTED.load(Ordering::Relaxed);
-            for handler in signal_handlers {
-                signal_hook_registry::unregister(handler);
-            }
-            unsafe {
-                libc::signal(signal, libc::SIG_DFL);
-                libc::raise(signal);
-            }
-            std::process::exit(128 + signal);
-        }
-        if active.is_empty() {
+        if active.is_empty() || INTERRUPTED.load(Ordering::Relaxed) != 0 {
             break;
         }
-        let Some((name, result)) = next_finished(&mut active, &mut exit_order) else {
+        let Some((name, result)) = next_finished(active, &mut exit_order, &mut poll_gate) else {
             continue;
         };
         if fail_fast && !result.as_ref().is_ok_and(|(_, status)| status.success()) {
-            cancel_cases(std::mem::take(&mut active));
+            cancel_cases(std::mem::take(active));
+            if name == "fail_fast_failure"
+                && std::env::var_os("PI_RS_TEST_INTERRUPT_ON_FAIL_FAST").is_some()
+            {
+                unsafe { libc::raise(libc::SIGINT) };
+            }
         }
         let (ok, output) = result
             .and_then(|(case, status)| case.output(status))
             .unwrap_or_else(|error| (false, error.to_string()));
         if fail_fast && !ok && !active.is_empty() {
-            cancel_cases(std::mem::take(&mut active));
+            cancel_cases(std::mem::take(active));
         }
         record(&mut log, if ok { "ok" } else { "failed" }, name);
         if json {
@@ -900,6 +943,12 @@ pub(super) fn run(mut cases: Vec<Case>) {
         }
     }
 
+    if INTERRUPTED.load(Ordering::Relaxed) != 0 {
+        cancel_cases(std::mem::take(active));
+        finish_signal_handlers(signal_handlers);
+        return;
+    }
+
     if json {
         println!(
             "{}",
@@ -925,6 +974,7 @@ pub(super) fn run(mut cases: Vec<Case>) {
             start.elapsed().as_secs_f64()
         );
     }
+    finish_signal_handlers(signal_handlers);
     if !failed.is_empty() {
         std::process::exit(101);
     }

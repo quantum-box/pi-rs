@@ -44,12 +44,18 @@ fn main() {
         cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
     } else {
         // Cargo exports the outer target's effective rustflags to build scripts.
-        // Let nested Cargo resolve flags and the linker for its own host target.
+        // Let nested Cargo resolve settings for the host target. Supplying a
+        // matching target flag bypasses [build].rustflags in Cargo config while
+        // keeping host-specific target flags and linker settings.
         cargo
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("CARGO_BUILD_RUSTFLAGS")
             .env_remove("RUSTFLAGS")
-            .env_remove("RUSTC_LINKER");
+            .env_remove("RUSTC_LINKER")
+            .args([
+                "--config",
+                "target.'cfg(all())'.rustflags=['-Cpanic=unwind']",
+            ]);
     }
     // Cargo exposes the effective target linker to build scripts, including
     // values supplied through its --config command-line option.
