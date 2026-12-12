@@ -56,6 +56,141 @@ fn legacy_child_batch(
     crate::task_store::OwnedBatch { checks, mutations }
 }
 
+#[tokio::test]
+async fn copyable_attempt_survives_real_pending_usage_settlement() {
+    struct WaitingModel {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl Model for WaitingModel {
+        async fn stream(&self, _: ModelRequest) -> Result<ModelStream, pi_rs_core::Error> {
+            Ok(stream::iter(vec![
+                Ok(ModelEvent::Text("published partial".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+        async fn record_usage(
+            &self,
+            _: Uuid,
+            _: &pi_rs_core::UsageReport,
+        ) -> Result<(), pi_rs_core::Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut opts = options();
+    opts.model = Arc::new(WaitingModel {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let mut h = Harness::open_paused(dir.path().join("db"), opts).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let submission = h.submit(id, None, "prompt".into()).unwrap();
+    let owner = h.owner.clone();
+    let cancel = CancellationToken::new();
+    {
+        let future = h.drive(id, &cancel);
+        tokio::pin!(future);
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => result.expect("accounting did not start"),
+            result = &mut future => panic!("drive finished before accounting: {result:?}"),
+        }
+        let entry = owner.store().get(&Harness::key(id)).unwrap().unwrap();
+        let state: Conversation = serde_json::from_slice(&entry.value).unwrap();
+        let Phase::Accounting { request_id, .. } = state.phase else {
+            panic!("not accounting")
+        };
+        assert_eq!(
+            state.copyable_model_request_id(submission),
+            Some(request_id)
+        );
+        assert_eq!(state.model_request_id(submission), None);
+        assert!(state.messages.is_empty());
+        release.notify_one();
+        future.await.unwrap();
+    }
+    let state = h.conversation(id).unwrap();
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    assert!(state.messages.iter().any(|message| matches!(message, Message::Assistant { content, .. } if content == "published partial")));
+}
+
+#[test]
+fn copyable_attempt_keeps_accounting_identity_and_rejects_abort_or_other_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let submission = h.submit(id, None, "prompt".into()).unwrap();
+    let mut state = h.conversation(id).unwrap();
+    let request = Uuid::new_v4();
+    state.active = Some(submission);
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Running;
+    state.phase = Phase::ModelRunning {
+        turns: 0,
+        request_id: request,
+        restarts: 0,
+    };
+    assert_eq!(state.copyable_model_request_id(submission), Some(request));
+    assert_eq!(state.copyable_model_request_id(Uuid::new_v4()), None);
+    state.phase = Phase::Accounting {
+        turns: 0,
+        request_id: request,
+        response: Box::new(CompletedGeneration {
+            content: "complete".into(),
+            calls: vec![],
+            usage: None,
+            metadata: Default::default(),
+        }),
+    };
+    assert_eq!(state.copyable_model_request_id(submission), Some(request));
+    assert_eq!(state.model_request_id(submission), None);
+    state.abort_requested = true;
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    state.abort_requested = false;
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Unanswered {
+        reason: "aborted".into(),
+    };
+    assert_eq!(state.copyable_model_request_id(submission), None);
+    state
+        .submissions
+        .iter_mut()
+        .find(|s| s.id == submission)
+        .unwrap()
+        .status = Status::Running;
+    state.phase = Phase::Idle;
+    assert_eq!(state.copyable_model_request_id(submission), None);
+}
+
 #[test]
 fn display_entry_forks_use_original_commit_and_reopen() {
     use crate::document::{Address, Documents, ForkPolicy, Transaction};
@@ -8767,6 +8902,242 @@ fn historical_fork_membership_reenrollment_conflicts_at_publication() {
             before
         );
     }
+}
+
+#[test]
+fn proven_interrupted_text_is_display_only_and_context_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::Assistant {
+        content: "answer A".into(),
+        calls: Vec::new(),
+        replay: None,
+    });
+    let request = Uuid::new_v4();
+    let submission = Uuid::new_v4();
+    state.record_partial_context(request, Some(submission), "partial B");
+    state.aborted_generations.push(AbortedGeneration {
+        request_id: request,
+        text: "partial B".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    drop(harness);
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let saved = harness.conversation(id).unwrap();
+    assert_eq!(saved.latest_proven_interrupted_text(), Some("partial B"));
+    let mut blank_later = saved.clone();
+    let blank_request = Uuid::new_v4();
+    blank_later.record_partial_context(blank_request, Some(submission), "\u{feff}");
+    blank_later.aborted_generations.push(AbortedGeneration {
+        request_id: blank_request,
+        text: "\u{feff}".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    assert_eq!(
+        blank_later.latest_proven_interrupted_text(),
+        Some("partial B")
+    );
+    let mut proven_later = blank_later.clone();
+    let newer_request = Uuid::new_v4();
+    proven_later.record_partial_context(newer_request, Some(submission), "newer output");
+    proven_later.aborted_generations.push(AbortedGeneration {
+        request_id: newer_request,
+        text: "newer output".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    assert_eq!(
+        proven_later
+            .partial_context_proof
+            .as_ref()
+            .unwrap()
+            .request_id,
+        newer_request
+    );
+    assert_eq!(
+        proven_later.latest_proven_interrupted_text(),
+        Some("newer output")
+    );
+    let mut legacy_later = saved.clone();
+    legacy_later.aborted_generations.push(AbortedGeneration {
+        request_id: Uuid::new_v4(),
+        text: "newer unproven output".into(),
+        submission: Some(Uuid::new_v4()),
+        terminal: true,
+    });
+    assert_eq!(legacy_later.latest_proven_interrupted_text(), None);
+    legacy_later.aborted_generations.last_mut().unwrap().text = "\u{feff}".into();
+    assert_eq!(
+        legacy_later.latest_proven_interrupted_text(),
+        Some("partial B")
+    );
+    let mut changed_blocks = saved.clone();
+    changed_blocks.content_blocks.insert(
+        0,
+        crate::transcript::MessageContentBlocks {
+            message_id: Uuid::new_v4(),
+            blocks: vec![serde_json::json!({"type":"image", "data":"different"})],
+        },
+    );
+    assert_eq!(changed_blocks.latest_proven_interrupted_text(), None);
+    let mut compaction_partial = saved.clone();
+    let compaction_request = Uuid::new_v4();
+    compaction_partial.record_partial_context(compaction_request, None, "compaction output");
+    assert!(compaction_partial.partial_context_proof.is_none());
+    compaction_partial
+        .aborted_generations
+        .push(AbortedGeneration {
+            request_id: compaction_request,
+            text: "compaction output".into(),
+            submission: None,
+            terminal: true,
+        });
+    assert_eq!(compaction_partial.latest_proven_interrupted_text(), None);
+    assert_eq!(
+        saved.messages.len(),
+        1,
+        "partial must stay outside model context"
+    );
+    let fork = harness.fork(id).unwrap();
+    let child = harness.conversation(fork).unwrap();
+    assert_eq!(child.latest_proven_interrupted_text(), None);
+    assert_eq!(child.messages, saved.messages);
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages.push(Message::Assistant {
+        content: "answer C".into(),
+        calls: Vec::new(),
+        replay: None,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+    let (mut state, version) = harness.load(id).unwrap();
+    let request = Uuid::new_v4();
+    let submission = Uuid::new_v4();
+    state.record_partial_context(request, Some(submission), "partial D");
+    state.aborted_generations.push(AbortedGeneration {
+        request_id: request,
+        text: "partial D".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        Some("partial D")
+    );
+    harness.reset(id, Some("new context".into())).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn compaction_invalidates_interrupted_context_proof() {
+    struct Summary;
+    #[async_trait::async_trait]
+    impl crate::extension::Hook for Summary {
+        async fn before_compact(
+            &self,
+            _: &crate::extension::CompactionInput,
+            _: &crate::extension::Context<'_>,
+        ) -> Result<crate::extension::BeforeCompact, String> {
+            Ok(crate::extension::BeforeCompact::Summary("compacted".into()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    harness
+        .install_extension(crate::extension::Extension {
+            name: "summary".into(),
+            hooks: vec![Arc::new(Summary)],
+            ..Default::default()
+        })
+        .unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 64,
+        })
+        .unwrap();
+    harness
+        .select_extensions(id, vec!["summary".into()])
+        .unwrap();
+    let (mut state, version) = harness.load(id).unwrap();
+    state.messages = vec![
+        Message::User {
+            content: "old".repeat(100),
+        },
+        Message::Assistant {
+            content: "answer A".into(),
+            calls: Vec::new(),
+            replay: None,
+        },
+        Message::User {
+            content: "recent".into(),
+        },
+    ];
+    let request = Uuid::new_v4();
+    let submission = Uuid::new_v4();
+    state.record_partial_context(request, Some(submission), "partial B");
+    state.aborted_generations.push(AbortedGeneration {
+        request_id: request,
+        text: "partial B".into(),
+        submission: Some(submission),
+        terminal: true,
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        Some("partial B")
+    );
+    assert!(harness.request_compaction(id, 0).unwrap());
+    harness.resume(&CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
+    drop(harness);
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness
+            .conversation(id)
+            .unwrap()
+            .latest_proven_interrupted_text(),
+        None
+    );
 }
 
 #[test]
