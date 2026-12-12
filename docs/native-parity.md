@@ -7219,9 +7219,31 @@ context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
-Live refreshes read the shared cache and keep new metadata in memory.
-Offline selection uses the credential-scoped cache. Interactive router
-management and template-based thinking discovery remain separate.
+Live refreshes and asynchronous model lists keep new metadata in memory.
+Explicit CLI discovery and idle model selection can update the shared cache.
+Loaded chat models, including models that also output decisions, get a bounded
+same-router `GET /props?model=…&autoload=false` probe. A chat template containing
+`enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
+`preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
+decision-only models skip this probe. Sleeping chat models retain a previously
+observed capability for the same router, credential, and model. Native discovery
+caps the template probe batch at two seconds and still publishes available
+model metadata when a probe fails or exceeds the time limit. Read-only
+refreshes retain the last known
+capability in memory for the same router, resolved credential, and model, with
+the matching shared snapshot as a fallback. If the model list request fails,
+the matching in-memory catalog remains available. A newer matching shared
+snapshot takes precedence. A successful plain-template probe clears thinking
+support. Writable refreshes reconcile failures with the latest
+matching snapshot at publication, preserving concurrent successful observations.
+Worker configuration, thinking level queries and idle model selection refresh
+known models, so a loaded model can gain thinking support after starting in
+sleep. During a live TUI switch, the worker applies the requested level after
+refreshing the selected router and reports the effective level back to the TUI.
+Routine
+refreshes keep the result in memory. Offline selection uses the
+credential-scoped cache without probing.
+Interactive router management remains separate.
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and

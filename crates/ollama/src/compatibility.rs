@@ -405,6 +405,11 @@ enum ThinkingFormat {
 }
 
 impl ChatCompatibility {
+    pub fn with_qwen_chat_template(mut self) -> Self {
+        self.thinking_format = Some(ThinkingFormat::QwenChatTemplate);
+        self
+    }
+
     pub fn supports_mid_conversation_system_messages(&self) -> bool {
         self.supports_mid_convo_system_messages.unwrap_or(false)
     }

@@ -8367,6 +8367,91 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     });
 }
 
+fn llama_idle_model_selection_refreshes_thinking_after_sleep() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (route, body) in [
+            (
+                "/router/models",
+                r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
+            ),
+            (
+                "/router/models",
+                r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
+            ),
+            (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"enable_thinking"}"#,
+            ),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    result => panic!("expected {route}: {result:?}"),
+                }
+            };
+            prepare_gate(&socket);
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), format!("GET {route} HTTP/1.1"));
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let session_path = root.path().join("session.jsonl");
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("LLAMA_BASE_URL", endpoint)
+            .env("LLAMA_API_KEY", "fixture")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-extensions",
+                "--no-mcp",
+                "--provider",
+                "llama.cpp",
+                "--model",
+                "chat",
+                "--tui-mode",
+                "fullscreen",
+                "--session",
+            ])
+            .arg(&session_path),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/model llama.cpp/chat:high\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: chat"));
+    let session = pi_rs::Session::open(&session_path).unwrap();
+    assert_eq!(
+        session.model_selection(),
+        Some(("chat".into(), Some("medium".into())))
+    );
+    server.join().unwrap();
+}
+
 fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -11491,6 +11576,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         project_per_model_thinking_preserves_live_edits_and_disk_precedence,
         clearing_per_model_thinking_uses_unqualified_model_fallback,
         delayed_per_model_thinking_callback_preserves_next_selection,
+        llama_idle_model_selection_refreshes_thinking_after_sleep,
         thinking_model_discovery_can_be_cancelled_while_server_is_slow,
         save_default_model_persists_provider_and_extends_scope,
         exit_during_shell_restores_terminal_and_drains_late_key_release,

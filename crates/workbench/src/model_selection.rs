@@ -332,6 +332,7 @@ impl Catalog {
                 detail.context_window = Some(router.context_window);
                 detail.max_output_tokens = Some(router.context_window);
                 detail.images = Some(router.images);
+                detail.reasoning = Some(router.reasoning());
             }
             if let Some(metadata) = profiles.model(&self.provider, model) {
                 metadata.apply(
@@ -376,13 +377,28 @@ pub(super) async fn anonymous_local_models(provider: &Provider, endpoint: &str) 
 }
 
 pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
+    catalog_with_llama_cache(
+        args,
+        provider,
+        probe,
+        super::operation_models::LlamaCachePolicy::ReadWrite,
+    )
+    .await
+}
+
+async fn catalog_with_llama_cache(
+    args: &Cli,
+    provider: Provider,
+    probe: bool,
+    llama_cache: super::operation_models::LlamaCachePolicy,
+) -> Result<Catalog> {
     if provider.is_google_ai_ultra() {
-        return connected_catalog(args, provider, false).await;
+        return connected_catalog_with_llama_cache(args, provider, false, llama_cache).await;
     }
     if args.model_profiles.warning().is_some() {
         if args.explicit_endpoint_for(&provider).is_some() {
             if probe {
-                return connected_catalog(args, provider, true).await;
+                return connected_catalog_with_llama_cache(args, provider, true, llama_cache).await;
             }
             args.connect_provider(&provider, None)?;
         }
@@ -396,13 +412,28 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
         }
         return Ok(Catalog::static_models(args, provider, models));
     }
-    connected_catalog(args, provider, probe).await
+    connected_catalog_with_llama_cache(args, provider, probe, llama_cache).await
 }
 
 pub(super) async fn connected_catalog(
     args: &Cli,
     provider: Provider,
     probe: bool,
+) -> Result<Catalog> {
+    connected_catalog_with_llama_cache(
+        args,
+        provider,
+        probe,
+        super::operation_models::LlamaCachePolicy::ReadWrite,
+    )
+    .await
+}
+
+async fn connected_catalog_with_llama_cache(
+    args: &Cli,
+    provider: Provider,
+    probe: bool,
+    llama_cache: super::operation_models::LlamaCachePolicy,
 ) -> Result<Catalog> {
     let mut models = args.model_profiles.model_ids(&provider);
     if provider.is_google_ai_ultra() {
@@ -411,13 +442,21 @@ pub(super) async fn connected_catalog(
         return Ok(Catalog::static_models(args, provider, models));
     }
     let client = catalog_client(args, &provider, &mut models)?;
-    catalog_with_client(args, provider, probe, models, client).await
+    catalog_with_client(args, provider, probe, models, client, llama_cache).await
 }
 
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
     let models = args.model_profiles.model_ids(&provider);
     let client = args.connect_workspace_relay_catalog(&provider)?;
-    catalog_with_client(args, provider, true, models, Some(client)).await
+    catalog_with_client(
+        args,
+        provider,
+        true,
+        models,
+        Some(client),
+        super::operation_models::LlamaCachePolicy::ReadWrite,
+    )
+    .await
 }
 
 async fn catalog_with_client(
@@ -426,6 +465,7 @@ async fn catalog_with_client(
     probe: bool,
     mut models: Vec<String>,
     client: Option<super::providers::Client>,
+    llama_cache: super::operation_models::LlamaCachePolicy,
 ) -> Result<Catalog> {
     let client = client.map(|client| {
         if provider == Provider::Radius {
@@ -451,7 +491,7 @@ async fn catalog_with_client(
         &provider,
         args.endpoint_for(&provider),
         probe,
-        super::operation_models::LlamaCachePolicy::ReadWrite,
+        llama_cache,
     )
     .await;
     if let Some(discovered) = &llama_chat {
@@ -517,6 +557,19 @@ async fn catalog_with_client(
 }
 
 pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
+    catalogs_with_llama_cache(
+        args,
+        automatic,
+        super::operation_models::LlamaCachePolicy::ReadWrite,
+    )
+    .await
+}
+
+pub(super) async fn catalogs_with_llama_cache(
+    args: &Cli,
+    automatic: bool,
+    llama_cache: super::operation_models::LlamaCachePolicy,
+) -> Result<Vec<Catalog>> {
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -530,7 +583,7 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
             || (provider.id() == "llama.cpp"
                 && args.model_profiles.llama_router(endpoint).is_some())
             || !args.model_profiles.model_ids(&provider).is_empty())
-        .then_some(catalog(args, provider, probe))
+        .then_some(catalog_with_llama_cache(args, provider, probe, llama_cache))
     }))
     .await;
     let mut catalogs = Vec::new();
@@ -550,6 +603,19 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
         return Err(error);
     }
     Ok(catalogs)
+}
+
+pub(super) fn discover_models<T: Send + 'static, F: std::future::Future<Output = Result<T>>>(
+    query: impl FnOnce() -> F + Send + 'static,
+) -> Result<T> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(query())
+    })
+    .join()
+    .map_err(|_| Error::Config("model discovery worker stopped".into()))?
 }
 
 pub(super) fn available_provider_count(catalogs: &[Catalog]) -> usize {
