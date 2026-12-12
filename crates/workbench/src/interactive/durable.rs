@@ -115,11 +115,66 @@ struct Conversation {
     history_pending_answers: HashSet<Uuid>,
     history_assistant_messages: HashSet<Uuid>,
     history_tool_invocations: HashSet<Uuid>,
+    copy_request: Option<CopyRequest>,
+}
+
+struct CopyRequest {
+    id: Uuid,
+    flash_confirmation: bool,
+}
+
+impl CopyRequest {
+    fn apply(
+        self,
+        view: &mut View,
+        mode: Option<TuiMode>,
+        event: &Value,
+        copy: impl FnOnce(&str) -> Result<()>,
+    ) {
+        if event["success"] != true {
+            view.append(
+                event["error"]
+                    .as_str()
+                    .unwrap_or("Could not retrieve the last assistant message"),
+            );
+            return;
+        }
+        let Some(text) = event["data"]["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        else {
+            view.append("No agent messages to copy yet.");
+            return;
+        };
+        match copy(text) {
+            Ok(()) if self.flash_confirmation && mode != Some(TuiMode::Regular) => {
+                view.flash = Some(("Copied!".into(), Instant::now()));
+            }
+            Ok(()) => view.show_status(mode, "Copied last agent message to clipboard".into()),
+            Err(error) => view.append(&error.to_string()),
+        }
+    }
 }
 
 impl Conversation {
     fn busy(&self) -> bool {
         self.active || !self.submissions.is_empty()
+    }
+
+    fn request_copy(&mut self, worker: &mut Companion, flash_confirmation: bool) -> Result<()> {
+        let id = Uuid::new_v4();
+        worker.send(json!({"type":"get_last_assistant_text","id":id}))?;
+        self.copy_request = Some(CopyRequest {
+            id,
+            flash_confirmation,
+        });
+        Ok(())
+    }
+
+    fn copy_selection(&mut self, view: &mut View, text: &str) {
+        // A newer clipboard action supersedes any pending assistant response.
+        self.copy_request = None;
+        view.copy_selected_text(text);
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
@@ -189,10 +244,14 @@ impl Conversation {
         }
         match event["type"].as_str() {
             Some("response") => {
-                let pending = event["id"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .and_then(|id| self.submissions.remove(&id));
+                let id = event["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                if event["command"] == "get_last_assistant_text" {
+                    if let Some(request) = self.copy_request.take_if(|copy| Some(copy.id) == id) {
+                        request.apply(view, args.tui_mode, &event, sessions::copy_text);
+                    }
+                    return;
+                }
+                let pending = id.and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
                     if event["command"] == "get_messages" {
                         self.finish_history(view, args, None, None);
@@ -215,6 +274,9 @@ impl Conversation {
                             && view.session_name.as_deref() != Some(session)
                         {
                             view.clear_streaming_markdown_cache();
+                            if view.session_name.is_some() {
+                                self.copy_request = None;
+                            }
                             view.session_name = Some(session.to_owned());
                             append_session_reference(view);
                         }
@@ -490,8 +552,13 @@ fn restore_queue(view: &mut View, data: &Value) {
     let mut draft = view.draft_message("");
     draft.images.clear();
     let text = if let Some(inputs) = data["inputs"].as_array() {
-        draft.images = inputs.iter().flat_map(message_images).collect();
-        inputs.iter().map(message_text).collect::<Vec<_>>()
+        let mut inputs: Vec<_> = inputs.iter().collect();
+        inputs.sort_by_key(|input| input["inputMode"] == "followUp");
+        draft.images = inputs
+            .iter()
+            .flat_map(|input| message_images(input))
+            .collect();
+        inputs.into_iter().map(message_text).collect::<Vec<_>>()
     } else {
         [&data["steering"], &data["followUp"]]
             .into_iter()
@@ -501,20 +568,24 @@ fn restore_queue(view: &mut View, data: &Value) {
             .map(str::to_owned)
             .collect()
     };
-    if !text.is_empty() {
-        draft.input.content = text.join("\n\n");
-        restore_draft(view, draft);
-    }
+    draft.input.content = text
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    restore_draft(view, draft);
 }
 
 fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
-    let existing = view.editor.take();
-    let content = [input.input.content, existing]
-        .into_iter()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    view.editor.replace(content);
+    if !input.input.content.is_empty() {
+        let existing = view.editor.take();
+        let content = [input.input.content, existing]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        view.editor.replace(content);
+    }
     input.images.append(&mut view.draft_images);
     view.draft_images = input.images;
 }
@@ -710,6 +781,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 }
                 dirty = true;
             }
+            dirty |= view.expire_flash();
             dirty |= view.poll_clipboard();
             // The companion reports changes to the window, not each tick.
             let retry_seconds = view.durable_retry_seconds();
@@ -755,7 +827,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         continue;
                     }
                     if copy_selection_if_requested(&mut view, &args, &keys, key, |view, text| {
-                        view.copy_selected_text(text)
+                        conversation.copy_selection(view, text)
                     }) {
                         continue;
                     }
@@ -774,6 +846,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     }
                     match action {
                         "app.exit" => return Ok(()),
+                        "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
                             view.editor.take();
                             view.draft_images.clear();
@@ -788,6 +861,13 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             worker.send(json!({"type":"abort"}))?;
                         }
                         "tui.input.submit" if view.editor.continued_line() => {}
+                        "tui.input.submit"
+                            if view.editor.text.trim() == "/copy"
+                                && view.draft_images.is_empty() =>
+                        {
+                            view.editor.take();
+                            conversation.request_copy(&mut worker, false)?;
+                        }
                         "tui.input.submit" | "app.message.followUp" => {
                             conversation.submit(
                                 &mut view,
@@ -809,7 +889,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 Some(InputEvent::Event(Event::Mouse(mouse)))
                     if args.tui_mode != Some(TuiMode::Regular) =>
                 {
-                    dirty = view.fullscreen_mouse(mouse, &args);
+                    dirty = view.fullscreen_mouse_with_copy(mouse, &args, |view, text| {
+                        conversation.copy_selection(view, text)
+                    });
                 }
                 Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
                 Some(InputEvent::Event(Event::Resize(_, _))) => {
@@ -872,6 +954,97 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_copy_confirms_in_the_visible_terminal_region() {
+        let event = json!({"success":true,"data":{"text":"answer"}});
+        for (mode, shortcut, flash) in [
+            (TuiMode::Regular, true, false),
+            (TuiMode::Regular, false, false),
+            (TuiMode::Fullscreen, true, true),
+            (TuiMode::Fullscreen, false, false),
+        ] {
+            let mut view = View::default();
+            view.editor.type_character('x');
+            let request = CopyRequest {
+                id: Uuid::new_v4(),
+                flash_confirmation: shortcut,
+            };
+            request.apply(&mut view, Some(mode), &event, |text| {
+                assert_eq!(text, "answer");
+                Ok(())
+            });
+            assert_eq!(view.editor.text, "x");
+            if flash {
+                assert!(view.lines.is_empty());
+                let (message, at) = view.flash.as_mut().unwrap();
+                assert_eq!(message, "Copied!");
+                *at = Instant::now() - Duration::from_secs(3);
+                assert!(view.expire_flash());
+                assert!(view.flash.is_none());
+                assert!(!view.expire_flash());
+            } else {
+                assert!(view.flash.is_none());
+                assert!(matches!(
+                    view.lines.as_slice(),
+                    [Entry::Status(text)] if text == "Copied last agent message to clipboard"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn last_assistant_copy_requires_the_current_request_and_session() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let id = Uuid::new_v4();
+        let request = || CopyRequest {
+            id,
+            flash_confirmation: true,
+        };
+        let failure = |id: Uuid| {
+            json!({"type":"response","command":"get_last_assistant_text","id":id,
+                "success":false,"error":"Copy request failed"})
+        };
+        conversation.copy_request = Some(request());
+        conversation.event(&mut view, &mut args, failure(Uuid::new_v4()));
+        assert!(conversation.copy_request.is_some());
+        assert!(view.lines.is_empty());
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_last_assistant_text","id":id,
+                "success":true,"data":{"text":null}}),
+        );
+        assert!(conversation.copy_request.is_none());
+        assert!(view.lines.iter().any(
+            |entry| matches!(entry, Entry::Notice(text) if text == "No agent messages to copy yet.")
+        ));
+
+        conversation.copy_request = Some(request());
+        conversation.event(&mut view, &mut args, failure(id));
+        assert!(conversation.copy_request.is_none());
+        assert!(
+            view.lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::Notice(text) if text == "Copy request failed"))
+        );
+
+        conversation.copy_request = Some(request());
+        view.session_name = Some(Uuid::new_v4().to_string());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_state","success":true,
+                "data":{"sessionId":Uuid::new_v4()}}),
+        );
+        assert!(conversation.copy_request.is_none());
+        let displayed = view.lines.len();
+        conversation.event(&mut view, &mut args, failure(id));
+        assert_eq!(view.lines.len(), displayed);
+    }
 
     #[test]
     fn legacy_identical_history_and_live_input_are_both_retained() {
@@ -1678,6 +1851,31 @@ mod tests {
         assert!(
             matches!(&view.lines[..], [Entry::Tool {output, numbered_diff: true, finished: true, ..}] if output == "- old\n+ new")
         );
+    }
+
+    #[test]
+    fn restores_steering_before_follow_up_with_images() {
+        let mut view = View::default();
+        view.editor.replace("draft".into());
+        let image = |data| json!({"type":"image", "mimeType":"image/png", "data":data});
+        let draft_image = image("ZHJhZnQ=");
+        view.draft_images
+            .push(serde_json::from_value(draft_image).unwrap());
+        restore_queue(
+            &mut view,
+            &json!({"inputs":[
+                {"inputMode":"followUp", "content":[{"type":"text","text":"follow-up"}, image("Zm9sbG93")]},
+                {"inputMode":"steer", "content":[image("aW1hZ2U=")]},
+                {"inputMode":"steer", "content":[{"type":"text","text":"steer"}, image("c3RlZXI=")]}
+            ]}),
+        );
+        assert_eq!(view.editor.text, "steer\n\nfollow-up\n\ndraft");
+        let images: Vec<_> = view
+            .draft_images
+            .iter()
+            .map(|image| image.data.as_str())
+            .collect();
+        assert_eq!(images, ["aW1hZ2U=", "c3RlZXI=", "Zm9sbG93", "ZHJhZnQ="]);
     }
 
     #[test]

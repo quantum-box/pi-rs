@@ -449,6 +449,12 @@ for the reference ordering and scope behavior.
 
 ## Thinking level
 
+Use `AgentSession::thinking_level()` to restore the selected value in a host
+picker. It reads the effective level on the current branch, including after
+checkout, fork, or reopen, and returns `off` when no level is set. The
+call requires a resolved model binding and a ready journal and makes no model
+request. A Tauri command can call it while holding the host's session lock.
+
 `AgentSession::set_thinking_level` and `cycle_thinking_level` use
 `ThinkingLevelCapabilities` for the current registered provider and model.
 For a legacy provider-less selection, select an explicit provider model first.
