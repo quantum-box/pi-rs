@@ -1,0 +1,444 @@
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
+use std::ops::Range;
+
+use unsafe_libyaml::*;
+
+use super::Parser;
+
+struct TabIndent {
+    marker: usize,
+    tab: usize,
+    parent: usize,
+    indent: usize,
+    content: Range<usize>,
+}
+
+pub(in crate::template_resources) fn repair_implicit_tab_indent(
+    input: &str,
+    source: &str,
+    error: &serde_yaml::Error,
+) -> Option<(String, String)> {
+    let error_index = error.location()?.index();
+    if input.as_bytes().get(error_index) != Some(&b'\t') {
+        return None;
+    }
+    let problem = error.to_string();
+    if !problem.starts_with("found a tab character where an indentation space is expected")
+        || !problem.contains(", while scanning a block scalar")
+    {
+        return None;
+    }
+
+    repair_space_indented_tabs(input, source, error_index)
+        .or_else(|| repair_equal_indent_tab(input, source, error_index))
+}
+
+fn repair_space_indented_tabs(
+    input: &str,
+    source: &str,
+    error_index: usize,
+) -> Option<(String, String)> {
+    // The scanner fails before emitting a scalar token for a leading content
+    // tab. Substitute a non-space byte for the scratch scan to retain offsets.
+    let mut probe = input.as_bytes().to_vec();
+    for line in probe.split_mut(|byte| *byte == b'\n') {
+        if let Some(first @ b'\t') = line.iter_mut().find(|byte| **byte != b' ') {
+            *first = b'x';
+        }
+    }
+    let discover = |probe: &[u8]| {
+        let mut edits = Vec::new();
+        scan_block_scalars(std::str::from_utf8(probe).ok()?, |span, parent| {
+            edits.extend(tab_indent(input, span, parent));
+        })
+        .ok()?;
+        (edits.first()?.tab == error_index).then_some(edits)
+    };
+    let edits = discover(&probe).or_else(|| {
+        // A substitution before flow punctuation can turn whitespace into
+        // YAML content. Retry once with substitutions limited to candidates.
+        if !restore_unrelated_tabs(input, &mut probe, error_index) {
+            return None;
+        }
+        discover(&probe)
+    })?;
+
+    let mut expected = Vec::new();
+    let repaired = rewrite(input, &edits, false, |span| expected.push(span))?;
+
+    // When reducing indentation, the following line could be pulled into
+    // the block. Require the transformed token to end at the same boundary.
+    let mut pending = expected.iter().peekable();
+    scan_block_scalars(&repaired, |span, parent| {
+        if let Some(edit) = pending.peek()
+            && span.start == edit.marker
+            && span.contains(&edit.tab)
+            && parent == edit.parent
+            && edit.end.is_none_or(|end| end == span.end)
+        {
+            pending.next();
+        }
+    })
+    .ok()?;
+    if pending.peek().is_some() {
+        return None;
+    }
+
+    // The metadata pass omits the fence newline. The keep-chomp path may
+    // also trim an all-space line from the validation input.
+    let mut extend_last = false;
+    if let Some(last_deep) = edits
+        .iter()
+        .rev()
+        .find(|edit| edit.indent > edit.parent + 9)
+    {
+        let shared = last_deep.content.end.min(source.len());
+        if source.get(..shared)? != input.get(..shared)?
+            || !matches!(input.get(shared..last_deep.content.end)?, "" | "\n")
+        {
+            return None;
+        }
+        extend_last = last_deep.content.end == input.len()
+            && input.ends_with('\n')
+            && source
+                .strip_prefix(input)
+                .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|byte| byte == b' '));
+    }
+    Some((repaired, rewrite(source, &edits, extend_last, |_| {})?))
+}
+
+fn restore_unrelated_tabs(input: &str, probe: &mut [u8], error_index: usize) -> bool {
+    let mut restored = false;
+    let mut after_header = false;
+    let mut offset = 0;
+    for (original, scratch) in input
+        .split('\n')
+        .zip(probe.split_mut(|byte| *byte == b'\n'))
+    {
+        let start = offset;
+        offset += original.len() + 1;
+        let Some(column) = original.bytes().position(|byte| byte != b' ') else {
+            continue;
+        };
+        if !after_header && start + column != error_index && original.as_bytes()[column] == b'\t' {
+            scratch[column] = b'\t';
+            restored = true;
+        }
+        // This hint only selects scratch substitutions. The existing
+        // token and span checks determine whether an edit can be used.
+        after_header = before_header_comment(original)
+            .split_ascii_whitespace()
+            .last()
+            .is_some_and(is_implicit_marker);
+    }
+    restored
+}
+
+// Skip single-line quoted keys and properties when finding a header comment.
+// This is only a hint for the second scratch scan.
+fn before_header_comment(line: &str) -> &str {
+    let mut bytes = line.bytes().enumerate().peekable();
+    let mut previous = b' ';
+    while let Some((index, byte)) = bytes.next() {
+        if previous.is_ascii_whitespace() {
+            if byte == b'#' {
+                return &line[..index];
+            }
+            if matches!(byte, b'\'' | b'"') {
+                while let Some((_, content)) = bytes.next() {
+                    match (byte, content) {
+                        (b'"', b'\\') => {
+                            bytes.next();
+                        }
+                        (b'\'', b'\'') if bytes.next_if(|&(_, next)| next == b'\'').is_some() => {}
+                        (_, closing) if closing == byte => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        previous = byte;
+    }
+    line
+}
+
+fn is_implicit_marker(marker: &str) -> bool {
+    matches!(marker, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
+fn implicit_block(source: &str) -> Option<(&str, &str)> {
+    let (header, content) = source.split_once('\n')?;
+    is_implicit_marker(header.split_ascii_whitespace().next()?).then_some((header, content))
+}
+
+fn tab_indent(input: &str, span: Range<usize>, parent: usize) -> Option<TabIndent> {
+    let (header, content) = implicit_block(input.get(span.clone())?)?;
+    let mut line_start = span.start + header.len() + 1;
+    let mut blank_indent = 0;
+    for line in content.split_inclusive('\n') {
+        let line_content = line.trim_end_matches('\n');
+        let body = line_content.trim_start_matches(' ');
+        let indent = line_content.len() - body.len();
+        if !body.is_empty() {
+            // Pi rejects an implicit scalar if a leading blank line is more
+            // indented than its first content line.
+            let increment = indent.checked_sub(parent)?;
+            return (body.starts_with('\t') && indent >= blank_indent && increment > 0).then_some(
+                TabIndent {
+                    marker: span.start,
+                    tab: line_start + indent,
+                    parent,
+                    indent,
+                    content: span.start + header.len() + 1..span.end,
+                },
+            );
+        }
+        blank_indent = blank_indent.max(indent);
+        line_start += line.len();
+    }
+    None
+}
+
+struct Expected {
+    marker: usize,
+    tab: usize,
+    parent: usize,
+    end: Option<usize>,
+}
+
+fn rewrite(
+    input: &str,
+    edits: &[TabIndent],
+    extend_last: bool,
+    mut expected: impl FnMut(Expected),
+) -> Option<String> {
+    let mut output = String::with_capacity(input.len() + edits.len());
+    let mut start = 0;
+    for (index, edit) in edits.iter().enumerate() {
+        let increment = edit.indent - edit.parent;
+        let after_marker = edit.marker + 1;
+        output.push_str(input.get(start..after_marker)?);
+        let marker = output.len() - 1;
+        output.push(char::from(b'0' + increment.min(9) as u8));
+        start = after_marker;
+
+        let mut tab = output.len() + (edit.tab - start);
+        let mut end = None;
+        if increment > 9 {
+            let content_end = if extend_last && index + 1 == edits.len() {
+                input.len()
+            } else {
+                edit.content.end.min(input.len())
+            };
+            output.push_str(input.get(start..edit.content.start)?);
+            let content = input.get(edit.content.start..content_end)?;
+            if content.contains(['\u{0085}', '\u{2028}', '\u{2029}']) {
+                return None;
+            }
+            let reduce = increment - 9;
+            let mut line_start = edit.content.start;
+            for line in content.split_inclusive('\n') {
+                let rest = line.trim_start_matches(' ');
+                let spaces = line.len() - rest.len();
+                if !matches!(rest, "" | "\n") && spaces < edit.indent {
+                    return None;
+                }
+                let line_end = line_start + line.len();
+                let mut cut = spaces.min(reduce);
+                if cut == line.len() && line_end == input.len() {
+                    // Keep the unfinished all-space line visible to the metadata
+                    // pass so it can account for the validation fence newline.
+                    cut = cut.saturating_sub(1);
+                }
+                if (line_start..line_end).contains(&edit.tab) {
+                    tab = output.len() + (edit.tab - line_start - cut);
+                }
+                output.push_str(&line[cut..]);
+                line_start = line_end;
+            }
+            start = content_end;
+            end = Some(output.len());
+        }
+        expected(Expected {
+            marker,
+            tab,
+            parent: edit.parent,
+            end,
+        });
+    }
+    output.push_str(input.get(start..)?);
+    Some(output)
+}
+
+enum ScanFailure {
+    Other,
+    BlockTab {
+        marker: usize,
+        tab: usize,
+        parent: usize,
+    },
+}
+
+impl ScanFailure {
+    fn read(parser: &Parser<'_>, parent: usize) -> Self {
+        // SAFETY: the scanner has failed on this live parser. For the matching
+        // scanner error, problem and context point to static C strings.
+        unsafe {
+            let raw = &*parser.raw;
+            if raw.error == YAML_SCANNER_ERROR
+                && !raw.context.is_null()
+                && !raw.problem.is_null()
+                && CStr::from_ptr(raw.context).to_bytes() == b"while scanning a block scalar"
+                && CStr::from_ptr(raw.problem).to_bytes()
+                    == b"found a tab character where an indentation space is expected"
+            {
+                Self::BlockTab {
+                    marker: raw.context_mark.index as usize,
+                    tab: raw.problem_mark.index as usize,
+                    parent,
+                }
+            } else {
+                Self::Other
+            }
+        }
+    }
+}
+
+fn scan_block_scalars(
+    input: &str,
+    mut visit: impl FnMut(Range<usize>, usize),
+) -> Result<(), ScanFailure> {
+    let parser = Parser::new(input).ok_or(ScanFailure::Other)?;
+    let mut indents = Vec::new();
+    loop {
+        let mut token = MaybeUninit::uninit();
+        // SAFETY: the parser and source are live. A successful scan initializes
+        // the token. Read the scalar union only for a scalar, then free it.
+        let (kind, start, end, block_scalar) = unsafe {
+            if yaml_parser_scan(parser.raw, token.as_mut_ptr()).fail {
+                return Err(ScanFailure::read(
+                    &parser,
+                    indents.last().copied().unwrap_or_default(),
+                ));
+            }
+            let mut token = token.assume_init();
+            let kind = token.type_;
+            let start = token.start_mark;
+            let end = token.end_mark;
+            let block_scalar = kind == YAML_SCALAR_TOKEN
+                && matches!(
+                    token.data.scalar.style,
+                    YAML_LITERAL_SCALAR_STYLE | YAML_FOLDED_SCALAR_STYLE
+                );
+            yaml_token_delete(&mut token);
+            (kind, start, end, block_scalar)
+        };
+        match kind {
+            YAML_BLOCK_SEQUENCE_START_TOKEN | YAML_BLOCK_MAPPING_START_TOKEN => {
+                indents.push(start.column as usize);
+            }
+            YAML_BLOCK_END_TOKEN => {
+                indents.pop().ok_or(ScanFailure::Other)?;
+            }
+            YAML_SCALAR_TOKEN if block_scalar => visit(
+                start.index as usize..end.index as usize,
+                indents.last().copied().unwrap_or_default(),
+            ),
+            YAML_STREAM_END_TOKEN => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn repair_equal_indent_tab(
+    input: &str,
+    source: &str,
+    offending_tab: usize,
+) -> Option<(String, String)> {
+    let Err(ScanFailure::BlockTab {
+        marker,
+        tab,
+        parent,
+    }) = scan_block_scalars(input, |_, _| {})
+    else {
+        return None;
+    };
+    if tab != offending_tab || parent == 0 {
+        return None;
+    }
+    let (header, content) = implicit_block(input.get(marker..)?)?;
+    let content_start = marker + header.len() + 1;
+    let mut end = content_start;
+    let mut seen_tab = false;
+    for line in content.split_inclusive('\n') {
+        let line_body = line.strip_suffix('\n').unwrap_or(line);
+        let after_spaces = line_body.trim_start_matches(' ');
+        let spaces = line_body.len() - after_spaces.len();
+        if after_spaces.starts_with('\t') {
+            if !after_spaces
+                .bytes()
+                .all(|byte| matches!(byte, b'\t' | b' '))
+                || spaces < parent
+                || (!seen_tab && (spaces != parent || end + spaces != offending_tab))
+            {
+                return None;
+            }
+            seen_tab = true;
+        } else if !after_spaces.is_empty() {
+            // Pi captures the whitespace run up to the next real token. Keep
+            // the boundary at the start of the following source line.
+            if spaces != 0 {
+                return None;
+            }
+            break;
+        } else if !seen_tab && spaces > parent {
+            return None;
+        }
+        end += line.len();
+    }
+    if !seen_tab {
+        return None;
+    }
+    let (repaired, repaired_end) = lift_whitespace(input, marker, content_start..end, parent)?;
+    let mut verified = false;
+    scan_block_scalars(&repaired, |span, indent| {
+        verified |= span.start == marker && span.end == repaired_end && indent == parent;
+    })
+    .ok()?;
+    if !verified {
+        return None;
+    }
+    let shared = end.min(source.len());
+    if source.get(..shared)? != input.get(..shared)?
+        || !matches!(input.get(shared..end)?, "" | "\n")
+    {
+        return None;
+    }
+    Some((
+        repaired,
+        lift_whitespace(source, marker, content_start..shared, parent)?.0,
+    ))
+}
+
+fn lift_whitespace(
+    input: &str,
+    marker: usize,
+    content: Range<usize>,
+    parent: usize,
+) -> Option<(String, usize)> {
+    let mut lifted = String::with_capacity(input.len());
+    lifted.push_str(input.get(..marker + 1)?);
+    lifted.push('1');
+    lifted.push_str(input.get(marker + 1..content.start)?);
+    for line in input.get(content.clone())?.split_inclusive('\n') {
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        if spaces >= parent {
+            lifted.push(' ');
+        }
+        lifted.push_str(line);
+    }
+    let end = lifted.len();
+    lifted.push_str(input.get(content.end..)?);
+    Some((lifted, end))
+}
