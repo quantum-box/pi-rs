@@ -1532,6 +1532,13 @@ classification, a verbatim tag URI must match without decoding percent escapes.
 The SDK applies these corrections after validation and does not decode binary data.
 Other explicit tags and some numeric spellings can still differ from Pi.
 
+When recovering tab-indented content for a bare document-root string, the SDK
+validates NEL, LS and PS as scalar content, following YAML 1.2. The recovery
+applies to untagged and explicit string roots. The original source retains
+these characters, and the validator still checks the complete YAML document.
+The existing libyaml behavior applies elsewhere, including metadata values and
+other tagged roots.
+
 The SDK preserves serde_yaml's recursion limit: deeply nested frontmatter and
 cyclic aliases are rejected even when Pi can load them. Unlike Pi, it also
 rejects raw NUL characters, which are outside YAML's permitted character set;
