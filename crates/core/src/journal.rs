@@ -7492,6 +7492,11 @@ fn is_ecmascript_whitespace(character: char) -> bool {
     )
 }
 
+/// Trim the ECMAScript whitespace set used by Pi's JavaScript string operations.
+pub fn trim_ecmascript_whitespace(value: &str) -> &str {
+    value.trim_matches(is_ecmascript_whitespace)
+}
+
 /// Normalize a display name using Pi's line-break and ECMAScript whitespace rules.
 pub fn sanitize_session_name(name: &str) -> String {
     name.split(['\r', '\n'])
