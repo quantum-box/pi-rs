@@ -2696,6 +2696,8 @@ mod tests {
 
     #[test]
     fn cancelled_mcp_request_waiting_for_refresh_lock_does_not_commit() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
         use std::time::Duration;
         let directory = tempfile::tempdir().unwrap();
         let store = FileCredentials {
@@ -2714,39 +2716,44 @@ mod tests {
             .open(store.path.with_extension("lock"))
             .unwrap();
         held.lock().unwrap();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let task = runtime.block_on(async move {
+        runtime.block_on(async move {
             let task = tokio::spawn(async move {
                 crate::mcp_refresh::run(async move {
-                    entered_tx.send(()).unwrap();
-                    let _guard = store.acquire_refresh_guard().await.unwrap();
-                    let _ = committed_tx.send(());
+                    let mut acquire = std::pin::pin!(store.acquire_refresh_guard());
+                    poll_fn(|cx| {
+                        assert!(
+                            acquire.as_mut().poll(cx).is_pending(),
+                            "refresh must be waiting for the held lock"
+                        );
+                        Poll::Ready(())
+                    })
+                    .await;
+                    waiting_tx.send(()).unwrap();
+                    let outcome = acquire.await;
+                    let _ = completed_tx.send(outcome.is_ok());
                 })
                 .await
             });
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while entered_rx.try_recv().is_err() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            task.abort_handle()
+            tokio::time::timeout(Duration::from_secs(3), waiting_rx)
+                .await
+                .expect("refresh did not reach the held lock")
+                .expect("refresh ended before waiting");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
         });
-        task.abort();
         drop(runtime);
-        std::thread::sleep(Duration::from_millis(100));
-        held.unlock().unwrap();
-        assert!(
-            committed_rx
-                .recv_timeout(Duration::from_millis(250))
-                .is_err()
+        assert_eq!(
+            completed_rx.recv_timeout(Duration::from_secs(3)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "the cancelled refresh must exit while the lock is still held"
         );
+        held.unlock().unwrap();
     }
 
     #[tokio::test]
