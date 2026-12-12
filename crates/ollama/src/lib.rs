@@ -49,6 +49,7 @@ pub struct Ollama {
     sampling: BTreeMap<String, Value>,
     deployments: Arc<BTreeMap<String, String>>,
     native_probes: bool,
+    bound_context_window: Option<(Arc<str>, u32)>,
     mistral: Option<mistral::Options>,
     progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     reasoning: Option<ReasoningObserver>,
@@ -257,6 +258,7 @@ impl Ollama {
             tool_transcript: None,
             deployments: Arc::default(),
             native_probes: true,
+            bound_context_window: None,
             mistral: None,
             progress: None,
             reasoning: None,
@@ -362,6 +364,12 @@ impl Ollama {
             (None, _) => request,
         };
         request.headers(self.headers.clone())
+    }
+
+    /// Use a route-discovered context window for this model and fit its output allowance.
+    pub fn with_bound_context_window(mut self, model: &str, window: u32) -> Self {
+        self.bound_context_window = (window > 0).then(|| (Arc::from(model), window));
+        self
     }
 
     /// Enable or suppress auxiliary native endpoint probes.
@@ -1252,7 +1260,18 @@ impl Model for Ollama {
         )
     }
 
+    fn fit_output_to_context(&self, model: &str) -> bool {
+        self.bound_context_window
+            .as_ref()
+            .is_some_and(|(bound, _)| bound.as_ref() == model)
+    }
+
     async fn context_window(&self, model: &str) -> Option<u32> {
+        if let Some((bound, window)) = &self.bound_context_window
+            && bound.as_ref() == model
+        {
+            return Some(*window);
+        }
         let value = self.running_models().await?;
         running_context_window(&value, model)
     }
