@@ -112,6 +112,18 @@ async fn selected_thinking_level(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn thinking_options(
+    session: tauri::State<'_, tokio::sync::Mutex<AgentSession>>,
+    catalog: tauri::State<'_, pi_rs_core::ModelCatalog>,
+) -> Result<Option<pi_rs_core::SessionThinkingOptions>, String> {
+    session
+        .lock()
+        .await
+        .thinking_options(&catalog)
+        .map_err(|error| error.to_string())
+}
+
 #[test]
 fn mock_ipc_reads_the_effective_thinking_level() {
     let mut session = SessionBuilder::new(Arc::new(Fixture), "fixture-model")
@@ -139,9 +151,31 @@ fn mock_ipc_reads_the_effective_thinking_level() {
     ))
     .unwrap();
 
+    let mut models = pi_rs_core::ModelCatalogBuilder::new();
+    models
+        .register_with_info(
+            caps.provider,
+            caps.model,
+            Arc::new(Fixture),
+            pi_rs_core::CatalogModelInfo {
+                reasoning: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .set_thinking_levels(
+            caps.provider,
+            caps.model,
+            caps.levels.iter().map(|s| s.to_string()),
+        )
+        .unwrap();
     let app = tauri::test::mock_builder()
+        .manage(models.build())
         .manage(tokio::sync::Mutex::new(session))
-        .invoke_handler(tauri::generate_handler![selected_thinking_level])
+        .invoke_handler(tauri::generate_handler![
+            selected_thinking_level,
+            thinking_options
+        ])
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -153,6 +187,17 @@ fn mock_ipc_reads_the_effective_thinking_level() {
     )
     .unwrap();
     assert_eq!(response.deserialize::<String>().unwrap(), "high");
+    let options =
+        tauri::test::get_ipc_response(&webview, request("thinking_options", serde_json::json!({})))
+            .unwrap();
+    assert_eq!(
+        options.deserialize::<serde_json::Value>().unwrap(),
+        serde_json::json!({
+            "provider": "fixture-provider", "model": "fixture-model",
+            "level": "high", "supportsThinking": true,
+            "levels": ["off", "high"], "levelsDeclared": true,
+        })
+    );
 }
 
 #[test]

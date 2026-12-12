@@ -455,6 +455,23 @@ checkout, fork, or reopen, and returns `off` when no level is set. The
 call requires a resolved model binding and a ready journal and makes no model
 request. A Tauri command can call it while holding the host's session lock.
 
+Use `session.thinking_options(&catalog)?` for a single serializable picker
+snapshot. Pass the host's current catalog. A Tauri command can return
+`Option<SessionThinkingOptions>` directly. A provider-less selection or a
+model outside the catalog returns `None`. An unavailable session or an
+unreconciled model returns the same error as `thinking_level()`.
+
+The result preserves the effective `level` even if the catalog has changed.
+The `provider` and `model` identify the selection. `supportsThinking` reflects
+the optional reasoning flag. When `levelsDeclared` is true, `levels` keeps
+the host's order, including an empty list. Otherwise a known reasoning
+flag gives Pi's display defaults of `off` through `high` or just `off` for a
+non-reasoning model. An unknown flag without a list yields `null` for
+`levels`. These defaults leave `catalog.thinking_levels` unchanged.
+Check the host's binding policy before enabling choices. In particular,
+a reasoning model from a file still needs a declared map for
+`ModelFileSnapshot::bind_thinking`.
+
 `AgentSession::set_thinking_level` and `cycle_thinking_level` use
 `ThinkingLevelCapabilities` for the current registered provider and model.
 For a legacy provider-less selection, select an explicit provider model first.
