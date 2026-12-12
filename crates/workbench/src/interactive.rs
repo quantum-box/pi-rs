@@ -4617,7 +4617,6 @@ impl View {
                 )));
             }
             rendered_parts.extend(truncation_notice.map(ToolPart::TruncationNotice));
-            *parts = rendered_parts;
             let diff = match outcome {
                 pi_rs::Outcome::SucceededWithDetails { details, .. }
                 | pi_rs::Outcome::TextResult {
@@ -4634,15 +4633,6 @@ impl View {
             };
             *numbered_diff = diff.is_some();
             *output = diff.map_or_else(|| display_tool_result(outcome), str::to_owned);
-            if name == "codemode"
-                && let Some(text) = nested_progress
-            {
-                if parts.is_empty() {
-                    parts.push(ToolPart::Text(output.clone()));
-                }
-                output.insert_str(0, &format!("{text}\n"));
-                parts.insert(0, ToolPart::Text(text));
-            }
             *failed = !matches!(
                 outcome,
                 pi_rs::Outcome::Succeeded(_)
@@ -4656,6 +4646,37 @@ impl View {
                         ..
                     }
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
+            if name == "edit" {
+                for part in std::mem::take(parts) {
+                    if let ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                        ..
+                    } = &part
+                        && (*omitted || *failed)
+                    {
+                        let diagnostic = match outcome {
+                            pi_rs::Outcome::Failed(reason) => reason.as_str(),
+                            _ => output.as_str(),
+                        };
+                        if *is_error && text == diagnostic {
+                            output.clear();
+                        }
+                        rendered_parts.push(part);
+                    }
+                }
+            }
+            *parts = rendered_parts;
+            if name == "codemode"
+                && let Some(text) = nested_progress
+            {
+                if parts.is_empty() {
+                    parts.push(ToolPart::Text(output.clone()));
+                }
+                output.insert_str(0, &format!("{text}\n"));
+                parts.insert(0, ToolPart::Text(text));
+            }
             *finished = true;
         }
     }
@@ -4789,6 +4810,25 @@ render_call_id: None,
                 self.streaming_tools.clear();
             }
             Some("compaction_end") => self.summarizing = false,
+            Some("internal_edit_preview") => {
+                if let (Some(operation), Some(text)) =
+                    (value["operationId"].as_str(), value["text"].as_str())
+                    && let Some(Entry::Tool { parts, .. }) = self.lines.iter_mut().rev().find(|entry| {
+                        matches!(entry, Entry::Tool { id, name, finished: false, .. }
+                            if id == operation && name == "edit")
+                    })
+                {
+                    parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
+                    parts.push(ToolPart::EditPreview {
+                        text: text.to_owned(),
+                        is_error: value["isError"] == true,
+                        omitted: value["omitted"] == true,
+                        awaiting_frame: (value["awaitFrame"] == true)
+                            .then(|| operation.parse().ok())
+                            .flatten(),
+                    });
+                }
+            }
             Some("tool_execution_update") => {
                 if !self.render_tool_progress(value) {
                     self.update_tool_progress(value);
@@ -5269,7 +5309,56 @@ render_call_id: None,
         true
     }
 
-    fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
+    fn apply_regular_overlay(active: &mut Vec<Line>, overlay: Vec<Line>, width: usize) {
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
+    }
+
+    fn take_presented_edit_previews<'a>(
+        entries: &mut [Entry],
+        lines: impl IntoIterator<Item = &'a Line>,
+    ) -> BTreeSet<uuid::Uuid> {
+        let operations: BTreeSet<_> = lines
+            .into_iter()
+            .filter_map(|line| line.edit_preview_frame)
+            .collect();
+        if !operations.is_empty() {
+            for entry in entries {
+                if let Entry::Tool { parts, .. } = entry {
+                    for part in parts {
+                        if let ToolPart::EditPreview { awaiting_frame, .. } = part
+                            && awaiting_frame
+                                .is_some_and(|operation| operations.contains(&operation))
+                        {
+                            *awaiting_frame = None;
+                        }
+                    }
+                }
+            }
+        }
+        operations
+    }
+
+    fn draw(
+        &mut self,
+        args: &Cli,
+        theme: &Theme,
+        busy: bool,
+        keys: &Keys,
+    ) -> Result<BTreeSet<uuid::Uuid>> {
         let _strike_budget = crate::ui::strike::frame_budget();
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.expand_key = keys.first_binding("app.tools.expand");
@@ -5306,7 +5395,7 @@ render_call_id: None,
                 }
             }
             output.finish()?;
-            return Ok(());
+            return Ok(Default::default());
         }
         self.fullscreen_width = width;
         let scrollbar_mode = args
@@ -5613,7 +5702,10 @@ render_call_id: None,
             }
         }
         out.finish()?;
-        Ok(())
+        Ok(Self::take_presented_edit_previews(
+            &mut self.lines,
+            &lines[start..end],
+        ))
     }
     fn finish_regular(&mut self) -> Result<()> {
         if self.regular.started {
@@ -5861,7 +5953,7 @@ render_call_id: None,
         busy: bool,
         keys: &Keys,
         color_mode: ColorMode,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<uuid::Uuid>> {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
         let screen_rows = usize::from(height.max(1));
@@ -6005,21 +6097,7 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
-        if !overlay.is_empty() {
-            // Composite only the mutable body. Popup rows must never become history.
-            let covered = 0..overlay.len();
-            let columns = 0..width;
-            for (row, line) in active.iter_mut().enumerate() {
-                if line
-                    .image
-                    .as_ref()
-                    .is_some_and(|image| image.intersects(row, &covered, &columns))
-                {
-                    line.image = None;
-                }
-            }
-            active.splice(..covered.end.min(active.len()), overlay);
-        }
+        Self::apply_regular_overlay(&mut active, overlay, width);
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -6070,7 +6148,7 @@ render_call_id: None,
                 self.regular.committed_rows += 1;
             }
         }
-        if committing {
+        let scrollback_start = if committing {
             let already_written = self.regular.live_prefix.len();
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
@@ -6082,14 +6160,19 @@ render_call_id: None,
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+            0
         } else {
-            for line in &live_prefix[self.regular.live_prefix.len()..] {
+            // The overlay replaces only mutable rows. Fresh transcript rows
+            // can reach scrollback even while a picker or dialog is open.
+            let start = self.regular.live_prefix.len();
+            for line in &live_prefix[start..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
-        }
+            start
+        };
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
@@ -6152,7 +6235,11 @@ render_call_id: None,
         }
         self.regular.started = true;
         out.finish()?;
-        Ok(())
+        let scrollback = &self.regular.live_prefix[scrollback_start..];
+        Ok(Self::take_presented_edit_previews(
+            &mut self.lines,
+            scrollback.iter().chain(&active),
+        ))
     }
 }
 
@@ -8446,7 +8533,14 @@ pub(super) async fn run(
                     .status_refresh_wait(now, last_frame, frame_interval)
                     .is_zero())
         {
-            view.draw(&args, &theme, busy, &keys)?;
+            let presented = view.draw(&args, &theme, busy, &keys)?;
+            if let Some(active) = &mut worker {
+                for operation in presented {
+                    let _ = active.send(json!({
+                        "type": "edit_preview_presented", "operation_id": operation,
+                    }));
+                }
+            }
             dirty = false;
             last_frame = Instant::now();
             if !radius_startup_checked
@@ -10456,8 +10550,8 @@ fn finish_model_selector(
         );
     }
 
-    let provider =
-        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
+    let provider = super::model_selection::qualified_model(&query, &args.model_profiles)
+        .map(|(provider, _)| provider);
     let mut picker = Picker::select_models(models, presentation, query.clone());
     if let Some(provider) = provider
         && !picker.focus_model_provider(provider.id())
@@ -13602,7 +13696,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let models = vec![
+            "relay/query-v2".to_owned(),
+            "gateway/relay/query".to_owned(),
+        ];
         let mut view = View::default();
         let keys = Keys::default();
 
@@ -13610,12 +13707,16 @@ mod tests {
             ("relay/query", "relay/query-v2"),
             ("query", "gateway/relay/query"),
         ] {
-            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into())
+                .unwrap();
             let picker = view.picker.as_mut().unwrap();
-            assert!(matches!(
-                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
-                Input::Select(Selection::Model(model)) if model == expected
-            ), "{query}");
+            assert!(
+                matches!(
+                    picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                    Input::Select(Selection::Model(model)) if model == expected
+                ),
+                "{query}"
+            );
         }
     }
 
@@ -16883,6 +16984,203 @@ exit {exit}
         assert!(
             matches!(view.lines[0], Entry::Tool { ref output, finished: true, .. } if output == "done")
         );
+    }
+
+    #[test]
+    fn covered_edit_preview_waits_until_a_row_is_presented() {
+        use super::*;
+
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation.to_string(),"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation.to_string(),
+            "text":"-1 before\n+1 after","awaitFrame":true
+        }));
+        let theme = crate::ui::theme::Theme::system();
+        let render =
+            |view: &View| view.lines[0].render(&theme, 80, false, true, Default::default());
+        let mut active = render(&view);
+        assert!(
+            active
+                .iter()
+                .any(|line| line.edit_preview_frame == Some(operation))
+        );
+        let overlay = vec![Line::default(); active.len()];
+        View::apply_regular_overlay(&mut active, overlay, 80);
+        assert!(View::take_presented_edit_previews(&mut view.lines, &active).is_empty());
+
+        let uncovered = render(&view);
+        assert_eq!(
+            View::take_presented_edit_previews(&mut view.lines, &uncovered),
+            BTreeSet::from([operation])
+        );
+        let next = render(&view);
+        assert!(View::take_presented_edit_previews(&mut view.lines, &next).is_empty());
+    }
+
+    #[test]
+    fn edit_preview_is_complete_in_both_expansion_states_and_settles_once() {
+        use super::*;
+
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"duplicate","name":"edit","arguments":"{}"}},
+                {"operation_id":"other","call":{"id":"duplicate","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        let diff = (1..=12)
+            .map(|i| format!("+{i:2} preview-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview = json!({"type":"internal_edit_preview","operationId":"edit-op","text":diff});
+        view.receive(&preview);
+        let theme = crate::ui::theme::Theme::system();
+        let text = |view: &View, index: usize, expanded| {
+            view.lines[index]
+                .render(&theme, 80, expanded, true, Default::default())
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"Edit preview omitted: preview exceeded the time limit.",
+            "omitted":true}),
+        );
+        assert!(text(&view, 1, false).contains("preview exceeded the time limit"));
+        assert!(
+            matches!(&view.lines[1], Entry::Tool { parts, .. } if matches!(
+                parts.as_slice(), [ToolPart::EditPreview { omitted: true, is_error: false, .. }]
+            ))
+        );
+        let collapsed = text(&view, 0, false);
+        assert!(collapsed.contains("preview-12"));
+        assert_eq!(collapsed, text(&view, 0, true));
+        assert!(!text(&view, 1, false).contains("preview-12"));
+
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::SucceededWithDetails {
+                output: "done".into(),
+                details: json!({"diff":"+1 final-diff"}),
+            },
+            None,
+        );
+        view.receive(&preview);
+        let finished = text(&view, 0, false);
+        assert_eq!(finished.matches("final-diff").count(), 1);
+        assert!(!finished.contains("preview-"));
+
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"match failed","isError":true}),
+        );
+        view.finish_tool(
+            "other",
+            &pi_rs::Outcome::Failed("match failed".into()),
+            None,
+        );
+        assert_eq!(text(&view, 1, false).matches("match failed").count(), 1);
+    }
+
+    #[test]
+    fn edit_preview_error_survives_a_call_only_renderer() {
+        use super::*;
+
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"edit-op",
+            "text":"edit match failed","isError":true}),
+        );
+        let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+            panic!("expected edit entry")
+        };
+        *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+            call: Some(pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom call".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::Failed("edit match failed".into()),
+            None,
+        );
+        let text = view.lines[0]
+            .render(&Theme::system(), 80, false, true, Default::default())
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("custom call"), "{text}");
+        assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn omitted_edit_preview_survives_custom_renderer_and_completion() {
+        use super::*;
+
+        for fail in [false, true] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(
+                &json!({"type":"internal_edit_preview","operationId":"edit-op",
+                "text":"Edit preview omitted: preview exceeded the time limit.","omitted":true}),
+            );
+            let rows = || pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom renderer".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            };
+            if let Entry::Tool { rendered, .. } = &mut view.lines[0] {
+                *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                    shell: pi_rs::ToolRenderShell::SelfFramed,
+                    call: Some(rows()),
+                    result: Some(rows()),
+                }));
+            }
+            let visible = |view: &View| {
+                view.lines[0]
+                    .render(&Theme::system(), 80, false, true, Default::default())
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            assert!(visible(&view).contains("preview exceeded the time limit"));
+            let outcome = if fail {
+                pi_rs::Outcome::Failed("edit failed".into())
+            } else {
+                pi_rs::Outcome::Succeeded("done".into())
+            };
+            view.finish_tool("edit-op", &outcome, None);
+            let after = visible(&view);
+            assert_eq!(after.matches("preview exceeded the time limit").count(), 1);
+            assert!(after.contains("custom renderer"));
+        }
     }
 
     #[test]

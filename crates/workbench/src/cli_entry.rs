@@ -5,6 +5,51 @@ fn main() {
         // or any child process starts. The token must never reach a child.
         unsafe { std::env::remove_var(program_resume::TOKEN_ENV) };
     }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-edit-preview"))
+    {
+        let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
+            use std::io::{BufRead, Read};
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let mut input = std::io::BufReader::new(std::io::stdin());
+                let mut request = String::new();
+                if input.read_line(&mut request).is_ok() && sender.send(request).is_ok() {
+                    let mut buffer = [0; 1];
+                    while matches!(input.read(&mut buffer), Ok(n) if n != 0) {}
+                }
+                #[cfg(unix)]
+                unsafe {
+                    libc::_exit(1)
+                }
+                #[cfg(not(unix))]
+                std::process::exit(1);
+            });
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(|| {
+                loop {
+                    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+                    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+                        unsafe { libc::_exit(1) }
+                    }
+                    let usage = unsafe { usage.assume_init() };
+                    if usage.ru_maxrss > 256 * 1024 * 1024 {
+                        unsafe { libc::_exit(1) }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            let request = receiver.recv()?;
+            let (workspace, args): (PathBuf, Value) = serde_json::from_str(&request)?;
+            let result = pi_rs_workbench::coding::preview_local_edit(&workspace, &args);
+            serde_json::to_writer(std::io::stdout().lock(), &result)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let resume_token = resume_token.and_then(|token| token.into_string().ok());
     let (argv, agent_dir) = match agent_dir_arg::take(std::env::args_os().collect()) {
         Ok(value) => value,

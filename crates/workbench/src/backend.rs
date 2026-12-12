@@ -93,6 +93,9 @@ enum Request {
         args: serde_json::Value,
         options: ToolRenderOptions,
     },
+    EditPreviewPresented {
+        operation_id: Uuid,
+    },
     HttpIdleTimeoutChanged,
     RenderTranscriptExtension {
         id: Uuid,
@@ -313,6 +316,7 @@ struct ReaderControls {
     rpc_phase: Option<Arc<super::process::RpcPhase>>,
     trace: bool,
     terminal_managed: bool,
+    edit_preview_frames: Option<Arc<runtime::EditPreviewFrames>>,
     shell: ShellRunner,
 }
 
@@ -1111,6 +1115,17 @@ async fn run_worker(
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
+    let edit_preview_frames =
+        (args.terminal_managed_worker && args.stdin_control && args.mode.is_none())
+            .then(|| Arc::new(runtime::EditPreviewFrames::default()));
+    if let Some(frames) = &edit_preview_frames {
+        runtime
+            .registry
+            .set_authorized_tool_preview(Arc::new(runtime::EditPreview::new(
+                args.workspace.clone(),
+                frames.clone(),
+            )));
+    }
     let active = Arc::new(Mutex::new(ControlState::default()));
     let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
         super::process::RpcPhase::open()?.map(Arc::new)
@@ -1157,6 +1172,7 @@ async fn run_worker(
             rpc_phase: rpc_phase.clone(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
+            edit_preview_frames,
             shell: ShellRunner {
                 cwd: args.workspace.clone(),
                 tools: Arc::new(
@@ -2677,6 +2693,7 @@ fn read_requests(
         rpc_phase,
         trace,
         terminal_managed,
+        edit_preview_frames,
         snapshot,
         render_transcript,
         shell,
@@ -3169,6 +3186,11 @@ fn read_requests(
                     output(json!({"type":"extension_ui_theme_claim","id":id,"theme":theme}));
                 }
                 Request::ExtensionUiResponse { id, value } => ui.resolve(id, value),
+                Request::EditPreviewPresented { operation_id } => {
+                    if let Some(frames) = &edit_preview_frames {
+                        frames.presented(operation_id);
+                    }
+                }
                 request @ (Request::Steer { .. }
                 | Request::Followup { .. }
                 | Request::QueueInput { .. }

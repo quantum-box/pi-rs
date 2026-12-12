@@ -149,6 +149,8 @@ pub struct Line {
     pub spans: Vec<Span>,
     pub background: Option<Color>,
     pub image: Option<super::images::Placement>,
+    // Carried only by live preview rows until the frontend flushes their frame.
+    pub(crate) edit_preview_frame: Option<uuid::Uuid>,
 }
 impl Line {
     pub fn plain(text: &str, color: Color) -> Self {
@@ -156,6 +158,7 @@ impl Line {
             spans: vec![Span::new(text, color)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn themed(text: &str, theme: &Theme, role: &str) -> Self {
@@ -163,6 +166,7 @@ impl Line {
             spans: vec![Span::themed(text, theme, role)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn style_bytes(&mut self, bytes: Range<usize>, style: impl Fn(&mut Span)) {
@@ -381,6 +385,12 @@ pub enum ToolPart {
     Text(String),
     Warning(String),
     TruncationNotice(String),
+    EditPreview {
+        text: String,
+        is_error: bool,
+        omitted: bool,
+        awaiting_frame: Option<uuid::Uuid>,
+    },
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
 
@@ -921,7 +931,24 @@ impl Entry {
                 let shell_output = matches!(name.as_str(), "bash" | "bash (excluded)")
                     .then(|| strip_shell_ansi(output));
                 let output = shell_output.as_deref().unwrap_or(output);
-                let role = if *failed {
+                let preview = parts.iter().find_map(|part| match part {
+                    ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                        awaiting_frame,
+                    } => Some((text, *is_error, *omitted, *awaiting_frame)),
+                    _ => None,
+                });
+                let role = if let Some((_, is_error, omitted, _)) = preview.filter(|_| !*finished) {
+                    if omitted {
+                        "toolPendingBg"
+                    } else if is_error {
+                        "toolErrorBg"
+                    } else {
+                        "toolSuccessBg"
+                    }
+                } else if *failed {
                     "toolErrorBg"
                 } else if *finished {
                     "toolSuccessBg"
@@ -951,7 +978,7 @@ impl Entry {
                     .and_then(|rendered| rendered.call.as_ref())
                 {
                     Some(call) => extension_rows(call, theme, inner),
-                    None if *numbered_diff => {
+                    None if *numbered_diff || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
                         tool.bold = true;
                         let path = arguments
@@ -971,6 +998,29 @@ impl Entry {
                 let custom_result = rendered
                     .as_ref()
                     .and_then(|rendered| rendered.result.as_ref());
+                if let Some((text, is_error, omitted, awaiting_frame)) = preview
+                    && (!*finished
+                        || omitted
+                        || (is_error && custom_result.is_none())
+                        || rendered
+                            .as_ref()
+                            .is_none_or(|rendered| rendered.call.is_none()))
+                {
+                    let first = lines.len();
+                    if omitted {
+                        lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
+                    } else if is_error {
+                        lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
+                    } else {
+                        lines.extend(super::diff::render_numbered(text, theme, inner));
+                    }
+                    if !*finished && awaiting_frame.is_some() {
+                        for line in &mut lines[first..] {
+                            line.edit_preview_frame = awaiting_frame;
+                        }
+                    }
+                    lines.push(Line::default());
+                }
                 if let Some(result) = custom_result {
                     lines.extend(extension_rows(result, theme, inner));
                     if let Some((protocol, limit)) = options.inline_images {
@@ -990,7 +1040,7 @@ impl Entry {
                     let has_warning = parts
                         .iter()
                         .any(|part| matches!(part, ToolPart::Warning(_)));
-                    let limit = if expand_tools {
+                    let limit = if expand_tools || preview.is_some() {
                         output_lines.len()
                     } else if has_warning {
                         0
@@ -998,7 +1048,15 @@ impl Entry {
                         10
                     };
                     let render_text = |text: &str, lines: &mut Vec<Line>| {
-                        if name == "edit" {
+                        if name == "edit" && *failed && preview.is_some() {
+                            for line in text.split('\n') {
+                                let mut rows = wrap(&[Span::themed(line, theme, "error")], inner);
+                                for row in &mut rows {
+                                    row.background = Some(theme.color("toolErrorBg"));
+                                }
+                                lines.extend(rows);
+                            }
+                        } else if name == "edit" {
                             lines.extend(super::diff::render(text, theme, inner));
                         } else {
                             for text in text.split('\n') {
@@ -1018,7 +1076,9 @@ impl Entry {
                         for part in parts {
                             match part {
                                 ToolPart::Text(text) => render_text(text, &mut lines),
-                                ToolPart::Warning(_) | ToolPart::TruncationNotice(_) => {}
+                                ToolPart::Warning(_)
+                                | ToolPart::TruncationNotice(_)
+                                | ToolPart::EditPreview { .. } => {}
                                 ToolPart::Image(image) => {
                                     if let Some(rows) = image.lines(width, limit, padding, protocol)
                                     {
