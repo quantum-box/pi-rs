@@ -7421,6 +7421,7 @@ fn completed_overflow_summary(
                         | Event::InputQueueCleared { .. }
                         | Event::QueueModeSelected { .. }
                         | Event::CustomMessageQueued { .. }
+                        | Event::UsageRecorded { .. }
                 )
             })
         {
@@ -8094,9 +8095,7 @@ impl CallbackWrite {
             {
                 let before = session.records().len();
                 session.append_custom_message(input.message)?;
-                for record in &session.records()[before..] {
-                    observer(Notification::Committed(record));
-                }
+                notify_commits_since(session, before, observer);
                 Ok(())
             }
             Self::Message(input) => queue_custom_message(session, input, observer),
@@ -9357,8 +9356,16 @@ mod metadata_scope_tests {
 }
 
 fn commit(session: &mut Session, event: Event, observer: &mut Observer<'_>) -> Result<()> {
-    observer(Notification::Committed(session.append(event)?));
+    let before = session.records().len();
+    session.append(event)?;
+    notify_commits_since(session, before, observer);
     Ok(())
+}
+
+fn notify_commits_since(session: &Session, before: usize, observer: &mut Observer<'_>) {
+    for record in &session.records()[before..] {
+        observer(Notification::Committed(record));
+    }
 }
 
 fn commit_compaction_record(
@@ -12329,7 +12336,7 @@ mod tree_tests {
 
     #[test]
     fn saved_summary_is_not_reused_after_context_or_model_change() {
-        for changed_model in [false, true] {
+        for (changed_model, retried) in [(false, false), (true, false), (false, true)] {
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
             let run_id = Uuid::new_v4();
             let summary_id = Uuid::new_v4();
@@ -12346,26 +12353,42 @@ mod tree_tests {
                     entry: serde_json::json!({"requestId":Uuid::new_v4()}),
                 })
                 .unwrap();
-            session
-                .append(Event::SourceEntry {
-                    format: "pi-rs:overflow-retention-v1".into(),
-                    entry: serde_json::json!({"boundary":null,"keepTurns":1,"splitTurn":false}),
-                })
-                .unwrap();
-            session
-                .append(Event::ModelRequested {
-                    model: if changed_model { "other" } else { "fixture" }.into(),
-                    messages: 1,
-                    tools: 0,
-                    max_output_tokens: 16,
-                    request_id: Some(summary_id),
-                    context_head: None,
-                    context_sha256: None,
-                    context_transformed: None,
-                    context_configuration_sha256: None,
-                    tool_decision: None,
-                })
-                .unwrap();
+            let plan = Event::SourceEntry {
+                format: "pi-rs:overflow-retention-v1".into(),
+                entry: serde_json::json!({"boundary":null,"keepTurns":1,"splitTurn":false}),
+            };
+            let request = |id| Event::ModelRequested {
+                model: if changed_model { "other" } else { "fixture" }.into(),
+                messages: 1,
+                tools: 0,
+                max_output_tokens: 16,
+                request_id: Some(id),
+                context_head: None,
+                context_sha256: None,
+                context_transformed: None,
+                context_configuration_sha256: None,
+                tool_decision: None,
+            };
+            if retried {
+                let retry_id = Uuid::new_v4();
+                session.append(plan.clone()).unwrap();
+                session.append(request(retry_id)).unwrap();
+                session
+                    .append(Event::ModelFinished {
+                        request_id: retry_id,
+                        metadata: Default::default(),
+                        usage: UsageReport::Unconfirmed,
+                        failure: Some(ModelFailure::Retryable),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+                session
+                    .append_usage(command_usage(Some("reported during backoff".into())))
+                    .unwrap();
+            }
+            session.append(plan).unwrap();
+            session.append(request(summary_id)).unwrap();
             session
                 .append(Event::ModelFinished {
                     request_id: summary_id,

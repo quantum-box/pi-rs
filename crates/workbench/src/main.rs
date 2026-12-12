@@ -3638,7 +3638,10 @@ async fn execute(
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     result = registry.prepare_input_in_session(event, &mut session, &mut observer) => result?,
                 };
-                let Some(prepared) = prepared else { continue };
+                let Some(prepared) = prepared else {
+                    run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
+                    continue;
+                };
                 *prompt = prepared.text;
                 images = prepared.images;
             }

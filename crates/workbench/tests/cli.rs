@@ -15086,6 +15086,11 @@ else:
         assert frame['has_usage_records']
         print(json.dumps({'type':'append_usage','record':{**record,'note':note}}),flush=True)
         assert json.loads(sys.stdin.readline())=={'Ok':None}
+        if note=='input' and os.getenv('PI_USAGE_FIXTURE_TRIGGER_INPUT'):
+            assert frame['has_custom_messages']
+            print(json.dumps({'type':'send_message','delivery':'triggerTurn',
+                 'message':{'customType':'fixture','content':'trigger from input','display':False}}),flush=True)
+            assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'complete','response':{'Ok':result}}),flush=True)
 "##,
     )
@@ -15111,6 +15116,12 @@ else:
             &["extension", "usage-fixture", "account_and_run"][..],
             &["startup", "discovery", "command", "discovery", "shutdown"][..],
         ),
+        (
+            "input_then_run",
+            "json",
+            &["handled prompt"][..],
+            &["startup", "discovery", "input", "shutdown"][..],
+        ),
         ("rpc", "rpc", &[][..], &["startup", "discovery"][..]),
         ("rpc_recovery", "rpc", &[][..], &["discovery"][..]),
     ] {
@@ -15132,7 +15143,7 @@ else:
             writeln!(file, "{}", serde_json::to_string(&marker).unwrap()).unwrap();
         }
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
-        let server = if name == "command_then_run" {
+        let server = if matches!(name, "command_then_run" | "input_then_run") {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
             std::fs::write(
@@ -15145,6 +15156,10 @@ else:
             )
             .unwrap();
             command.args(["--provider", "fixture"]);
+            if name == "input_then_run" {
+                command.args(["--model", "fixture"]);
+                command.env("PI_USAGE_FIXTURE_TRIGGER_INPUT", "1");
+            }
             Some(std::thread::spawn(move || {
                 let (mut socket, mut reader) = handle_proxy_requests(
                     listener,
@@ -15263,6 +15278,18 @@ else:
             String::from_utf8_lossy(&result.stderr)
         );
         let journal = Session::open_existing(&path).unwrap();
+        if name == "input_then_run" {
+            assert!(journal.pending_custom_trigger().is_none());
+            assert!(journal.records().iter().any(|record| {
+                matches!(
+                    record.event,
+                    pi_rs::Event::Run {
+                        state: pi_rs::RunState::Completed,
+                        ..
+                    }
+                )
+            }));
+        }
         if name == "rpc_recovery" {
             assert!(
                 journal

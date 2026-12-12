@@ -148,7 +148,6 @@ impl Runtime {
                 )
                 .await
         } else {
-            let mut usage_entries = super::backend::JsonUsageEntries::new(args);
             self.registry
                 .discover_resources_in_session(
                     &event,
@@ -158,7 +157,6 @@ impl Runtime {
                         if let Some(observer) = &mut observer {
                             observer(event);
                         } else {
-                            usage_entries.observe(args, &event);
                             super::observe(event, args.trace);
                         }
                     },

@@ -1908,6 +1908,7 @@ async fn run_worker(
                             result = runtime.registry.prepare_input_in_session(event, session, &mut observer) => result?,
                         };
                         let Some(prepared) = prepared else {
+                            pending_discovery_trigger = session.pending_custom_trigger();
                             return Ok(());
                         };
                         content = Some(prepared.text);

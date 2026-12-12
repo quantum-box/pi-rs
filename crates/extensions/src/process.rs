@@ -4755,6 +4755,7 @@ async fn dispatch_inner(
                 || host.supports_custom_messages()
                 || host.supports_custom_entries()
                 || host.supports_custom_entry_read()
+                || host.supports_usage_records()
             {
                 let result = extension
                     .lifecycle_with_host(&event, state.as_ref(), host.clone())
@@ -7303,6 +7304,63 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
         let response = dispatch(extension, request).await.unwrap();
         assert_eq!(response["entries"][0], entry);
         assert_eq!(response["continue"], false);
+    }
+
+    #[tokio::test]
+    async fn startup_dispatch_accepts_a_usage_only_host() {
+        struct Hook;
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "usage-only-startup"
+            }
+
+            async fn lifecycle(
+                &self,
+                _: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                Err("startup discarded its usage host".into())
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                _: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> ExtensionResult<()> {
+                assert!(host.supports_usage_records());
+                Ok(())
+            }
+        }
+
+        struct UsageOnly;
+        #[async_trait::async_trait]
+        impl ToolHost for UsageOnly {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+            fn supports_usage_records(&self) -> bool {
+                true
+            }
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!()
+            }
+        }
+
+        dispatch_with_host(
+            Arc::new(Hook),
+            ProtocolRequest::Lifecycle {
+                event: LifecycleEvent::SessionStart {
+                    reason: pi_rs_core::SessionStartReason::Startup,
+                    previous_session_file: None,
+                },
+                state: None,
+            },
+            Arc::new(UsageOnly),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -1106,6 +1106,7 @@ impl IdleInputScope {
 struct ScopedIdleHost {
     inner: Arc<dyn crate::ToolHost>,
     scope: IdleInputScope,
+    usage_scope: Option<CancellationToken>,
 }
 
 impl ScopedIdleHost {
@@ -1148,13 +1149,32 @@ impl crate::ToolHost for ScopedIdleHost {
         self.append(crate::extension::SessionAppend::Custom(entry))
             .await
     }
+    fn with_callback_lifetime(
+        &self,
+        lifetime: CancellationToken,
+    ) -> Option<Arc<dyn crate::ToolHost>> {
+        Some(Arc::new(Self {
+            inner: self.inner.clone(),
+            scope: self.scope.clone(),
+            usage_scope: Some(lifetime),
+        }))
+    }
     fn supports_usage_records(&self) -> bool {
         self.supports_custom_entries()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
     async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("extension callback has ended".into());
+        }
         self.append(crate::extension::SessionAppend::Usage(
             Box::new(record),
-            Some(self.scope.lifetime.clone()),
+            self.usage_scope
+                .clone()
+                .or_else(|| Some(self.scope.lifetime.clone())),
         ))
         .await
     }
@@ -1200,6 +1220,7 @@ impl crate::ToolHost for ScopedIdleHost {
             Arc::new(Self {
                 inner,
                 scope: self.scope.clone(),
+                usage_scope: self.usage_scope.clone(),
             }) as Arc<dyn crate::ToolHost>
         })
     }
@@ -1270,7 +1291,11 @@ impl crate::ToolHost for ScopedIdleHost {
 pub(crate) fn scope_callback_host(host: Arc<dyn crate::ToolHost>) -> Arc<dyn crate::ToolHost> {
     match IDLE_INPUT_SCOPE.try_with(|scope| scope.clone()) {
         Ok(scope) if host.callback_scope_owner() == Some(scope.owner.id) => {
-            Arc::new(ScopedIdleHost { inner: host, scope })
+            Arc::new(ScopedIdleHost {
+                inner: host,
+                scope,
+                usage_scope: None,
+            })
         }
         _ => host,
     }
@@ -1293,6 +1318,23 @@ impl crate::ToolHost for OwnerBoundHost {
     }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         self.inner.supports_prevalidated_call_accounting()
+    }
+    fn with_callback_lifetime(
+        &self,
+        lifetime: CancellationToken,
+    ) -> Option<Arc<dyn crate::ToolHost>> {
+        self.inner.with_callback_lifetime(lifetime).map(|inner| {
+            Arc::new(Self {
+                inner,
+                owner_id: self.owner_id,
+            }) as Arc<dyn crate::ToolHost>
+        })
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.inner.supports_usage_records()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.inner.append_usage(record).await
     }
     fn callback_scope_owner(&self) -> Option<Uuid> {
         Some(self.owner_id)
@@ -6303,6 +6345,7 @@ pub(crate) async fn scope_extension_callback<F: std::future::Future>(
         scope.host = Arc::new(ScopedIdleHost {
             inner: scope.host.clone(),
             scope: scope.clone(),
+            usage_scope: None,
         });
         let _guard = IdleScopeGuard {
             lifetime: scope.lifetime.clone(),
@@ -6692,6 +6735,64 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn scoped_idle_usage_rechecks_callback_lifetime_at_commit() {
+        let session = SessionBuilder::new(Arc::new(WaitingModel), "fixture")
+            .in_memory()
+            .unwrap();
+        let owner = session.controls().owner.clone();
+        let (sender, _messages) = mpsc::channel(1);
+        let inner = Arc::new(OwnerBoundHost {
+            owner_id: owner.id,
+            inner: Arc::new(crate::agent::LifecycleMessageHost {
+                classifier: None,
+                sender,
+                idle: true,
+                usage_scope: None,
+            }),
+        });
+        let (children, mut requests) = mpsc::unbounded_channel();
+        let host = ScopedIdleHost {
+            scope: IdleInputScope {
+                owner,
+                detached_hooks: None,
+                children,
+                host: inner.clone(),
+                states: Default::default(),
+                cancellation: CancellationToken::new(),
+                lifetime: CancellationToken::new(),
+                gate: Arc::new(Mutex::new(())),
+                depth: 0,
+            },
+            inner,
+            usage_scope: None,
+        };
+        let lifetime = CancellationToken::new();
+        let scoped = crate::ToolHost::with_callback_lifetime(&host, lifetime.clone()).unwrap();
+        let record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
+            "kind":"delegate","provider":"fixture","model":"child",
+            "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        let pending = tokio::spawn(async move { scoped.append_usage(record).await });
+        let request = requests.recv().await.unwrap();
+        lifetime.cancel();
+        assert!(!request.lifetime.is_cancelled());
+        let IdleChildAction::AppendEntry(entry, reply) = request.action else {
+            panic!("expected the usage append request");
+        };
+        let mut journal = Session::with_store(crate::MemoryStore::default()).unwrap();
+        entry
+            .acknowledge(&mut journal, reply, |_, _| {
+                panic!("expired callback committed usage")
+            })
+            .unwrap();
+        request.reply.send(Ok(())).unwrap();
+        assert!(pending.await.unwrap().is_err());
+        assert_eq!(journal.statistics().tokens.total, 0);
+    }
+
+    #[tokio::test]
     async fn expired_input_callback_cannot_write_usage_when_another_operation_drains_the_queue() {
         let (input, mut requests) = mpsc::channel(1);
         let active = CancellationToken::new();
@@ -6829,11 +6930,13 @@ mod tests {
         let scoped = ScopedIdleHost {
             inner: inner.clone(),
             scope,
+            usage_scope: None,
         };
         assert!(scoped.supports_prevalidated_call_accounting());
         let default_scoped = ScopedIdleHost {
             inner: default_inner.clone(),
             scope: scoped.scope.clone(),
+            usage_scope: None,
         };
         assert!(!default_scoped.supports_prevalidated_call_accounting());
         assert_eq!(
