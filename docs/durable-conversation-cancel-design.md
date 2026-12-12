@@ -650,6 +650,28 @@ PI_GRAPH_REHEARSAL_MODE=migrated run_runtime_rehearsal \
 PI_GRAPH_REHEARSAL_MODE=restored run_runtime_rehearsal
 ```
 
+To include packed history, use `PI_GRAPH_REHEARSAL_MODE=seed-packed` for
+the first invocation above in a fresh directory. The fixture saves the original
+entry IDs and cursors, packs the transcript and aged fork snapshots in pages
+of seven, and reopens the database between the two fork age observations.
+Both the migrated and restored runtimes read the saved prompts by their
+original IDs and create new forks from the saved positions.
+
+A macOS run packed 16 transcript entries and 160 fork snapshots. The backup
+contained 737 rows, including 32 conversations, 16 parked tasks and 64
+documents. Backup, migration with reopen, and restore verification took
+186 ms, 241 ms and 113 ms respectively. Both copies resumed all 16 tasks.
+The standard runtime rejected the migrated database. The source SHA-256 was
+unchanged. These are fixture timings. Both graph features remain opt-in.
+
+The separate `durable-store` test
+`full_database_during_index_creation_preserves_packing_cursor_and_history`
+limits one SQLite connection with `max_page_count`. It verifies that a
+`SQLITE_FULL` error while creating the packing index leaves the original
+record and cursor usable after reopen. Retrying preserves the bytes, version
+and commit sequence. This exercises a SQLite allocation failure. An actual
+volume running out of space or losing power still needs a separate drill.
+
 The checked-in stores can also exercise both sides of unsafe park recovery.
 Make an isolated copy of each input before running the rehearsal.
 
