@@ -891,7 +891,13 @@ mod strict_argument_tests {
                 &mut observer,
                 None,
             )
-            .await;
+            .await
+            .map(|update| {
+                assert!(
+                    update.is_none(),
+                    "static fixtures must not refresh the catalog"
+                );
+            });
         (result, session, invocation, tool)
     }
 
