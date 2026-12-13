@@ -43,7 +43,7 @@ impl TurnPreparation {
             return Ok(self);
         };
         // Preserve the prepared and authorized arguments when swapping the catalog.
-        let Some(replacement) = registry.tools.get(&tool.spec.name).filter(|replacement| {
+        let Some(replacement) = registry.tool(&tool.spec.name).filter(|replacement| {
             replacement.owner == tool.owner
                 && replacement.spec == tool.spec
                 && replacement.tool.is_model_declarable()
@@ -54,14 +54,14 @@ impl TurnPreparation {
         };
         if let Some(decision) = decision
             && turn_is_strict(decision, &tool.spec.name)?
-            && turn_recovery_identity(replacement)? != turn_recovery_identity(&tool)?
+            && turn_recovery_identity(&replacement)? != turn_recovery_identity(&tool)?
         {
             return Err(Error::Session(
                 "constrained tool recovery identity changed during catalog discovery".into(),
             ));
         }
         Ok(Self::Ready {
-            tool: replacement.clone(),
+            tool: replacement,
             args,
             context,
             state,
@@ -486,8 +486,7 @@ fn turn_preflight_decision_calls(
             continue;
         };
         let Some(tool) = registry
-            .tools
-            .get(&invocation.call.name)
+            .tool(&invocation.call.name)
             .filter(|_| advertised.contains(&invocation.call.name))
         else {
             continue;
@@ -504,7 +503,7 @@ fn turn_preflight_decision_calls(
             effective.sampling,
             crate::EffectiveToolSampling::StrictJsonSchema { .. }
         ) {
-            turn_strict_tool_preflight(tool)?;
+            turn_strict_tool_preflight(&tool)?;
         }
     }
     Ok(())
@@ -519,10 +518,8 @@ fn turn_poll_snapshot(
 ) -> Result<Option<(Arc<RegisteredTool>, serde_json::Value)>> {
     let pending = || Error::PendingOperation(invocation.operation_id);
     let tool = registry
-        .tools
-        .get(&invocation.call.name)
+        .tool(&invocation.call.name)
         .filter(|tool| tool.tool.can_poll())
-        .cloned()
         .ok_or_else(pending)?;
     if !session
         .operations()
@@ -1850,10 +1847,8 @@ impl Agent<'_> {
     ) -> Result<(Arc<RegisteredTool>, serde_json::Value)> {
         let pending = || Error::PendingOperation(invocation.operation_id);
         let tool = registry
-            .tools
-            .get(&invocation.call.name)
+            .tool(&invocation.call.name)
             .filter(|tool| tool.tool.can_poll())
-            .cloned()
             .ok_or_else(pending)?;
         let args =
             crate::parse_tool_arguments(&invocation.call.arguments).map_err(|_| pending())?;
@@ -1943,10 +1938,8 @@ impl Agent<'_> {
     ) -> Result<TurnNormalized> {
         let call = &invocation.call;
         let Some(tool) = registry
-            .tools
-            .get(&call.name)
+            .tool(&call.name)
             .filter(|_| advertised.contains(&call.name))
-            .cloned()
         else {
             return Ok(TurnNormalized::Skipped(
                 "tool is not registered or advertised".into(),
@@ -2490,7 +2483,7 @@ impl Agent<'_> {
         let mut lanes = HashMap::<Option<Uuid>, TurnLane>::new();
         let mut snapshots = HashMap::<Uuid, ReplySnapshot>::new();
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
-        let mut all_tools: HashSet<String> = self.registry.tools.keys().cloned().collect();
+        let mut all_tools: HashSet<String> = self.registry.tool_snapshot().keys().cloned().collect();
         let mut specs = Arc::new(self.registry.tool_specs());
         let mut script_output_schemas = Arc::new(self.registry.script_output_schemas());
         let mut script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
@@ -2510,8 +2503,7 @@ impl Agent<'_> {
                 reply: None,
                 parallel: self
                     .registry
-                    .tools
-                    .get(&invocation.call.name)
+                    .tool(&invocation.call.name)
                     .is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead),
                 polled: false,
                 argument_rejected: false,
@@ -2961,7 +2953,7 @@ impl Agent<'_> {
                         let index = calls.len();
                         positions.insert(invocation.operation_id, index);
                         snapshots.insert(invocation.operation_id, request.snapshot);
-                        calls.push(TurnCall { parallel: dispatch_registry.tools.get(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
+                        calls.push(TurnCall { parallel: dispatch_registry.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
                         lanes.entry(lane).or_default().calls.push_back(index);
                         group_indices.push(index);
                     }
@@ -2999,7 +2991,8 @@ impl Agent<'_> {
                                             _ = cancel.cancelled() => Err(Error::Cancelled),
                                             update = registry.refreshed_before_call(&invocation.call.name, args, model_timeout) => update,
                                         } {
-                                            Ok(Some(update)) => {
+                                            Ok(Some(mut update)) => {
+                                                update.registry.isolate_tool_runtime();
                                                 result = result.and_then(|prepared| {
                                                     prepared.with_refreshed_tool(&update.registry, decision.as_deref())
                                                 });
@@ -3018,7 +3011,7 @@ impl Agent<'_> {
                     }
                     TurnEvent::Prepared(index, prepared, update) => {
                         if let Some(update) = update {
-                            all_tools = update.registry.tools.keys().cloned().collect();
+                            all_tools = update.registry.tool_snapshot().keys().cloned().collect();
                             specs = Arc::new(update.registry.tool_specs());
                             script_output_schemas = Arc::new(update.registry.script_output_schemas());
                             script_tool_namespaces = Arc::new(update.registry.script_tool_namespaces());
@@ -3168,7 +3161,7 @@ impl Agent<'_> {
                         if let Outcome::Pending { reference } = &reply.outcome
                             && calls[index].lane.is_none()
                             && let Some(decision) = turn_decision.as_ref()
-                            && let Some(tool) = dispatch_registry.tools.get(&calls[index].invocation.call.name)
+                            && let Some(tool) = dispatch_registry.tool(&calls[index].invocation.call.name)
                             && !tool.tool.can_poll()
                             && turn_is_strict(decision, &tool.spec.name)?
                         {
@@ -3192,7 +3185,7 @@ impl Agent<'_> {
                         if matches!(&finished, Err(Error::PendingOperation(_)))
                             && let Outcome::Pending { reference } = &outcome
                             && !calls[index].polled
-                            && dispatch_registry.tools.get(&calls[index].invocation.call.name).is_some_and(|tool| tool.tool.can_poll())
+                            && dispatch_registry.tool(&calls[index].invocation.call.name).is_some_and(|tool| tool.tool.can_poll())
                         {
                             let registry = dispatch_registry.clone(); let snapshot = states.clone();
                             let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone();
@@ -3607,17 +3600,15 @@ mod start_tests {
         programmatic: bool,
         cancel: &CancellationToken,
     ) -> ToolReply {
-        let tool = Arc::new(DeadlineProbe(settles_host_timeout));
-        let spec = tool.spec();
+        let tool = RegisteredTool::new(
+            "timeout-test",
+            Arc::new(DeadlineProbe(settles_host_timeout)),
+            false,
+        )
+        .unwrap();
         let cancellation = cancel.child_token();
         let preparation = TurnPreparation::Ready {
-            tool: Arc::new(RegisteredTool {
-                owner: "timeout-test".into(),
-                validator: jsonschema::validator_for(&spec.parameters).unwrap(),
-                spec,
-                tool,
-                constrained_sampling: None,
-            }),
+            tool: Arc::new(tool),
             args: serde_json::json!({}),
             guard: cancellation.clone().drop_guard(),
             context: ToolContext {

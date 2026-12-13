@@ -68,16 +68,39 @@
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
     const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const comparablePath = name => name.split("__").map(comparable).join("__");
+    const checkEmbeddedNamespace = (parts, label) => {
+        if (!embeddedServers.size || parts.length < 3) return;
+        const path = parts.map(comparable).join("__");
+        for (const server of embeddedServers) {
+            const owner = comparablePath(server);
+            if (path === owner || path.startsWith(owner + "__")) {
+                throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+    };
+    const checkMemberPath = (prefix, key, label) => {
+        if (embeddedServers.size && prefix !== undefined) {
+            checkEmbeddedNamespace((prefix + key).split("__").slice(0, -1), label);
+        }
+    };
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
     const members = (target, names, label, prefix) => {
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || Object.hasOwn(object, key) || key in Object.prototype ||
+                if (typeof key !== "string" || key in Object.prototype ||
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
+                if (Object.hasOwn(object, key)) {
+                    // Only the full flat key identifies the tool across a server boundary.
+                    if (prefix) checkMemberPath(prefix, key, label + "." + key);
+                    return Reflect.get(object, key, receiver);
+                }
+                // Check the supplied boundary before resolving the parent or normalizing a member.
+                checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
@@ -104,12 +127,14 @@
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
-                if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
+                if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if ((flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
-                    return object[matches[0].name];
+                    const name = matches[0].name;
+                    checkMemberPath(prefix, name, label + "." + key);
+                    return object[name];
                 }
                 if (prefix !== undefined && key.includes("___")) {
                     throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
@@ -137,6 +162,9 @@
     // Reserve aliases relative to each real parent. Flattening the entire
     // path could shadow an unrelated server such as docs__v2 vs docsv2.
     const exactOnly = new Set();
+    const embeddedAliases = new Set();
+    const requiresExactName = (prefix, key) => exactOnly.has(prefix + key) ||
+        (embeddedAliases.size > 0 && embeddedAliases.has(comparablePath(prefix) + key));
     const embeddedServers = new Set();
     const identifiers = [];
     const namespaces = new Set();
@@ -152,7 +180,8 @@
                     // A server may also be spelled by a different server's
                     // child path. Reserve the alias at each boundary.
                     for (let i = owner.indexOf("__", 5); i !== -1; i = owner.indexOf("__", i + 2)) {
-                        exactOnly.add(owner.slice(0, i + 2) + comparable(name.slice(i + 2)));
+                        const parent = comparablePath(owner.slice(0, i + 2));
+                        embeddedAliases.add(parent + comparable(name.slice(i + 2)));
                     }
                 }
                 exactOnly.add(comparable(name));
@@ -198,10 +227,10 @@
             candidates = nested.filter(path => path[i] === part);
             if (candidates.length) continue;
             const parent = i ? nested[0].slice(0, i).join("__") + "__" : "";
-            if (exactOnly.has(parent + comparable(part))) {
+            const wanted = comparable(part);
+            if (requiresExactName(parent, wanted)) {
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
             }
-            const wanted = comparable(part);
             candidates = nested.filter(path => comparable(path[i]) === wanted);
             if (!candidates.length) return undefined;
             if (candidates.some(path => path[i] !== candidates[0][i])) {
@@ -212,11 +241,7 @@
         // server docs__v2. A namespace view cannot disambiguate that
         // path, so require an exact flat tool name before dispatch.
         const resolved = candidates[0].slice(0, parts.length);
-        for (let i = 3; i <= resolved.length && embeddedServers.size; i++) {
-            if (embeddedServers.has(resolved.slice(0, i).join("__"))) {
-                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
-            }
-        }
+        checkEmbeddedNamespace(resolved, "tools." + requested);
         const prefix = resolved.join("__");
         if (groups.has(prefix)) return groups.get(prefix);
         const label = "tools." + prefix;

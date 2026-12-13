@@ -243,7 +243,7 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 ("read", {"path": "independent.txt"}),
             ],
         }.get(scenario, [])
-        wait_for_stdio = scenario in ("shutdown", "ordered-search")
+        wait_for_stdio = scenario in ("shutdown", "ordered-search", "invalid-search", "blank-search")
         with model_fixture(root, calls, wait_for_stdio=wait_for_stdio) as model:
             endpoint, requests, first_request, first_reply, second_request = model
             args = command(cli, root, endpoint) + ["--no-session"]

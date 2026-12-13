@@ -13,6 +13,10 @@ use crate::{
     CancellationToken, Error, ExtensionState, ModelRequest, Outcome, Result, ToolReply, ToolSpec,
 };
 
+mod tool_registration;
+pub(crate) use tool_registration::RegistrationScope;
+use tool_registration::{RegisteredTools, ToolSelection};
+
 pub type ExtensionResult<T> = std::result::Result<T, String>;
 
 /// Distinguishes a command's reported failure from failures contacting its host.
@@ -572,6 +576,16 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+    /// Whether this callback can publish tools for its owning extension.
+    fn supports_tool_registration(&self) -> bool {
+        false
+    }
+    /// Publish a tool immediately. Registering the same name replaces a tool
+    /// owned by this extension. The session host controls tool selection.
+    fn register_tool(&self, _tool: Arc<dyn Tool>) -> ExtensionResult<()> {
+        Err("tool registration is unavailable in this callback".into())
+    }
+
     /// Result schemas for callable tools that declare their programmatic output.
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
         BTreeMap::new()
@@ -1603,8 +1617,37 @@ pub trait Extension: Send + Sync {
             .map_err(CommandCallbackFailure::Callback)
     }
 
+    /// Opt in to publishing tools from the session-start callback host.
+    fn supports_tool_registration_on_start(&self) -> bool {
+        false
+    }
+
+    /// Opt in to commands that can register tools using their callback host.
+    fn supports_dynamic_tool_commands(&self) -> bool {
+        false
+    }
+
+    /// Invoke an opted-in command with an extension-scoped tool registrar.
+    fn command_effects_with_tool_registration(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        _host: Arc<dyn ToolHost>,
+    ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
+        self.command_effects_classified(name, arguments, previous)
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         Vec::new()
+    }
+
+    /// Resolve a tool by name for stateless executable-extension requests.
+    /// Executable extensions can override this to reconstruct dynamic tools.
+    fn resolve_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools()
+            .into_iter()
+            .find(|tool| tool.spec().name == name)
     }
 
     /// Opt in to receiving input before template expansion and model processing.
@@ -2426,6 +2469,8 @@ pub(crate) struct RegisteredTool {
     pub tool: Arc<dyn Tool>,
     pub spec: ToolSpec,
     pub constrained_sampling: Option<crate::ToolConstraint>,
+    pub dynamic: bool,
+    static_registration: Option<Arc<RegisteredTool>>,
     pub validator: jsonschema::Validator,
 }
 
@@ -2468,7 +2513,12 @@ pub trait RegistryRefresher: Send + Sync {
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
-    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
+    tools: Arc<RegisteredTools>,
+    dynamic_tool_selection: Option<Arc<ToolSelection>>,
+    dynamic_tool_advertisement: bool,
+    disable_dynamic_tools: bool,
+    filtered_tool_names: Arc<BTreeSet<String>>,
+    prompt_tool_revision: u64,
     active: Option<BTreeSet<String>>,
     pub(crate) ui: Option<Arc<dyn crate::ExtensionUi>>,
     refresher: Option<Arc<dyn RegistryRefresher>>,
@@ -2498,6 +2548,7 @@ impl Registry {
     }
 
     pub(crate) fn prepare_session_reload(&mut self, current: &Self) {
+        self.isolate_tool_runtime();
         self.branch_models = current.branch_models.clone();
         self.branch_reservations = current.branch_reservations.clone();
         self.ui = current.ui.clone();
@@ -2511,9 +2562,10 @@ impl Registry {
         }
         if self.active.is_none() {
             self.active = current.active.as_ref().map(|active| {
+                let tools = self.tool_snapshot();
                 active
                     .iter()
-                    .filter(|name| self.tools.contains_key(*name))
+                    .filter(|name| tools.contains_key(*name))
                     .cloned()
                     .collect()
             });
@@ -2530,6 +2582,7 @@ impl Registry {
         let prompt = crate::journal::HostSystemPrompt::new(preamble, sections);
         let rendered = prompt.rendered.clone();
         self.host_system_prompt = Some(Arc::new(prompt));
+        self.prompt_tool_revision = self.tools.revision();
         rendered
     }
 
@@ -2537,7 +2590,7 @@ impl Registry {
     pub fn tool_renderers(&self) -> crate::ToolRendererRegistry {
         crate::ToolRendererRegistry {
             extensions: self.extensions.clone(),
-            tools: self.tools.clone(),
+            tools: self.tool_snapshot(),
         }
     }
 
@@ -3843,7 +3896,20 @@ impl Registry {
 
     /// Restrict the advertised and executable tools while retaining extension hooks.
     pub fn retain_tools(&mut self, mut keep: impl FnMut(&ToolSpec) -> bool) {
-        self.tools.retain(|_, tool| keep(&tool.spec));
+        let snapshot = self.tool_snapshot();
+        let removed = snapshot
+            .values()
+            .filter(|tool| !keep(&tool.spec))
+            .map(|tool| tool.spec.name.clone())
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            Arc::make_mut(&mut self.filtered_tool_names).extend(removed.iter().cloned());
+            Arc::make_mut(&mut self.tools).edit(|tools| {
+                for name in removed {
+                    tools.remove(&name);
+                }
+            });
+        }
     }
 
     /// Select model-facing tools while retaining callable tools for orchestration.
@@ -3853,10 +3919,11 @@ impl Registry {
             return Err(Error::Config("active tool is not registered".into()));
         }
         self.active = Some(names);
+        self.dynamic_tool_advertisement = false;
         Ok(())
     }
     pub fn active_tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
@@ -3865,7 +3932,7 @@ impl Registry {
     /// Registered declarations selected for model advertisement. These are
     /// requests to the provider, not evidence of the provider's decision.
     pub fn active_tool_declarations(&self) -> Vec<crate::ToolDeclaration> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| crate::ToolDeclaration {
@@ -3884,26 +3951,28 @@ impl Registry {
             .map(|spec| crate::ToolDeclaration {
                 spec: spec.clone(),
                 constrained_sampling: self
-                    .tools
-                    .get(&spec.name)
+                    .tool(&spec.name)
                     .and_then(|tool| tool.constrained_sampling.clone()),
             })
             .collect()
     }
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|tool| tool.spec.clone()).collect()
+        self.tool_snapshot()
+            .values()
+            .map(|tool| tool.spec.clone())
+            .collect()
     }
 
     /// Names offered to nested tool calls, ordered by name. Inactive tools
     /// remain registered for orchestration. Host policies still apply at dispatch.
     pub fn callable_tool_names(&self) -> Vec<String> {
-        self.tools.keys().cloned().collect()
+        self.tool_snapshot().keys().cloned().collect()
     }
 
     /// Output schemas declared for programmatic calls, keyed by registered name.
     /// Queries each tool just as the scheduler does when preparing a turn.
     pub fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter_map(|(name, registered)| {
                 registered
@@ -3915,7 +3984,7 @@ impl Registry {
     }
 
     pub(crate) fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter_map(|(name, registered)| {
                 registered
@@ -3929,7 +3998,7 @@ impl Registry {
     /// Return each registered tool's owner and model-advertisement status.
     /// The result is ordered by tool name and includes inactive tools.
     pub fn registered_tool_info(&self) -> Vec<RegisteredToolInfo> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .map(|(name, tool)| self.tool_info(name, tool))
             .collect()
@@ -3937,27 +4006,32 @@ impl Registry {
 
     /// Look up a configured tool by its exact registered name, including inactive tools.
     pub fn registered_tool(&self, name: &str) -> Option<RegisteredToolInfo> {
-        self.tools.get(name).map(|tool| self.tool_info(name, tool))
+        self.tool(name).map(|tool| self.tool_info(name, &tool))
     }
 
     fn tool_is_active(&self, name: &str, tool: &RegisteredTool) -> bool {
         tool.tool.is_model_declarable()
-            && self
-                .active
+            && if let Some(select) = self
+                .dynamic_tool_selection
                 .as_ref()
-                .is_none_or(|active| active.contains(name))
+                .filter(|_| tool.dynamic && self.dynamic_tool_advertisement)
+            {
+                select(&tool.spec) == Some(true)
+            } else {
+                self.active
+                    .as_ref()
+                    .is_none_or(|active| active.contains(name))
+            }
     }
 
     /// Whether the registered implementation can reach other tools.
     pub fn tool_reaches_tools(&self, name: &str) -> bool {
-        self.tools
-            .get(name)
+        self.tool(name)
             .is_some_and(|tool| tool.tool.reaches_tools())
     }
 
     pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {
-        self.tools
-            .get(name)
+        self.tool(name)
             .is_some_and(|tool| tool.tool.is_model_declarable())
     }
 
@@ -3987,11 +4061,11 @@ impl Registry {
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tool_snapshot().contains_key(name)
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.tools
+        self.tool_snapshot()
             .values()
             .all(|tool| tool.tool.execution() == ToolExecution::ParallelRead)
     }
@@ -4002,17 +4076,21 @@ impl Registry {
         let mut tools = BTreeMap::new();
         for name in names {
             let tool = self
-                .tools
-                .get(name)
+                .tool(name)
                 .filter(|tool| tool.tool.execution() == ToolExecution::ParallelRead)
                 .ok_or_else(|| {
                     Error::Config("review requested a tool outside the read-only profile".into())
                 })?;
-            tools.insert(name.clone(), tool.clone());
+            tools.insert(name.clone(), tool);
         }
         Ok(Self {
             extensions: self.extensions.clone(),
-            tools,
+            tools: Arc::new(RegisteredTools::from(tools)),
+            dynamic_tool_selection: None,
+            dynamic_tool_advertisement: false,
+            disable_dynamic_tools: true,
+            filtered_tool_names: self.filtered_tool_names.clone(),
+            prompt_tool_revision: 0,
             active: None,
             ui: self.ui.clone(),
             refresher: None,
@@ -4055,10 +4133,8 @@ impl Registry {
             )));
         }
         self.extensions.remove(index);
-        self.tools.retain(|_, tool| tool.owner != id);
-        if let Some(active) = &mut self.active {
-            active.retain(|name| self.tools.contains_key(name));
-        }
+        self.remove_owned_tools(id);
+        self.prune_active_tools();
         if self
             .registered_mcp_servers()
             .iter()
@@ -4092,15 +4168,11 @@ impl Registry {
             runtime.registrations_mut().remove_owner(extension.id());
             candidate.mcp_servers = Arc::new(runtime);
         }
-        candidate
-            .tools
-            .retain(|_, tool| tool.owner != extension.id());
+        candidate.remove_owned_tools(extension.id());
         candidate.register(extension)?;
         let replacement = candidate.extensions.pop().expect("registered extension");
         candidate.extensions.insert(index, replacement);
-        if let Some(active) = &mut candidate.active {
-            active.retain(|name| candidate.tools.contains_key(name));
-        }
+        candidate.prune_active_tools();
         *self = candidate;
         Ok(true)
     }
@@ -4108,10 +4180,8 @@ impl Registry {
     /// Remove an extension and its declarations. The caller owns its shutdown.
     pub fn unregister(&mut self, id: &str) {
         self.extensions.retain(|extension| extension.id() != id);
-        self.tools.retain(|_, tool| tool.owner != id);
-        if let Some(active) = &mut self.active {
-            active.retain(|name| self.tools.contains_key(name));
-        }
+        self.remove_owned_tools(id);
+        self.prune_active_tools();
     }
 
     pub fn register(&mut self, extension: Arc<dyn Extension>) -> Result<()> {
@@ -4154,40 +4224,17 @@ impl Registry {
                 "extension {id:?} has invalid or duplicate commands"
             )));
         }
+        let current = self.tool_snapshot();
         let mut tools = BTreeMap::new();
         for tool in extension.tools() {
-            let spec = tool.spec();
-            let constrained_sampling = tool.constrained_sampling();
-            let name = &spec.name;
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                || self.tools.contains_key(name)
-                || tools.contains_key(name)
-            {
+            let registered = RegisteredTool::new(id, tool, false)?;
+            let name = &registered.spec.name;
+            if current.contains_key(name) || tools.contains_key(name) {
                 return Err(Error::Config(format!(
                     "invalid or duplicate tool name {name:?}"
                 )));
             }
-            if spec.parameters.get("type").and_then(Value::as_str) != Some("object") {
-                return Err(Error::Config(format!(
-                    "tool {name} requires an object schema"
-                )));
-            }
-            let validator = jsonschema::validator_for(&spec.parameters)
-                .map_err(|_| Error::Config(format!("invalid JSON Schema for {name}")))?;
-            tools.insert(
-                name.clone(),
-                Arc::new(RegisteredTool {
-                    owner: extension.id().to_owned(),
-                    tool,
-                    spec,
-                    constrained_sampling,
-                    validator,
-                }),
-            );
+            tools.insert(name.clone(), Arc::new(registered));
         }
         if !self.omit_mcp_declarations {
             let servers = extension.mcp_server_declarations();
@@ -4203,7 +4250,9 @@ impl Registry {
                 self.mcp_servers = Arc::new(runtime);
             }
         }
-        self.tools.extend(tools);
+        if !tools.is_empty() {
+            Arc::make_mut(&mut self.tools).edit(|current| current.extend(tools));
+        }
         self.extensions.push(extension);
         Ok(())
     }
@@ -5343,6 +5392,44 @@ mod replacement_tests {
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             Outcome::Succeeded(String::new())
         }
+    }
+
+    #[test]
+    fn script_namespaces_follow_runtime_registration_and_reset() {
+        struct Namespaced;
+        #[async_trait::async_trait]
+        impl Tool for Namespaced {
+            fn spec(&self) -> ToolSpec {
+                TestTool("bridge__read").spec()
+            }
+
+            fn script_tool_namespace(&self) -> Option<String> {
+                Some("bridge".into())
+            }
+
+            async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+                Outcome::Succeeded(String::new())
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(TestExtension("bridge", "plain")))
+            .unwrap();
+        let scope = super::RegistrationScope::new(&registry, "bridge").unwrap();
+        let before = registry.script_tool_namespaces();
+        scope
+            .host(None)
+            .register_tool(Arc::new(Namespaced))
+            .unwrap();
+        drop(scope);
+        assert!(before.is_empty());
+        assert_eq!(
+            registry.script_tool_namespaces(),
+            std::collections::BTreeMap::from([("bridge__read".into(), "bridge".into())])
+        );
+        registry.clear_dynamic_tools();
+        assert!(registry.script_tool_namespaces().is_empty());
     }
 
     #[test]
