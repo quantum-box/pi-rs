@@ -31,11 +31,8 @@ pub(super) fn adopted_reasoning(args: &Cli) -> Option<bool> {
 }
 
 fn llama_levels(args: &Cli) -> Vec<String> {
-    if adopted_reasoning(args) == Some(true) {
-        ["off", "medium"].map(str::to_owned).to_vec()
-    } else {
-        vec!["off".into()]
-    }
+    args.llama_chat_model()
+        .map_or_else(|| vec!["off".into()], |model| model.thinking_levels())
 }
 
 pub(super) fn available(args: &mut Cli) -> Vec<String> {

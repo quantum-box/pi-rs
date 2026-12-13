@@ -832,7 +832,9 @@ Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
 view. `get_entries` compares `since` to string IDs without coercion and uses
-JavaScript string conversion in the not-found diagnostic. Set `includeNative: true` for the native entries or tree and the native
+JavaScript string conversion in the not-found diagnostic. Idle sessions and
+active prompts return the same cursor error text and preserve the request ID.
+Set `includeNative: true` for the native entries or tree and the native
 leaf ID. Newly committed entries are emitted as `entry_appended` with those
 same IDs. Full malformed-JSON preview fidelity and additional session events
 remain in progress.
@@ -3379,6 +3381,9 @@ a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
 asynchronously. An in-flight model request and its response metadata keep the
 original level. The next model
 request, including a follow-up within the same run, uses the new selection.
+For a live llama.cpp router selection, the response reports the worker's
+effective level in `data.level`. The change event and state use that same
+level, even if the router's capabilities changed during selection.
 RPC selection leaves the global default alone and retains native validation
 for invalid input and model-specific clamping.
 
@@ -7305,13 +7310,23 @@ for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes and asynchronous model lists keep new metadata in memory.
 Explicit CLI discovery and idle model selection can update the shared cache.
-Loaded chat models, including models that also output decisions, get a bounded
-same-router `GET /props?model=…&autoload=false` probe. A chat template containing
-`enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
-`preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
-decision-only models skip this probe. Sleeping chat models retain a previously
-observed capability for the same router, credential, and model. Native discovery
-caps the template probe batch at two seconds and still publishes available
+Loaded and sleeping chat models, including models that also output decisions,
+get a bounded same-router `GET /props?model=…&autoload=false` probe. The catalog
+uses the sleeping model's cached router properties and issues no load or wake
+command. Templates reporting recognized `reasoning_effort_levels` offer `off`
+and exactly those active levels. Requests send `enable_thinking` and the chosen
+`reasoning_effort` in `chat_template_kwargs`. Off sends `"none"` only when the
+template advertises it. With no recognized active levels, a template containing
+`enable_thinking` still offers `off` and `medium` and sends `enable_thinking` and
+`preserve_thinking`. Templates with neither recognized active levels nor an
+`enable_thinking` marker expose no thinking control. Decision-only models skip
+template discovery. An unloaded chat model is listed only when router autoload
+is confirmed and its status has no failure. It reuses previously observed
+thinking for the same router, credential, and model without a model-specific
+probe. If a request hook rewrites the model, the resulting request uses the
+final model's confirmed template settings. Unknown models on the same router
+receive no auto-detected thinking kwargs. Native discovery caps the template
+probe batch at two seconds and still publishes available
 model metadata when a probe fails or exceeds the time limit. Read-only
 refreshes retain the last known
 capability in memory for the same router, resolved credential, and model, with

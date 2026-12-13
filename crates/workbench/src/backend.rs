@@ -3165,11 +3165,12 @@ fn read_requests(
                             )
                         },
                     );
-                    control_response(
-                        request["type"].as_str().unwrap_or_default(),
-                        request.get("id").cloned(),
-                        result,
-                    );
+                    let command = request["type"].as_str().unwrap_or_default();
+                    if command == "get_entries" && matches!(&result, Err(Error::Config(_))) {
+                        output(super::rpc::response_value(&request, result.map(Some)));
+                    } else {
+                        control_response(command, request.get("id").cloned(), result);
+                    }
                 }
                 Request::GetShareContext { id, session } => {
                     let mut ready = share_ready.clone();
@@ -3555,6 +3556,11 @@ async fn select_live_model(
             .unwrap_or("off")
             .to_owned();
         let level = args.thinking.as_deref().unwrap_or("off").to_owned();
+        let response = if args.uses_llama_chat_router() {
+            json!({"thinking": level})
+        } else {
+            serde_json::Value::Null
+        };
         let adopted = adopted.clone();
         let session_id = live.session_id;
         let hooks = hooks.cloned();
@@ -3575,7 +3581,7 @@ async fn select_live_model(
                             session_id,
                         )?);
                     }
-                    Ok(serde_json::Value::Null)
+                    Ok(response)
                 }),
             );
         })?;
