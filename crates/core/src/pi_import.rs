@@ -84,6 +84,11 @@ pub(crate) fn legacy_imported_completion_cost(
         ("usage" | "compaction" | "branch_summary", _) => &entry["usage"],
         _ => return None,
     };
+    Some((parent, legacy_usage_cost(usage)?))
+}
+
+/// Recover a cost from components in a validated legacy Pi usage entry.
+fn legacy_usage_cost(usage: &Value) -> Option<f64> {
     let cost = usage.get("cost")?;
     if cost.get("total").is_some()
         || !["input", "output", "cacheRead", "cacheWrite"]
@@ -92,10 +97,9 @@ pub(crate) fn legacy_imported_completion_cost(
     {
         return None;
     }
-    let cost = crate::UsageCostBreakdown::from_value(cost)?
+    crate::UsageCostBreakdown::from_value(cost)?
         .total()?
-        .as_f64()?;
-    Some((parent, cost))
+        .as_f64()
 }
 
 fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage> {
