@@ -157,7 +157,7 @@ struct DeferredRestorations {
     parts: BTreeMap<u64, RestoredPart>,
     text_fingerprint: u64,
     image_fingerprint: u64,
-    separate_tail: bool,
+    separate_tail: Option<(usize, u64)>,
 }
 
 struct RestoredPart {
@@ -182,18 +182,22 @@ impl DeferredRestorations {
             .get(..text_bytes)
             .filter(|text| fingerprint(text) == self.text_fingerprint);
         // Keep edits appended to a restored message with that message.
-        // Only look for a separator when we inserted one for a newer draft.
+        // Locate a pre-existing newer draft by its suffix, not a blank
+        // line that can also occur in the user's newly inserted paragraphs.
         let old_text = old_text.map(|text| {
             if text.is_empty() {
                 return text;
             }
             let tail = &view.editor.text[text.len()..];
-            let appended = if self.separate_tail {
-                tail.split_once("\n\n").map_or(tail, |(edit, _)| edit)
-            } else {
-                tail
-            };
-            let end = text.len() + appended.len();
+            let added = self.separate_tail.map_or(tail.len(), |(len, hash)| {
+                tail.len()
+                    .checked_sub(len)
+                    .filter(|&i| tail.get(i..).is_some_and(|suffix| fingerprint(suffix) == hash))
+                    // If the newer draft itself was edited, keep the existing
+                    // boundary when possible and never discard unknown text.
+                    .unwrap_or_else(|| if tail.starts_with("\n\n") { 0 } else { tail.len() })
+            });
+            let end = text.len() + added;
             if let Some(last) = self.parts.values_mut().rfind(|part| !part.text.is_empty()) {
                 last.text.end = end;
             }
@@ -250,12 +254,12 @@ impl DeferredRestorations {
             );
             images.extend(attachments);
         }
+        let restored_bytes = prefix.len();
         self.text_fingerprint = fingerprint(&prefix);
         self.image_fingerprint = image_fingerprint(&images);
         if old_text.unwrap_or("") != prefix {
             let tail = &view.editor.text[old_text_bytes..];
-            self.separate_tail = !tail.is_empty();
-            if self.separate_tail && old_text_bytes == 0 {
+            if !tail.is_empty() && old_text_bytes == 0 {
                 prefix.push_str("\n\n");
             }
             let cursor = cursor_part
@@ -266,6 +270,8 @@ impl DeferredRestorations {
             view.editor.replace_range(0..old_text_bytes, &prefix);
             view.editor.cursor = cursor;
         }
+        let tail = &view.editor.text[restored_bytes..];
+        self.separate_tail = (!tail.is_empty()).then(|| (tail.len(), fingerprint(tail)));
         images.append(&mut view.draft_images);
         view.draft_images = images;
     }
@@ -2259,7 +2265,7 @@ mod tests {
     #[test]
     fn deferred_restoration_keeps_edits_attached_to_their_draft() {
         let operation = Uuid::new_v4();
-        for (newer, edit) in [("", " 修正版\n\n次の段落"), ("newer", " 修正版")] {
+        for (newer, edit) in [("", " 修正版\n\n次の段落"), ("newer", " 修正版"), ("newer", " 修正版\n\n次の段落"), ("newer", "\n\n追記")] {
             let mut view = View::default();
             let draft = |order, text| DeferredDraft {
                 operation,
