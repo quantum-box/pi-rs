@@ -230,6 +230,20 @@ struct Snapshot {
     collapsed: Vec<CollapsedPaste>,
     paste_count: usize,
 }
+/// A byte range that follows edits until an edit overlaps it or replaces the draft.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TrackedRange(u64);
+
+fn shift_source_range(source: &mut Range<usize>, edit: &Range<usize>, delta: isize) -> bool {
+    if source.start >= edit.end {
+        source.start = source.start.saturating_add_signed(delta);
+        source.end = source.end.saturating_add_signed(delta);
+        true
+    } else {
+        source.end <= edit.start
+    }
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub text: String,
@@ -244,6 +258,8 @@ pub struct Editor {
     preferred_column: Option<usize>,
     scroll_offset: usize,
     jump_forward: Option<bool>,
+    tracked_ranges: std::collections::BTreeMap<TrackedRange, Range<usize>>,
+    next_tracked_range: u64,
 }
 enum InputMode {
     Text,
@@ -288,22 +304,45 @@ impl Editor {
         self.text = text;
         self.cursor = self.text.len();
         self.collapsed.clear();
+        self.tracked_ranges.clear();
         self.paste_count = 0;
     }
 
+    /// Apply a group of edits as one undo step.
+    pub(crate) fn edit_group(&mut self, edit: impl FnOnce(&mut Self)) {
+        self.remember();
+        edit(self);
+    }
+
     /// Keep source ranges attached to their original text as the draft changes.
-    fn edit(&mut self, range: Range<usize>, replacement: &str) {
+    /// The caller owns the undo snapshot and caret movement.
+    pub(crate) fn edit(&mut self, range: Range<usize>, replacement: &str) {
         let delta = replacement.len() as isize - range.len() as isize;
-        self.collapsed.retain_mut(|paste| {
-            if paste.source.start >= range.end {
-                paste.source.start = paste.source.start.saturating_add_signed(delta);
-                paste.source.end = paste.source.end.saturating_add_signed(delta);
-                true
-            } else {
-                paste.source.end <= range.start
-            }
-        });
+        self.collapsed
+            .retain_mut(|paste| shift_source_range(&mut paste.source, &range, delta));
+        self.tracked_ranges
+            .retain(|_, source| shift_source_range(source, &range, delta));
         self.text.replace_range(range, replacement);
+        if self.text.is_empty() {
+            self.tracked_ranges.clear();
+        }
+    }
+
+    pub(crate) fn track_range(&mut self, range: Range<usize>) -> TrackedRange {
+        let marker = TrackedRange(self.next_tracked_range);
+        self.next_tracked_range += 1;
+        self.tracked_ranges.insert(marker, range);
+        marker
+    }
+
+    pub(crate) fn tracked_range(&self, marker: TrackedRange) -> Option<Range<usize>> {
+        let range = self.tracked_ranges.get(&marker)?;
+        self.text.get(range.clone())?;
+        Some(range.clone())
+    }
+
+    pub(crate) fn untrack_range(&mut self, marker: TrackedRange) {
+        self.tracked_ranges.remove(&marker);
     }
 
     fn visible_pastes(&self) -> impl Iterator<Item = &CollapsedPaste> {
@@ -669,6 +708,7 @@ impl Editor {
         self.remember();
         self.cursor = 0;
         self.collapsed.clear();
+        self.tracked_ranges.clear();
         self.paste_count = 0;
         std::mem::take(&mut self.text)
     }
@@ -910,6 +950,7 @@ impl Editor {
                     self.collapsed = snapshot.collapsed;
                     self.paste_count = snapshot.paste_count;
                     self.yank = None;
+                    self.tracked_ranges.clear();
                 }
             }
             "tui.input.newLine" => self.insert("\n"),
@@ -926,6 +967,48 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_ranges_shift_with_edits_and_drop_overlapping_ranges() {
+        let mut editor = Editor::default();
+        editor.replace("B\n\nlater".into());
+        let separator = editor.track_range(1..3);
+        let end = editor.track_range(8..8);
+        editor.cursor = 1;
+        editor.paste("\n\n猫");
+        assert_eq!(editor.tracked_range(separator), Some(6..8));
+        assert_eq!(editor.tracked_range(end), Some(13..13));
+
+        editor.cursor = 6;
+        editor.delete();
+        assert_eq!(editor.tracked_range(separator), None);
+        assert_eq!(editor.tracked_range(end), Some(12..12));
+    }
+
+    #[test]
+    fn tracked_ranges_do_not_survive_replace_take_or_undo() {
+        for reset in [
+            (|editor: &mut Editor| editor.replace("x\n\ny".into())) as fn(&mut Editor),
+            |editor| {
+                editor.take();
+                editor.insert("x\n\ny");
+            },
+            |editor| {
+                editor.action("tui.editor.undo");
+            },
+        ] {
+            let mut editor = Editor::default();
+            editor.replace("x\n\ny".into());
+            editor.replace("x\n\ny".into());
+            let old = editor.track_range(1..3);
+            reset(&mut editor);
+            assert_eq!(editor.text, "x\n\ny");
+            let current = editor.track_range(1..3);
+            assert_eq!(editor.tracked_range(old), None);
+            assert_eq!(editor.tracked_range(current), Some(1..3));
+        }
+    }
+
     fn type_text(editor: &mut Editor, text: &str) {
         for character in text.chars() {
             // The interactive loop first tries a keybinding for each key.

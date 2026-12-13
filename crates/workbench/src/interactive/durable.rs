@@ -2,6 +2,7 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -11,7 +12,10 @@ use clap::Parser;
 use uuid::Uuid;
 
 use super::*;
-use crate::ui::input::{InputEvent, Reader};
+use crate::ui::{
+    editor::TrackedRange,
+    input::{InputEvent, Reader},
+};
 
 // The companion counts the whole UTF-8 RPC line, including its newline.
 const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -161,8 +165,143 @@ struct Recovery {
 struct DeferredDraft {
     operation: Uuid,
     submission: Uuid,
+    order: u64,
     size: usize,
+    acknowledged: bool,
     message: pi_rs::QueuedMessage,
+}
+
+const DRAFT_SEPARATOR: &str = "\n\n";
+
+#[derive(Default)]
+struct DeferredRestorations {
+    // The separator after each restored text, or an empty range at the end.
+    text_boundaries: BTreeMap<u64, TrackedRange>,
+    images: BTreeMap<u64, usize>,
+    image_fingerprint: u64,
+}
+
+impl DeferredRestorations {
+    fn restore(&mut self, view: &mut View, mut drafts: Vec<DeferredDraft>) {
+        drafts.sort_by_key(|draft| draft.order);
+        if drafts
+            .iter()
+            .any(|draft| !draft.message.input.content.is_empty())
+        {
+            self.restore_text(&mut view.editor, &drafts);
+        }
+        if drafts.iter().any(|draft| !draft.message.images.is_empty()) {
+            self.restore_images(view, drafts);
+        }
+    }
+
+    fn clear_text_boundaries(&mut self, editor: &mut Editor) {
+        for boundary in std::mem::take(&mut self.text_boundaries).into_values() {
+            editor.untrack_range(boundary);
+        }
+    }
+
+    fn restore_text(&mut self, editor: &mut Editor, drafts: &[DeferredDraft]) {
+        // If a separator was edited or the buffer was replaced, treat the
+        // current text as one draft and insert ahead of it.
+        if self
+            .text_boundaries
+            .values()
+            .any(|&marker| match editor.tracked_range(marker) {
+                Some(range) if range.is_empty() => range.end != editor.text.len(),
+                Some(range) => &editor.text[range] != DRAFT_SEPARATOR,
+                None => true,
+            })
+        {
+            self.clear_text_boundaries(editor);
+        }
+
+        let was_empty = editor.text.is_empty();
+        editor.edit_group(|editor| {
+            for draft in drafts {
+                let text = &draft.message.input.content;
+                if text.is_empty() {
+                    continue;
+                }
+                let previous = self
+                    .text_boundaries
+                    .range(..draft.order)
+                    .next_back()
+                    .map(|(&order, &marker)| (order, marker));
+                let (at, needs_leading_separator) = previous.map_or((0, false), |(_, marker)| {
+                    let range = editor
+                        .tracked_range(marker)
+                        .expect("validated draft boundary");
+                    (range.end, range.is_empty())
+                });
+                let leading = if needs_leading_separator {
+                    DRAFT_SEPARATOR
+                } else {
+                    ""
+                };
+                let trailing = if at < editor.text.len() {
+                    DRAFT_SEPARATOR
+                } else {
+                    ""
+                };
+                let inserted = format!("{leading}{text}{trailing}");
+                editor.edit(at..at, &inserted);
+                if editor.cursor > at || (editor.cursor == at && !needs_leading_separator) {
+                    editor.cursor += inserted.len();
+                }
+                if let Some((order, marker)) = previous.filter(|_| needs_leading_separator) {
+                    editor.untrack_range(marker);
+                    let separator = editor.track_range(at..at + leading.len());
+                    self.text_boundaries.insert(order, separator);
+                }
+                let end = at + leading.len() + text.len();
+                let separator = editor.track_range(end..end + trailing.len());
+                self.text_boundaries.insert(draft.order, separator);
+            }
+            if was_empty {
+                editor.cursor = editor.text.len();
+            }
+        });
+    }
+
+    fn restore_images(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
+        let image_count = self.images.values().sum::<usize>();
+        let image_count = view
+            .draft_images
+            .get(..image_count)
+            .filter(|images| image_fingerprint(images) == self.image_fingerprint)
+            .map_or(0, <[_]>::len);
+        let mut ordered = BTreeMap::new();
+        {
+            let mut old_images = view.draft_images.drain(..image_count);
+            for (order, count) in std::mem::take(&mut self.images) {
+                ordered.insert(order, old_images.by_ref().take(count).collect::<Vec<_>>());
+            }
+        }
+        for draft in drafts {
+            if !draft.message.images.is_empty() {
+                ordered.insert(draft.order, draft.message.images);
+            }
+        }
+
+        let mut images = Vec::new();
+        for (order, attachments) in ordered {
+            self.images.insert(order, attachments.len());
+            images.extend(attachments);
+        }
+        self.image_fingerprint = image_fingerprint(&images);
+        images.append(&mut view.draft_images);
+        view.draft_images = images;
+    }
+}
+
+fn image_fingerprint(images: &[pi_rs::ImageContent]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for image in images {
+        image.mime_type.hash(&mut hasher);
+        image.data.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[derive(Default)]
@@ -177,6 +316,8 @@ struct Conversation {
     recovered_submissions: HashSet<Uuid>,
     deferred_compaction_operation: Option<Uuid>,
     deferred_drafts: Vec<DeferredDraft>,
+    next_deferred_order: u64,
+    deferred_restorations: DeferredRestorations,
     deferred_status_queries: BTreeMap<Uuid, DeferredStatusQuery>,
     compaction_request: Option<Uuid>,
     compaction_operation: Option<Uuid>,
@@ -728,31 +869,67 @@ impl Conversation {
         send(json!({"type":"abort"}))
     }
 
-    fn deferred_acknowledgement(&self, view: &mut View, response: &Value) {
+    fn deferred_acknowledgement(&mut self, view: &mut View, response: &Value) {
         let Some(submission) = response["id"]
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
         else {
             return;
         };
-        if !self
+        let Some(index) = self
             .deferred_drafts
             .iter()
-            .any(|draft| draft.submission == submission)
-        {
+            .position(|draft| draft.submission == submission)
+        else {
+            return;
+        };
+        let draft = &mut self.deferred_drafts[index];
+        if draft.acknowledged {
             return;
         }
+        let data = &response["data"];
         if response["success"] == true
-            && response["data"]["disposition"] == "deferred"
-            && response["data"]["submissionId"] == json!(submission)
+            && data["disposition"] == "deferred"
+            && data["submissionId"] == json!(submission)
         {
+            draft.acknowledged = true;
             view.append("Input deferred until compaction completes.");
+        } else if response["success"] == false
+            && data["disposition"] == "rejected"
+            && data["submissionId"] == json!(submission)
+            && data["operationId"] == json!(draft.operation)
+        {
+            let draft = self.deferred_drafts.remove(index);
+            if !self
+                .deferred_drafts
+                .iter()
+                .any(|pending| pending.operation == draft.operation)
+            {
+                self.deferred_status_queries.remove(&draft.operation);
+            }
+            self.restore_deferred_drafts(view, vec![draft]);
+            if let Some(error) = response["error"].as_str() {
+                view.append(error);
+            }
+            view.append("Restored rejected deferred input to the draft.");
         } else {
-            view.append(
+            view.append(&format!(
+                "Could not confirm deferred input: {}",
                 response["error"]
                     .as_str()
-                    .unwrap_or("Could not confirm deferred input."),
-            );
+                    .unwrap_or("invalid acknowledgement")
+            ));
+        }
+    }
+
+    fn restore_deferred_drafts(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
+        if !drafts.is_empty() {
+            self.deferred_restorations.restore(view, drafts);
+        }
+        if self.deferred_drafts.is_empty() {
+            self.deferred_restorations
+                .clear_text_boundaries(&mut view.editor);
+            self.deferred_restorations = DeferredRestorations::default();
         }
     }
 
@@ -1182,23 +1359,20 @@ impl Conversation {
             return false;
         };
 
-        let mut recovered = view.draft_message("");
-        recovered.images.clear();
-        let mut text = Vec::new();
-        for draft in std::mem::take(&mut self.deferred_drafts) {
-            if draft.operation != operation {
-                self.deferred_drafts.push(draft);
-            } else if disposition == Some("detached") || !ids.contains(&draft.submission) {
+        let mut recovered = Vec::new();
+        for draft in self
+            .deferred_drafts
+            .extract_if(.., |draft| draft.operation == operation)
+        {
+            if disposition == Some("detached") || !ids.contains(&draft.submission) {
                 self.recovered_submissions.insert(draft.submission);
-                text.push(draft.message.input.content);
-                recovered.images.extend(draft.message.images);
+                recovered.push(draft);
             }
         }
-        if !text.is_empty() {
-            recovered.input.content = text.join("\n\n");
-            restore_draft(view, recovered);
+        if !recovered.is_empty() {
             view.append("Restored deferred input to the draft.");
         }
+        self.restore_deferred_drafts(view, recovered);
         true
     }
 
@@ -1266,13 +1440,17 @@ impl Conversation {
         view.editor.take();
         view.history_index = None;
         view.draft_images.clear();
+        self.deferred_restorations = DeferredRestorations::default();
         if let Some(operation) = deferred {
             self.deferred_drafts.push(DeferredDraft {
                 operation,
                 submission: id,
+                order: self.next_deferred_order,
                 size: encoded.len(),
+                acknowledged: false,
                 message: input,
             });
+            self.next_deferred_order += 1;
         } else {
             self.submissions.insert(id, input);
         }
@@ -2048,7 +2226,9 @@ mod tests {
             deferred_drafts: vec![DeferredDraft {
                 operation,
                 submission,
+                order: 0,
                 size: 100,
+                acknowledged: false,
                 message,
             }],
             ..Default::default()
@@ -2096,6 +2276,242 @@ mod tests {
             panic!("resolved operation must stop polling")
         })
         .unwrap();
+    }
+
+    fn restoration_draft(order: u64, text: &str) -> DeferredDraft {
+        DeferredDraft {
+            operation: Uuid::nil(),
+            submission: Uuid::new_v4(),
+            order,
+            size: 100,
+            acknowledged: false,
+            message: View::default().draft_message(text),
+        }
+    }
+
+    #[test]
+    fn deferred_restoration_keeps_edits_attached_to_their_draft() {
+        for (newer, edit, newer_edit) in [
+            ("", " 修正版\n\n次の段落", ""),
+            ("newer", " 修正版", ""),
+            ("newer", " 修正版\n\n次の段落", ""),
+            ("newer", "\n\n追記", ""),
+            ("newer", " 修正版", "も編集"),
+            ("newer\n\n下書きの次段落", "\n\n追記", "も編集"),
+        ] {
+            let mut view = View::default();
+            let image = |label: &str| pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: label.into(),
+            };
+            let draft = |order, text: &str| {
+                let mut draft = restoration_draft(order, text);
+                draft.message.images.push(image(text));
+                draft
+            };
+            view.draft_images.push(image("later"));
+            let mut restorations = DeferredRestorations::default();
+            view.editor.replace(newer.into());
+            restorations.restore(&mut view, vec![draft(2, "B")]);
+            view.editor.cursor = 1;
+            view.editor.insert(edit);
+            let edit_cursor = view.editor.cursor;
+            if !newer_edit.is_empty() {
+                view.editor.cursor = view.editor.text.len();
+                view.editor.paste(newer_edit);
+                view.editor.cursor = edit_cursor;
+            }
+            let tail = if newer.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n{newer}{newer_edit}")
+            };
+            restorations.restore(&mut view, vec![draft(1, "A")]);
+            assert_eq!(view.editor.text, format!("A\n\nB{edit}{tail}"));
+            assert_eq!(view.editor.cursor, "A\n\nB".len() + edit.len());
+            view.editor.cursor = "A\n\nB ".len();
+            restorations.restore(&mut view, vec![draft(3, "C")]);
+            assert_eq!(view.editor.text, format!("A\n\nB{edit}\n\nC{tail}"));
+            assert_eq!(view.editor.cursor, "A\n\nB ".len());
+            assert_eq!(
+                view.draft_images,
+                [image("A"), image("B"), image("C"), image("later")]
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_restoration_keeps_pasted_text_and_the_later_draft_cursor() {
+        let mut view = View::default();
+        view.editor.replace("next".into());
+        let mut restorations = DeferredRestorations::default();
+        let draft = restoration_draft;
+        restorations.restore(&mut view, vec![draft(2, "B")]);
+        view.editor.cursor = 1;
+        let paste = "\n\n重複する段落\n".repeat(12);
+        view.editor.paste(&paste);
+        view.editor.cursor = view.editor.text.len();
+        view.editor.insert(" edit");
+        view.editor.cursor -= "edit".len();
+
+        restorations.restore(&mut view, vec![draft(3, "C"), draft(1, "A")]);
+        assert_eq!(view.editor.text, format!("A\n\nB{paste}\n\nC\n\nnext edit"));
+        assert_eq!(view.editor.cursor, view.editor.text.len() - "edit".len());
+        let (rows, _, _) = view.editor.visible_rows(80, 40);
+        assert!(rows.iter().any(|line| line.contains("[paste #1")));
+        assert!(view.editor.action("tui.editor.undo"));
+        assert_eq!(view.editor.text, format!("B{paste}\n\nnext edit"));
+    }
+
+    #[test]
+    fn deferred_restoration_preserves_text_across_a_deleted_separator() {
+        let mut view = View::default();
+        view.editor.replace("next".into());
+        let mut restorations = DeferredRestorations::default();
+        let draft = restoration_draft;
+        restorations.restore(&mut view, vec![draft(2, "B")]);
+        view.editor.cursor = 1;
+        view.editor.delete();
+        assert_eq!(view.editor.text, "B\nnext");
+
+        restorations.restore(&mut view, vec![draft(3, "C"), draft(1, "A")]);
+        assert_eq!(view.editor.text, "A\n\nC\n\nB\nnext");
+        assert_eq!(view.editor.cursor, "A\n\nC\n\nB".len());
+    }
+
+    #[test]
+    fn rejected_deferred_input_is_restored_before_compaction_settles() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let operation = Uuid::new_v4();
+        let mut c = Conversation {
+            compaction_operation: Some(operation),
+            deferred_compaction_operation: Some(operation),
+            ..Default::default()
+        };
+        let mut view = View::default();
+        let image = |data: &str| pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: data.into(),
+        };
+        let stage = |c: &mut Conversation, view: &mut View, text: &str, attachment| {
+            view.editor.replace(text.into());
+            view.draft_images.push(image(attachment));
+            let mut id = Value::Null;
+            c.submit(view, false, |wire| {
+                id = serde_json::from_slice::<Value>(wire).unwrap()["id"].clone();
+                Ok(())
+            })
+            .unwrap();
+            id
+        };
+        let first = stage(&mut c, &mut view, "first", "first-image");
+        let accepted = stage(&mut c, &mut view, "accepted", "accepted-image");
+        let unselected = stage(&mut c, &mut view, "unselected", "unselected-image");
+        let image_only = stage(&mut c, &mut view, "", "image-only");
+        let last = stage(&mut c, &mut view, "last", "last-image");
+        view.editor.replace("newer draft".into());
+        view.editor.cursor = 5;
+        view.draft_images.push(image("newer-image"));
+
+        let response = |id: &Value, success: bool, data: Value| {
+            json!({"type":"response","command":"durable_defer_compaction_input",
+                "id":id,"success":success,"data":data,"error":"deferred input too large"})
+        };
+        let reject = |id: &Value, operation| {
+            response(
+                id,
+                false,
+                json!({"disposition":"rejected","submissionId":id,"operationId":operation}),
+            )
+        };
+        c.event(
+            &mut view,
+            &mut args,
+            response(
+                &accepted,
+                true,
+                json!({
+                    "disposition":"deferred","submissionId":accepted,
+                }),
+            ),
+        );
+        c.event(&mut view, &mut args, reject(&accepted, operation));
+        c.event(&mut view, &mut args, reject(&last, Uuid::new_v4()));
+        c.event(&mut view, &mut args, response(&last, false, Value::Null));
+        assert_eq!(view.editor.text, "newer draft");
+        assert_eq!(view.draft_images, [image("newer-image")]);
+
+        let last_rejected = reject(&last, operation);
+        c.event(&mut view, &mut args, last_rejected.clone());
+        assert_eq!(view.editor.text, "last\n\nnewer draft");
+        assert_eq!(
+            view.draft_images,
+            [image("last-image"), image("newer-image")]
+        );
+        c.event(&mut view, &mut args, last_rejected);
+        c.event(&mut view, &mut args, reject(&image_only, operation));
+        c.event(&mut view, &mut args, reject(&first, operation));
+        assert!(c.compaction_busy());
+        assert_eq!(view.editor.text, "first\n\nlast\n\nnewer draft");
+        assert_eq!(view.editor.cursor, "first\n\nlast\n\nnewer".len());
+        assert_eq!(
+            view.draft_images,
+            [
+                image("first-image"),
+                image("image-only"),
+                image("last-image"),
+                image("newer-image")
+            ]
+        );
+        assert_eq!(c.deferred_drafts.len(), 2);
+        assert_eq!(json!(c.deferred_drafts[0].submission), accepted);
+
+        // A provider failure can leave durable status pending. It must not
+        // undo the immediate restoration or restore the admitted draft.
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_compaction_end","operationId":operation,"error":"provider failed",
+            }),
+        );
+        assert_eq!(view.editor.text, "first\n\nlast\n\nnewer draft");
+        assert_eq!(c.deferred_drafts.len(), 2);
+        assert!(c.deferred_status_queries.contains_key(&operation));
+        let mut query = Value::Null;
+        c.poll_deferred_status(Instant::now(), |request| {
+            query = request;
+            Ok(())
+        })
+        .unwrap();
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"durable_get_deferred_compaction_status",
+                "id":query["id"],"success":true,"data":{
+                    "operationId":operation,"disposition":"activated","submissionIds":[accepted],
+                },
+            }),
+        );
+        assert_eq!(
+            view.editor.text,
+            "first\n\nunselected\n\nlast\n\nnewer draft"
+        );
+        assert_eq!(
+            view.draft_images,
+            [
+                image("first-image"),
+                image("unselected-image"),
+                image("image-only"),
+                image("last-image"),
+                image("newer-image"),
+            ]
+        );
+        let unselected = Uuid::parse_str(unselected.as_str().unwrap()).unwrap();
+        assert!(c.recovered_submissions.contains(&unselected));
+        assert!(c.deferred_drafts.is_empty());
+        assert!(!c.deferred_status_queries.contains_key(&operation));
     }
 
     #[test]

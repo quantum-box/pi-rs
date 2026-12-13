@@ -544,6 +544,24 @@ fn opted_in_rpc_compaction_resumes_the_deferred_image_and_preserves_older_input(
     let operation = ack["data"]["operationId"].as_str().unwrap().to_owned();
     started_rx.recv_timeout(Duration::from_secs(20)).unwrap();
 
+    // This request fits the wire limit and exceeds the durable text receipt limit.
+    let oversized = uuid::Uuid::new_v4();
+    rpc.send(json!({
+        "type":"durable_defer_compaction_input", "id":"oversized",
+        "operationId":operation, "submissionId":oversized,
+        "message":"a".repeat(5 * 1024 * 1024 / 2),
+    }));
+    let rejection = rpc.until(|frame| frame["id"] == "oversized");
+    assert_eq!(rejection["success"], false);
+    assert_eq!(
+        rejection["error"],
+        "invalid operation: invalid deferred compaction input"
+    );
+    assert_eq!(
+        rejection["data"],
+        json!({"disposition":"rejected","operationId":operation,"submissionId":oversized})
+    );
+
     let submission = uuid::Uuid::new_v4();
     let mut request = json!({
         "type":"durable_defer_compaction_input", "id":"image",
