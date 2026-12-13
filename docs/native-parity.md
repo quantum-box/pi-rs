@@ -6095,8 +6095,9 @@ data and retain models discovered at startup. GitHub Copilot listings reread
 the saved subscription or API key. Concurrent listings serialize reads and
 snapshot updates, with a single 100 ms wait budget per caller.
 Read-only stores use the checked configuration snapshot. On read failure they
-reuse the last readable snapshot, initially the startup state. Local and API key
-routes retain live discovery.
+reuse the last readable snapshot, initially the startup state. Radius checks
+the current account before reusing its catalog, so a busy sign-in store can
+temporarily omit the OAuth catalog. Local and API key routes retain live discovery.
 Loopback tests exercised all three providers in one session and a PTY verified
 provider toggling, reordering, and persistence.
 

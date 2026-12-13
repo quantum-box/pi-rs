@@ -10855,14 +10855,25 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
             .collect();
         assert_eq!(copilot.as_slice(), expected.as_slice(), "{response}");
     }
-    let models = locked["data"]["models"].as_array().unwrap();
-    for (provider, id) in [("anthropic", "claude-opus-4-6"), ("radius", "balanced")] {
-        assert!(
+    for response in [&signed_out, &signed_in, &updated, &locked, &unlocked] {
+        let models = response["data"]["models"].as_array().unwrap();
+        let contains = |provider: &str, id: &str| {
             models
                 .iter()
-                .any(|model| model["provider"] == provider && model["id"] == id),
-            "{provider}/{id} missing from RPC model list"
+                .any(|model| model["provider"] == provider && model["id"] == id)
+        };
+        assert!(
+            contains("anthropic", "claude-opus-4-6"),
+            "{}",
+            response["id"]
         );
+        // Radius must verify the current account before using its catalog.
+        // A competing writer makes that check unavailable for this request.
+        if response["id"] == "locked" {
+            assert!(!models.iter().any(|model| model["provider"] == "radius"));
+        } else {
+            assert!(contains("radius", "balanced"), "{}", response["id"]);
+        }
     }
 }
 
