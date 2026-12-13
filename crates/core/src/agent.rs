@@ -8638,6 +8638,7 @@ struct NestedHost {
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
     script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
+    script_tool_namespaces: Arc<BTreeMap<String, String>>,
     parent_operation: Uuid,
     cancellation: CancellationToken,
     depth: usize,
@@ -8846,6 +8847,9 @@ impl ToolHost for NestedHost {
     }
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
         self.script_output_schemas.as_ref().clone()
+    }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.script_tool_namespaces.as_ref().clone()
     }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
@@ -14885,6 +14889,7 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: parent.clone(),
             depth: 0,
@@ -14935,6 +14940,7 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: cancel.clone(),
             depth: 0,
@@ -14973,6 +14979,7 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -15010,6 +15017,7 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,

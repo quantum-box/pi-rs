@@ -996,9 +996,16 @@ fn install_globals(
 ) -> rquickjs::Result<()> {
     let output_schemas = Arc::new(host.script_output_schemas());
     let globals = ctx.globals();
+    let namespaces = host.script_tool_namespaces();
     let catalogue: Vec<_> = documents
         .iter()
-        .map(|document| json!({"name":document.tool.name,"description":document.tool.description}))
+        .map(|document| {
+            json!({
+                "name": document.tool.name,
+                "description": document.tool.description,
+                "namespace": namespaces.get(&document.tool.name),
+            })
+        })
         .collect();
     globals.set(
         "__catalog",
@@ -4558,6 +4565,293 @@ mod tests {
         assert!(output.contains("$Valid?: $Valid"), "{output}");
     }
 
+    #[test]
+    fn script_member_lookup_allows_unique_spellings_without_changing_discovery() {
+        let reply = run(
+            r#"
+            if (tools.Echo !== tools.echo || tools["E-c.h_O"] !== tools.echo ||
+                models.Classify !== models.classify ||
+                models.get_available_of_type !== models.getAvailableOfType) {
+                throw new Error("expected the existing callable");
+            }
+            if (!("echo" in tools) || "Echo" in tools || "absent" in tools ||
+                tools.toString !== undefined || JSON.stringify(tools) !== "{}" ||
+                (await tools) !== tools || !Object.isFrozen(tools) || !Object.isFrozen(models)) {
+                throw new Error("lookup changed the catalog");
+            }
+            let error;
+            try { void tools.cho; } catch (e) { error = e; }
+            if (!(error instanceof TypeError) ||
+                !error.message.includes("Did you mean tools.echo?") ||
+                !error.message.includes('await api("cho")')) {
+                throw new Error("missing discovery hint: " + error);
+            }
+            return await tools.Echo({text: "matched existing host tool"});
+            "#,
+            None,
+        );
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply
+                    .outcome
+                    .tool_content()
+                    .contains("matched existing host tool"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn script_member_lookup_resolves_namespaces_and_rejects_ambiguous_names() {
+        struct Catalog;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "web-search",
+                    "web__status",
+                    "web__search__detail",
+                    "echo",
+                    "e-cho",
+                    "mcp__docs__list_users",
+                    "mcp__docs__deep__count",
+                    "mcp__docs__v2___search",
+                    "mcp__changes__up_date",
+                    "mcp__changes__update__preview",
+                    "mcp__docs_v2__search",
+                    "mcp__docsv2__search",
+                    "mcp__docsv2__unique",
+                    "mcp__lab__info",
+                    "mcp___lab__info",
+                    "mcp__wiki__list",
+                    "mcp__wiki___search",
+                    "mcp__wiki____edit",
+                    "mcp__name__list_users",
+                    "mcp__length__list_users",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            async fn call(&self, name: &str, arguments: Value) -> Outcome {
+                if matches!(
+                    name,
+                    "mcp__docs_v2__search" | "mcp__docsv2__search" | "mcp__wiki___search"
+                ) {
+                    return Outcome::Succeeded(name.into());
+                }
+                assert_eq!(name, "web-search");
+                assert_eq!(arguments["query"], "example");
+                Outcome::Succeeded("found".into())
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                const docs = tools.mcp.docs;
+                if (docs !== tools.mcp__docs || tools.MCP.Docs.ListUsers !== tools.mcp__docs__list_users ||
+                    tools.mcp.docs__deep__Count !== docs.deep.count ||
+                    docs.deep.count !== tools.mcp__docs__deep__count || "mcp" in tools ||
+                    Object.keys(docs).sort().join(",") !== "deep__count,list_users" || !Object.isFrozen(docs)) {
+                    throw new Error("wrong namespace members");
+                }
+                for (const [member, expected] of [
+                    [tools.mcp.docs_v2.search, tools.mcp__docs_v2__search],
+                    [tools.mcp.docsv2.search, tools.mcp__docsv2__search],
+                    [tools.MCP.docs_v2.search, tools.mcp__docs_v2__search],
+                    [tools.mcp.name.list_users, tools.mcp__name__list_users],
+                    [tools.mcp.length.list_users, tools.mcp__length__list_users],
+                ]) {
+                    if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
+                }
+                if (tools.mcp.lab.info !== tools.mcp__lab__info ||
+                    tools.mcp.lab.Info !== tools.mcp__lab__info ||
+                    tools.mcp.lab.info === tools.mcp___lab__info ||
+                    tools.Web__Search !== tools.WebSearch || tools.Web___Search !== tools.WebSearch) {
+                    throw new Error("wrong delimiter handling");
+                }
+                if (tools.mcp.changes.update.preview !== tools.mcp__changes__update__preview ||
+                    tools.mcp.changes.up_date !== tools.mcp__changes__up_date ||
+                    await tools.mcp.docsv2.Search() !== "mcp__docsv2__search") {
+                    throw new Error("namespace resolved to a sibling or shadowed an unrelated member");
+                }
+                if (await tools.mcp__wiki___search() !== "mcp__wiki___search" ||
+                    tools.mcp.wiki.list !== tools.mcp__wiki__list) {
+                    throw new Error("exact name lost next to an ambiguous separator");
+                }
+                for (const server of ["docs_v2", "docsv2"]) {
+                    const expected = "mcp__" + server + "__search";
+                    if (await tools.MCP[server + "__Search"]() !== expected ||
+                        await tools["mcp__" + server + "__Search"]() !== expected) {
+                        throw new Error("wrong server " + server);
+                    }
+                }
+                for (const [read, hint] of [
+                    [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.Lab.Info, "Ambiguous namespace"],
+                    [() => tools.mcp._lab.info, "Ambiguous namespace"],
+                    [() => tools.mcp__LAB__INFO, "Ambiguous namespace"],
+                    [() => tools.mcp.changes.update(), "is a namespace"],
+                    [() => tools.mcp.wiki__Search, "Ambiguous namespace"],
+                    [() => tools.mcp__wiki__Search, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki.search, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki_.list, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki__Edit, "Ambiguous namespace"],
+                    [() => tools.mcp.docs_v2__Unique, "does not exist"],
+                    [() => tools.mcp__docs_v2__Unique, "does not exist"],
+                    [() => tools.mcp.DocsV2__Unique, "Ambiguous namespace"],
+                    [() => tools.mcp.DocsV2.search, "Ambiguous namespace"],
+                    [() => tools.MCP__DOCSV2.search, "Ambiguous namespace"],
+                    [() => docs(), "is a namespace"],
+                    [() => docs.Unknown, 'await api("mcp__docs__Unknown")'],
+                ]) {
+                    let error;
+                    try { read(); } catch (e) { error = e; }
+                    if (!(error instanceof TypeError) || !error.message.includes(hint)) {
+                        throw new Error("expected " + hint + ", got " + error);
+                    }
+                }
+                return await tools.WebSearch({query: "example"});
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Catalog),
+        )
+        .await;
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply.outcome.tool_content().contains("found"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn script_member_lookup_respects_registered_servers_and_flat_collisions() {
+        struct Registered;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Registered {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "web-search",
+                    "web__search",
+                    "mcpdocs__status",
+                    "mcp__docs__list",
+                    "mcp__docs__list_users",
+                    "mcp__docs__v2__up_date",
+                    "mcp__docs__v2__update",
+                    "mcp__docs__deep__count",
+                    "mcp__docs__v2_preview__run",
+                    "mcp__docsv2__preview",
+                    "mcp__docs__v2__search",
+                    "mcp__lab__info",
+                    "mcp___lab__info",
+                    "mcp__lab___list",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                [
+                    ("mcp__docs__list", "mcp__docs"),
+                    ("mcp__docs__list_users", "mcp__docs"),
+                    ("mcp__docs__v2__up_date", "mcp__docs"),
+                    ("mcp__docs__v2__update", "mcp__docs__v2"),
+                    ("mcp__docs__deep__count", "mcp__docs"),
+                    ("mcp__docs__v2_preview__run", "mcp__docs"),
+                    ("mcp__docsv2__preview", "mcp__docsv2"),
+                    ("mcp__docs__v2__search", "mcp__docs__v2"),
+                    ("mcp__lab__info", "mcp__lab"),
+                    ("mcp___lab__info", "mcp___lab"),
+                    ("mcp__lab___list", "mcp__lab_"),
+                ]
+                .into_iter()
+                .map(|(name, owner)| (name.into(), owner.into()))
+                .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                for (const read of [
+                    () => tools.Web__Search, () => tools.WebSearch,
+                    () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
+                    () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
+                    () => tools.mcp.docs.V2Update, () => tools.mcp__docs.V2Update,
+                    () => tools.mcp.docs___V2Preview.Run,
+                    () => tools.mcp.Lab.Info, () => tools.mcp.docs__v2.Update,
+                    () => tools.MCP__Docs__V2.Update, () => tools.mcp.docs__v2__Update,
+                ]) {
+                    let error;
+                    try { read(); } catch (e) { error = e; }
+                    if (!(error instanceof TypeError)) throw new Error("unexpected route: " + read);
+                }
+                if (await tools["web-search"]() !== "web-search" ||
+                    await tools.web__search() !== "web__search" ||
+                    await tools.McpDocs__ListUsers() !== "mcp__docs__list_users" ||
+                    await tools.mcp__docs__v2__up_date() !== "mcp__docs__v2__up_date" ||
+                    await tools.mcp__docs__v2__update() !== "mcp__docs__v2__update" ||
+                    await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||
+                    await tools.mcp.docs__V2Preview.Run() !== "mcp__docs__v2_preview__run" ||
+                    await tools.mcp.docsv2.Preview() !== "mcp__docsv2__preview" ||
+                    await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
+                    await tools.mcp.lab.Info() !== "mcp__lab__info" ||
+                    await tools.mcp___lab__info() !== "mcp___lab__info" ||
+                    await tools.mcp__lab___list() !== "mcp__lab___list") {
+                    throw new Error("routed to a different server");
+                }
+                return "correct destination";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Registered),
+        )
+        .await;
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply.outcome.tool_content().contains("correct destination"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
     #[tokio::test]
     async fn discovery_renders_exact_callable_keys_for_colliding_aliases() {
         struct CollidingTools {
@@ -4686,6 +4980,9 @@ mod tests {
                         (await describeTool("ambiguous_tool")) !== undefined) {
                         throw new Error("incorrect alias resolution");
                     }
+                    let aliasError;
+                    try { await tools.ambiguous_tool(); } catch (e) { aliasError = e; }
+                    if (aliasError?.message !== "ambiguous tool alias") throw new Error("ambiguous alias ran");
                     const called = [await tools["foo-bar"](), await tools.foo_bar(), await tools["3d"]()];
                     if (called.join(",") !== "foo-bar,7,3d") throw new Error(called.join(","));
                     return "called exact keys";
