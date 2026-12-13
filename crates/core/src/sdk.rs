@@ -6687,21 +6687,24 @@ impl AgentSession {
             && !self.registry.extensions.is_empty()
         {
             let journal = self.journal_async().await;
-            let activity = self.control.register_activity(&journal);
-            let agent = Agent {
-                model: self.model.as_ref(),
-                model_name: &self.model_name,
-                registry: &self.registry,
-                system_prompt: &self.system_prompt,
-                limits: self.limits.clone(),
-            };
-            activity
-                .scope(agent.settle_recovery_before_hooks(&journal, *run_id))
-                .await?;
-            return Err(Error::Session(
-                "pending compaction recovery requires reconciliation after extensions changed"
-                    .into(),
-            ));
+            // A checked-out child still needs the handoff's settle-and-skip path.
+            if !crate::agent::is_cancelled_handoff_compaction_recovery(&journal, *run_id) {
+                let activity = self.control.register_activity(&journal);
+                let agent = Agent {
+                    model: self.model.as_ref(),
+                    model_name: &self.model_name,
+                    registry: &self.registry,
+                    system_prompt: &self.system_prompt,
+                    limits: self.limits.clone(),
+                };
+                activity
+                    .scope(agent.settle_recovery_before_hooks(&journal, *run_id))
+                    .await?;
+                return Err(Error::Session(
+                    "pending compaction recovery requires reconciliation after extensions changed"
+                        .into(),
+                ));
+            }
         }
         let run_id = handoff_recovery
             .or_else(|| recovery.map(|(run_id, _, _)| run_id))
@@ -20038,8 +20041,10 @@ mod tests {
         name: &'static str,
         calls: AtomicUsize,
         summary_started: tokio::sync::Notify,
+        measured: Mutex<Vec<Uuid>>,
         unconfirmed: Mutex<Vec<Uuid>>,
         fail_settlement: std::sync::atomic::AtomicBool,
+        abort_on_summary_usage: Mutex<Option<SessionControl>>,
     }
 
     #[async_trait::async_trait]
@@ -20047,9 +20052,12 @@ mod tests {
         async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
             assert_eq!(request.model, self.name);
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let (answer, input_tokens) = match call {
-                0 => ("parent answer", 10),
-                1 => ("child answer", 1001),
+            let (answer, input_tokens, output_tokens) = match call {
+                0 => ("parent answer", 10, 2),
+                1 => ("child answer", 1001, 2),
+                2 if self.abort_on_summary_usage.lock().unwrap().is_some() => {
+                    ("summary", 10, u64::from(request.max_output_tokens) + 1)
+                }
                 2 => {
                     self.summary_started.notify_one();
                     return std::future::pending().await;
@@ -20062,7 +20070,7 @@ mod tests {
                     calls: vec![],
                     usage: Some(crate::Usage {
                         input_tokens,
-                        output_tokens: 2,
+                        output_tokens,
                     }),
                 }),
             ])))
@@ -20074,11 +20082,22 @@ mod tests {
             usage: &crate::UsageReport,
             _: &crate::ModelMetadata,
         ) -> Result<()> {
-            if matches!(usage, crate::UsageReport::Unconfirmed) {
-                self.unconfirmed.lock().unwrap().push(id);
-                if self.fail_settlement.swap(false, Ordering::SeqCst) {
-                    return Err(Error::Session("temporary settlement failure".into()));
+            match usage {
+                crate::UsageReport::Measured { .. } => {
+                    self.measured.lock().unwrap().push(id);
+                    if self.calls.load(Ordering::SeqCst) == 3
+                        && let Some(control) = self.abort_on_summary_usage.lock().unwrap().take()
+                    {
+                        control.abort();
+                    }
                 }
+                crate::UsageReport::Unconfirmed => {
+                    self.unconfirmed.lock().unwrap().push(id);
+                    if self.fail_settlement.swap(false, Ordering::SeqCst) {
+                        return Err(Error::Session("temporary settlement failure".into()));
+                    }
+                }
+                crate::UsageReport::Estimated { .. } => {}
             }
             Ok(())
         }
@@ -20500,52 +20519,72 @@ mod tests {
     #[tokio::test]
     async fn aborting_handoff_summary_closes_compaction_without_restarting_child() {
         let timeout = std::time::Duration::from_secs(3);
-        for fail_settlement in [false, true] {
+        for (fail_settlement, checkout_child, oversized_summary) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
             let origin = Arc::new(HandoffCompactionModel {
                 name: "model-X",
                 fail_settlement: fail_settlement.into(),
                 ..HandoffCompactionModel::default()
             });
-            let (mut session, parent, selected) = direct_handoff_compaction_session(
-                origin.clone(),
-                Arc::new(HandoffCompactionModel::default()),
-                None,
-            );
+            let replacement = Arc::new(HandoffCompactionModel {
+                name: "model-X",
+                ..HandoffCompactionModel::default()
+            });
+            let (mut session, parent, selected) =
+                direct_handoff_compaction_session(origin.clone(), replacement.clone(), None);
             let control = session.controls();
             let mut settlements = session.subscribe_run_settlement();
-            let (result, ()) = platform_time::timeout(timeout, async {
-                tokio::join!(session.start(), async {
+            let result = platform_time::timeout(timeout, async {
+                if oversized_summary {
+                    *origin.abort_on_summary_usage.lock().unwrap() = Some(control.clone());
+                    return session.start().await;
+                }
+                let (result, ()) = tokio::join!(session.start(), async {
                     origin.summary_started.notified().await;
                     control.abort();
-                })
+                });
+                result
             })
             .await
             .unwrap();
             assert!(matches!(result, Err(Error::Cancelled)));
-            let (child, request, after_abort) = {
+            let (child, request, cancelled, after_abort) = {
                 let journal = session.journal().unwrap();
                 let (child, request) = direct_handoff_summary(&journal);
                 assert_eq!(journal.head(), selected);
                 assert!(journal.pending_tree_trigger_handoff().is_none());
-                assert!(journal.records().iter().any(|record| {
-                    record.run_id == Some(child)
-                        && matches!(
-                            record.event,
-                            crate::Event::Run {
-                                state: crate::RunState::Cancelled,
-                                ..
-                            }
-                        )
-                }));
+                let cancelled = journal
+                    .records()
+                    .iter()
+                    .find(|record| {
+                        record.run_id == Some(child)
+                            && matches!(
+                                record.event,
+                                crate::Event::Run {
+                                    state: crate::RunState::Cancelled,
+                                    ..
+                                }
+                            )
+                    })
+                    .unwrap()
+                    .id;
                 let skipped = journal.records().iter().any(|record| {
                     record.run_id == Some(child)
                         && matches!(&record.event, crate::Event::SourceEntry { format, .. }
                             if format == "pi-rs:silent-overflow-skipped-v1")
                 });
                 assert_eq!(skipped, !fail_settlement);
-                (child, request, journal.records().len())
+                (child, request, cancelled, journal.records().len())
             };
-            assert_eq!(*origin.unconfirmed.lock().unwrap(), [request]);
+            if oversized_summary {
+                assert!(origin.unconfirmed.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(*origin.unconfirmed.lock().unwrap(), [request]);
+            }
             assert_eq!(
                 settlements.try_recv().unwrap(),
                 RunSettlement {
@@ -20560,12 +20599,22 @@ mod tests {
                     aborted: true,
                 }
             );
+            if checkout_child {
+                session.checkout(cancelled).unwrap();
+                assert_eq!(session.model_provider().unwrap(), Some("provider-A"));
+            }
             if fail_settlement {
                 let retry = platform_time::timeout(timeout, session.resume())
                     .await
                     .unwrap();
                 assert!(matches!(retry, Err(Error::Cancelled)));
-                assert_eq!(*origin.unconfirmed.lock().unwrap(), [request, request]);
+                let journal = session.journal().unwrap();
+                assert!(crate::agent::resumable_compaction_run(&journal).is_none());
+                assert!(crate::agent::pending_handoff_compaction_run(&journal, None).is_none());
+                assert_eq!(
+                    settlements.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty)
+                );
             }
 
             assert_eq!(
@@ -20573,10 +20622,38 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap(),
-                "model-B"
+                if checkout_child {
+                    "child answer"
+                } else {
+                    "model-B"
+                }
             );
             assert_eq!(origin.calls.load(Ordering::SeqCst), 3);
-            assert_ne!(settlements.try_recv().unwrap().run_id, child);
+            let unconfirmed_attempts = if fail_settlement {
+                2
+            } else {
+                usize::from(!oversized_summary)
+            };
+            assert_eq!(
+                *origin.unconfirmed.lock().unwrap(),
+                vec![request; unconfirmed_attempts]
+            );
+            assert_eq!(
+                origin
+                    .measured
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&id| id == request)
+                    .count(),
+                usize::from(oversized_summary)
+            );
+            assert_eq!(replacement.calls.load(Ordering::SeqCst), 0);
+            assert!(replacement.unconfirmed.lock().unwrap().is_empty());
+            assert!(replacement.measured.lock().unwrap().is_empty());
+            if !checkout_child {
+                assert_ne!(settlements.try_recv().unwrap().run_id, child);
+            }
             assert_eq!(
                 settlements.try_recv(),
                 Err(broadcast::error::TryRecvError::Empty)

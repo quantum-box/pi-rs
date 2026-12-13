@@ -439,11 +439,12 @@ the restored run budget prevents further work.
 Saved summary usage is settled even when current request limits or the
 auto-compaction setting prevent replay. A run-wide SDK abort during a temporary
 trigger's silent summary settles the request and records the compaction skip
-while keeping the saved answer on the trigger branch. If settlement fails,
-`resume()` retries settlement on that branch and returns cancellation after
-recording the skip. The trigger stays cancelled. Cancellation during a silent
-summary on the selected branch leaves its durable operation available for
-recovery.
+even when the settled usage exceeds the output allowance. The saved answer
+stays on the trigger branch. If settlement fails, `resume()` retries it on
+that branch, including after an explicit checkout of the cancelled child,
+and returns cancellation after recording the skip. The trigger stays
+cancelled. Cancellation during a silent summary on the selected branch
+leaves its durable operation available for recovery.
 Explicit overflow recovery also settles durable failed, cancelled, truncated,
 empty, or oversized summary completions before deciding whether they can be
 reused; uncertain work still requires reconciliation rather than a resend.

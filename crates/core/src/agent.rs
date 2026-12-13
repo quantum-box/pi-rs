@@ -784,12 +784,10 @@ impl<'agent> Agent<'agent> {
                 "pending compaction recovery must be resumed before starting another run".into(),
             ));
         }
-        if let Some(model) = pending.model {
+        if let Some(model) = &pending.model {
             model.require_match(self.model_name, session.model_provider())?;
         }
-        if pending.state == RunState::Cancelled
-            && let Some(request_id) = pending.silent_request
-        {
+        if let Some(request_id) = pending.cancelled_silent_request() {
             // The abort already settled the run. Retry only the outstanding
             // accounting and close the compaction checkpoint.
             self.settle_and_skip_interrupted_silent_summary(session, run_id, request_id, observer)
@@ -1153,7 +1151,7 @@ impl<'agent> Agent<'agent> {
             ));
         }
         let pending_preflight = session.pending_before_agent_start_run();
-        let branch_recovery = resumable_compaction_run(session);
+        let branch_recovery = resumable_compaction_run(session).map(|(id, _, _)| id);
         let handoff_recovery = if run_events.is_some()
             && ((branch_recovery.is_none()
                 && pending_boundary.is_none()
@@ -1165,7 +1163,7 @@ impl<'agent> Agent<'agent> {
         } else {
             None
         };
-        if branch_recovery.is_some_and(|(pending, _, _)| pending != run_id)
+        if branch_recovery.is_some_and(|pending| pending != run_id)
             || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || input.is_some())
         {
             return Err(Error::Session(
@@ -1272,6 +1270,10 @@ impl<'agent> Agent<'agent> {
         };
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
         let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
+        let checked_out_handoff_recovery = run_events.is_some()
+            && handoff.is_none()
+            && branch_recovery == Some(run_id)
+            && is_cancelled_handoff_compaction_recovery(session, run_id);
         let mut completion = RunCompletion::default();
         let mut result = branch_agent
             .run_turns(
@@ -1284,13 +1286,14 @@ impl<'agent> Agent<'agent> {
                 observer,
                 tool_call_sink,
                 &mut completion,
-                handoff.is_some() && run_events.is_some(),
+                run_events.is_some() && (handoff.is_some() || checked_out_handoff_recovery),
             )
             .await;
         let handoff_recovery_pending =
             handoff.is_some() && result.is_err() && resumable_compaction_run(session).is_some();
-        let cancelled_handoff_recovery =
-            handoff_recovery.is_some() && matches!(result, Err(Error::Cancelled));
+        let cancelled_handoff_recovery = (handoff_recovery.is_some()
+            || checked_out_handoff_recovery)
+            && matches!(result, Err(Error::Cancelled));
         drop(activity);
         session.set_run_id(None);
         let publication = completion.settlement_to_publish();
@@ -1325,11 +1328,15 @@ impl<'agent> Agent<'agent> {
         while handoff_restored
             && !handoff_recovery_pending
             && !cancelled_handoff_recovery
-            && !(run_events.is_some() && pending_handoff_compaction_run(session, None).is_some())
             && !cancel.is_cancelled()
             && ensure_settled(session.operations()).is_ok()
-            && !(result.is_err() && resumable_compaction_run(session).is_some())
         {
+            // Recheck the journal before taking a trigger from either queue.
+            if (run_events.is_some() && pending_handoff_compaction_run(session, None).is_some())
+                || (result.is_err() && resumable_compaction_run(session).is_some())
+            {
+                break;
+            }
             // In-process hook triggers use the last head of the temporary
             // branch. Journaled retries resolve their own handoff target.
             let scoped = handoff_triggers.pop_front();
@@ -1489,7 +1496,7 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
         completion: &mut RunCompletion,
-        sdk_handoff: bool,
+        recover_handoff_compaction: bool,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
@@ -1497,7 +1504,7 @@ impl<'agent> Agent<'agent> {
         };
 
         let recovered_handoff_compaction =
-            sdk_handoff
+            recover_handoff_compaction
                 && Box::pin(self.prepare_handoff_compaction_recovery(
                     session, run_id, cancel, observer, followups,
                 ))
@@ -7446,11 +7453,12 @@ impl<'agent> Agent<'agent> {
         let checkpoint_failed = matches!(progress.failure, SummaryFailure::Checkpoint);
         let mut targeted_abort =
             !checkpoint_failed && progress.cancellation.aborted_only(parent, &result);
-        // A run-wide handoff abort is terminal. The live request's usage must
-        // be settled before recording the skip.
+        // A run-wide handoff abort closes the summary checkpoint after
+        // settlement, including when the settled reply exceeded its allowance.
         let cancelled_handoff = !checkpoint_failed
             && parent.is_cancelled()
-            && matches!(result, Err(Error::Cancelled))
+            && (matches!(result, Err(Error::Cancelled))
+                || matches!(progress.failure, SummaryFailure::SettledOutputOverrun))
             && matches!(abort_checkpoint, Some(CompactionAbort::Silent(_)))
             && session
                 .current_run_id()
@@ -7489,7 +7497,9 @@ impl<'agent> Agent<'agent> {
                 .err()
                 .is_some_and(|error| match progress.failure {
                     SummaryFailure::Optional => true,
-                    SummaryFailure::Fatal | SummaryFailure::Checkpoint => false,
+                    SummaryFailure::Fatal
+                    | SummaryFailure::Checkpoint
+                    | SummaryFailure::SettledOutputOverrun => false,
                     SummaryFailure::ByError => matches!(
                         error,
                         Error::Model(_)
@@ -7935,6 +7945,7 @@ impl<'agent> Agent<'agent> {
             .usage
             .map_or(u64::from(allowance), |usage| usage.output_tokens);
         if output > u64::from(allowance) {
+            progress.failure = SummaryFailure::SettledOutputOverrun;
             return Err(Error::Budget);
         }
         // Settlement and the hard allowance check above are mandatory. A
@@ -8708,12 +8719,27 @@ pub(crate) fn pending_handoff_compaction_run(
         })
 }
 
+pub(crate) fn is_cancelled_handoff_compaction_recovery(session: &Session, run_id: Uuid) -> bool {
+    compaction_recovery_on_branch(session, &session.branch()).is_some_and(|pending| {
+        pending.run_id == run_id && pending.cancelled_silent_request().is_some()
+    }) && session.records().iter().rev().any(|record| {
+        matches!(record.event, Event::TreeTriggerHandoff { run_id: id, .. } if id == run_id)
+    })
+}
+
 struct PendingCompactionRecovery<'a> {
     run_id: Uuid,
     state: RunState,
     model: Option<CompactionRecoveryModel>,
     summary_model: Option<&'a str>,
     silent_request: Option<Uuid>,
+}
+
+impl PendingCompactionRecovery<'_> {
+    fn cancelled_silent_request(&self) -> Option<Uuid> {
+        self.silent_request
+            .filter(|_| self.state == RunState::Cancelled)
+    }
 }
 
 // Recover only an unfinished marker on the branch's latest run.
@@ -9321,6 +9347,7 @@ enum SummaryFailure {
     Optional,
     Fatal,
     Checkpoint,
+    SettledOutputOverrun,
 }
 
 impl SummaryFailure {
