@@ -3644,8 +3644,8 @@ impl View {
         let Some(blocks) = update["content"].as_array() else {
             return true;
         };
-        *output = crate::ui::render::strip_shell_ansi(&display_tool_blocks(blocks));
-        *parts = tool_result_parts(&update["content"]);
+        *output = crate::ui::render::strip_shell_ansi(&display_tool_blocks(blocks, false));
+        *parts = tool_result_parts(blocks, false);
         Self::set_shell_progress_notice(name, update, parts);
         if name == "codemode"
             && let Some(text) = codemode_progress_text(&update["details"])
@@ -4645,12 +4645,10 @@ impl View {
             .get(operation)
             .and_then(|partial| partial.details.as_ref())
             .and_then(codemode_progress_text);
-        let mut rendered_parts = match outcome {
+        let structured_blocks = match outcome {
             pi_rs::Outcome::Structured { data, .. }
-            | pi_rs::Outcome::StructuredWithDetails { data, .. } => {
-                tool_result_parts(&data["content"])
-            }
-            _ => Vec::new(),
+            | pi_rs::Outcome::StructuredWithDetails { data, .. } => data["content"].as_array(),
+            _ => None,
         };
         if let Some(Entry::Tool {
             output,
@@ -4666,15 +4664,6 @@ impl View {
             .rev()
             .find(|entry| matches!(entry, Entry::Tool { id, .. } if id == operation))
         {
-            if name == "read"
-                && let pi_rs::Outcome::StructuredWithDetails { details, .. } = outcome
-                && let Some(model) = details["imageUnsupportedByModel"].as_str()
-            {
-                rendered_parts.push(ToolPart::Warning(format!(
-                    "[{model} does not support images; it saw a placeholder instead]"
-                )));
-            }
-            rendered_parts.extend(truncation_notice.map(ToolPart::TruncationNotice));
             let diff = match outcome {
                 pi_rs::Outcome::SucceededWithDetails { details, .. }
                 | pi_rs::Outcome::TextResult {
@@ -4690,7 +4679,6 @@ impl View {
                 _ => None,
             };
             *numbered_diff = diff.is_some();
-            *output = diff.map_or_else(|| display_tool_result(outcome), str::to_owned);
             *failed = !matches!(
                 outcome,
                 pi_rs::Outcome::Succeeded(_)
@@ -4704,6 +4692,46 @@ impl View {
                         ..
                     }
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
+            let omit_result_text = name == "edit"
+                && *failed
+                && structured_blocks.is_some_and(|blocks| {
+                    parts.iter().any(|part| {
+                        let ToolPart::EditPreview {
+                            text,
+                            is_error: true,
+                            ..
+                        } = part
+                        else {
+                            return false;
+                        };
+                        let diagnostic = blocks
+                            .iter()
+                            .filter(|block| block["type"] == "text")
+                            .filter_map(|block| block["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        *text == diagnostic
+                    })
+                });
+            *output = diff.map_or_else(
+                || match structured_blocks {
+                    Some(blocks) => display_tool_blocks(blocks, omit_result_text),
+                    None => display_tool_result(outcome),
+                },
+                str::to_owned,
+            );
+            let mut rendered_parts = structured_blocks.map_or_else(Vec::new, |blocks| {
+                tool_result_parts(blocks, omit_result_text)
+            });
+            if name == "read"
+                && let pi_rs::Outcome::StructuredWithDetails { details, .. } = outcome
+                && let Some(model) = details["imageUnsupportedByModel"].as_str()
+            {
+                rendered_parts.push(ToolPart::Warning(format!(
+                    "[{model} does not support images; it saw a placeholder instead]"
+                )));
+            }
+            rendered_parts.extend(truncation_notice.map(ToolPart::TruncationNotice));
             if name == "edit" {
                 for part in std::mem::take(parts) {
                     if matches!(&part, ToolPart::AuthorizedEdit { .. }) {
@@ -4722,7 +4750,7 @@ impl View {
                             pi_rs::Outcome::Failed(reason) => reason.as_str(),
                             _ => output.as_str(),
                         };
-                        if *is_error && text == diagnostic {
+                        if structured_blocks.is_none() && *is_error && text == diagnostic {
                             output.clear();
                         }
                         rendered_parts.push(part);
@@ -5449,7 +5477,7 @@ render_call_id: None,
             return top;
         }
         // Planned calls can fill the viewport below the edit being previewed.
-        // Reserve room for its heading where possible and keep the user's scroll position.
+        // Leave up to two rows of context without changing the stored scroll position.
         first
             .saturating_sub((height - preview_rows).min(2))
             .min(lines.len().saturating_sub(height))
@@ -5514,18 +5542,21 @@ render_call_id: None,
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
         // Errors and omission notices also need visible rows before acknowledgement.
-        let previewing = !modal && !searching && self.lines.iter().any(|entry| {
-            matches!(entry, Entry::Tool { finished: false, parts, .. }
+        let previewing = !modal
+            && !searching
+            && self.lines.iter().any(|entry| {
+                matches!(entry, Entry::Tool { finished: false, parts, .. }
                 if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
                     awaiting_frame: Some(_), ..
                 })))
-        });
+            });
         let min_body = if searching {
             Search::OVERLAY_HEIGHT
         } else if modal {
             3
         } else if previewing {
-            2
+            // Fit the authorized heading and both sides of a replacement.
+            3
         } else {
             1
         };
@@ -6419,14 +6450,14 @@ render_call_id: None,
     }
 }
 
-fn tool_result_parts(content: &Value) -> Vec<ToolPart> {
-    content
-        .as_array()
-        .filter(|blocks| blocks.iter().any(|block| block["type"] == "image"))
-        .into_iter()
-        .flatten()
+fn tool_result_parts(blocks: &[Value], omit_text: bool) -> Vec<ToolPart> {
+    if !blocks.iter().any(|block| block["type"] == "image") {
+        return Vec::new();
+    }
+    blocks
+        .iter()
         .filter_map(|value| match value["type"].as_str() {
-            Some("text") => value["text"]
+            Some("text") if !omit_text => value["text"]
                 .as_str()
                 .map(|text| ToolPart::Text(text.into())),
             Some("image") => {
@@ -6475,11 +6506,11 @@ fn codemode_progress_text(details: &Value) -> Option<String> {
     Some(crate::ui::render::strip_shell_ansi(&lines.join("\n")))
 }
 
-fn display_tool_blocks(blocks: &[Value]) -> String {
+fn display_tool_blocks(blocks: &[Value], omit_text: bool) -> String {
     blocks
         .iter()
         .filter_map(|block| match block["type"].as_str() {
-            Some("text") => block["text"].as_str().map(str::to_owned),
+            Some("text") if !omit_text => block["text"].as_str().map(str::to_owned),
             Some("image") => Some(format!(
                 "[image · {}]",
                 block["mimeType"].as_str().unwrap_or("image")
@@ -6500,12 +6531,6 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
         && let Some(patch) = details["patch"].as_str().filter(|patch| !patch.is_empty())
     {
         return format!("{output}\n{patch}");
-    }
-    if let pi_rs::Outcome::Structured { data, .. }
-    | pi_rs::Outcome::StructuredWithDetails { data, .. } = outcome
-        && let Some(blocks) = data["content"].as_array()
-    {
-        return display_tool_blocks(blocks);
     }
     outcome.tool_content()
 }
@@ -12679,9 +12704,7 @@ fn select(
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
                 if member == "showLinkUrls" && project_sets_show_link_urls(args) {
-                    return Err(Error::Config(
-                        "Show link URLs is set by the project".into(),
-                    ));
+                    return Err(Error::Config("Show link URLs is set by the project".into()));
                 }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
@@ -17895,6 +17918,64 @@ exit {exit}
                 assert_eq!(text.contains("custom call"), call_only, "{text}");
                 assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn structured_edit_error_shows_the_preview_diagnostic_once_and_keeps_the_image() {
+        use super::*;
+        use base64::Engine;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"edit-call","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":"edit-op",
+            "text":"edit match failed","isError":true,
+        }));
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::Structured {
+                data: json!({"isError":true,"content":[
+                    {"type":"text","text":"edit match failed"},
+                    {"type":"image","mimeType":"image/png",
+                     "data":base64::engine::general_purpose::STANDARD.encode(png.into_inner())},
+                ]}),
+                attachments: Vec::new(),
+            },
+            None,
+        );
+
+        for expand_tools in [false, true] {
+            let rows = view.lines[0].render(
+                &Theme::system(),
+                80,
+                expand_tools,
+                true,
+                TranscriptOptions {
+                    inline_images: Some((crate::ui::images::Protocol::Kitty, 60)),
+                    ..Default::default()
+                },
+            );
+            let text: String = rows
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
+            assert_eq!(rows.iter().any(|line| line.image.is_some()), expand_tools);
+            assert_eq!(
+                text.contains("[image · image/png]"),
+                !expand_tools,
+                "{text}"
+            );
         }
     }
 

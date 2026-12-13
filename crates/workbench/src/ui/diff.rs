@@ -139,8 +139,6 @@ pub(super) fn render_numbered_preview(
     if lines.len() <= height {
         return lines;
     }
-    // Keep room for the heading when the preview needs an excerpt.
-    let height = height.saturating_sub(2).max(3).min(height);
     if height == 0 {
         return Vec::new();
     }

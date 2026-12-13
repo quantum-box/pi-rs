@@ -12261,6 +12261,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
         edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft,
+        redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen,
         edit_previews_settle_without_moving_fullscreen_search,
         invalid_utf8_edit_preview_error_is_shown_once,
         regular_edit_preview_reaches_scrollback_under_settings,
@@ -12842,6 +12843,96 @@ fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
         })
     });
     assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
+    server.join().unwrap();
+}
+
+fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
+    use serde_json::json;
+
+    const WIDTH: u16 = 140;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let original = workspace.join("a.txt");
+    let target = workspace.join("b.txt");
+    std::fs::write(&original, "old\n").unwrap();
+    std::fs::write(&target, "old\n").unwrap();
+
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({"path":"a.txt","oldText":"old","newText":"new"})],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+        .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+        .arg(edit_preview_extension(&workspace));
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, WIDTH, 7);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("pi v"))
+    });
+    master.write_all(b"edit the first file\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "the blocked model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+    master
+        .write_all(b"\x1b[200~first draft line\nsecond draft line\x1b[201~")
+        .unwrap();
+    let has_draft =
+        |text: &str| text.contains("first draft line") && text.contains("second draft line");
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| has_draft(&completion_terminal_text(frame)))
+    });
+    release.send(()).unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the authorized path and both changes alongside the draft",
+        |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                has_draft(&plain)
+                    && plain.contains("edit b.txt")
+                    && plain.contains("-1 old")
+                    && plain.contains("+1 new")
+                    && !plain.contains("edit a.txt")
+                    && !plain.contains("Fixture edit committed")
+            })
+        },
+        String::new,
+    );
+
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the follow-up model response while the terminal is still seven rows",
+        |_| server.is_finished(),
+        String::new,
+    );
+    resize_widget_terminal(&master, &process, 32, WIDTH);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(!plain.contains("Edit preview omitted:"), "{plain}");
+            assert!(plain.contains("edit b.txt"), "{plain}");
+            assert!(has_draft(&plain), "{plain}");
+            true
+        })
+    });
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "old\n");
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "new\n");
     server.join().unwrap();
 }
 

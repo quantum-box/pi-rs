@@ -983,10 +983,10 @@ impl Entry {
                     .unwrap_or("");
                 let mut title = Span::themed(format!("{name} {detail}"), theme, "toolTitle");
                 title.bold = true;
-                let mut lines = match rendered
+                let custom_call = rendered
                     .as_ref()
-                    .and_then(|rendered| rendered.call.as_ref())
-                {
+                    .and_then(|rendered| rendered.call.as_ref());
+                let mut lines = match custom_call {
                     Some(call) => extension_rows(call, theme, inner),
                     None if *numbered_diff || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
@@ -1021,13 +1021,33 @@ impl Entry {
                                 .is_none_or(|rendered| rendered.call.is_none())
                         })
                 {
-                    let first = lines.len();
+                    let mut first = lines.len();
                     if omitted {
                         lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
                     } else if is_error {
                         lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
                     } else if let Some(height) = awaiting_frame.and(options.edit_preview_height) {
-                        lines.extend(super::diff::render_numbered_preview(text, theme, inner, height));
+                        let diff_height = if custom_call.is_none() {
+                            // Keep the heading and diff in the same fullscreen frame.
+                            first = 1; // Skip the panel's opening spacer.
+                            lines.pop(); // Reinsert the separator when there is room.
+                            lines.truncate(first + height.saturating_sub(2).max(1));
+                            let remaining = height.saturating_sub(lines.len() - first);
+                            if remaining > 2 {
+                                lines.push(Line::default());
+                                remaining - 1
+                            } else {
+                                remaining
+                            }
+                        } else {
+                            height
+                        };
+                        lines.extend(super::diff::render_numbered_preview(
+                            text,
+                            theme,
+                            inner,
+                            diff_height,
+                        ));
                     } else {
                         lines.extend(super::diff::render_numbered(text, theme, inner));
                     }
@@ -2163,9 +2183,10 @@ fn link_target(label: &str, href: &str, show: bool) -> Option<String> {
         return None;
     }
     if let Some(address) = href.strip_prefix("mailto:")
-        && (address == label || bare_links(label).iter().any(|(range, destination)| {
-            *range == (0..label.len()) && destination.as_deref() == Some(href)
-        }))
+        && (address == label
+            || bare_links(label).iter().any(|(range, destination)| {
+                *range == (0..label.len()) && destination.as_deref() == Some(href)
+            }))
     {
         return None;
     }
@@ -3688,7 +3709,12 @@ fn markdown_plain_at_depth(
                     lines.extend(table.render(theme, width));
                 }
             }
-            Event::Start(Tag::Link { link_type, dest_url, id, .. }) => {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                id,
+                ..
+            }) => {
                 // Pulldown gives us the mailbox itself for angle-bracketed email.
                 let email_autolink = link_type == pulldown_cmark::LinkType::Email;
                 let dest_url = if email_autolink {
@@ -4154,9 +4180,7 @@ fn markdown_plain_at_depth(
                     );
                     span.bold = bold > 0 || heading > 0;
                     span.underline = heading == 1 || openable;
-                    span.hyperlink = links
-                        .last()
-                        .and_then(|link| link.hyperlink.clone());
+                    span.hyperlink = links.last().and_then(|link| link.hyperlink.clone());
                     span.italic = italic > 0;
                     span.thinking_link = heading == 0 && openable;
                     span.strikethrough = strikethrough > 0;
@@ -4254,9 +4278,7 @@ fn markdown_plain_at_depth(
                 );
                 span.bold = bold > 0 || heading > 0;
                 span.underline = heading == 1 || openable;
-                span.hyperlink = links
-                    .last()
-                    .and_then(|link| link.hyperlink.clone());
+                span.hyperlink = links.last().and_then(|link| link.hyperlink.clone());
                 span.italic = italic > 0;
                 span.thinking_link = heading == 0 && openable;
                 span.strikethrough = strikethrough > 0;
@@ -4320,9 +4342,7 @@ fn markdown_plain_at_depth(
                 }
                 let mut span = Span::themed(text, theme, "mdCode");
                 span.underline = heading == 1 || links.last().is_some_and(|link| link.openable);
-                span.hyperlink = links
-                    .last()
-                    .and_then(|link| link.hyperlink.clone());
+                span.hyperlink = links.last().and_then(|link| link.hyperlink.clone());
                 span.bold = bold > 0 || heading > 0;
                 span.italic = italic > 0;
                 span.strikethrough = strikethrough > 0;
@@ -4358,9 +4378,7 @@ fn markdown_plain_at_depth(
                         link.label.push_str(&continuation);
                     }
                     let mut span = Span::themed(continuation, theme, "text");
-                    span.hyperlink = links
-                        .last()
-                        .and_then(|link| link.hyperlink.clone());
+                    span.hyperlink = links.last().and_then(|link| link.hyperlink.clone());
                     spans.push(span);
                 }
             }
@@ -8404,12 +8422,24 @@ mod tests {
             );
         }
         for href in ["HTTPS://pi.dev/", "mailto:a@b.c", "file:///elsewhere"] {
-            assert_eq!(resolve_markdown_link(href, Some(&cwd)).as_deref(), Some(href));
+            assert_eq!(
+                resolve_markdown_link(href, Some(&cwd)).as_deref(),
+                Some(href)
+            );
         }
-        for href in ["", "#L12", "#section", "missing.md", "vscode://file/notes.md",
-            "ftp://example.test/x", "https://example.test/\x1b]0;bad"]
-        {
-            assert!(resolve_markdown_link(href, Some(&cwd)).is_none(), "{href:?}");
+        for href in [
+            "",
+            "#L12",
+            "#section",
+            "missing.md",
+            "vscode://file/notes.md",
+            "ftp://example.test/x",
+            "https://example.test/\x1b]0;bad",
+        ] {
+            assert!(
+                resolve_markdown_link(href, Some(&cwd)).is_none(),
+                "{href:?}"
+            );
         }
         assert!(resolve_markdown_link("@source #1.md", None).is_none());
     }
@@ -8431,7 +8461,10 @@ mod tests {
     fn markdown_links_resolve_drive_relative_targets_against_the_session() {
         let root = Path::new(r"C:\session\work");
         for path in ["c:notes.md", "C:notes.md"] {
-            assert_eq!(markdown_file_path(root, path).unwrap(), root.join("notes.md"));
+            assert_eq!(
+                markdown_file_path(root, path).unwrap(),
+                root.join("notes.md")
+            );
         }
     }
 
@@ -8460,9 +8493,13 @@ mod tests {
                 let rows = entry.render(&theme, 150, false, true, options);
                 let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
                 let find = |text: &str| {
-                    spans.iter().copied().find(|span| span.text == text).unwrap_or_else(|| {
-                        panic!("missing {text:?} in {spans:?}");
-                    })
+                    spans
+                        .iter()
+                        .copied()
+                        .find(|span| span.text == text)
+                        .unwrap_or_else(|| {
+                            panic!("missing {text:?} in {spans:?}");
+                        })
                 };
                 for (label, url) in [
                     ("Source", file_url.as_str()),
@@ -8488,9 +8525,18 @@ mod tests {
                     row.draw(&mut output, 150, ColorMode::TrueColor).unwrap();
                 }
                 let output = String::from_utf8(output).unwrap();
-                assert_eq!(output.contains(&format!("\x1b]8;;{file_url}\x1b\\")), hyperlinks);
-                assert_eq!(output.contains(" (AGENTS.md:12:3)"), !hyperlinks || show_link_urls);
-                assert_eq!(output.contains(" (https://pi.dev/)"), !hyperlinks || show_link_urls);
+                assert_eq!(
+                    output.contains(&format!("\x1b]8;;{file_url}\x1b\\")),
+                    hyperlinks
+                );
+                assert_eq!(
+                    output.contains(" (AGENTS.md:12:3)"),
+                    !hyperlinks || show_link_urls
+                );
+                assert_eq!(
+                    output.contains(" (https://pi.dev/)"),
+                    !hyperlinks || show_link_urls
+                );
                 assert!(!output.contains(" (mailto:mail@example.com)"));
                 assert!(!output.contains(" (mailto:foo%2Fbar@example.com)"));
                 assert!(!output.contains("\x1b]8;;missing.md"));
@@ -8501,13 +8547,22 @@ mod tests {
             custom["colors"]["userMessageText"] = serde_json::json!("#ff0000");
             let theme = Theme::parse(&custom.to_string(), None).unwrap();
             let rows = Entry::user("[Missing](missing.md)".into()).render(
-                &theme, 80, false, true, TranscriptOptions { hyperlinks: true, ..Default::default() },
+                &theme,
+                80,
+                false,
+                true,
+                TranscriptOptions {
+                    hyperlinks: true,
+                    ..Default::default()
+                },
             );
             let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
             assert!(spans.iter().any(|span| span.text == "Missing"
-                && span.color == theme.color("userMessageText") && !span.underline));
+                && span.color == theme.color("userMessageText")
+                && !span.underline));
             assert!(spans.iter().any(|span| span.text == " (missing.md)"
-                && span.color == theme.color("mdLinkUrl") && span.hyperlink.is_none()));
+                && span.color == theme.color("mdLinkUrl")
+                && span.hyperlink.is_none()));
         }
     }
 

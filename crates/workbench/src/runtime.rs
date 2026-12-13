@@ -1807,20 +1807,20 @@ async fn run_edit_preview(
         Err(_) => return PreviewResult::Omitted("could not encode arguments"),
     };
     let dropped = CancellationToken::new();
-    let guard = CancelPreviewOnDrop(dropped.clone());
-    let task = tokio::spawn(run_edit_preview_owned(
+    let _guard = CancelPreviewOnDrop(dropped.clone());
+    let (reply, result) = oneshot::channel();
+    tokio::spawn(run_edit_preview_owned(
         permit,
         cancellation.clone(),
         dropped,
         executable.to_owned(),
         input,
         deadline,
+        reply,
     ));
-    let result = task
-        .await
-        .unwrap_or(PreviewResult::Omitted("preview supervisor failed"));
-    drop(guard);
     result
+        .await
+        .unwrap_or(PreviewResult::Omitted("preview supervisor failed"))
 }
 
 async fn run_edit_preview_owned(
@@ -1830,10 +1830,13 @@ async fn run_edit_preview_owned(
     executable: std::path::PathBuf,
     input: Vec<u8>,
     deadline: Duration,
-) -> PreviewResult {
+    reply: oneshot::Sender<PreviewResult>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if cancellation.is_cancelled() || dropped.is_cancelled() {
-        return PreviewResult::Cancelled;
+        drop(permit);
+        let _ = reply.send(PreviewResult::Cancelled);
+        return;
     }
     let mut command = tokio::process::Command::new(executable);
     command
@@ -1860,17 +1863,25 @@ async fn run_edit_preview_owned(
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(_) => return PreviewResult::Omitted("could not start preview process"),
+        Err(_) => {
+            drop(permit);
+            let _ = reply.send(PreviewResult::Omitted("could not start preview process"));
+            return;
+        }
     };
     #[cfg(windows)]
     let _job = match preview_job::attach(&child) {
         Ok(job) => job,
         Err(_) => {
             let _ = child.start_kill();
-            if child.wait().await.is_err() {
-                std::mem::forget(permit);
-            }
-            return PreviewResult::Omitted("could not limit preview process");
+            report_edit_preview_failure(
+                reply,
+                PreviewResult::Omitted("could not limit preview process"),
+                permit,
+                async { child.wait().await.map(|_| ()) },
+            )
+            .await;
+            return;
         }
     };
     let mut stdin = child.stdin.take().expect("piped preview stdin");
@@ -1899,14 +1910,31 @@ async fn run_edit_preview_owned(
             Err(_) => PreviewResult::Omitted("preview exceeded the time limit"),
         }
     };
-    if !matches!(result, PreviewResult::Computed(_)) {
+    if matches!(result, PreviewResult::Computed(_)) {
+        drop(permit);
+        let _ = reply.send(result);
+    } else {
         let _ = child.start_kill();
-        if child.wait().await.is_err() {
-            // Do not make the slot available if we could not confirm reaping.
-            std::mem::forget(permit);
-        }
+        report_edit_preview_failure(reply, result, permit, async {
+            child.wait().await.map(|_| ())
+        })
+        .await;
     }
-    result
+}
+
+async fn report_edit_preview_failure(
+    reply: oneshot::Sender<PreviewResult>,
+    result: PreviewResult,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    reap: impl Future<Output = std::io::Result<()>>,
+) {
+    // A killed child can stay blocked in kernel I/O. The supervisor still owns
+    // the child and the slot while the caller proceeds with the omission.
+    let _ = reply.send(result);
+    if reap.await.is_err() {
+        // Keep the slot unavailable if we could not confirm reaping.
+        permit.forget();
+    }
 }
 
 #[async_trait::async_trait]
@@ -2612,6 +2640,36 @@ mod session_lifecycle_tests {
         let waiting = frames.wait_for_frame(operation, &cancellation, || cancellation.cancel());
         assert!(!waiting.await);
         assert!(frames.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_timeout_is_reported_while_reaping_holds_the_slot() {
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slot.clone().try_acquire_owned().unwrap();
+        let (reply, result) = oneshot::channel();
+        let (allow_reap, reaping) = oneshot::channel();
+        let supervisor = tokio::spawn(report_edit_preview_failure(
+            reply,
+            PreviewResult::Omitted("preview exceeded the time limit"),
+            permit,
+            async move {
+                reaping.await.unwrap();
+                Ok(())
+            },
+        ));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), result)
+                .await
+                .expect("the preview result must arrive while reaping is blocked")
+                .unwrap(),
+            PreviewResult::Omitted("preview exceeded the time limit")
+        );
+        assert!(slot.clone().try_acquire_owned().is_err());
+
+        allow_reap.send(()).unwrap();
+        supervisor.await.unwrap();
+        assert_eq!(slot.available_permits(), 1);
     }
 
     #[cfg(unix)]

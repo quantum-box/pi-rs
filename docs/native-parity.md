@@ -3825,10 +3825,11 @@ transcript or to regular terminal scrollback. Regular mode flushes a fresh
 preview even if its rows match rows already in scrollback. During normal
 fullscreen transcript display, the frame shifts to an awaiting preview if
 later planned calls would otherwise push it out of view. The frame reserves
-transcript rows for diffs, error diagnostics, and omission notices. If the diff
-exceeds the viewport, the live frame shows a numbered excerpt including both
-additions and deletions when present. The 50 KiB preview limit also retains both
-kinds of changes when present. The user's scroll position is preserved. A picker,
+transcript rows for the authorized heading and diff, an error diagnostic, or an
+omission notice. If the diff exceeds the space beneath its heading, the live
+frame shows a numbered excerpt including both additions and deletions when
+present. The 50 KiB preview limit also retains both kinds of changes when
+present. The user's scroll position is preserved. A picker,
 dialog, or active fullscreen transcript search lets a covered edit proceed
 after the frontend draws the current view. Fresh scrollback rows can still show
 the preview in regular mode. If the frontend does not respond within two seconds,
@@ -3839,16 +3840,19 @@ drawing do not consume the parent script's deadline. Upstream Pi shows nested
 calls in their parent's row. Successful edits supply the definitive diff.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
-or a result-only renderer. Directory edits and invalid UTF-8 use the same
-diagnostic before and after dispatch, so the standard rows show it once.
+or a result-only renderer. When a structured error repeats the preview text,
+the standard rows show it once and retain the image attachments. Directory
+edits and invalid UTF-8 use the same diagnostic before and after dispatch,
+so the standard rows show it once.
 A rendered final result replaces the preview diagnostic. The standard rows keep the diagnostic
 with a shell-only override. Inactive or replaced tools, tools excluded from the current turn
 (including read-only plan mode), RPC, JSON and print modes, and resumed history
 do not compute live previews. Preview computation runs in a separate child process with a five-second
-deadline, independent of the pre-tool hook timeout. Cancellation or timeout
-terminates the child. One preview process runs at a time per terminal worker.
-The child watches its input pipe so it exits when the worker dies. The slot is
-held until the child is reaped after cancellation or a dropped request.
+deadline, independent of the pre-tool hook timeout. On timeout the worker can
+report the omission while the preview supervisor terminates and reaps the child.
+One preview process runs at a time per terminal worker. The child watches its
+input pipe so it exits when the worker dies. The slot is held until the child
+is reaped after timeout, cancellation, or a dropped request.
 Linux limits the child's address space to 2 GiB. Windows uses a job with a
 256 MiB process commit limit. On macOS the child samples peak resident memory
 every 10 ms and exits above 256 MiB. That sampled threshold can be exceeded
@@ -3869,7 +3873,9 @@ preview. In both terminal modes, the result-only renderer fixture observes the
 live error before releasing the result hook, then checks for a single settled
 diagnostic. A seven-row fullscreen fixture keeps a two-line draft visible during
 a failed match and verifies that the edit proceeds after the diagnostic frame
-without a preview timeout. The fullscreen picker test serves a local model list
+without a preview timeout. A second seven-row fixture checks that the redirected
+path and both sides of a replacement appear alongside the two-line draft.
+The fullscreen picker test serves a local model list
 while the fixture holds the tool calls, then verifies that both a standalone
 edit and a short-deadline Codemode edit finish with the picker open.
 A worker protocol check holds the frame acknowledgement to verify that the
