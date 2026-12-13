@@ -1,8 +1,11 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsString,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher},
     io::{BufRead, BufReader, Read},
+    ops::Range,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -143,8 +146,113 @@ struct Recovery {
 struct DeferredDraft {
     operation: Uuid,
     submission: Uuid,
+    order: u64,
     size: usize,
+    acknowledged: bool,
     message: pi_rs::QueuedMessage,
+}
+
+#[derive(Default)]
+struct DeferredRestorations {
+    parts: BTreeMap<u64, RestoredPart>,
+    text_fingerprint: u64,
+    image_fingerprint: u64,
+}
+
+struct RestoredPart {
+    text: Range<usize>,
+    images: usize,
+}
+
+impl DeferredRestorations {
+    fn restore(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
+        let text_bytes = self
+            .parts
+            .values()
+            .map(|part| part.text.end)
+            .max()
+            .unwrap_or(0);
+        let image_count = self.parts.values().map(|part| part.images).sum::<usize>();
+        // Only splice prefixes we can still identify. An edited prefix remains
+        // part of the user's draft and is never reconstructed from stale copies.
+        let old_text = view
+            .editor
+            .text
+            .get(..text_bytes)
+            .filter(|text| fingerprint(text) == self.text_fingerprint);
+        let old_text_bytes = old_text.map_or(0, str::len);
+        let old_image_count = view
+            .draft_images
+            .get(..image_count)
+            .filter(|images| image_fingerprint(images) == self.image_fingerprint)
+            .map_or(0, <[_]>::len);
+        let mut old_images = view.draft_images.drain(..old_image_count);
+        let mut ordered = BTreeMap::new();
+        for (order, part) in std::mem::take(&mut self.parts) {
+            let text = Cow::Borrowed(old_text.map_or("", |text| &text[part.text]));
+            let images = old_images.by_ref().take(part.images).collect::<Vec<_>>();
+            ordered.insert(order, (text, images));
+        }
+        drop(old_images);
+        for draft in drafts {
+            ordered.insert(
+                draft.order,
+                (
+                    Cow::Owned(draft.message.input.content),
+                    draft.message.images,
+                ),
+            );
+        }
+
+        let mut prefix = String::new();
+        let mut images = Vec::new();
+        for (order, (text, attachments)) in ordered {
+            let range = if text.is_empty() {
+                0..0
+            } else {
+                if !prefix.is_empty() {
+                    prefix.push_str("\n\n");
+                }
+                let start = prefix.len();
+                prefix.push_str(&text);
+                start..prefix.len()
+            };
+            self.parts.insert(
+                order,
+                RestoredPart {
+                    text: range,
+                    images: attachments.len(),
+                },
+            );
+            images.extend(attachments);
+        }
+        self.text_fingerprint = fingerprint(&prefix);
+        self.image_fingerprint = image_fingerprint(&images);
+        if old_text.unwrap_or("") != prefix {
+            let tail = &view.editor.text[old_text_bytes..];
+            if !tail.is_empty() && (old_text_bytes == 0 || !tail.starts_with("\n\n")) {
+                prefix.push_str("\n\n");
+            }
+            let tail_cursor = view.editor.cursor.checked_sub(old_text_bytes);
+            view.editor.replace_range(0..old_text_bytes, &prefix);
+            view.editor.cursor += tail_cursor.unwrap_or(0);
+        }
+        images.append(&mut view.draft_images);
+        view.draft_images = images;
+    }
+}
+
+fn fingerprint(value: impl Hash) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
+fn image_fingerprint(images: &[pi_rs::ImageContent]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for image in images {
+        image.mime_type.hash(&mut hasher);
+        image.data.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[derive(Default)]
@@ -159,6 +267,8 @@ struct Conversation {
     recovered_submissions: HashSet<Uuid>,
     deferred_compaction_operation: Option<Uuid>,
     deferred_drafts: Vec<DeferredDraft>,
+    next_deferred_order: u64,
+    deferred_restorations: DeferredRestorations,
     deferred_status_queries: BTreeMap<Uuid, DeferredStatusQuery>,
     compaction_request: Option<Uuid>,
     compaction_operation: Option<Uuid>,
@@ -710,31 +820,65 @@ impl Conversation {
         send(json!({"type":"abort"}))
     }
 
-    fn deferred_acknowledgement(&self, view: &mut View, response: &Value) {
+    fn deferred_acknowledgement(&mut self, view: &mut View, response: &Value) {
         let Some(submission) = response["id"]
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
         else {
             return;
         };
-        if !self
+        let Some(index) = self
             .deferred_drafts
             .iter()
-            .any(|draft| draft.submission == submission)
-        {
+            .position(|draft| draft.submission == submission)
+        else {
+            return;
+        };
+        let draft = &mut self.deferred_drafts[index];
+        if draft.acknowledged {
             return;
         }
+        let data = &response["data"];
         if response["success"] == true
-            && response["data"]["disposition"] == "deferred"
-            && response["data"]["submissionId"] == json!(submission)
+            && data["disposition"] == "deferred"
+            && data["submissionId"] == json!(submission)
         {
+            draft.acknowledged = true;
             view.append("Input deferred until compaction completes.");
+        } else if response["success"] == false
+            && data["disposition"] == "rejected"
+            && data["submissionId"] == json!(submission)
+            && data["operationId"] == json!(draft.operation)
+        {
+            let draft = self.deferred_drafts.remove(index);
+            if !self
+                .deferred_drafts
+                .iter()
+                .any(|pending| pending.operation == draft.operation)
+            {
+                self.deferred_status_queries.remove(&draft.operation);
+            }
+            self.restore_deferred_drafts(view, vec![draft]);
+            if let Some(error) = response["error"].as_str() {
+                view.append(error);
+            }
+            view.append("Restored rejected deferred input to the draft.");
         } else {
-            view.append(
+            view.append(&format!(
+                "Could not confirm deferred input: {}",
                 response["error"]
                     .as_str()
-                    .unwrap_or("Could not confirm deferred input."),
-            );
+                    .unwrap_or("invalid acknowledgement")
+            ));
+        }
+    }
+
+    fn restore_deferred_drafts(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
+        if !drafts.is_empty() {
+            self.deferred_restorations.restore(view, drafts);
+        }
+        if self.deferred_drafts.is_empty() {
+            self.deferred_restorations = DeferredRestorations::default();
         }
     }
 
@@ -1164,23 +1308,20 @@ impl Conversation {
             return false;
         };
 
-        let mut recovered = view.draft_message("");
-        recovered.images.clear();
-        let mut text = Vec::new();
-        for draft in std::mem::take(&mut self.deferred_drafts) {
-            if draft.operation != operation {
-                self.deferred_drafts.push(draft);
-            } else if disposition == Some("detached") || !ids.contains(&draft.submission) {
+        let mut recovered = Vec::new();
+        for draft in self
+            .deferred_drafts
+            .extract_if(.., |draft| draft.operation == operation)
+        {
+            if disposition == Some("detached") || !ids.contains(&draft.submission) {
                 self.recovered_submissions.insert(draft.submission);
-                text.push(draft.message.input.content);
-                recovered.images.extend(draft.message.images);
+                recovered.push(draft);
             }
         }
-        if !text.is_empty() {
-            recovered.input.content = text.join("\n\n");
-            restore_draft(view, recovered);
+        if !recovered.is_empty() {
             view.append("Restored deferred input to the draft.");
         }
+        self.restore_deferred_drafts(view, recovered);
         true
     }
 
@@ -1248,13 +1389,17 @@ impl Conversation {
         view.editor.take();
         view.history_index = None;
         view.draft_images.clear();
+        self.deferred_restorations = DeferredRestorations::default();
         if let Some(operation) = deferred {
             self.deferred_drafts.push(DeferredDraft {
                 operation,
                 submission: id,
+                order: self.next_deferred_order,
                 size: encoded.len(),
+                acknowledged: false,
                 message: input,
             });
+            self.next_deferred_order += 1;
         } else {
             self.submissions.insert(id, input);
         }
@@ -2030,7 +2175,9 @@ mod tests {
             deferred_drafts: vec![DeferredDraft {
                 operation,
                 submission,
+                order: 0,
                 size: 100,
+                acknowledged: false,
                 message,
             }],
             ..Default::default()
@@ -2078,6 +2225,141 @@ mod tests {
             panic!("resolved operation must stop polling")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn rejected_deferred_input_is_restored_before_compaction_settles() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let operation = Uuid::new_v4();
+        let mut c = Conversation {
+            compaction_operation: Some(operation),
+            deferred_compaction_operation: Some(operation),
+            ..Default::default()
+        };
+        let mut view = View::default();
+        let image = |data: &str| pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: data.into(),
+        };
+        let stage = |c: &mut Conversation, view: &mut View, text: &str, attachment| {
+            view.editor.replace(text.into());
+            view.draft_images.push(image(attachment));
+            let mut id = Value::Null;
+            c.submit(view, false, |wire| {
+                id = serde_json::from_slice::<Value>(wire).unwrap()["id"].clone();
+                Ok(())
+            })
+            .unwrap();
+            id
+        };
+        let first = stage(&mut c, &mut view, "first", "first-image");
+        let accepted = stage(&mut c, &mut view, "accepted", "accepted-image");
+        let unselected = stage(&mut c, &mut view, "unselected", "unselected-image");
+        let image_only = stage(&mut c, &mut view, "", "image-only");
+        let last = stage(&mut c, &mut view, "last", "last-image");
+        view.editor.replace("newer draft".into());
+        view.editor.cursor = 5;
+        view.draft_images.push(image("newer-image"));
+
+        let response = |id: &Value, success: bool, data: Value| {
+            json!({"type":"response","command":"durable_defer_compaction_input",
+                "id":id,"success":success,"data":data,"error":"deferred input too large"})
+        };
+        let reject = |id: &Value, operation| {
+            response(
+                id,
+                false,
+                json!({"disposition":"rejected","submissionId":id,"operationId":operation}),
+            )
+        };
+        c.event(
+            &mut view,
+            &mut args,
+            response(
+                &accepted,
+                true,
+                json!({
+                    "disposition":"deferred","submissionId":accepted,
+                }),
+            ),
+        );
+        c.event(&mut view, &mut args, reject(&accepted, operation));
+        c.event(&mut view, &mut args, reject(&last, Uuid::new_v4()));
+        c.event(&mut view, &mut args, response(&last, false, Value::Null));
+        assert_eq!(view.editor.text, "newer draft");
+        assert_eq!(view.draft_images, [image("newer-image")]);
+
+        let last_rejected = reject(&last, operation);
+        c.event(&mut view, &mut args, last_rejected.clone());
+        assert_eq!(view.editor.text, "last\n\nnewer draft");
+        assert_eq!(
+            view.draft_images,
+            [image("last-image"), image("newer-image")]
+        );
+        c.event(&mut view, &mut args, last_rejected);
+        c.event(&mut view, &mut args, reject(&image_only, operation));
+        c.event(&mut view, &mut args, reject(&first, operation));
+        assert!(c.compaction_busy());
+        assert_eq!(view.editor.text, "first\n\nlast\n\nnewer draft");
+        assert_eq!(view.editor.cursor, "first\n\nlast\n\nnewer".len());
+        assert_eq!(
+            view.draft_images,
+            [
+                image("first-image"),
+                image("image-only"),
+                image("last-image"),
+                image("newer-image")
+            ]
+        );
+        assert_eq!(c.deferred_drafts.len(), 2);
+        assert_eq!(json!(c.deferred_drafts[0].submission), accepted);
+
+        // A provider failure can leave durable status pending. It must not
+        // undo the immediate restoration or restore the admitted draft.
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_compaction_end","operationId":operation,"error":"provider failed",
+            }),
+        );
+        assert_eq!(view.editor.text, "first\n\nlast\n\nnewer draft");
+        assert_eq!(c.deferred_drafts.len(), 2);
+        assert!(c.deferred_status_queries.contains_key(&operation));
+        let mut query = Value::Null;
+        c.poll_deferred_status(Instant::now(), |request| {
+            query = request;
+            Ok(())
+        })
+        .unwrap();
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"durable_get_deferred_compaction_status",
+                "id":query["id"],"success":true,"data":{
+                    "operationId":operation,"disposition":"activated","submissionIds":[accepted],
+                },
+            }),
+        );
+        assert_eq!(
+            view.editor.text,
+            "first\n\nunselected\n\nlast\n\nnewer draft"
+        );
+        assert_eq!(
+            view.draft_images,
+            [
+                image("first-image"),
+                image("unselected-image"),
+                image("image-only"),
+                image("last-image"),
+                image("newer-image"),
+            ]
+        );
+        let unselected = Uuid::parse_str(unselected.as_str().unwrap()).unwrap();
+        assert!(c.recovered_submissions.contains(&unselected));
+        assert!(c.deferred_drafts.is_empty());
+        assert!(!c.deferred_status_queries.contains_key(&operation));
     }
 
     #[test]

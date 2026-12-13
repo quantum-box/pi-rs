@@ -517,9 +517,14 @@ async fn respond(
             })
         },
         #[cfg(feature = "experimental-compaction-deferred")]
-        "durable_defer_compaction_input" => match &inputs.deferred {
-            Some(authority) => defer_compaction_input(scheduler, authority, &request).await.map(Some).map_err(|error| error.to_string()),
-            None => Err("deferred compaction inputs require explicit RPC opt-in".into()),
+        "durable_defer_compaction_input" => {
+            let Some(authority) = &inputs.deferred else {
+                reply(&request, Err("deferred compaction inputs require explicit RPC opt-in".into()))?;
+                return Ok(false);
+            };
+            let result = defer_compaction_input(scheduler, authority, &request).await;
+            emit(&deferred_input_reply(&request, result))?;
+            return Ok(false);
         },
         #[cfg(feature = "experimental-compaction-deferred")]
         "durable_get_deferred_compaction_status" => (|| {
@@ -945,7 +950,27 @@ fn foreground_subagent_view(
     }))
 }
 
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_input_reply(request: &Value, result: Result<Value, Error>) -> Value {
+    // Validation and interrupted fitting stop before writing a receipt. Storage
+    // errors can leave the receipt transaction's outcome unknown.
+    let rejected = matches!(&result, Err(Error::Invalid(_) | Error::Interrupted));
+    let mut reply = response(request, result.map(Some).map_err(|error| error.to_string()));
+    if rejected {
+        reply["data"] = json!({
+            "disposition": "rejected",
+            "operationId": request["operationId"],
+            "submissionId": request["submissionId"],
+        });
+    }
+    reply
+}
+
 fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
+    emit(&response(request, result))
+}
+
+fn response(request: &Value, result: Result<Option<Value>, String>) -> Value {
     let mut reply = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         reply["command"] = command.clone();
@@ -958,7 +983,7 @@ fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<(
         Err(error) => reply["error"] = json!(error),
         Ok(None) => {}
     }
-    emit(&reply)
+    reply
 }
 
 async fn advance(
