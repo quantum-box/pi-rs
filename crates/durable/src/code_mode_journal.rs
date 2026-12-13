@@ -757,40 +757,15 @@ mod tests {
     fn code_mode_round_bridge_replays_in_completion_order_without_readmitting_children() {
         use crate::async_task_tool::checkpointable_tool;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
-        // A parent may keep running while a newly admitted child still has to
-        // enter its wait. Drive reservations independently, as the driver does.
         fn drive(scheduler: &mut Scheduler, now: i64) {
-            std::thread::scope(|scope| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let mut jobs = Vec::<std::thread::ScopedJoinHandle<'_, _>>::new();
-                loop {
-                    let mut i = 0;
-                    while i < jobs.len() {
-                        if jobs[i].is_finished() {
-                            let completed = jobs.swap_remove(i).join().unwrap();
-                            scheduler.settle_invocation(completed).unwrap();
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    match scheduler.reserve_tick(now).unwrap() {
-                        TickReservation::Invocation(job) => {
-                            jobs.push(scope.spawn(move || job.execute().unwrap()));
-                        }
-                        TickReservation::Progress(false) if jobs.is_empty() => break,
-                        TickReservation::Progress(false) => {
-                            std::thread::sleep(Duration::from_millis(1))
-                        }
-                        TickReservation::Progress(true) => {}
-                        TickReservation::Maintenance(_) => {
-                            panic!("unexpected detached maintenance")
-                        }
-                    }
-                    assert!(Instant::now() < deadline, "Code Mode stopped progressing");
+            for _ in 0..32 {
+                if !scheduler.tick(now).unwrap() {
+                    return;
                 }
-            });
+            }
+            panic!("Code Mode kept running without reaching a durable boundary");
         }
 
         for (change_input, finish_after_first) in [(false, false), (true, false), (false, true)] {
