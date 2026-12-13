@@ -379,6 +379,27 @@ original audit table below remains a historical baseline.
 
 A companion observing a manual compaction admitted by a foreground SDK host reads the underlying status. The storage fence is never an RPC status. A pending retry keeps the operation tracked until settlement or worker failure.
 
+**Foreground inputs during compaction.** With both `text-cli` and
+`experimental-compaction-deferred` enabled, start the Durable RPC host with
+`--rpc --resume-deferred-compaction-inputs`. Check
+`get_state.data.durableDeferredCompactionInputs` before sending inputs.
+Only an authorized provider adapter exposes version 1. An interrupted text
+CLI run resumes on its saved route before an adapter can be selected. During
+that recovery the capability is absent. If the text route has no supported
+adapter, the run can still finish and ordinary text prompts continue to work
+after reopening the conversation. The capability stays absent and deferred
+requests report that the foreground provider route is unavailable. A saved
+adapter or deferred batch still requires its matching route.
+
+Use `durable_compact_with_retry` to start a foreground operation,
+`durable_defer_compaction_input` to queue input for it and
+`durable_get_deferred_compaction_status` to check its status.
+`durable_compaction_end` can also carry `deferredInputs`.
+Use `durable_list_detached_compaction_batches` and
+`durable_get_detached_compaction_input` to inspect detached inputs.
+Withdrawing the last selected input clears the selection once none is
+running. Older inputs held for a different selection stay held.
+
 **Manual compaction provider retry:** SDK hosts can opt in per operation with `request_manual_compaction_with_provider_retry`. Before a retry, the runtime records unconfirmed usage for the failed request and persists the retry window. Reopening with the SDK scheduler preserves the window and uses a new request ID for the same summary preparation. A final provider failure still returns through the existing recovery path, with abandoned request accounting on reopen. The companion `get_state` exposes the waiting window as `durableCompactionRetry` with epoch milliseconds in `from` and `at`. The companion RPC extension `durable_compact_with_retry` explicitly admits an operation and returns its `operationId` (or null when there is nothing to compact); it emits `durable_compaction_end` with that ID, status and any worker error. On reopening a paused conversation, an already pending retry-enabled standalone compaction resumes automatically and produces the same completion event. `isCompacting` covers that operation. This asynchronous extension differs from upstream’s completion-response `compact` command. Settle an opted-in operation before opening the store with an older version, or restore a backup made before admission. Older versions reject the versioned preparation while the operation remains active; historical downgrade compatibility is not generally established.
 
 On the connected Durable RPC stream, a subsequent compaction admitted before
@@ -475,6 +496,32 @@ Explicit tool selections and additions are offered in stored order. Empty added 
 
 **Explicit keys from registered ordinary tools:** A `Tool` wrapped with the checkpointable tool adapter can use `ToolHost::call_with_key` for a registered task-backed child. The journal scopes the key to the parent task and resolves it to the original child when the tool and arguments match. A conflicting identity fails before dispatch. Explicit keys occupy a separate namespace from positional calls, so inserting a named call does not shift later positional calls. The same live-parent, registration, cancellation and recovery rules apply to both forms. Replay-unsafe parents still require reconciliation after interruption. Foreground subagents continue to take their key in their arguments, and hosts without keyed dispatch skip explicit requests. A standalone sealed leaf cannot dispatch children. If it ignores a skipped keyed call and reports success, the executor records the result as unknown and retains the reply for reconciliation. Upstream provides keyed admission in [`executeTool`](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/durable/src/harness/tool.ts#L770).
 
+### Code Mode and durable child waits
+
+[Upstream Code Mode](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/docs/spec.md#L5130-L5211)
+can stop its VM while only parked nested calls remain. It replays its journal
+on wake and reconnects by key. Calls completed during the pause reach the
+script in completion order, with call ID breaking ties. A timed script can park
+when the deadline task is installed. Its original deadline wins even if a
+reply arrives in the same tick.
+
+In pi-rs, a [checkpointable Rust tool](../crates/durable/src/async_task_tool.rs)
+explicitly returns `DurableToolStep::Park` and chooses `DurableWait::All` or
+`DurableWait::Any`. At reservation the [task store](../crates/durable/src/task_store.rs)
+freezes the ended child IDs in wait-list order. For example, if B completed
+after A but the list is `[B, A]` and both finished before reservation, the
+parent sees `[B, A]`. Restarting the reserved attempt preserves that list.
+Using its first ID as the winner of a JavaScript `Promise.race` would give
+the wrong answer.
+
+[Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
+deadline for the current invocation. The Durable host has no built-in adapter
+that parks the VM, replays the script journal, or manages a
+`pi.codemode.deadline` task across process loss. The [Rust kill and reopen
+tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
+child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
+are outside this Rust API.
+
 ### Parallel parked nested calls: compatibility boundary
 
 Compared with upstream pi at [`c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0`](https://github.com/earendil-works/pi/blob/c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0/packages/durable/README.md#tools-that-park), this is not just a concurrency restriction. Upstream starts or finds each nested call as a caller-owned tool task with `executeTool(..., { key, wait: false })`; the returned task ID can be used in a parent park with an `any` wait. A wake re-enters the parent with its checkpoint and ended task IDs. Explicit keys are required after a wake, and a parked parent retains its children across restart, including when the parent is replay-unsafe. Settlement or abort handles its remaining children; parking does not settle them. A normal awaited nested call instead keeps the parent invocation alive.
@@ -564,9 +611,12 @@ It assigns each registered call a replay position before waiting to enqueue.
 Cancellation before admission leaves later calls at the same positions, so
 they reconnect to their durable results on replay. Rich child results use
 the structured outcome envelope. A timeout or cancellation after
-admission reports uncertainty. UI and extension state remain unavailable.
+admission reports uncertainty. These adapters provide neither interactive UI
+nor extension state.
 The existing `start_child` method stages the child with
 the parent's transition, including for unsafe checkpointable parents.
+
+**Ordinary tool state:** [Upstream](https://github.com/earendil-works/pi/blob/49f07ad832bbc5479d670b894258064d6aa14989/packages/durable/docs/spec.md#L3325-L3333) keeps extension state in session records and documents. The Rust adapter `register_conversation_replay_safe_tool_with_state` opts an ordinary tool into `invoke_transaction` with its own conversation document. A replacement is limited to 64 KiB of encoded JSON. It commits with the checkpointable tool result and is excluded from model messages. Host code can read or observe it via the registration's `address(conversation)`. A fork copies the value at the selected boundary by default. Its key includes the implementation ID, version, tool declaration, child registrations and timeout. This adapter requires replay-safe execution without selected hooks. A concurrent write can cause a retry. Immediate children and live progress keep their separate commits. The existing adapters keep their registration identities and stateless invocation.
 
 A replay-unsafe conversation checkpointable parent can also start a registered
 checkpointable child immediately. A live parent lease authorizes only the

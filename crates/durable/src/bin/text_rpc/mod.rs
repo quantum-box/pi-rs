@@ -328,7 +328,65 @@ fn answer_occurrence_id(
 struct RpcInputContext {
     has_image_adapter: bool,
     #[cfg(feature = "experimental-compaction-deferred")]
-    deferred: Option<pi_rs_durable::runtime::DeferredCompactionAuthority>,
+    deferred: DeferredInputs,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+enum DeferredInputs {
+    Disabled,
+    WaitingForAdapter,
+    RouteUnavailable,
+    Ready(pi_rs_durable::runtime::DeferredCompactionAuthority),
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredInputs {
+    const WAITING: &str =
+        "deferred compaction inputs are unavailable until the current run settles";
+    const UNAVAILABLE: &str = "foreground provider route unavailable";
+
+    fn authority(
+        &self,
+    ) -> Result<&pi_rs_durable::runtime::DeferredCompactionAuthority, &'static str> {
+        match self {
+            Self::Disabled => Err("deferred compaction inputs require explicit RPC opt-in"),
+            Self::WaitingForAdapter => Err(Self::WAITING),
+            Self::RouteUnavailable => Err(Self::UNAVAILABLE),
+            Self::Ready(authority) => Ok(authority),
+        }
+    }
+}
+
+impl RpcInputContext {
+    fn prepare(
+        &mut self,
+        scheduler: &mut Scheduler,
+        id: Uuid,
+        _model: &RoutedModel,
+    ) -> Result<Conversation, Error> {
+        let state = prepare_input_adapter(scheduler, id, self.has_image_adapter)?;
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if matches!(self.deferred, DeferredInputs::WaitingForAdapter) {
+            // prepare_input_adapter selects a supported adapter as soon as the
+            // conversation is idle. Keep text-only routes usable across restarts
+            // without ever substituting a saved adapter or deferred batch.
+            if state.provider_adapter.is_none() && state.deferred_input_compaction().is_none() {
+                if !self.has_image_adapter {
+                    self.deferred = DeferredInputs::RouteUnavailable;
+                }
+                return Ok(state);
+            }
+            let authority = scheduler.deferred_compaction_authority(id, |saved| {
+                _model
+                    .provider_model(saved)
+                    .map(|_| ())
+                    .map_err(Error::from)
+            })?;
+            scheduler.arm_foreground_compaction_inputs(authority.clone())?;
+            self.deferred = DeferredInputs::Ready(authority);
+        }
+        Ok(state)
+    }
 }
 
 struct ActiveCompaction {
@@ -390,7 +448,7 @@ fn publish_compaction_end(
     #[cfg(feature = "experimental-compaction-deferred")]
     let event = {
         let mut event = event;
-        if let Some(status) = _inputs.deferred.as_ref().and_then(|authority| {
+        if let Some(status) = _inputs.deferred.authority().ok().and_then(|authority| {
             _scheduler
                 .foreground_compaction_batch_status(authority, operation)
                 .ok()
@@ -409,21 +467,17 @@ pub(super) async fn run(
     id: Uuid,
     model: &RoutedModel,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let state = prepare_input_adapter(scheduler, id, model.has_image_adapter)?;
-    let provider_model = model.provider_model(&state.config.model)?.to_owned();
-    let inputs = RpcInputContext {
+    let mut inputs = RpcInputContext {
         has_image_adapter: model.has_image_adapter,
         #[cfg(feature = "experimental-compaction-deferred")]
         deferred: if model.resume_deferred_compaction_inputs {
-            let authority = scheduler.deferred_compaction_authority(id, |saved| {
-                model.provider_model(saved).map(|_| ()).map_err(Error::from)
-            })?;
-            scheduler.arm_foreground_compaction_inputs(authority.clone())?;
-            Some(authority)
+            DeferredInputs::WaitingForAdapter
         } else {
-            None
+            DeferredInputs::Disabled
         },
     };
+    let state = inputs.prepare(scheduler, id, model)?;
+    let provider_model = model.provider_model(&state.config.model)?.to_owned();
     let mut seen = state
         .submissions
         .iter()
@@ -466,6 +520,10 @@ pub(super) async fn run(
             received = input.recv(), if input_open => {
                 match received {
                     Some(request) => {
+                        #[cfg(feature = "experimental-compaction-deferred")]
+                        if matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
+                            inputs.prepare(scheduler, id, model)?;
+                        }
                         watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
                     }
                     None => input_open = false,
@@ -473,6 +531,10 @@ pub(super) async fn run(
             }
             _ = poll.tick(), if watching => {
                 watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
+                #[cfg(feature = "experimental-compaction-deferred")]
+                if !watching && matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
+                    inputs.prepare(scheduler, id, model)?;
+                }
             }
         }
     }
@@ -572,19 +634,17 @@ async fn respond(
             })
         },
         #[cfg(feature = "experimental-compaction-deferred")]
-        "durable_defer_compaction_input" => {
-            let Some(authority) = &inputs.deferred else {
-                output(&response(&request, Err("deferred compaction inputs require explicit RPC opt-in".into())))?;
+        "durable_defer_compaction_input" => match inputs.deferred.authority() {
+            Ok(authority) => {
+                let result = defer_compaction_input(scheduler, authority, &request).await;
+                output(&deferred_input_reply(&request, result))?;
                 return Ok(false);
-            };
-            let result = defer_compaction_input(scheduler, authority, &request).await;
-            output(&deferred_input_reply(&request, result))?;
-            return Ok(false);
+            }
+            Err(error) => Err(error.into()),
         },
         #[cfg(feature = "experimental-compaction-deferred")]
         "durable_get_deferred_compaction_status" => (|| {
-            let authority = inputs.deferred.as_ref()
-                .ok_or("deferred compaction inputs require explicit RPC opt-in")?;
+            let authority = inputs.deferred.authority()?;
             let operation = request["operationId"].as_str()
                 .and_then(|value| Uuid::parse_str(value).ok())
                 .ok_or("operationId must be a UUID")?;
@@ -594,7 +654,7 @@ async fn respond(
         })(),
         #[cfg(feature = "experimental-compaction-deferred")]
         "durable_list_detached_compaction_batches" => (|| {
-            let authority = inputs.deferred.as_ref().ok_or("deferred compaction inputs require explicit RPC opt-in")?;
+            let authority = inputs.deferred.authority()?;
             let limit = request.get("limit").and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok()).ok_or("limit must be an integer from 1 to 64")?;
             let cursor = match request.get("cursor") {
@@ -608,7 +668,7 @@ async fn respond(
         #[cfg(feature = "experimental-compaction-deferred")]
         "durable_get_detached_compaction_input" => (|| {
             use pi_rs_durable::runtime::DetachedCompactionPayload;
-            let authority = inputs.deferred.as_ref().ok_or("deferred compaction inputs require explicit RPC opt-in")?;
+            let authority = inputs.deferred.authority()?;
             let parse = |key: &str| request[key].as_str().and_then(|value| Uuid::parse_str(value).ok())
                 .filter(|id| !id.is_nil()).ok_or_else(|| format!("{key} must be a non-nil UUID"));
             let operation = parse("operationId")?;
@@ -644,8 +704,10 @@ async fn respond(
                     publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
                     #[cfg(feature = "experimental-compaction-deferred")]
                     let result = match &inputs.deferred {
-                        Some(authority) => scheduler.request_foreground_manual_compaction(authority, keep, instructions, true),
-                        None => scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions),
+                        DeferredInputs::Ready(authority) => scheduler.request_foreground_manual_compaction(authority, keep, instructions, true),
+                        DeferredInputs::Disabled => scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions),
+                        DeferredInputs::WaitingForAdapter => Err(Error::Invalid(DeferredInputs::WAITING.into())),
+                        DeferredInputs::RouteUnavailable => Err(Error::Invalid(DeferredInputs::UNAVAILABLE.into())),
                     };
                     #[cfg(not(feature = "experimental-compaction-deferred"))]
                     let result = scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions);
@@ -661,7 +723,7 @@ async fn respond(
                             admitted = operation.is_some();
                             let data = json!({"operationId":operation});
                             #[cfg(feature = "experimental-compaction-deferred")]
-                            let data = if operation.is_some() && inputs.deferred.is_some() {
+                            let data = if operation.is_some() && matches!(inputs.deferred, DeferredInputs::Ready(_)) {
                                 json!({"operationId":operation,"deferredInputAdmission":true})
                             } else {
                                 data
@@ -746,7 +808,7 @@ async fn respond(
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             });
             #[cfg(feature = "experimental-compaction-deferred")]
-            if inputs.deferred.is_some() {
+            if matches!(inputs.deferred, DeferredInputs::Ready(_)) {
                 data["durableDeferredCompactionInputs"] = json!({
                     "version": 1, "operationId": state.deferred_input_compaction(),
                     "statusQuery": true, "terminalStatus": true, "detachedRecovery": true,
@@ -1779,9 +1841,9 @@ mod compaction_publication_tests {
                 scheduler
                     .arm_foreground_compaction_inputs(authority.clone())
                     .unwrap();
-                Some(authority)
+                DeferredInputs::Ready(authority)
             } else {
-                None
+                DeferredInputs::Disabled
             },
         };
         let (first_operation, watching, frames) = {
@@ -1928,7 +1990,7 @@ mod compaction_publication_tests {
         let mut tracked = Some(ActiveCompaction::new(operation));
         let inputs = RpcInputContext {
             has_image_adapter: false,
-            deferred: None,
+            deferred: DeferredInputs::Disabled,
         };
         // A companion reopening the store can observe a foreground operation
         // even if it didn't admit the operation itself.

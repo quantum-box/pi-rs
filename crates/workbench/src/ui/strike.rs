@@ -419,9 +419,19 @@ fn token_nodes(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                // Represent angle-bracket email autolinks like pulldown so
+                // the renderer encodes the mailbox, including any literal "%".
+                let link_type = if raw.starts_with('<')
+                    && href.strip_prefix("mailto:") == Some(text)
+                {
+                    href = text.to_owned();
+                    LinkType::Email
+                } else {
+                    LinkType::Inline
+                };
                 Some((
                     Tag::Link {
-                        link_type: LinkType::Inline,
+                        link_type,
                         dest_url: CowStr::from(href),
                         title: CowStr::from(title),
                         id: CowStr::from(format!("\0pi-marked-label:{text}")),

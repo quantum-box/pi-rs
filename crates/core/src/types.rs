@@ -84,6 +84,20 @@ pub enum AgentInput {
         message: QueuedMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Persist external model usage through the session owner.
+    AppendUsage {
+        record: Box<crate::UsageRecord>,
+        session_id: Option<Uuid>,
+        run: crate::CancellationToken,
+        callback: Option<crate::CancellationToken>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    /// Start a queued continuation if the active run has just settled.
+    #[doc(hidden)]
+    EnqueueAndContinue {
+        message: QueuedMessage,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     EnqueueCustom {
         message: crate::QueuedCustomMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,

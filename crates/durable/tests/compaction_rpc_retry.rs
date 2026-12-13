@@ -46,6 +46,164 @@ fn send_answer(socket: &mut std::net::TcpStream, answer: &str) {
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
 }
 
+#[cfg(feature = "experimental-compaction-deferred")]
+#[test]
+fn deferred_opt_in_recovers_running_text_cli_before_selecting_adapter() {
+    recover_running_text_cli("127.0.0.1", true);
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[test]
+fn deferred_opt_in_recovers_text_only_route_without_advertising_an_adapter() {
+    recover_running_text_cli("localhost", false);
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn recover_running_text_cli(host: &str, adapter_available: bool) {
+    fn saved_adapter(db: &std::path::Path, id: &str) -> Value {
+        let store = durable_store::Store::open(db).unwrap();
+        let key = format!("runtime/conversation/{id}");
+        let entry = store.get(key.as_bytes()).unwrap().unwrap();
+        let state: Value = serde_json::from_slice(&entry.value).unwrap();
+        state["provider_adapter"].clone()
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!(
+        "http://{host}:{}/v1/responses",
+        listener.local_addr().unwrap().port()
+    );
+    let (started_tx, started_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut original, _) = listener.accept().unwrap();
+        let original_request = read_request(&mut original);
+        started_tx.send(()).unwrap();
+        reply_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        drop(original);
+
+        let (mut recovered, _) = listener.accept().unwrap();
+        let request = read_request(&mut recovered);
+        assert_eq!(request["model"], "fixture");
+        assert_eq!(request["input"], original_request["input"]);
+        send_answer(&mut recovered, "recovered answer");
+        if !adapter_available {
+            let (mut next, _) = listener.accept().unwrap();
+            let request = read_request(&mut next);
+            assert_eq!(request["model"], "fixture");
+            assert!(
+                request["input"]
+                    .to_string()
+                    .contains("ordinary text after restart")
+            );
+            send_answer(&mut next, "next answer");
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("deferred-reopen.sqlite");
+    let mut original = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fixture",
+            "--json",
+            "resume this prompt",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut line = String::new();
+    BufReader::new(original.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let conversation: Value = serde_json::from_str(&line).unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    original.kill().unwrap();
+    assert!(!original.wait().unwrap().success());
+    assert!(saved_adapter(&db, id).is_null());
+
+    let mut rpc = Rpc::start(
+        &db,
+        &endpoint,
+        &["--conversation", id, "--resume-deferred-compaction-inputs"],
+    );
+    rpc.send(json!({"type":"get_state", "id":"recovering"}));
+    let state = rpc.until(|frame| frame["id"] == "recovering");
+    assert_eq!(state["data"]["isStreaming"], true);
+    assert!(
+        state["data"]
+            .get("durableDeferredCompactionInputs")
+            .is_none()
+    );
+    assert!(saved_adapter(&db, id).is_null());
+
+    rpc.send(json!({"type":"durable_compact_with_retry", "id":"blocked"}));
+    let blocked = rpc.until(|frame| frame["id"] == "blocked");
+    assert_eq!(blocked["success"], false);
+    assert_eq!(
+        blocked["error"],
+        if adapter_available {
+            "invalid operation: deferred compaction inputs are unavailable until the current run settles"
+        } else {
+            "invalid operation: foreground provider route unavailable"
+        }
+    );
+    reply_tx.send(()).unwrap();
+
+    let finished = rpc.until(|frame| frame["type"] == "agent_end");
+    assert_eq!(finished["success"], true);
+    rpc.send(json!({"type":"get_state", "id":"ready"}));
+    let state = rpc.until(|frame| frame["id"] == "ready");
+    assert_eq!(state["data"]["isStreaming"], false);
+    if adapter_available {
+        assert_eq!(
+            state["data"]["durableDeferredCompactionInputs"]["version"],
+            1
+        );
+        assert!(saved_adapter(&db, id).is_string());
+    } else {
+        assert!(
+            state["data"]
+                .get("durableDeferredCompactionInputs")
+                .is_none()
+        );
+        assert!(saved_adapter(&db, id).is_null());
+        rpc.send(json!({"type":"durable_get_deferred_compaction_status","id":"unavailable"}));
+        let reply = rpc.until(|frame| frame["id"] == "unavailable");
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["error"], "foreground provider route unavailable");
+    }
+    rpc.finish_after_eof();
+
+    if !adapter_available {
+        let mut reopened = Rpc::start(
+            &db,
+            &endpoint,
+            &["--conversation", id, "--resume-deferred-compaction-inputs"],
+        );
+        reopened.send(json!({"type":"get_state", "id":"reopened"}));
+        let state = reopened.until(|frame| frame["id"] == "reopened");
+        assert_eq!(state["data"]["isStreaming"], false);
+        assert!(
+            state["data"]
+                .get("durableDeferredCompactionInputs")
+                .is_none()
+        );
+        reopened.send(json!({"type":"prompt","message":"ordinary text after restart"}));
+        let done = reopened.until(|frame| frame["type"] == "agent_end");
+        assert_eq!(done["success"], true);
+        reopened.finish_after_eof();
+        assert!(saved_adapter(&db, id).is_null());
+    }
+    server.join().unwrap();
+}
+
 #[test]
 fn rpc_compaction_recovers_killed_request_and_retries() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -646,6 +804,137 @@ fn opted_in_rpc_compaction_resumes_the_deferred_image_and_preserves_older_input(
     );
     reopened.stop();
     server.join().unwrap();
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[test]
+fn opted_in_rpc_resumes_deferred_input_once_after_compaction_retry_wait_is_killed() {
+    const DEFERRED: &str = "deferred across compaction retry";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for index in 0..6 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            let occurrences = request["input"].to_string().matches(DEFERRED).count();
+            assert_eq!(occurrences, usize::from(index == 5), "{request}");
+            if index == 2 {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            match index {
+                2 | 3 => {
+                    let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+                    write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+                4 => send_answer(&mut socket, "recovered summary"),
+                5 => send_answer(&mut socket, "deferred answer"),
+                _ => send_answer(&mut socket, "answer"),
+            }
+        }
+        listener
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.sqlite");
+    let mut rpc = Rpc::start(
+        &db,
+        &endpoint,
+        &["--model", "gpt-4.1", "--resume-deferred-compaction-inputs"],
+    );
+    rpc.send(json!({"type":"get_state","id":"initial"}));
+    let state = rpc.until(|frame| frame["id"] == "initial");
+    let id = state["data"]["sessionId"].as_str().unwrap().to_owned();
+    for prompt in ["old turn", "new turn"] {
+        rpc.send(json!({"type":"prompt","message":prompt}));
+        let end = rpc.until(|frame| frame["type"] == "agent_end");
+        assert_eq!(end["success"], true, "{end}");
+    }
+    rpc.send(json!({"type":"durable_compact_with_retry","id":"compact"}));
+    let ack = rpc.until(|frame| frame["id"] == "compact");
+    assert_eq!(ack["success"], true, "{ack}");
+    let operation = ack["data"]["operationId"].as_str().unwrap().to_owned();
+    started_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    let submission = uuid::Uuid::new_v4();
+    rpc.send(
+        json!({"type":"durable_defer_compaction_input","id":"stage","operationId":operation,
+        "submissionId":submission,"message":DEFERRED}),
+    );
+    let staged = rpc.until(|frame| frame["id"] == "stage");
+    assert_eq!(staged["success"], true, "{staged}");
+    assert_eq!(staged["data"]["disposition"], "deferred");
+    release_tx.send(()).unwrap();
+
+    // The second 429 gives a four-second window to kill in the saved wait.
+    let retry = rpc.until(|frame| {
+        assert_ne!(frame["type"], "durable_compaction_end", "missed retry wait");
+        frame["type"] == "durable_compaction_retry"
+            && frame["window"]["at"]
+                .as_u64()
+                .zip(frame["window"]["from"].as_u64())
+                .is_some_and(|(at, from)| at.saturating_sub(from) >= 4_000)
+    });
+    assert_eq!(retry["operationId"], operation);
+    rpc.stop();
+    {
+        let store = durable_store::Store::open(&db).unwrap();
+        let key = format!("runtime/conversation/{id}");
+        let entry = store.get(key.as_bytes()).unwrap().unwrap();
+        let saved: Value = serde_json::from_slice(&entry.value).unwrap();
+        let wait = &saved["phase"]["CompactionRetryWait"]["retry"];
+        assert_eq!(wait["started_at_ms"], retry["window"]["from"], "{saved}");
+        assert_eq!(wait["deadline_ms"], retry["window"]["at"], "{saved}");
+    }
+
+    let mut reopened = Rpc::start(
+        &db,
+        &endpoint,
+        &["--conversation", &id, "--resume-deferred-compaction-inputs"],
+    );
+    let compacted = reopened.until(|frame| {
+        assert_ne!(frame["type"], "agent_start", "deferred input started early");
+        frame["type"] == "durable_compaction_end"
+    });
+    assert_eq!(compacted["operationId"], operation);
+    assert_eq!(compacted["status"], "Applied", "{compacted}");
+    assert_eq!(compacted["error"], Value::Null, "{compacted}");
+    assert_eq!(
+        compacted["deferredInputs"],
+        json!({"operationId":operation,"submissionIds":[submission],"disposition":"activated"})
+    );
+    let end = reopened.until(|frame| frame["type"] == "agent_end");
+    assert_eq!(end["success"], true, "{end}");
+    assert_eq!(
+        end["messages"][1]["content"][0]["text"], "deferred answer",
+        "{end}"
+    );
+    reopened.send(json!({"type":"get_state","id":"settled"}));
+    let settled = reopened.until(|frame| frame["id"] == "settled");
+    assert_eq!(settled["data"]["isStreaming"], false, "{settled}");
+    assert_eq!(settled["data"]["pendingMessageCount"], 0, "{settled}");
+
+    reopened.send(json!({"type":"get_messages","id":"history"}));
+    let history = reopened.until(|frame| frame["id"] == "history");
+    let messages = history["data"]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|msg| msg["role"] == "user" && msg["content"][0]["text"] == DEFERRED)
+            .count(),
+        1,
+        "{history}"
+    );
+    reopened.finish_after_eof();
+
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "unexpected extra provider request"
+    );
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
