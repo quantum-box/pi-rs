@@ -764,6 +764,11 @@ fn display_entry_fork_rejects_unplaced_reset_writes() {
         .unwrap();
     assert!(!h.conversation(root).unwrap().application_writes[0].placed);
     assert!(h.fork_by_display_entry_id(root, entry).is_err());
+    let capture = h.session_entries_start(root).unwrap();
+    let page = h
+        .session_entries(&capture, std::num::NonZeroUsize::new(8).unwrap())
+        .unwrap();
+    assert!(page.entries.iter().all(|item| item.id() != entry));
     let settled = h
         .create_conversation(Config {
             model: "test".into(),
@@ -926,6 +931,96 @@ fn display_entry_fork_uses_end_of_commit_documents_for_ordered_batch() {
             "batch final"
         );
     }
+}
+
+#[test]
+fn custom_session_entries_survive_reopen_and_respect_display_fork_cuts() {
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let root = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (first, second) = harness
+        .session_transaction(root, |tx| {
+            let first =
+                tx.append_entry("extension.bookmark", Some(serde_json::json!({"line": 4})))?;
+            let second = tx.append_entry("extension.other", None)?;
+            Ok((first, second))
+        })
+        .unwrap();
+    let saved = harness.session_entries_start(root).unwrap();
+    let mut previous_format = serde_json::to_value(&saved).unwrap();
+    assert!(
+        previous_format
+            .as_object_mut()
+            .unwrap()
+            .remove("include_custom_entries")
+            .is_some()
+    );
+    let previous_format = serde_json::from_value(previous_format).unwrap();
+    let label = harness
+        .set_session_label(root, first, Some("bookmark"))
+        .unwrap();
+    harness
+        .set_session_label(root, second, Some("outside"))
+        .unwrap();
+    let child = harness.fork_by_entry_id(root, first).unwrap();
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    assert!(
+        harness
+            .session_entries(&previous_format, NonZeroUsize::MIN)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let page = harness.session_entries(&saved, NonZeroUsize::MIN).unwrap();
+    assert_eq!(page.entries[0].id(), second);
+    let page = harness
+        .session_entries(&page.older.unwrap(), NonZeroUsize::MIN)
+        .unwrap();
+    assert_eq!(page.entries[0].id(), first);
+    assert!(page.older.is_none());
+
+    let capture = harness.session_entries_start(child).unwrap();
+    let page = harness
+        .session_entries(&capture, NonZeroUsize::new(8).unwrap())
+        .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(matches!(
+        &page.entries[1],
+        SessionEntry::Custom { entry, origin, .. }
+            if *origin == root && entry.id == first && entry.kind == "extension.bookmark"
+                && entry.data == Some(serde_json::json!({"line": 4}))
+    ));
+    let labels = harness.session_labels(&capture).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].target_id, first);
+    assert_ne!(labels[0].id, label);
+    assert!(harness.fork_by_entry_id(child, second).is_err());
+    let grandchild = harness.fork_by_entry_id(child, first).unwrap();
+    assert!(
+        harness
+            .conversation(grandchild)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    let page = harness
+        .session_messages(
+            &harness.session_messages_start(grandchild).unwrap(),
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+    assert!(page.entries.is_empty());
 }
 
 #[test]
@@ -4601,6 +4696,7 @@ async fn overlapping_manual_results_follow_retained_target_after_reopen() {
                             .unwrap(),
                     ),
                     restarts: 0,
+                    retry: ConversationModelRetry::default(),
                 };
                 h.save(&state, Expected::Version(version)).unwrap();
                 h.reset(id, Some("ordered reset".into())).unwrap();
@@ -9496,4 +9592,89 @@ fn paused_validation_rejects_before_recovery_changes_saved_conversation() {
         recovered.conversation(id).unwrap().phase,
         Phase::AbandonedModel { .. }
     ));
+}
+
+#[test]
+fn retry_preparation_survives_all_shared_compaction_checkpoints() {
+    let messages = vec![
+        Message::User {
+            content: "old".into(),
+        },
+        Message::Assistant {
+            content: "answer".into(),
+            calls: vec![],
+            replay: None,
+        },
+        Message::User {
+            content: "new".into(),
+        },
+    ];
+    let preparation = crate::compact::prepare(&messages, "test", 128, 0, None)
+        .unwrap()
+        .unwrap()
+        .with_provider_retry();
+    let result = preparation
+        .clone()
+        .finish(CompletedGeneration {
+            content: "summary".into(),
+            calls: vec![],
+            usage: None,
+            metadata: Default::default(),
+        })
+        .unwrap();
+    let id = Uuid::new_v4();
+    let retry = ConversationModelRetry::default();
+    let phases = [
+        Phase::CompactionHook {
+            preparation: Box::new(preparation.clone()),
+            operation_id: id,
+            reason: crate::extension::CompactionReason::Manual,
+        },
+        Phase::CompactionReady {
+            preparation: Box::new(preparation.clone()),
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionRunning {
+            preparation: Box::new(preparation.clone()),
+            request_id: id,
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionAbandoned {
+            preparation: Box::new(preparation.clone()),
+            request_id: id,
+            restarts: 1,
+            retry,
+        },
+        Phase::CompactionRetryAccounting {
+            preparation: Box::new(preparation.clone()),
+            request_id: id,
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionRetryWait {
+            preparation: Box::new(preparation),
+            restarts: 0,
+            retry,
+        },
+        Phase::CompactionAccounting {
+            result: Box::new(result.clone()),
+            request_id: id,
+        },
+        Phase::CompactionPlacement {
+            result: Box::new(result),
+            resets_before: Some(vec![]),
+        },
+    ];
+    for phase in phases {
+        let value = serde_json::to_value(&phase).unwrap();
+        let fields = value.as_object().unwrap().values().next().unwrap();
+        let saved = fields
+            .get("preparation")
+            .unwrap_or(&fields["result"]["preparation"]);
+        assert!(saved.get("retryable_v1").is_some(), "{value}");
+        let decoded: Phase = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+    }
 }

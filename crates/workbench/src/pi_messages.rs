@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use pi_rs_workbench::image_profile::ImageResizeProfile;
-pub(super) use pi_rs_workbench::native_pi_messages::{Progress, is_pi_messages_replay};
+pub(super) use pi_rs_workbench::native_pi_messages::Progress;
 use pi_rs_workbench::native_pi_messages::{ProgressObserver, RequestOptions, Transport};
 
 use super::{Provider, model_profiles::Profiles, radius_auth::Gateway, radius_catalog};
