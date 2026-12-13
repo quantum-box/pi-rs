@@ -24,19 +24,22 @@ pub(crate) struct CodeModeDispatch {
     fingerprints: Vec<String>,
     delivered: HashSet<u32>,
     active: BTreeMap<u32, AsyncTaskCall>,
+    rejected: BTreeMap<u32, CodeModeDeliveryResult>,
+    child_timeout: i64,
+    wake_deadline: Option<i64>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
     direct_tools: HashSet<String>,
     namespace_tools: BTreeMap<String, String>,
     pending_namespaces: Vec<String>,
-    unavailable: BTreeMap<u32, String>,
 }
 
 impl CodeModeDispatch {
     pub(crate) async fn load(
         host: &dyn DurableTaskHost,
         start: &CodeModeStart,
+        child_timeout: std::time::Duration,
     ) -> Result<Self, String> {
         let journal = host.code_mode_journal().await?;
         if journal.call_fingerprints().len() != journal.authorized_through() as usize {
@@ -49,6 +52,9 @@ impl CodeModeDispatch {
             fingerprints: Vec::new(),
             delivered: HashSet::new(),
             active: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+            child_timeout: i64::try_from(child_timeout.as_millis()).unwrap_or(i64::MAX),
+            wake_deadline: host.code_mode_child_deadline_reached(),
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
             finished: false,
@@ -69,7 +75,6 @@ impl CodeModeDispatch {
                 .filter(|namespace| namespace.pending)
                 .map(|namespace| namespace.name.clone())
                 .collect(),
-            unavailable: BTreeMap::new(),
         })
     }
 
@@ -162,11 +167,25 @@ impl CodeModeDispatch {
         for (id, call) in std::mem::take(&mut self.staged) {
             check_deadline(self.deadline)?;
             let key = format!("code-mode-{id}");
+            if self.journal.child_deadline(id).is_some_and(|at| {
+                let now = crate::runtime::wall_time_millis().max(self.last_clock);
+                now >= at || self.wake_deadline.is_some_and(|cutoff| cutoff >= at)
+            }) {
+                self.rejected
+                    .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                continue;
+            }
             let Some(namespace) = self.namespace_for(&call.name) else {
-                let child = host
-                    .start_child_now(&key, &call.name, call.arguments)
-                    .await?;
-                self.active.insert(id, child);
+                self.start_child_deadline(host, id).await?;
+                match host.start_child_now(&key, &call.name, call.arguments).await {
+                    Ok(child) => {
+                        self.active.insert(id, child);
+                    }
+                    Err(reason) => {
+                        self.rejected
+                            .insert(id, CodeModeDeliveryResult::ChildRejected(reason));
+                    }
+                }
                 continue;
             };
             let saved_deadline = self.journal.namespace_deadline(id);
@@ -178,15 +197,16 @@ impl CodeModeDispatch {
                     input: call.arguments.clone(),
                     until_millis: saved_deadline,
                 })
-                .await?
+                .await
             {
-                NamespacedChild::Started { call, .. } => {
+                Ok(NamespacedChild::Started { call, .. }) => {
+                    self.start_child_deadline(host, id).await?;
                     self.active.insert(id, call);
                 }
-                NamespacedChild::Pending {
+                Ok(NamespacedChild::Pending {
                     observed,
                     until_millis,
-                } => {
+                }) => {
                     if saved_deadline.is_none() {
                         self.journal = host
                             .commit_code_mode_journal(CodeModeJournalBatch {
@@ -202,17 +222,23 @@ impl CodeModeDispatch {
                         Some((registry_wait.map_or(observed, |(epoch, _)| epoch), earliest));
                     self.staged.insert(id, call);
                 }
-                NamespacedChild::Unavailable { reason } => {
-                    self.unavailable.insert(id, reason);
+                Ok(NamespacedChild::Unavailable { reason }) => {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::NamespaceUnavailable(reason));
+                }
+                Err(reason) => {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::ChildRejected(reason));
                 }
             }
         }
-        if self.active.is_empty() && registry_wait.is_none() && self.unavailable.is_empty() {
+        if self.active.is_empty() && registry_wait.is_none() && self.rejected.is_empty() {
             return Err("Code Mode has no pending call to settle the script".into());
         }
 
         let calls: Vec<_> = self.active.values().cloned().collect();
         let (ended, may_park) = host.code_mode_child_wait_snapshot(&calls).await?;
+        let now = crate::runtime::wall_time_millis().max(self.last_clock);
         let ready = if let Some(first) = ended.first() {
             let (&id, child) = self
                 .active
@@ -221,15 +247,30 @@ impl CodeModeDispatch {
                 .ok_or("Code Mode observed an unknown child")?;
             Some((id, CodeModeDeliveryResult::Tool(child.clone())))
         } else {
-            self.unavailable
-                .pop_first()
-                .map(|(id, reason)| (id, CodeModeDeliveryResult::NamespaceUnavailable(reason)))
+            self.active
+                .keys()
+                .filter_map(|&id| {
+                    let at = self.journal.child_deadline(id)?;
+                    (now >= at).then_some((at, id))
+                })
+                .min()
+                .map(|(_, id)| (id, CodeModeDeliveryResult::ChildTimedOut))
+                .or_else(|| self.rejected.pop_first())
         };
         if let Some((id, result)) = ready {
             check_deadline(self.deadline)?;
+            let at_millis = if matches!(result, CodeModeDeliveryResult::ChildTimedOut) {
+                now.max(
+                    self.journal
+                        .child_deadline(id)
+                        .ok_or("missing Code Mode child deadline")?,
+                )
+            } else {
+                now
+            };
             let delivery = CodeModeDelivery {
                 call_id: id,
-                at_millis: crate::runtime::wall_time_millis().max(self.last_clock),
+                at_millis,
                 result,
             };
             self.journal = host
@@ -256,6 +297,24 @@ impl CodeModeDispatch {
         Ok(DispatchNext::Vm(CodeModeNext::Running))
     }
 
+    async fn start_child_deadline(
+        &mut self,
+        host: &dyn DurableTaskHost,
+        id: u32,
+    ) -> Result<(), String> {
+        if self.journal.child_deadline(id).is_none() {
+            let now = crate::runtime::wall_time_millis().max(self.last_clock);
+            self.journal = host
+                .commit_code_mode_journal(CodeModeJournalBatch {
+                    expected_revision: self.journal.revision(),
+                    child_deadlines: vec![(id, now.saturating_add(self.child_timeout))],
+                    ..Default::default()
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn deliver(
         &mut self,
         host: &dyn DurableTaskHost,
@@ -273,7 +332,9 @@ impl CodeModeDispatch {
                     .ok_or("Code Mode delivery references an unsettled child")?;
                 ordinary_child_outcome(Ok(Some(outcome)))
             }
-            CodeModeDeliveryResult::NamespaceUnavailable(reason) => Outcome::Failed(reason),
+            CodeModeDeliveryResult::NamespaceUnavailable(reason)
+            | CodeModeDeliveryResult::ChildRejected(reason) => Outcome::Failed(reason),
+            CodeModeDeliveryResult::ChildTimedOut => ordinary_child_outcome(Ok(None)),
             CodeModeDeliveryResult::Global { .. } => {
                 return Err("Code Mode VM cannot replay this global result".into());
             }

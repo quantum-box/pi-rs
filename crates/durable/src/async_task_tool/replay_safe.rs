@@ -1268,6 +1268,7 @@ impl DurableTaskHost for Host<'_, '_> {
                     )
                     .map_err(|error| error.to_string())?;
                 let call = self.record_immediate_child(id)?;
+                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
                 Ok(NamespacedChild::Started { name, call })
             }
             NamespacedToolResolution::Pending {
@@ -1448,6 +1449,12 @@ impl DurableTaskHost for Host<'_, '_> {
         })
     }
 
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        self.task
+            .child_wait_deadline()
+            .filter(|_| self.task.child_wait_timed_out())
+    }
+
     async fn code_mode_child_wait_snapshot(
         &self,
         calls: &[AsyncTaskCall],
@@ -1522,18 +1529,28 @@ impl DurableTaskHost for Host<'_, '_> {
                 _ => return Err("invalid unsafe child terminal state".into()),
             }));
         }
-        Ok(match child.0.result(&self.task, &mut docs)? {
-            None => None,
-            Some(NestedTaskResult::Succeeded(value))
-                if immediate
+        let result = child.0.result(&self.task, &mut docs)?;
+        let generic = if matches!(result, Some(NestedTaskResult::Succeeded(_))) {
+            if let Some(key) = child.0.admission_key() {
+                !docs
+                    .code_mode_child_identity(key, child.task_id())?
+                    .is_checkpointable()
+            } else {
+                immediate
                     && task.kind().is_some_and(|kind| {
                         self.children.values().any(|child| {
                             child
                                 .identity()
                                 .is_some_and(|id| id.kind == kind && !id.is_checkpointable())
                         })
-                    }) =>
-            {
+                    })
+            }
+        } else {
+            false
+        };
+        Ok(match result {
+            None => None,
+            Some(NestedTaskResult::Succeeded(value)) if generic => {
                 Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
                     value
                         .as_str()
@@ -1609,15 +1626,26 @@ impl DurableTaskHost for Host<'_, '_> {
                     return Err("child belongs to another parent".into());
                 }
                 let task = docs.get_owned_child(child.task_id())?;
-                let adapter = self.children.values().find(|adapter| {
-                    adapter.identity().is_some_and(|identity| {
-                        task.kind() == Some(identity.kind.as_str())
-                            && task.definition_version() == identity.definition_version
-                    })
-                });
-                match adapter {
-                    Some(adapter) => docs.read_nested_woken_after(&task, adapter),
-                    None => Ok(None),
+                if let Some(key) = child.0.admission_key() {
+                    let identity = docs.code_mode_child_identity(key, child.task_id())?;
+                    let handler = self
+                        .admission
+                        .registered_checkpointable_child_handler(&identity)
+                        .map_err(|error| error.to_string())?;
+                    docs.read_nested_woken_after(&task, &identity, handler.as_deref())
+                } else {
+                    let registered = self.children.values().find_map(|adapter| {
+                        let identity = adapter.identity()?;
+                        (task.kind() == Some(identity.kind.as_str())
+                            && task.definition_version() == identity.definition_version)
+                            .then(|| (identity, adapter.handler()))
+                    });
+                    match registered {
+                        Some((identity, handler)) => {
+                            docs.read_nested_woken_after(&task, &identity, Some(handler.as_ref()))
+                        }
+                        None => Ok(None),
+                    }
                 }
             };
             match after {
@@ -1670,7 +1698,12 @@ impl Host<'_, '_> {
         registry: Option<(uuid::Uuid, i64)>,
     ) -> Result<WaitFor, String> {
         let start = self.admission.code_mode_start(self.cancellation, None)?;
-        let deadline = start.deadline_millis()?;
+        let journal = self.admission.code_mode_journal(self.cancellation, None)?;
+        let deadline = start
+            .deadline_millis()?
+            .into_iter()
+            .chain(journal.pending_child_deadline())
+            .min();
         let children = if calls.is_empty() && (registry.is_some() || deadline.is_some()) {
             Vec::new()
         } else {
@@ -3909,12 +3942,18 @@ impl Handler for Executor {
             if cancellation.is_cancelled() { return Err("tool execution cancelled".into()); }
             if task.child_wait_timed_out() {
                 let start = admission.code_mode_start(cancellation, None)?;
-                if start.deadline_millis()? != task.child_wait_deadline() {
-                    return Err("Code Mode wake does not match its original deadline".into());
+                let cutoff = task.child_wait_deadline().ok_or("missing Code Mode wake deadline")?;
+                if start.deadline_millis()?.is_some_and(|at| at <= cutoff) {
+                    let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
+                    let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
+                    return Ok((DurableToolStep::Complete(result), args, false));
                 }
-                let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
-                let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
-                return Ok((DurableToolStep::Complete(result), args, false));
+                let journal = admission.code_mode_journal(cancellation, None)?;
+                // The invocation may already have committed its timeout delivery
+                // before a crash, so validate against both pending and delivered calls.
+                if !journal.has_child_deadline(cutoff) {
+                    return Err("Code Mode wake does not match a recorded deadline".into());
+                }
             }
             if !args.is_object()
                 || serde_json::to_vec(&args).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024
