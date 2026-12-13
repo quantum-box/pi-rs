@@ -130,62 +130,80 @@ fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage
     Some(usage)
 }
 
-/// A tool-result conversion puts any usage immediately before its result.
-/// A matching synthetic completion immediately beside the result, before or after it, is surplus.
-/// Native requests have their own request record and may report the same usage.
-pub(crate) fn is_duplicate_imported_tool_usage(
+fn is_duplicate_imported_tool_usage(records: &[crate::Record], record: &crate::Record) -> bool {
+    // Conversion validation stops at the first invalid completion.
+    duplicate_usage_source(records, record, &BTreeMap::new()).is_some()
+}
+
+/// Statistics remain available for damaged imports. Resolve every extra
+/// completion to the original in one forward pass, including siblings and
+/// chains of duplicates on either side of the same tool result.
+pub(crate) fn duplicate_imported_tool_usage<'a>(
+    all: &[crate::Record],
+    selected: impl Iterator<Item = &'a crate::Record>,
+) -> BTreeMap<u64, u64> {
+    let mut duplicates = BTreeMap::new();
+    for record in selected {
+        if let Some(original) = duplicate_usage_source(all, record, &duplicates) {
+            duplicates.insert(record.id, original);
+        }
+    }
+    duplicates
+}
+
+/// Tool-result usage belongs to the first synthetic completion following the Pi source.
+/// A real request interrupts this sequence even when it reports the same usage.
+fn duplicate_usage_source(
     records: &[crate::Record],
     candidate: &crate::Record,
-) -> bool {
+    duplicates: &BTreeMap<u64, u64>,
+) -> Option<u64> {
     if candidate.run_id.is_some()
         || !matches!(&candidate.event, Event::ModelFinished {
             usage: crate::UsageReport::Measured { .. }, failure: None, reply: None, partial, ..
         } if partial.is_empty())
     {
-        return false;
+        return None;
     }
     let previous = |record: &crate::Record| {
         let parent = record.parent?;
-        records.get(parent.checked_sub(1)? as usize)
+        let id = duplicates.get(&parent).copied().unwrap_or(parent);
+        records.get(id.checked_sub(1)? as usize)
     };
-    let Some(parent) = previous(candidate) else {
-        return false;
-    };
+    let parent = previous(candidate)?;
     if parent.run_id.is_some() || parent.timestamp != candidate.timestamp {
-        return false;
+        return None;
     }
     let original = match parent.event {
         Event::ModelFinished { .. } => parent,
-        Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. } => {
-            let Some(original) = previous(parent).filter(|original| {
-                original.id + 1 == parent.id
-                    && original.run_id.is_none()
+        Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. }
+            if parent.parent == parent.id.checked_sub(1) =>
+        {
+            previous(parent).filter(|original| {
+                original.run_id.is_none()
                     && original.timestamp == parent.timestamp
                     && matches!(original.event, Event::ModelFinished { .. })
-            }) else {
-                return false;
-            };
-            original
+            })?
         }
-        _ => return false,
+        _ => return None,
     };
-    let Some(source) = previous(original).filter(|source| {
+    let source = previous(original).filter(|source| {
         source.id + 1 == original.id
             && source.run_id.is_none()
             && source.timestamp == original.timestamp
-    }) else {
-        return false;
-    };
+    })?;
     let Event::SourceEntry { format, entry } = &source.event else {
-        return false;
+        return None;
     };
     if format != "pi" || entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
-        return false;
+        return None;
     }
     let mut events = Vec::new();
     append_imported_usage(&mut events, &entry["message"]["usage"]);
-    events.first().is_some_and(|expected| {
-        [original, candidate].into_iter().all(|record| {
+    let expected = events.first()?;
+    [original, candidate]
+        .into_iter()
+        .all(|record| {
             conversion_equal(
                 expected,
                 &record.event,
@@ -194,7 +212,7 @@ pub(crate) fn is_duplicate_imported_tool_usage(
             )
             .unwrap_or(false)
         })
-    })
+        .then_some(original.id)
 }
 
 fn summary_usage_metadata(events: &[Event]) -> Option<Box<crate::SummaryUsageMetadata>> {

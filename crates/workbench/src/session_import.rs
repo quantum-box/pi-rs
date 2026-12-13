@@ -792,11 +792,15 @@ mod tests {
 
         // The duplicates carry fresh request IDs and valid journal links.
         assert_eq!(entries[usage + 1]["event"]["type"], "tool_finished");
-        for after in [usage, usage + 1] {
+        for (before, after) in [(1, 0), (0, 1), (1, 1), (3, 4)] {
             let mut duplicate = entries.clone();
-            let mut extra = entries[usage].clone();
-            extra["event"]["request_id"] = json!(Uuid::new_v4());
-            insert_after(&mut duplicate, after, extra);
+            for index in
+                std::iter::repeat_n(usage + 1, after).chain(std::iter::repeat_n(usage, before))
+            {
+                let mut extra = entries[usage].clone();
+                extra["event"]["request_id"] = json!(Uuid::new_v4());
+                insert_after(&mut duplicate, index, extra);
+            }
             rejects_before_summary(&path, &duplicate).await;
             let session = read(&path).unwrap();
             assert!(session.validated_pi_conversion_counts().is_err());

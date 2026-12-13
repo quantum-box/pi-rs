@@ -74,9 +74,9 @@ fn statistics<'a>(
     records: impl Iterator<Item = &'a crate::Record> + Clone,
     selected_branch: bool,
 ) -> SessionStats {
-    let records = records.filter(|record| {
-        !crate::pi_import::is_duplicate_imported_tool_usage(session.records(), record)
-    });
+    let duplicates =
+        crate::pi_import::duplicate_imported_tool_usage(session.records(), records.clone());
+    let records = records.filter(|record| !duplicates.contains_key(&record.id));
     let measured: std::collections::BTreeMap<_, _> = records
         .clone()
         .filter_map(|record| match &record.event {
