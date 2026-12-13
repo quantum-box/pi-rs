@@ -136,6 +136,7 @@ struct SeenRoute {
 #[derive(Default)]
 struct Router {
     seen: Mutex<Vec<SeenRoute>>,
+    compaction_hooks: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -238,6 +239,19 @@ impl Extension for RouterExtension {
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(Write)]
+    }
+
+    fn before_compaction(
+        &self,
+        compaction: &mut pi_rs_core::Compaction,
+        _: Option<&pi_rs_core::ExtensionState>,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::Decision> {
+        self.0
+            .compaction_hooks
+            .lock()
+            .unwrap()
+            .push(compaction.summary.clone());
+        Ok(pi_rs_core::Decision::Allow)
     }
 }
 
@@ -894,7 +908,7 @@ async fn retries_a_provider_overflow_after_direct_compaction() {
 }
 
 #[tokio::test]
-async fn reopen_reuses_a_saved_routed_overflow_summary_before_compaction_hooks() {
+async fn routed_overflow_summary_recovery_respects_the_compaction_hook_boundary() {
     for silent in [false, true] {
         let h = Harness::new();
         let dir = tempfile::tempdir().unwrap();
@@ -960,6 +974,15 @@ async fn reopen_reuses_a_saved_routed_overflow_summary_before_compaction_hooks()
             })
             .unwrap();
         assert!(finished < hooks);
+        assert_eq!(
+            *h.router.compaction_hooks.lock().unwrap(),
+            ["previous context"]
+        );
+        assert!(
+            matches!(session.fork_at(records[finished].id), Err(Error::Session(message))
+                if message.contains("fork target omits the overflow compaction hooks marker"))
+        );
+        drop(session.fork_at(records.last().unwrap().id).unwrap());
 
         // Reopen the exact prefixes before and after the first callback could run.
         let reopen = |end, name| {
@@ -989,8 +1012,17 @@ async fn reopen_reuses_a_saved_routed_overflow_summary_before_compaction_hooks()
                 .unwrap()
                 .push_back(Response::Say("answer"));
         }
+        assert_eq!(
+            *h.router.compaction_hooks.lock().unwrap(),
+            ["previous context"]
+        );
         let mut reopened = reopen(finished, "summary-saved.jsonl");
+        drop(reopened.fork_at(records[finished].id).unwrap());
         assert_eq!(reopened.resume().await.unwrap(), "answer");
+        assert_eq!(
+            *h.router.compaction_hooks.lock().unwrap(),
+            ["previous context", "previous context"],
+        );
         assert_eq!(
             *h.summary.summary_settlements.lock().unwrap(),
             [summary_id, summary_id, summary_id],

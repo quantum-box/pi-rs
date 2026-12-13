@@ -21,6 +21,8 @@ pub use assistant_transcript::{
     superseded_turn_partial_with_completion,
 };
 
+pub(crate) const OVERFLOW_COMPACTION_HOOKS_STARTED: &str =
+    "pi-rs:overflow-compaction-hooks-started-v1";
 pub(crate) const TURN_END_JOURNAL_VERSION: u32 = 3;
 const BRANCH_FALLBACK_JOURNAL_VERSION: u32 = 4;
 pub(crate) const TOOL_DECISION_JOURNAL_VERSION: u32 = 5;
@@ -485,6 +487,18 @@ pub struct ForkMessage {
 }
 
 impl Record {
+    pub(crate) fn overflow_compaction_hooks_request(&self) -> Option<(Uuid, Uuid)> {
+        match &self.event {
+            Event::SourceEntry { format, entry } if format == OVERFLOW_COMPACTION_HOOKS_STARTED => {
+                Some((
+                    self.run_id?,
+                    Uuid::parse_str(entry["requestId"].as_str()?).ok()?,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this record and its metadata encode an SDK thinking-only change.
     pub fn is_sdk_thinking_selection(&self, metadata: &serde_json::Value) -> bool {
         matches!(self.event, Event::ModelSelected { .. })
@@ -3338,6 +3352,7 @@ impl Session {
         let target = self.validated_fork_target(target)?;
         self.conversation_at(target)?;
         let branch = self.path(target);
+        self.validate_fork_compaction_hooks(&branch)?;
         let pi_sources: Vec<_> = self.records.iter().filter(|record|
             matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi")).collect();
         let legacy_pi = pi_sources.first().is_some_and(|record| {
@@ -3873,6 +3888,37 @@ impl Session {
         let records = self.fork_records(target)?;
         let metadata = self.fork_metadata(target, &records);
         Self::from_records_with_metadata(records, metadata)
+    }
+
+    fn validate_fork_compaction_hooks(&self, branch: &[&Record]) -> Result<()> {
+        // The source-wide marker guards against replay even when its branch is absent.
+        let mut omitted: BTreeSet<_> = self
+            .records
+            .iter()
+            .filter_map(Record::overflow_compaction_hooks_request)
+            .collect();
+        if omitted.is_empty() {
+            return Ok(());
+        }
+        for request in branch
+            .iter()
+            .filter_map(|record| record.overflow_compaction_hooks_request())
+        {
+            omitted.remove(&request);
+        }
+        if branch.iter().any(|record| {
+            matches!(
+                (&record.event, record.run_id),
+                (Event::ModelFinished { request_id, failure: None, reply: None, .. }, Some(run_id))
+                    if omitted.contains(&(run_id, *request_id))
+            )
+        }) {
+            return Err(Error::Session(
+                "fork target omits the overflow compaction hooks marker for a retained summary"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn validated_fork_target(&self, target: u64) -> Result<u64> {

@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::extension::{RegisteredTool, hook};
-use crate::journal::{conversation_entries, ensure_settled};
+use crate::journal::{OVERFLOW_COMPACTION_HOOKS_STARTED, conversation_entries, ensure_settled};
 use crate::{
     AgentInput, CancellationToken, Compaction, Decision, EnrichedModelEvent, Error, Event,
     ExtensionStates, InputKind, Invocation, Message, Model, ModelEvent, ModelFailure,
@@ -7891,7 +7891,6 @@ fn durable_recovery_usage(
 }
 
 const OVERFLOW_MARKERS: [&str; 2] = ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"];
-const OVERFLOW_COMPACTION_HOOKS_STARTED: &str = "pi-rs:overflow-compaction-hooks-started-v1";
 
 fn routed_summary_extensions(registry: &Registry) -> Option<Vec<&str>> {
     // Legacy post-summary hooks have no capability flag. Even router owners
@@ -8177,13 +8176,10 @@ fn completed_overflow_summary(
     }
     // A checkout cannot undo side effects from hooks on another branch.
     if extension_ids.is_some()
-        && session.records().iter().any(|record| {
-            record.run_id == Some(run_id)
-                && matches!(&record.event, Event::SourceEntry { format, entry }
-                    if format == OVERFLOW_COMPACTION_HOOKS_STARTED
-                        && entry["requestId"].as_str().and_then(|id| Uuid::parse_str(id).ok())
-                            == Some(*request_id))
-        })
+        && session
+            .records()
+            .iter()
+            .any(|record| record.overflow_compaction_hooks_request() == Some((run_id, *request_id)))
     {
         return None;
     }

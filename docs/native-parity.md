@@ -2457,8 +2457,9 @@ SDK resume can reuse a stored overflow summary under its original virtual
 model selection and settle that request on the recorded physical client. With
 router extensions registered, reuse requires the recorded router extension
 configuration and a journal that was interrupted before post-summary
-compaction hooks started. Other registered extension configurations remain
-subject to reconciliation.
+compaction hooks started. A branch fork that retains the saved summary must
+also retain any matching hook-start marker from the source journal. Other
+registered extension configurations remain subject to reconciliation.
 
 A virtual declaration contains display metadata and a Rust router. The route
 names an exact physical model from the host's `ModelCatalog`; a host can
