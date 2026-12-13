@@ -2008,6 +2008,44 @@ fn openable_markdown_url(href: &str) -> bool {
         })
 }
 
+fn markdown_file_path(cwd: &Path, file: &str) -> Option<std::path::PathBuf> {
+    let path = pi_rs_workbench::normalize_path(file).ok()?;
+    // Imported sessions can retain "." or a home-relative working directory.
+    let root: Cow<'_, Path> = if cwd.is_absolute() {
+        Cow::Borrowed(cwd)
+    } else {
+        let cwd = pi_rs_workbench::normalize_path(cwd.to_str()?).ok()?;
+        Cow::Owned(std::path::absolute(cwd).ok()?)
+    };
+    #[cfg(windows)]
+    let path = {
+        use std::path::{Component, Prefix};
+
+        let mut parts = path.components();
+        // A drive-relative target on the session's drive uses that session's
+        // directory, even if the host process has a different current directory.
+        if !path.has_root()
+            && let Some(Component::Prefix(prefix)) = parts.next()
+            && let Prefix::Disk(drive) = prefix.kind()
+        {
+            if let Some(Component::Prefix(base)) = root.components().next()
+                && matches!(
+                    base.kind(),
+                    Prefix::Disk(base_drive) | Prefix::VerbatimDisk(base_drive)
+                        if drive.eq_ignore_ascii_case(&base_drive)
+                )
+            {
+                parts.as_path().to_owned()
+            } else {
+                std::path::absolute(&path).ok()?
+            }
+        } else {
+            path
+        }
+    };
+    Some(pi_rs_workbench::resolve_local_path(&root, &path))
+}
+
 fn resolve_markdown_link<'a>(href: &'a str, cwd: Option<&Path>) -> Option<Cow<'a, str>> {
     if openable_markdown_url(href) {
         return Some(Cow::Borrowed(href));
@@ -2024,8 +2062,7 @@ fn resolve_markdown_link<'a>(href: &'a str, cwd: Option<&Path>) -> Option<Cow<'a
     if file.is_empty() {
         return None;
     }
-    let path = pi_rs_workbench::normalize_path(&file).ok()?;
-    let path = pi_rs_workbench::resolve_local_path(cwd, &path);
+    let path = markdown_file_path(cwd, &file)?;
     if !path.exists() {
         return None;
     }
@@ -3564,7 +3601,13 @@ fn markdown_plain_at_depth(
                     lines.extend(table.render(theme, width));
                 }
             }
-            Event::Start(Tag::Link { dest_url, id, .. }) => {
+            Event::Start(Tag::Link { link_type, dest_url, id, .. }) => {
+                // pulldown-cmark omits the scheme for an angle-bracketed email.
+                let dest_url = if link_type == pulldown_cmark::LinkType::Email {
+                    format!("mailto:{dest_url}").into()
+                } else {
+                    dest_url
+                };
                 let raw_label = id.strip_prefix("\0pi-marked-label:").map(|label| {
                     if restore_comment_spaces {
                         label.replace(comment_prefix, " ")
@@ -8190,6 +8233,27 @@ mod tests {
             assert!(resolve_markdown_link(href, Some(&cwd)).is_none(), "{href:?}");
         }
         assert!(resolve_markdown_link("@source #1.md", None).is_none());
+    }
+
+    #[test]
+    fn markdown_links_resolve_relative_session_directories_before_opening() {
+        let file = std::env::current_dir().unwrap().join("Cargo.toml");
+        let url = reqwest::Url::from_file_path(file).unwrap().to_string();
+        for dir in [".", "missing/.."] {
+            assert_eq!(
+                resolve_markdown_link("Cargo.toml:4", Some(Path::new(dir))).as_deref(),
+                Some(url.as_str()),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn markdown_links_resolve_drive_relative_targets_against_the_session() {
+        let root = Path::new(r"C:\session\work");
+        for path in ["c:notes.md", "C:notes.md"] {
+            assert_eq!(markdown_file_path(root, path).unwrap(), root.join("notes.md"));
+        }
     }
 
     #[test]
