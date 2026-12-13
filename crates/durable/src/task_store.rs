@@ -422,7 +422,7 @@ impl<'a> TaskStore<'a> {
             .map(|(ended, _)| ended)
     }
 
-    /// Capture completion order and whether all remaining children are waiting
+    /// Capture completion order and whether the parent may release its worker
     /// in the same snapshot. A child that changes after the snapshot is still
     /// covered by the scheduler's persistent wait.
     pub(crate) fn child_wait_snapshot(
@@ -449,7 +449,7 @@ impl<'a> TaskStore<'a> {
 
             let mut seen = std::collections::HashSet::with_capacity(children.len());
             let mut ended = Vec::new();
-            let mut all_waiting = !children.is_empty();
+            let mut may_park = !children.is_empty();
             for &id in children {
                 if !seen.insert(id) {
                     return Err(Error::InvalidChild);
@@ -465,11 +465,19 @@ impl<'a> TaskStore<'a> {
                 if child.task.is_terminal() {
                     ended.push((sequence.ok_or(Error::MissingChildCompletionCommit)?, id));
                 } else {
-                    all_waiting &= matches!(child.task.state(), crate::task::TaskState::Waiting(_));
+                    // A ready child may depend on this parent releasing its
+                    // worker. All ordinary slots can be held by other parents.
+                    may_park &= matches!(
+                        child.task.state(),
+                        crate::task::TaskState::Ready
+                            | crate::task::TaskState::Waiting(_)
+                            | crate::task::TaskState::Completing(_)
+                            | crate::task::TaskState::CompletingFailed(_)
+                    );
                 }
             }
             ended.sort_by_key(|&(sequence, _)| sequence);
-            Ok((ended.into_iter().map(|(_, id)| id).collect(), all_waiting))
+            Ok((ended.into_iter().map(|(_, id)| id).collect(), may_park))
         })
     }
 

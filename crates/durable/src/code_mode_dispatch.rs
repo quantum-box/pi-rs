@@ -127,7 +127,7 @@ impl CodeModeDispatch {
         }
 
         let calls: Vec<_> = self.active.values().cloned().collect();
-        let (ended, all_waiting) = host.code_mode_child_wait_snapshot(&calls).await?;
+        let (ended, may_park) = host.code_mode_child_wait_snapshot(&calls).await?;
         if let Some(first) = ended.first() {
             check_deadline(self.deadline)?;
             let (&id, child) = self
@@ -149,7 +149,7 @@ impl CodeModeDispatch {
                 .await?;
             return self.deliver(host, delivery).await;
         }
-        if all_waiting {
+        if may_park {
             return Ok(DispatchNext::Park(calls));
         }
         Ok(DispatchNext::Vm(CodeModeNext::Running))

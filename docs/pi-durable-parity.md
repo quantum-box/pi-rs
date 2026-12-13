@@ -523,9 +523,11 @@ closes unfinished owned work. New timed wait records require a reader that
 supports this wait variant.
 
 For a replay-safe checkpointable host with registered task children, QuickJS
-drains its jobs before sending a round to the host. When all outstanding children
-are waiting, the adapter stops QuickJS and uses the timer-aware parent wait.
-Restarting QuickJS replays the saved deliveries. Each result advances its
+drains its jobs before sending a round to the host. The adapter stops QuickJS
+when no outstanding child has a running handler. The timer-aware parent wait
+also releases the worker while children are queued, so they can acquire an
+ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
+replays the saved deliveries. Each result advances its
 logical clock before settling the corresponding promise. Finishing the script
 cancels unfinished owned children. Hosts with foreground conversation or native
 model-operation capabilities continue through their ordinary invocation path.

@@ -720,6 +720,7 @@ mod tests {
                 })
                 .collect();
             let mut order = Vec::new();
+            let mut pending_polls = 0;
             loop {
                 let complete = order.len() == 2 || (self.finish_after_first && order.len() == 1);
                 let result = host
@@ -731,7 +732,11 @@ mod tests {
                     .await;
                 match result {
                     Ok(CodeModeNext::Running) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                        pending_polls += 1;
+                        if pending_polls > 1000 {
+                            return Outcome::Failed("Code Mode testing host did not park".into());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
                     Ok(CodeModeNext::Deliver { id, outcome, .. }) => {
                         let Outcome::Failed(reason) = outcome else {
@@ -879,6 +884,85 @@ mod tests {
             );
             assert_eq!(invocations.load(Ordering::SeqCst), 2);
             assert_eq!(scheduler.list().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn code_mode_releases_worker_capacity_before_admitted_children_can_run() {
+        use crate::async_task_tool::checkpointable_tool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = StandaloneNoHooksHost::open(
+            directory.path().join("tasks.sqlite"),
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let mut children = Vec::new();
+        for name in ["slow_child", "fast_child"] {
+            children.push(
+                host.register_replay_safe_durable_tool(
+                    Arc::new(DeadlineFixture {
+                        name,
+                        child: None,
+                        timeout_millis: 100,
+                        invocations: Default::default(),
+                    }),
+                    name,
+                    1,
+                    vec![],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap(),
+            );
+        }
+        let parent = host
+            .register_replay_safe_durable_tool(
+                checkpointable_tool(
+                    Arc::new(RoundBridgeTool {
+                        change_input: Default::default(),
+                        finish_after_first: false,
+                    }),
+                    std::time::Duration::from_secs(2),
+                ),
+                "code-mode-parent-capacity",
+                1,
+                children,
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let roots: Vec<_> = (0..4)
+            .map(|_| host.start_replay_safe_root(&parent, json!({}), 4).unwrap())
+            .collect();
+        let mut scheduler = host.into_scheduler_for_test();
+        // Reserve all ordinary slots for parents before any child exists.
+        let reservations: Vec<_> = (0..roots.len())
+            .map(|_| {
+                let TickReservation::Invocation(job) = scheduler.reserve_tick(0).unwrap() else {
+                    panic!("expected a parent reservation")
+                };
+                assert!(roots.contains(&job.task_id()));
+                job
+            })
+            .collect();
+        for job in reservations {
+            scheduler.settle_invocation(job.execute().unwrap()).unwrap();
+        }
+        for id in roots {
+            let task = scheduler.get(id).unwrap().unwrap();
+            let TaskState::Waiting(crate::task::WaitFor::TasksAny(children)) = task.state() else {
+                panic!(
+                    "parent held an ordinary slot awaiting queued child work: {:?}",
+                    task.state()
+                );
+            };
+            assert_eq!(children.len(), 2);
+            for child in children {
+                assert_eq!(
+                    scheduler.get(*child).unwrap().unwrap().state(),
+                    &TaskState::Ready
+                );
+            }
         }
     }
 

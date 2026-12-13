@@ -491,6 +491,17 @@ impl Tool for ScriptTool {
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         Outcome::Failed("codemode requires the native tool host".into())
     }
+    async fn invoke_with_host(
+        &self,
+        arguments: Value,
+        context: ToolContext,
+        previous: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> Outcome {
+        self.invoke_transaction(arguments, context, previous, host)
+            .await
+            .outcome
+    }
     async fn invoke_transaction(
         &self,
         arguments: Value,
@@ -3829,7 +3840,7 @@ mod tests {
             cancellation: Default::default(),
         };
         let parked = tool
-            .invoke_transaction(
+            .invoke_with_host(
                 arguments.clone(),
                 context(),
                 Some(&ExtensionState {
@@ -3839,11 +3850,7 @@ mod tests {
                 host.clone(),
             )
             .await;
-        assert_eq!(
-            parked.outcome,
-            Outcome::Skipped("Code Mode VM parked".into())
-        );
-        assert!(parked.state.is_none());
+        assert_eq!(parked, Outcome::Skipped("Code Mode VM parked".into()));
         let finished = tool
             .invoke_transaction(
                 arguments,
