@@ -2800,7 +2800,8 @@ impl Registry {
         let virtual_client = self
             .virtual_models
             .get(provider, name)
-            .map(|client| -> Arc<dyn crate::Model> { client.clone() });
+            .cloned()
+            .map(|client| client as Arc<dyn crate::Model>);
         let key = (Some(session_id), Some(provider.to_owned()), name.to_owned());
         let reservation_key = (session_id, provider.to_owned(), name.to_owned());
         {
