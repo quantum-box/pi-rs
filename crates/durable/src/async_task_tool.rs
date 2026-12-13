@@ -5477,7 +5477,7 @@ mod tests {
         use crate::task::{TaskState, WaitFor};
 
         #[derive(Clone, Copy, Debug)]
-        enum Wake {
+        enum Trigger {
             Publication,
             Reopen,
             Deadline,
@@ -5485,10 +5485,10 @@ mod tests {
         }
 
         for wake in [
-            Wake::Publication,
-            Wake::Reopen,
-            Wake::Deadline,
-            Wake::ReopenAfterWake,
+            Trigger::Publication,
+            Trigger::Reopen,
+            Trigger::Deadline,
+            Trigger::ReopenAfterWake,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tasks.sqlite");
@@ -5525,7 +5525,7 @@ mod tests {
             assert!(!scheduler.tick(99).unwrap());
 
             let now = match wake {
-                Wake::Publication => {
+                Trigger::Publication => {
                     let mut registry = scheduler.registry_for_test();
                     assert!(registry.register("new-tool", true, |_: &Task| {
                         Ok(crate::task_scheduler::Step::Succeed(json!(null)))
@@ -5533,14 +5533,14 @@ mod tests {
                     scheduler.replace_registry(registry).unwrap();
                     99
                 }
-                Wake::Reopen => {
+                Trigger::Reopen => {
                     let registry = scheduler.registry_for_test();
                     drop(scheduler);
                     scheduler = crate::task_scheduler::Scheduler::open(&path, registry).unwrap();
                     99
                 }
-                Wake::Deadline => 100,
-                Wake::ReopenAfterWake => {
+                Trigger::Deadline => 100,
+                Trigger::ReopenAfterWake => {
                     let owner = scheduler.owner();
                     let store = crate::task_store::TaskStore::new(owner.store());
                     let waiting = store.load(id).unwrap().unwrap();
@@ -5571,8 +5571,8 @@ mod tests {
                 assert!(scheduler.tick(now).unwrap(), "{wake:?}");
             }
             let expected = match wake {
-                Wake::Publication | Wake::Reopen => "publication",
-                Wake::Deadline | Wake::ReopenAfterWake => "deadline",
+                Trigger::Publication | Trigger::Reopen => "publication",
+                Trigger::Deadline | Trigger::ReopenAfterWake => "deadline",
             };
             assert_eq!(
                 scheduler.get(id).unwrap().unwrap().state(),
