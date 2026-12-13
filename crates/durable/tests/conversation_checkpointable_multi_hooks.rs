@@ -1086,6 +1086,34 @@ async fn wait_signal_sleep(path: &std::path::Path, key: &str) -> pi_rs_durable::
 }
 
 #[cfg(unix)]
+fn pack_rehearsal_history(path: &std::path::Path, conversations: usize) {
+    // Keep the archived positions from the original uncompressed database.
+    // Use short pages to exercise both formats across multiple transactions.
+    let store = durable_store::Store::open(path).unwrap();
+    let mut cursor = Some(store.transcript_packing_start().unwrap());
+    let mut messages = 0;
+    while let Some(current) = cursor {
+        let page = store.pack_transcript_history(&current, 7).unwrap();
+        messages += page.packed;
+        cursor = page.next;
+    }
+    assert!(messages >= conversations);
+    assert!(store.fork_snapshot_packing_due(100, 20).unwrap().is_none());
+    drop(store);
+
+    let store = durable_store::Store::open(path).unwrap();
+    let mut cursor = store.fork_snapshot_packing_due(120, 20).unwrap();
+    let mut snapshots = 0;
+    while let Some(current) = cursor {
+        let page = store.pack_fork_snapshot_history(&current, 7).unwrap();
+        snapshots += page.packed;
+        cursor = page.next;
+    }
+    assert!(snapshots >= conversations);
+    eprintln!("Packed {messages} transcript entries and {snapshots} fork snapshots");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "manual cross-build database rehearsal"]
 async fn graph_rehearsal_with_parked_conversations() {
@@ -1142,6 +1170,8 @@ async fn graph_rehearsal_with_parked_conversations() {
         conversation: Uuid,
         child: Uuid,
         entry: Uuid,
+        #[serde(default)]
+        prompt: Option<String>,
         task: Uuid,
         submission: Uuid,
         history: UnifiedHistoryCursor,
@@ -1154,17 +1184,18 @@ async fn graph_rehearsal_with_parked_conversations() {
     let frame = |record: &pi_rs_durable::runtime::ProgressHistoryFrame| json!({"cursor":record.cursor, "sequence":record.commit_sequence, "changes":record.changes});
     let directory =
         PathBuf::from(std::env::var_os("PI_GRAPH_REHEARSAL_DIR").expect("fixture directory"));
-    let mode =
-        std::env::var("PI_GRAPH_REHEARSAL_MODE").expect("seed, migrated, restored, or reject");
+    let mode = std::env::var("PI_GRAPH_REHEARSAL_MODE")
+        .expect("seed, seed-packed, migrated, restored, or reject");
+    let seed = matches!(mode.as_str(), "seed" | "seed-packed");
     let output = directory.join("rehearsal");
     let path = match mode.as_str() {
-        "seed" => directory.join("source.sqlite"),
+        "seed" | "seed-packed" => directory.join("source.sqlite"),
         "migrated" | "reject" => output.join("migrated-v4.sqlite"),
         "restored" => output.join("restored-default.sqlite"),
         other => panic!("unexpected rehearsal phase {other}"),
     };
     let manifest = directory.join("runtime-cuts.json");
-    if mode == "seed" {
+    if seed {
         assert!(
             !path.exists() && !manifest.exists(),
             "use a fresh fixture directory"
@@ -1219,7 +1250,7 @@ async fn graph_rehearsal_with_parked_conversations() {
             }
         }).await.unwrap()
     };
-    if mode == "seed" {
+    if seed {
         let driver = scheduler.start_tasks(registry).unwrap();
         let mut cuts = Vec::new();
         for index in 0..16 {
@@ -1246,8 +1277,12 @@ async fn graph_rehearsal_with_parked_conversations() {
                 })
                 .unwrap();
             let progress = scheduler.progress_history_from_now(id).unwrap();
+            let mut prompt = format!("Review item {index}");
+            if mode == "seed-packed" {
+                prompt.push_str(&" retained history".repeat(256));
+            }
             let submission = scheduler
-                .submit(id, Some("work".into()), format!("Review item {index}"))
+                .submit(id, Some("work".into()), prompt.clone())
                 .unwrap();
             let task = wait_key(id, "first").await;
             let entry = scheduler
@@ -1292,6 +1327,7 @@ async fn graph_rehearsal_with_parked_conversations() {
                 conversation: id,
                 child,
                 entry,
+                prompt: Some(prompt),
                 task,
                 submission,
                 history,
@@ -1309,6 +1345,9 @@ async fn graph_rehearsal_with_parked_conversations() {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         driver.shutdown().unwrap();
         scheduler.shutdown().await.unwrap();
+        if mode == "seed-packed" {
+            pack_rehearsal_history(&path, cuts.len());
+        }
         std::fs::write(manifest, serde_json::to_vec(&cuts).unwrap()).unwrap();
         return;
     }
@@ -1318,6 +1357,21 @@ async fn graph_rehearsal_with_parked_conversations() {
     let token = pi_rs_durable::extension::checkpointable_hook_signal_token();
     for cut in &cuts {
         let id = cut.conversation;
+        // Older rehearsal manifests have no recorded prompt.
+        if let Some(expected) = &cut.prompt {
+            let original = scheduler
+                .view_positioned(id, progress_limit)
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|row| {
+                    row.history
+                        .as_ref()
+                        .is_some_and(|history| history.id == cut.entry)
+                })
+                .unwrap();
+            assert!(matches!(original.message, Message::User { content } if &content == expected));
+        }
         let page = scheduler
             .unified_history(&cut.history, progress_limit)
             .unwrap();
