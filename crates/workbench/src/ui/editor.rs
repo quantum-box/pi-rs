@@ -380,12 +380,12 @@ impl Editor {
         let display = if text == self.text {
             self.display()
         } else if let Some(trigger) = self.removed_file_trigger()
-            && cursor == self.cursor + 1
             && text
                 .strip_prefix(&self.text[..trigger])
                 .and_then(|rest| rest.strip_prefix('@'))
                 == Some(&self.text[trigger..])
         {
+            // The restored trigger fixes the paste offsets independently of the forwarded caret.
             DraftDisplay::project(
                 text,
                 self.visible_pastes().map(|paste| {

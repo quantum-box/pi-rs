@@ -263,6 +263,7 @@ pub struct AutocompleteResolution {
 
 struct Chain<'a, F> {
     registry: &'a Registry,
+    original: &'a AutocompleteCall,
     fallback: F,
     remaining: usize,
     callback_timeout: std::time::Duration,
@@ -321,23 +322,10 @@ where
                             ));
                         }
                     };
-                    let downstream = self.run(lower, &forwarded, true).await;
-                    let same_origin = match (call, &forwarded) {
-                        (
-                            AutocompleteCall::GetSuggestions { draft, .. },
-                            AutocompleteCall::GetSuggestions {
-                                draft: forwarded, ..
-                            },
-                        ) => forwarded == draft,
-                        _ => forwarded == *call,
-                    };
-                    let (downstream, mut source) = match downstream {
+                    let (downstream, mut source) = match self.run(lower, &forwarded, true).await {
                         Some((resolution, source)) => (Some(resolution), source),
                         None => (None, Vec::new()),
                     };
-                    if !same_origin {
-                        source.clear();
-                    }
                     let forwarded_result = downstream
                         .as_ref()
                         .map(|resolution| &resolution.reply)
@@ -360,7 +348,7 @@ where
                     match self.invoke(provider, &continuation).await {
                         Some(next) => {
                             // A later continuation can return items from any earlier call
-                            // on this draft, including after a probe on a different draft.
+                            // on the original draft, even after a probe on a different draft.
                             provenance.append(&mut source);
                             reply = next;
                         }
@@ -394,6 +382,17 @@ where
                 }
             }
             if use_fallback {
+                // An intermediate wrapper can restore the original draft and caret.
+                // Compare the fallback input directly with the outermost request.
+                let matches_original = match (self.original, call) {
+                    (
+                        AutocompleteCall::GetSuggestions {
+                            draft: original, ..
+                        },
+                        AutocompleteCall::GetSuggestions { draft, .. },
+                    ) => draft == original,
+                    (original, call) => call == original,
+                };
                 (self.fallback)(call.clone())
                     .await
                     .filter(|(reply, _)| final_reply(reply, call))
@@ -403,7 +402,11 @@ where
                                 reply,
                                 used_original_fallback: true,
                             },
-                            vec![provenance],
+                            if matches_original {
+                                vec![provenance]
+                            } else {
+                                Vec::new()
+                            },
                         )
                     })
             } else {
@@ -538,6 +541,7 @@ impl Registry {
         }
         Chain {
             registry: self,
+            original: call,
             fallback,
             remaining: MAX_STEPS,
             callback_timeout,

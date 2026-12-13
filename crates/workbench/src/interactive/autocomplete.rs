@@ -1391,6 +1391,66 @@ mod tests {
     }
 
     #[test]
+    fn delegated_completion_projects_restored_trigger_with_a_moved_caret() {
+        let (_directory, args) = collapsed_paste_completion_fixture();
+        let mut view = View::default();
+        let paste = "@".repeat(1001);
+        view.paste_editor_text(&paste);
+        view.editor.insert("@sr");
+        super::super::complete_input(&args, &mut view);
+        view.editor.insert("r😀");
+
+        let draft = view.autocomplete_draft();
+        assert_eq!(draft.text, format!("{paste}@src/r😀"));
+        let moved = AutocompleteDraft {
+            cursor: draft.cursor - '😀'.len_utf8(),
+            ..draft.clone()
+        };
+        let apply = |draft, prefix: &str| {
+            view.delegated_fallback(
+                &args,
+                &AutocompleteCall::ApplyCompletion {
+                    draft,
+                    prefix: prefix.into(),
+                    item: UiAutocompleteItem {
+                        value: "@src/report.txt".into(),
+                        label: None,
+                        description: None,
+                    },
+                },
+            )
+        };
+        let value = "@src/report.txt ";
+        assert_eq!(
+            apply(moved.clone(), "@src/r"),
+            Some((
+                AutocompleteReply::Edit {
+                    start: paste.len(),
+                    end: moved.cursor,
+                    text: value.into(),
+                    cursor: paste.len() + value.len(),
+                },
+                false,
+            ))
+        );
+
+        // The moved caret cannot split a code point or enter the collapsed payload.
+        for cursor in [moved.cursor + 1, 1] {
+            assert_eq!(
+                apply(AutocompleteDraft { cursor, ..draft.clone() }, "@src/r"),
+                None
+            );
+        }
+        // A virtual prefix that splits the emoji in UTF-16 still has no edit.
+        assert_eq!(apply(draft, "x"), None);
+
+        // A rewrite no longer identifies the paste uniquely among the repeated @s.
+        let mut rewritten = moved;
+        rewritten.text.push('!');
+        assert_eq!(apply(rewritten, "@src/r"), None);
+    }
+
+    #[test]
     fn native_file_rows_prefer_exact_items_and_consume_each_match_once() {
         let native = UiAutocompleteItem {
             value: "@report.txt".into(),
