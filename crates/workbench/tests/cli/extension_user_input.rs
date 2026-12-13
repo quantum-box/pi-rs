@@ -29,6 +29,10 @@ if kind == 'describe':
               'active_input_commands':['followup'],'input_hook':True,'input_hook_host_calls':True}
 elif kind == 'command_effects':
     message = {'content':request['arguments']}
+    image = os.getenv('PI_RS_TEST_INPUT_IMAGE')
+    if image:
+        message['content'] = [{'type':'text','text':request['arguments']},
+                              {'type':'image','mimeType':'image/png','data':image}]
     if request['name'] == 'followup' and request['arguments'] != 'missing delivery':
         message['deliverAs'] = 'followUp'
     result = {'actions':[{'type':'send_user_message','message':message}]}
@@ -249,4 +253,82 @@ fn replayed_cli_run_id_skips_usage_recording_input_hook() {
         })
         .collect::<Vec<_>>();
     assert_eq!(notes, ["same input"]);
+}
+
+#[test]
+fn replayed_cli_extension_image_input_skips_usage_recording_input_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("session.jsonl");
+    let extension = write_usage_input_extension(root.path());
+    let run_id = uuid::Uuid::new_v4();
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+    {
+        let mut session = Session::open(&journal).unwrap();
+        // Simulate interruption after committing the image input but before recording a run.
+        session
+            .append_user_with_images(
+                "same input".into(),
+                vec![pi_rs::ImageContent {
+                    data: image.into(),
+                    mime_type: "image/png".into(),
+                }],
+                Some(run_id),
+            )
+            .unwrap();
+        assert!(
+            session
+                .records()
+                .iter()
+                .all(|record| record.run_id != Some(run_id))
+        );
+    }
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .env("PI_RS_TEST_INPUT_SOURCE", "extension")
+        .env("PI_RS_TEST_INPUT_IMAGE", image)
+        .args([
+            "--offline",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-trust",
+            "--no-tools",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+            "--endpoint",
+            "http://127.0.0.1:1/v1/messages",
+            "--api-key",
+            "fixture",
+            "--mode",
+            "json",
+            "--run-id",
+            &run_id.to_string(),
+            "--session",
+        ])
+        .arg(&journal)
+        .arg("--extension")
+        .arg(&extension)
+        .args(["extension", "input-fixture", "ask", "same input"])
+        .output()
+        .unwrap();
+    assert!(!replay.status.success(), "{replay:?}");
+    assert!(
+        String::from_utf8_lossy(&replay.stderr)
+            .contains(&format!("run {run_id} is already recorded")),
+        "{replay:?}"
+    );
+
+    let session = Session::snapshot(&journal).unwrap();
+    assert!(
+        !session
+            .records()
+            .iter()
+            .any(|entry| matches!(entry.event, pi_rs::Event::UsageRecorded { .. })),
+        "replaying the interrupted image input recorded usage"
+    );
 }

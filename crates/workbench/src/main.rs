@@ -3568,7 +3568,7 @@ async fn execute(
         let mut extension_input = None;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
-                && session.records().iter().any(|record| record.run_id == Some(run_id))
+                && cli_prompt_is_recorded(&session, run_id)
             {
                 return Err(Error::DuplicateRun(run_id));
             }
