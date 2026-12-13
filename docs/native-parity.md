@@ -7010,14 +7010,17 @@ holds the journal lock only while the worker commits it. When RPC replaces a
 worker for `new_session`, `switch_session`, `fork` or `clone`, it publishes the
 destination's startup `entry_appended` events in order after resource
 discovery releases its journal writer and the destination's journal ID is
-verified. The events precede the command response and the next session read.
+verified. For `new_session` and `switch_session`, RPC verifies the ID captured
+during preparation. The events precede the command response and the next
+session read.
 If asynchronous replacement preparation or worker startup fails, RPC keeps
 or restores the previous selection, suppresses destination events and rejects
 destination requests accepted through the failure boundary.
 Aborting during startup cancels accepted prompts and compactions waiting for
 dispatch, including those still in the stdin queue at readiness.
 `abort_bash` also cancels earlier `bash` requests buffered during startup or
-replacement preparation.
+replacement preparation, including when a replacement completes without
+starting a worker.
 Existing terminal UI actions remain available. Managed journals stay with their host. Persistent workers do not
 offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered

@@ -2423,7 +2423,7 @@ stage = (root / 'hold').read_text() if (root / 'hold').exists() else None
 if '--pi-rs-extension-v2' in sys.argv:
     frame = json.loads(sys.stdin.readline())
     event = frame['request']['event']
-    if stage in ('lifecycle', 'swap_in_discovery') and event['type'] == 'session_start' and event['reason'] == 'resume':
+    if stage in ('describe', 'lifecycle', 'swap_in_discovery') and event['type'] == 'session_start' and event['reason'] == 'resume':
         entry = {'customType':'failed-start', 'data':'committed to destination'}
         print(json.dumps({'type':'append_entry','entry':entry}),flush=True)
         assert json.loads(sys.stdin.readline()) == {'Ok':None}
@@ -2435,6 +2435,8 @@ else:
     kind = request['type']
     result = None
     if kind == 'describe':
+        if stage == kind:
+            wait_for_release()
         result = dict(id='gate', dependencies=[], commands=[], tools=[], lifecycle_hook=True,
                       session_lifecycle_hook=True, lifecycle_host_calls=True, resource_discovery_hook=True)
     elif kind == 'discover_resources':
@@ -2450,7 +2452,13 @@ else:
 #[cfg(unix)]
 #[test]
 fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
-    for case in ["ready", "missing", "swapped", "swapped_in_discovery"] {
+    for case in [
+        "ready",
+        "missing",
+        "swapped",
+        "swapped_in_describe",
+        "swapped_in_discovery",
+    ] {
         let fail_start = case != "ready";
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source.jsonl");
@@ -2484,6 +2492,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         };
         let hook = match case {
             "ready" => "discover_resources",
+            "swapped_in_describe" => "describe",
             "swapped_in_discovery" => "swap_in_discovery",
             _ => "lifecycle",
         };
@@ -2549,7 +2558,8 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         }
         let moved = root.path().join("moved.jsonl");
         if fail_start {
-            // The hook has already received the append acknowledgement.
+            // Describe runs before the worker's first snapshot. The other
+            // gates run after the startup hook has committed its entry.
             std::fs::rename(&target, &moved).unwrap();
             if case != "missing" {
                 let mut replacement = pi_rs::Session::open(&target).unwrap();
@@ -2563,8 +2573,13 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         std::fs::write(root.path().join("release"), "").unwrap();
         let mut replaced = false;
         let mut read_replied = false;
+        let mut journal_changed = false;
         loop {
             let event = rpc.next();
+            journal_changed |= event["type"] == "error"
+                && event["message"].as_str().is_some_and(|message| {
+                    message.contains("worker session changed during startup")
+                });
             assert_ne!(event["type"], "worker_session_started", "{event}");
             assert_ne!(event["type"], "agent_start", "{event}");
             if fail_start {
@@ -2590,12 +2605,25 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                 break;
             }
         }
+        if case == "swapped_in_describe" {
+            assert!(journal_changed);
+        }
         if fail_start {
             let moved = pi_rs::Session::snapshot(&moved).unwrap();
-            assert!(moved.branch().iter().any(|record| matches!(
-                &record.event,
-                pi_rs::Event::CustomEntry { entry } if entry.custom_type == "failed-start"
-            )));
+            let appended_during_start =
+                |session: &pi_rs::Session| {
+                    session.branch().iter().any(|record| matches!(
+                    &record.event,
+                    pi_rs::Event::CustomEntry { entry } if entry.custom_type == "failed-start"
+                ))
+                };
+            assert_eq!(appended_during_start(&moved), case != "swapped_in_describe");
+            if case != "missing" {
+                let replacement = pi_rs::Session::snapshot(&target).unwrap();
+                assert!(!appended_during_start(&replacement));
+                assert!(replacement.name().is_none());
+            }
+            assert!(pi_rs::Session::snapshot(&source).unwrap().name().is_none());
             rpc.send(json!({"type":"get_entries","id":"source-entries"}));
             loop {
                 let event = rpc.next();

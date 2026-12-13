@@ -16,6 +16,13 @@ pub(super) const SELECTION_PROVENANCE_ENV: &str = "PI_RS_WORKER_SELECTION_PROVEN
 pub(super) const MODEL_PROFILE_REVISION_ENV: &str = "PI_RS_WORKER_MODEL_PROFILE_REVISION";
 const MAX_SETTINGS_BOOTSTRAP: usize = 16 * 1024 * 1024;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct WorkerSessionTransition {
+    pub(super) reason: SessionStartReason,
+    pub(super) previous_session_file: Option<std::path::PathBuf>,
+    pub(super) expected_session_id: Option<Uuid>,
+}
+
 pub(super) fn read_settings_bootstrap() -> Result<super::config::Settings> {
     read_settings_frame(&mut std::io::stdin().lock())
 }
@@ -328,7 +335,7 @@ impl Worker {
     fn start_with_transition(
         args: &Cli,
         operation: &[&str],
-        transition: Option<(SessionStartReason, Option<std::path::PathBuf>)>,
+        transition: Option<WorkerSessionTransition>,
         fallback: Option<&super::config::Settings>,
     ) -> Result<Self> {
         if args.trusted && super::program_resume::needs_fresh_approval(args) {
@@ -898,6 +905,7 @@ impl Worker {
         previous: &Cli,
         next: &Cli,
         reason: SessionStartReason,
+        expected_session_id: Option<Uuid>,
     ) -> Result<bool> {
         // A switch can enter a workspace with its own extensions even though
         // no worker was needed in the source workspace.
@@ -905,12 +913,16 @@ impl Worker {
             *slot = Some(Self::start_with_transition(
                 next,
                 &["serve"],
-                Some((reason, Some(previous.session.clone()))),
+                Some(WorkerSessionTransition {
+                    reason,
+                    previous_session_file: Some(previous.session.clone()),
+                    expected_session_id,
+                }),
                 None,
             )?);
             return Ok(true);
         }
-        Self::transition(slot, next, reason)
+        Self::transition_worker(slot, next, reason, expected_session_id)
     }
 
     pub(super) fn request_share_context(slot: &mut Option<Self>, args: &Cli) -> Result<uuid::Uuid> {
@@ -1057,6 +1069,15 @@ impl Worker {
         args: &Cli,
         reason: SessionStartReason,
     ) -> Result<bool> {
+        Self::transition_worker(slot, args, reason, None)
+    }
+
+    fn transition_worker(
+        slot: &mut Option<Self>,
+        args: &Cli,
+        reason: SessionStartReason,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<bool> {
         let Some(active) = slot.as_mut() else {
             return Ok(false);
         };
@@ -1081,7 +1102,11 @@ impl Worker {
         let mut next = Self::start_with_transition(
             args,
             &["serve"],
-            Some((reason, previous)),
+            Some(WorkerSessionTransition {
+                reason,
+                previous_session_file: previous,
+                expected_session_id,
+            }),
             fallback.as_ref(),
         )
         .map_err(|error| retain_warning_on_start_error(error, &pending_events))?;

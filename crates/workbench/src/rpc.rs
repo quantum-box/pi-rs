@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 
 use super::{Cli, interactive, process::Worker, sessions};
 
+struct PreparedTransition {
+    next: Cli,
+    resume_id: Option<uuid::Uuid>,
+}
+
 pub(super) fn run(
     mut args: Cli,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -99,7 +104,7 @@ pub(super) fn run(
     let mut shutdown_waiting = false;
     let mut mode_worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
-    let mut transition: Option<(Value, mpsc::Receiver<Result<Cli>>)> = None;
+    let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
     let mut startup_drain = None;
@@ -149,32 +154,58 @@ pub(super) fn run(
             };
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
-                let mut previous = None;
-                let result = result.and_then(|mut next| {
-                    let reason = if request["type"] == "new_session" { pi_rs::SessionStartReason::New } else { pi_rs::SessionStartReason::Resume };
-                    if request["type"] == "new_session" {
-                        finish_new_session(&mut next, request["parentSession"].as_str().filter(|path| !path.is_empty()))?;
+                let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
+                    let (reason, session_id) = match resume_id {
+                        Some(id) => (pi_rs::SessionStartReason::Resume, id),
+                        None => {
+                            let parent = request["parentSession"]
+                                .as_str()
+                                .filter(|path| !path.is_empty());
+                            (
+                                pi_rs::SessionStartReason::New,
+                                finish_new_session(&mut next, parent)?,
+                            )
+                        }
+                    };
+                    let replaced = Worker::transition_rpc(
+                        &mut worker,
+                        &args,
+                        &next,
+                        reason,
+                        Some(session_id),
+                    )?;
+                    if !replaced {
+                        super::backend::check_startup_session(
+                            &Session::snapshot(&next.session)?,
+                            Some(session_id),
+                        )?;
                     }
-                    let replaced = Worker::transition_rpc(&mut worker, &args, &next, reason)?;
-                    let prior = std::mem::replace(&mut args, next);
-                    if replaced {
-                        previous = Some(Box::new(prior));
-                    } else {
-                        emit_thinking_change(&prior, &args)?;
-                    }
-                    Ok(Some(json!({"cancelled":false})))
+                    let previous = std::mem::replace(&mut args, next);
+                    Ok((replaced, previous))
                 });
-                if result.is_err() {
-                    let boundary = accepted.load(Ordering::Acquire);
-                    response(&request, result)?;
-                    startup_drain = Some(reject_failed_startup(
-                        boundary,
-                        &mut deferred,
-                        &mut pending_shutdown,
-                        response,
-                    )?);
-                } else {
-                    respond_after_start(&mut pending_start, previous, request, result)?;
+                match result {
+                    Ok((replaced, previous)) => {
+                        let start = PendingStart::Replacement {
+                            request,
+                            data: Some(json!({"cancelled":false})),
+                            previous: Box::new(previous),
+                        };
+                        if replaced {
+                            pending_start = Some(start);
+                        } else {
+                            startup_drain = Some(start.complete(&args, &accepted, response)?);
+                        }
+                    }
+                    Err(error) => {
+                        let boundary = accepted.load(Ordering::Acquire);
+                        response(&request, Err(error))?;
+                        startup_drain = Some(reject_failed_startup(
+                            boundary,
+                            &mut deferred,
+                            &mut pending_shutdown,
+                            response,
+                        )?);
+                    }
                 }
             }
         }
@@ -583,11 +614,11 @@ pub(super) fn run(
                 let (sender, receiver) = mpsc::channel();
                 std::thread::spawn(move || {
                     let result = if let Some(path) = path {
-                        switch_session(&mut next, &path)
+                        switch_session(&mut next, &path).map(Some)
                     } else {
-                        prepare_new_session_draft(&mut next)
+                        prepare_new_session_draft(&mut next).map(|()| None)
                     }
-                    .map(|()| next);
+                    .map(|resume_id| PreparedTransition { next, resume_id });
                     let _ = sender.send(result);
                 });
                 Ok(Some(receiver))
@@ -879,7 +910,13 @@ pub(super) fn run(
                     return Ok(data);
                 }
                 if let Some(prior) = &previous {
-                    replaced = Worker::transition_rpc(&mut worker, prior, &args, pi_rs::SessionStartReason::Fork)?;
+                    replaced = Worker::transition_rpc(
+                        &mut worker,
+                        prior,
+                        &args,
+                        pi_rs::SessionStartReason::Fork,
+                        None,
+                    )?;
                 }
                 Ok(data)
             });
@@ -937,6 +974,30 @@ impl PendingStart {
         // active prompts and compactions can be aborted before discovery ends.
         let name = request["type"].as_str().unwrap_or_default();
         matches!(self, Self::Replacement { .. }) || snapshot_command(name) || requires_idle(name)
+    }
+
+    fn complete(
+        self,
+        args: &Cli,
+        accepted: &AtomicUsize,
+        respond: impl FnOnce(&Value, Result<Option<Value>>) -> Result<()>,
+    ) -> Result<StartupDrain> {
+        // Include stdin accepted during completion, even if no worker was
+        // started and no command has been deferred yet.
+        let drain = StartupDrain {
+            boundary: accepted.load(Ordering::Acquire),
+            failed: false,
+        };
+        if let Self::Replacement {
+            request,
+            data,
+            previous,
+        } = self
+        {
+            emit_thinking_change(&previous, args)?;
+            respond(&request, Ok(data))?;
+        }
+        Ok(drain)
     }
 }
 
@@ -1135,21 +1196,7 @@ fn session_start_event(
     if event["pid"] == pid
         && let Some(start) = pending.take()
     {
-        // Stdin and worker events use separate channels. Include every input
-        // accepted at readiness, even when the deferred queue is empty.
-        *startup_drain = Some(StartupDrain {
-            boundary: accepted.load(Ordering::Acquire),
-            failed: false,
-        });
-        if let PendingStart::Replacement {
-            request,
-            data,
-            previous,
-        } = start
-        {
-            emit_thinking_change(&previous, args)?;
-            response(&request, Ok(data))?;
-        }
+        *startup_drain = Some(start.complete(args, accepted, response)?);
     }
     Ok(true)
 }
@@ -3004,7 +3051,7 @@ fn prepare_new_session_draft(args: &mut Cli) -> Result<()> {
     Ok(())
 }
 
-fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<()> {
+fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<uuid::Uuid> {
     if let Some(directory) = args.session.parent() {
         std::fs::create_dir_all(directory)?;
     }
@@ -3022,10 +3069,10 @@ fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<()> {
     args.restore_session_model(&session)?;
     super::thinking::adjust(args);
     args.record_automatic_model_selection(&mut session)?;
-    Ok(())
+    Ok(session.session_id())
 }
 
-fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<()> {
+fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<uuid::Uuid> {
     if !path.is_file() {
         return Err(Error::Config("session file not found".into()));
     }
@@ -3035,6 +3082,7 @@ fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<()> {
             "a managed session must be opened by its host".into(),
         ));
     }
+    let session_id = session.session_id();
     drop(session);
     let mut next = args.clone();
     next.settings.fork_worker_history();
@@ -3044,7 +3092,7 @@ fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<()> {
         eprintln!("{warning}");
     }
     *args = next;
-    Ok(())
+    Ok(session_id)
 }
 
 fn session_tree(session: &Session) -> Vec<Value> {
@@ -3643,6 +3691,63 @@ mod tests {
         assert_eq!(deferred.pop_front().unwrap()["type"], "get_entries");
         assert!(deferred.is_empty());
         assert_eq!(recv.try_recv().unwrap(), later);
+    }
+
+    #[test]
+    fn workerless_new_session_drains_unread_abort_bash_before_dispatch() {
+        let previous = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let mut args = previous.clone();
+        args.session = "new.jsonl".into();
+        let shell = json!({
+            "type":"bash",
+            "id":"shell",
+            "command":"printf ran > startup-shell-ran",
+        });
+        let mut deferred = VecDeque::from([shell.clone()]);
+        let accepted = AtomicUsize::new(1);
+        let mut received = accepted.load(Ordering::Acquire);
+
+        // The reader accepts abort_bash after the last preparation drain.
+        let abort = json!({"type":"abort_bash","id":"abort"});
+        accepted.fetch_add(1, Ordering::Release);
+        let mut responses = Vec::new();
+        let mut respond = |request: &Value, result| {
+            responses.push(response_value(request, result));
+            Ok(())
+        };
+        let new_session = json!({"type":"new_session","id":"new"});
+        let data = Some(json!({"cancelled":false}));
+        let drain = PendingStart::Replacement {
+            request: new_session.clone(),
+            data: data.clone(),
+            previous: Box::new(previous),
+        }
+        .complete(&args, &accepted, &mut respond)
+        .unwrap();
+
+        assert!(drain.contains(received));
+        let mut pending_shutdown = None;
+        let mut shutdown_waiting = false;
+        let routed = drain
+            .route(
+                abort.clone(),
+                &mut deferred,
+                &mut pending_shutdown,
+                &mut shutdown_waiting,
+                &mut respond,
+            )
+            .unwrap();
+        received += 1;
+        assert!(!drain.contains(received));
+        assert_eq!(routed, Some(abort));
+        assert!(deferred.is_empty());
+        assert_eq!(
+            responses,
+            [
+                response_value(&new_session, Ok(data)),
+                response_value(&shell, Err(Error::Cancelled)),
+            ],
+        );
     }
 
     #[test]

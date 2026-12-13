@@ -889,17 +889,33 @@ fn refresh_snapshot(snapshot: &Mutex<SessionSnapshot>, session: &Session) {
     emit_refreshed_entries(entries);
 }
 
-fn open_initial_snapshot(args: &Cli, emit_entries: bool) -> Result<(SessionSnapshot, Uuid)> {
+pub(super) fn check_startup_session(session: &Session, expected_id: Option<Uuid>) -> Result<()> {
+    if expected_id.is_some_and(|id| session.session_id() != id) {
+        return Err(Error::Session(
+            "worker session changed during startup".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_initial_snapshot(
+    args: &Cli,
+    emit_entries: bool,
+    expected_id: Option<Uuid>,
+) -> Result<(SessionSnapshot, Uuid)> {
     let session = if args.resume_requires_existing() {
         super::program_resume::snapshot_bound_session(args)?
     } else {
         match Session::snapshot(&args.session) {
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound && expected_id.is_none() =>
+            {
                 args.open_session()?
             }
             result => result?,
         }
     };
+    check_startup_session(&session, expected_id)?;
     if emit_entries {
         session.validated_pi_conversion_counts()?;
     }
@@ -1100,11 +1116,18 @@ async fn run_worker(
     mut args: Cli,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
-    let (startup_reason, previous_session_file) =
-        std::env::var(super::process::SESSION_TRANSITION_ENV)
-            .ok()
-            .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or((SessionStartReason::Startup, None));
+    let super::process::WorkerSessionTransition {
+        reason: startup_reason,
+        previous_session_file,
+        expected_session_id,
+    } = std::env::var(super::process::SESSION_TRANSITION_ENV)
+        .ok()
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or(super::process::WorkerSessionTransition {
+            reason: SessionStartReason::Startup,
+            previous_session_file: None,
+            expected_session_id: None,
+        });
     let mut model_reports_thinking = super::thinking::reported(&args).is_some();
     let mut runtime = runtime::configure(&args, true).await?;
     if args.mode == Some(super::OutputMode::Rpc) {
@@ -1135,8 +1158,13 @@ async fn run_worker(
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
-    let (snapshot, initial_session_id) =
-        open_initial_snapshot(&args, args.mode == Some(super::OutputMode::Rpc))?;
+    let (snapshot, initial_session_id) = open_initial_snapshot(
+        &args,
+        args.mode == Some(super::OutputMode::Rpc),
+        expected_session_id,
+    )?;
+    let replacement = rpc_phase.is_some() && !matches!(startup_reason, SessionStartReason::Startup);
+    let expected_session_id = expected_session_id.or(replacement.then_some(initial_session_id));
     let snapshot = Arc::new(Mutex::new(snapshot));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
@@ -1200,19 +1228,11 @@ async fn run_worker(
         &snapshot,
         startup_reason,
         previous_session_file,
+        expected_session_id,
     )
     .await?;
-    let replacement = rpc_phase.is_some() && !matches!(startup_reason, SessionStartReason::Startup);
-    let check_session = |session: &Session| {
-        if replacement && session.session_id() != initial_session_id {
-            return Err(Error::Session(
-                "worker session changed during startup".into(),
-            ));
-        }
-        Ok(())
-    };
     let mut session = Session::snapshot(&args.session)?;
-    check_session(&session)?;
+    check_startup_session(&session, expected_session_id)?;
     // Startup entry writes have already released their journal locks.
     // Discovery needs its own writer only if it can save state.
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
@@ -1221,7 +1241,7 @@ async fn run_worker(
         } else {
             args.open_session()?
         };
-        check_session(&session)?;
+        check_startup_session(&session, expected_session_id)?;
     }
     let discovered = runtime
         .discover_resources(
@@ -1237,7 +1257,7 @@ async fn run_worker(
     if replacement {
         // A rename can also replace the journal path while discovery holds its writer.
         // The parent publishes the buffered startup entries only after readiness.
-        check_session(&Session::snapshot(&args.session)?)?;
+        check_startup_session(&Session::snapshot(&args.session)?, expected_session_id)?;
     }
     *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
     let refreshed = {
@@ -1552,6 +1572,7 @@ async fn run_worker(
                     &snapshot,
                     SessionStartReason::Resume,
                     Some(previous_session),
+                    None,
                 )
                 .await?;
                 let mut session = Session::snapshot(&args.session)?;
@@ -2383,6 +2404,7 @@ async fn notify_worker_start(
     snapshot: &Mutex<SessionSnapshot>,
     reason: SessionStartReason,
     previous_session_file: Option<PathBuf>,
+    expected_session_id: Option<Uuid>,
 ) -> Result<()> {
     if !runtime.registry.has_session_lifecycle_hooks() {
         return Ok(());
@@ -2395,6 +2417,7 @@ async fn notify_worker_start(
         }
     };
     let mut initial = read()?;
+    check_startup_session(&initial, expected_session_id)?;
     if initial.host_binding().is_some() {
         return Ok(());
     }
@@ -4293,7 +4316,7 @@ mod share_context_tests {
         let path = directory.path().join("new-session.jsonl");
         let mut args = <Cli as clap::Parser>::parse_from(["pi"]);
         args.session = path.clone();
-        let (snapshot, session_id) = open_initial_snapshot(&args, true).unwrap();
+        let (snapshot, session_id) = open_initial_snapshot(&args, true, None).unwrap();
         let worker_session = Session::open(&path).unwrap();
         assert_eq!(snapshot.records[0].id, worker_session.records()[0].id);
         assert_eq!(session_id, worker_session.session_id());
@@ -4308,13 +4331,13 @@ mod share_context_tests {
         drop(Session::open(&args.session).unwrap());
         std::fs::remove_file(&args.session).unwrap();
 
-        assert!(open_initial_snapshot(&args, false).is_err());
+        assert!(open_initial_snapshot(&args, false, None).is_err());
         assert!(args.open_session().is_err());
         assert!(!args.session.exists());
 
         // An explicit new session can still create its own journal.
         args.session = root.path().join("ordinary.jsonl");
-        open_initial_snapshot(&args, false).unwrap();
+        open_initial_snapshot(&args, false, None).unwrap();
         assert!(args.session.is_file());
     }
 
