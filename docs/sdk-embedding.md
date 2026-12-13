@@ -449,6 +449,12 @@ for the reference ordering and scope behavior.
 
 ## Thinking level
 
+Use `AgentSession::thinking_level()` to restore the selected value in a host
+picker. It reads the effective level on the current branch, including after
+checkout, fork, or reopen, and returns `off` when no level is set. The
+call requires a resolved model binding and a ready journal and makes no model
+request. A Tauri command can call it while holding the host's session lock.
+
 `AgentSession::set_thinking_level` and `cycle_thinking_level` use
 `ThinkingLevelCapabilities` for the current registered provider and model.
 For a legacy provider-less selection, select an explicit provider model first.
@@ -928,6 +934,17 @@ replacement snapshot off the UI thread. Under the app's session lock, confirm
 the session and settings revision still match before applying the replacement
 prompt and publishing the snapshot with its loaded-file records. A failed
 resource load leaves the previous snapshot usable.
+
+## Selected-branch Pi JSONL export
+
+Use `AgentSession::export_branch_jsonl()` to get a UTF-8 JSONL string for the
+committed selected branch. The Pi v3 header keeps the session ID and recorded
+working directory, with `.` as the fallback for sessions without a directory.
+The export includes entries before compaction and omits sibling branches,
+undelivered inputs and private native extension-state checkpoints. A busy,
+closed or managed session returns an error. The caller handles any display,
+download or filesystem write. `AgentSession::export_jsonl(path)` remains the
+complete native journal backup.
 
 ## Native HTML export
 

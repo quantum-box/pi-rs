@@ -1156,6 +1156,33 @@ impl CommitUpdates {
         Ok(self.current())
     }
 }
+#[cfg(feature = "experimental-graph-revision")]
+fn validate_graph_protocol_guard(conn: &Connection, version: i64) -> Result<(), Error> {
+    let guard_name = match version {
+        1 => "pi_graph_protocol() != 1",
+        2 => "pi_graph_protocol_v2() != 1",
+        3 => "pi_graph_protocol_v3() != 1",
+        4 => "pi_graph_protocol_v4() != 1",
+        _ => return Err(Error::IncompatibleGraphProtocol),
+    };
+    for (name, action) in [
+        ("durable_graph_protocol_insert", "INSERT"),
+        ("durable_graph_protocol_update", "UPDATE"),
+        ("durable_graph_protocol_delete", "DELETE"),
+    ] {
+        let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1 AND tbl_name='durable_store_entries'", [name], |row| row.get(0)).optional()?;
+        let expected = format!("BEFORE {action} ON durable_store_entries");
+        if !sql.as_deref().is_some_and(|sql| {
+            sql.contains(&expected)
+                && sql.contains(guard_name)
+                && sql.contains("RAISE(ABORT, 'graph protocol required')")
+        }) {
+            return Err(Error::IncompatibleGraphProtocol);
+        }
+    }
+    Ok(())
+}
+
 /// A read-only view bound to a single SQLite transaction. Methods cannot
 /// mutate the database or expose the underlying connection.
 pub struct ReadSnapshot<'a> {
@@ -1392,28 +1419,7 @@ impl Store {
             }
             migrate_old = matches!(version, Some(1..=3));
             old_version = version;
-            let guard_name = match version {
-                Some(1) => "pi_graph_protocol() != 1",
-                Some(2) => "pi_graph_protocol_v2() != 1",
-                Some(3) => "pi_graph_protocol_v3() != 1",
-                Some(4) => "pi_graph_protocol_v4() != 1",
-                _ => unreachable!(),
-            };
-            for (name, action) in [
-                ("durable_graph_protocol_insert", "INSERT"),
-                ("durable_graph_protocol_update", "UPDATE"),
-                ("durable_graph_protocol_delete", "DELETE"),
-            ] {
-                let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1 AND tbl_name='durable_store_entries'", [name], |row| row.get(0)).optional()?;
-                let expected = format!("BEFORE {action} ON durable_store_entries");
-                if !sql.as_deref().is_some_and(|sql| {
-                    sql.contains(&expected)
-                        && sql.contains(guard_name)
-                        && sql.contains("RAISE(ABORT, 'graph protocol required')")
-                }) {
-                    return Err(Error::IncompatibleGraphProtocol);
-                }
-            }
+            validate_graph_protocol_guard(&conn, version.ok_or(Error::IncompatibleGraphProtocol)?)?;
         }
         if disk {
             let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
