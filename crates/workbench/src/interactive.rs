@@ -7648,6 +7648,7 @@ pub(super) async fn run(
     let mut radius_startup_checked = false;
     let mut radius_waiting_for_backend = false;
     let mut radius_save: Option<RadiusIntroSave> = None;
+    let radius_terminal_copy = super::clipboard::RadiusTerminalCopy::default();
     let mut last_idle_interrupt: Option<Instant> = None;
     let mut last_clear: Option<Instant> = None;
     let mut theme_watcher = ThemeWatcher::new(&theme);
@@ -8531,11 +8532,16 @@ pub(super) async fn run(
         let radius_animating = view.radius_intro.is_some();
         view.sync_working_animation(busy, now);
         let refresh_status = busy || view.remote_task.is_some() || view.pending_share.is_some();
-        if ((dirty || radius_animating) && last_frame.elapsed() >= frame_interval)
-            || (refresh_status
-                && view
-                    .status_refresh_wait(now, last_frame, frame_interval)
-                    .is_zero())
+        let radius_output_ready = radius_terminal_copy.ready_for_frame();
+        if !radius_output_ready {
+            last_frame = now;
+        }
+        if radius_output_ready
+            && (((dirty || radius_animating) && last_frame.elapsed() >= frame_interval)
+                || (refresh_status
+                    && view
+                        .status_refresh_wait(now, last_frame, frame_interval)
+                        .is_zero()))
         {
             view.draw(&args, &theme, busy, &keys)?;
             dirty = false;
@@ -8935,12 +8941,9 @@ pub(super) async fn run(
                     }
                     continue;
                 }
-                if handle_radius_redirect_key(
-                    &mut view,
-                    key,
-                    &keys,
-                    super::clipboard::start_radius_url_copy,
-                ) {
+                if handle_radius_redirect_key(&mut view, key, &keys, |url| {
+                    super::clipboard::start_radius_url_copy(url, radius_terminal_copy.clone())
+                }) {
                     continue;
                 }
                 if view.remote_task.is_some() && view.dialogs.is_empty() {
@@ -16363,42 +16366,100 @@ exit {exit}
     }
 
     #[test]
-    fn radius_redirect_copy_does_not_delay_submission_or_outlive_result() {
+    fn radius_redirect_guides_and_copy_feedback_fit_compact_terminal() {
         let keys = super::Keys::default();
-        let mut view = super::View::default();
-        let (input, mut manual) = tokio::sync::oneshot::channel();
-        super::show_radius_redirect(
-            &mut view,
-            reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap(),
-            input,
-        );
-        let (send_result, copy_result) = tokio::sync::oneshot::channel();
+        let theme = super::Theme::system();
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        for (width, guide) in [(20, "↵ send · Esc cancel"), (24, "Enter send · Esc cancel")] {
+            let mut view = super::View::default();
+            let (input, _manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(&mut view, url.clone(), input);
+            let dialog = view.dialog_mut().unwrap();
+            let draw = |dialog: &crate::ui::dialog::Dialog| {
+                let mut terminal = Vec::new();
+                let rows = dialog.render(&theme, width, 3, &keys);
+                assert_eq!(rows.len(), 3);
+                for row in rows {
+                    row.draw(&mut terminal, width, super::ColorMode::TrueColor)
+                        .unwrap();
+                }
+                String::from_utf8(terminal).unwrap()
+            };
+            let idle = draw(dialog);
+            assert!(idle.contains("Ctrl+X copy URL"));
+            assert!(idle.contains(guide));
+            for (status, feedback) in [
+                (
+                    crate::clipboard::BrowserUrlCopy::TerminalRequested,
+                    "OSC 52 sent",
+                ),
+                (crate::clipboard::BrowserUrlCopy::Failed, "Copy failed"),
+                (crate::clipboard::BrowserUrlCopy::Copied, "Copied"),
+            ] {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                dialog.start_authorization_url_copy(|_| receiver);
+                let copying = draw(dialog);
+                assert!(copying.contains("Copying…"));
+                assert!(copying.contains(guide));
+
+                sender.send(status).unwrap();
+                assert!(dialog.poll_authorization_url_copy());
+                let copied = draw(dialog);
+                assert!(copied.contains("Ctrl+X"));
+                assert!(copied.contains(feedback));
+                assert!(copied.contains(guide));
+                assert!(!copied.contains(url.as_str()));
+            }
+            dialog.wait_for_browser_sign_in();
+            let submitted = draw(dialog);
+            assert!(submitted.contains("Signing in…"));
+            assert!(submitted.contains("Esc cancel"));
+        }
+    }
+
+    #[test]
+    fn radius_redirect_copy_stops_on_submission_or_sign_in_result() {
+        let keys = super::Keys::default();
         let copy = keys.first_binding("app.message.copy").unwrap();
-        assert!(super::handle_radius_redirect_key(
-            &mut view,
-            copy,
-            &keys,
-            |_| copy_result,
-        ));
-        assert!(!view.dialog_mut().unwrap().poll_authorization_url_copy());
-
-        let pasted = "http://127.0.0.1:1456/oauth/callback?code=fixture&state=fixture";
-        view.dialog_mut().unwrap().paste(pasted);
         let enter = keys.first_binding("tui.select.confirm").unwrap();
-        assert!(super::handle_radius_redirect_key(
-            &mut view,
-            enter,
-            &keys,
-            |_| panic!("submission must not copy"),
-        ));
-        assert_eq!(manual.try_recv().unwrap().unwrap(), pasted);
-        let dialog = view.dialog().unwrap();
-        assert!(dialog.cursor(40, 3).is_none());
-        assert!(!send_result.is_closed());
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        for submit in [false, true] {
+            let mut view = super::View::default();
+            let (input, mut manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(&mut view, url.clone(), input);
+            let (send_result, copy_result) = tokio::sync::oneshot::channel();
+            assert!(super::handle_radius_redirect_key(
+                &mut view,
+                copy,
+                &keys,
+                |_| copy_result,
+            ));
+            assert!(!view.dialog_mut().unwrap().poll_authorization_url_copy());
 
-        super::finish_remote_task(&mut view, Ok(vec!["Signed in to Radius".into()]));
-        assert!(view.dialog().is_none());
-        assert!(send_result.is_closed());
+            if submit {
+                let pasted = "http://127.0.0.1:1456/oauth/callback?code=fixture&state=fixture";
+                view.dialog_mut().unwrap().paste(pasted);
+                assert!(super::handle_radius_redirect_key(
+                    &mut view,
+                    enter,
+                    &keys,
+                    |_| { panic!("submission must not copy") }
+                ));
+                assert_eq!(manual.try_recv().unwrap().unwrap(), pasted);
+                assert!(view.dialog().unwrap().cursor(40, 3).is_none());
+                assert!(send_result.is_closed());
+                assert!(super::handle_radius_redirect_key(
+                    &mut view,
+                    copy,
+                    &keys,
+                    |_| { panic!("a submitted redirect must not start a copy") }
+                ));
+            }
+
+            super::finish_remote_task(&mut view, Ok(vec!["Signed in to Radius".into()]));
+            assert!(view.dialog().is_none());
+            assert!(send_result.is_closed());
+        }
     }
 
     #[test]

@@ -129,6 +129,7 @@ impl Dialog {
         start: impl FnOnce(String) -> Receiver<BrowserUrlCopy>,
     ) {
         if let Some(sign_in) = &mut self.browser_sign_in
+            && !sign_in.pending
             && sign_in.copy_job.is_none()
         {
             sign_in.copy_job = Some(start(sign_in.authorization_url.as_str().to_owned()));
@@ -155,6 +156,7 @@ impl Dialog {
     pub fn wait_for_browser_sign_in(&mut self) {
         if let Some(sign_in) = &mut self.browser_sign_in {
             sign_in.pending = true;
+            sign_in.copy_job = None;
             self.editor = Editor::default();
         }
     }
@@ -574,10 +576,12 @@ impl Dialog {
             );
         }
         let hint = if let Some(sign_in) = &self.browser_sign_in {
-            if let Some(copy) = keys.first_binding("app.message.copy")
+            if !sign_in.pending
+                && let Some(copy) = keys.first_binding("app.message.copy")
                 && let Some(heading) = lines.first_mut()
             {
-                let copy = format!("{} copy URL", keys::binding_hint(Some(copy)));
+                let binding = keys::binding_hint(Some(copy));
+                let copy = format!("{binding} copy URL");
                 let (feedback, role) = match (sign_in.copy_job.is_some(), sign_in.copy_result) {
                     (true, _) => (" · Copying…", "dim"),
                     (_, Some(BrowserUrlCopy::Copied)) => (" · Copied", "success"),
@@ -592,8 +596,17 @@ impl Dialog {
                 } else {
                     heading.spans.clear();
                 }
-                heading.spans.push(Span::themed(&copy, theme, "dim"));
+                if text_width(&copy) + text_width(feedback) <= width {
+                    heading.spans.push(Span::themed(&copy, theme, "dim"));
+                } else if text_width(&binding) + text_width(feedback) <= width {
+                    heading.spans.push(Span::themed(&binding, theme, "dim"));
+                }
                 if !feedback.is_empty() {
+                    let feedback = if heading.spans.is_empty() {
+                        feedback.trim_start_matches(" · ")
+                    } else {
+                        feedback
+                    };
                     heading.spans.push(Span::themed(feedback, theme, role));
                 }
             }
@@ -602,7 +615,12 @@ impl Dialog {
                 Cow::Owned(format!("{cancel} cancel"))
             } else {
                 let confirm = keys.hint("tui.select.confirm");
-                Cow::Owned(format!("{confirm} send · {cancel} cancel"))
+                let full = format!("{confirm} send · {cancel} cancel");
+                if text_width(&full) > width && confirm == "Enter" {
+                    Cow::Owned(format!("↵ send · {cancel} cancel"))
+                } else {
+                    Cow::Owned(full)
+                }
             }
         } else {
             hint

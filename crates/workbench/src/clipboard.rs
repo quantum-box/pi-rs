@@ -1,14 +1,24 @@
 //! Clipboard access for explicit copy and paste actions.
 use std::future::Future;
-use std::io::{IsTerminal, Write};
+#[cfg(target_os = "linux")]
+use std::io::IsTerminal;
+#[cfg(unix)]
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::Engine;
 use pi_rs::{Error, ImageContent, Result};
 use pi_rs_workbench::image_profile::{self, ImageResizeProfile};
 
+#[cfg(unix)]
 const OSC52_LIMIT: usize = 100_000;
 const BROWSER_COPY_TIMEOUT: Duration = Duration::from_secs(5);
+const RADIUS_TERMINAL_COPY_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BrowserUrlCopy {
@@ -24,8 +34,54 @@ pub(super) fn remote_terminal() -> bool {
         || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|value| value == "1")
 }
 
-pub(super) fn start_radius_url_copy(url: String) -> tokio::sync::oneshot::Receiver<BrowserUrlCopy> {
-    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+#[derive(Clone, Default)]
+pub(super) struct RadiusTerminalCopy {
+    #[cfg(unix)]
+    incomplete_osc: Arc<AtomicBool>,
+}
+
+impl RadiusTerminalCopy {
+    pub(super) fn ready_for_frame(&self) -> bool {
+        #[cfg(unix)]
+        if self.incomplete_osc.load(Ordering::Relaxed) {
+            // Abort the unfinished string before painting another frame.
+            let abort = open_nonblocking_stdout_tty().and_then(|mut output| output.write(b"\x18"));
+            if abort.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+                return false;
+            }
+            self.incomplete_osc.store(false, Ordering::Relaxed);
+        }
+        true
+    }
+
+    async fn send(&self, url: &str) -> bool {
+        #[cfg(unix)]
+        {
+            if self.incomplete_osc.load(Ordering::Relaxed) {
+                return false;
+            }
+            let Some(sequence) = osc52_sequence(url) else {
+                return false;
+            };
+            let Ok(output) = open_nonblocking_stdout_tty() else {
+                return false;
+            };
+            write_radius_osc52(output, sequence.as_bytes(), &self.incomplete_osc).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = url;
+            // The console has no independently opened nonblocking writer.
+            false
+        }
+    }
+}
+
+pub(super) fn start_radius_url_copy(
+    url: String,
+    terminal: RadiusTerminalCopy,
+) -> tokio::sync::oneshot::Receiver<BrowserUrlCopy> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let native = async {
             #[cfg(target_os = "linux")]
@@ -34,27 +90,41 @@ pub(super) fn start_radius_url_copy(url: String) -> tokio::sync::oneshot::Receiv
             }
             super::sessions::copy_text_native_async(&url).await.is_ok()
         };
-        let status = tokio::select! {
-            biased;
-            _ = sender.closed() => return,
-            status = resolve_radius_url_copy(native, remote_terminal(), || emit_osc52(&url)) => status,
-        };
-        let _ = sender.send(status);
+        deliver_radius_url_copy(sender, native, remote_terminal(), terminal.send(&url)).await;
     });
     receiver
+}
+
+async fn deliver_radius_url_copy(
+    mut sender: tokio::sync::oneshot::Sender<BrowserUrlCopy>,
+    native: impl Future<Output = bool>,
+    remote: bool,
+    terminal: impl Future<Output = bool>,
+) {
+    let status = tokio::select! {
+        biased;
+        _ = sender.closed() => return,
+        status = resolve_radius_url_copy(native, remote, terminal) => status,
+    };
+    let _ = sender.send(status);
 }
 
 async fn resolve_radius_url_copy(
     native: impl Future<Output = bool>,
     remote: bool,
-    emit_terminal: impl FnOnce() -> bool,
+    terminal: impl Future<Output = bool>,
 ) -> BrowserUrlCopy {
     let copied = tokio::time::timeout(BROWSER_COPY_TIMEOUT, native)
         .await
         .unwrap_or(false);
     // Try the native clipboard first, then also reach the client over SSH.
     // A successful terminal write cannot confirm the clipboard was updated.
-    let terminal_requested = (remote || !copied) && emit_terminal();
+    let terminal_requested = (remote || !copied)
+        && tokio::select! {
+            biased;
+            _ = tokio::time::sleep(RADIUS_TERMINAL_COPY_TIMEOUT) => false,
+            sent = terminal => sent,
+        };
     if copied {
         BrowserUrlCopy::Copied
     } else if terminal_requested {
@@ -64,13 +134,64 @@ async fn resolve_radius_url_copy(
     }
 }
 
+#[cfg(unix)]
+fn open_nonblocking_stdout_tty() -> io::Result<std::fs::File> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    };
+
+    let stdout = io::stdout();
+    let mut path = [0; libc::PATH_MAX as usize];
+    // ttyname_r returns the pathname for stdout's terminal, which need not
+    // be the controlling tty. Reopening it gives us independent file flags.
+    let err = unsafe { libc::ttyname_r(stdout.as_raw_fd(), path.as_mut_ptr(), path.len()) };
+    if err != 0 {
+        return Err(io::Error::from_raw_os_error(err));
+    }
+    let path = OsStr::from_bytes(unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+}
+
+#[cfg(unix)]
+async fn write_radius_osc52(
+    mut output: impl Write,
+    sequence: &[u8],
+    incomplete_osc: &AtomicBool,
+) -> bool {
+    loop {
+        match output.write(sequence) {
+            Ok(written) if written == sequence.len() => return true,
+            Ok(written) => {
+                // Do not interleave the remainder with regular TUI output.
+                // The next frame will cancel the unfinished control string.
+                if written > 0 {
+                    incomplete_osc.store(true, Ordering::Relaxed);
+                }
+                return false;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
 pub(super) fn osc52_sequence(text: &str) -> Option<String> {
     if text.len() > OSC52_LIMIT / 4 * 3 {
         return None;
     }
-    Some(format!("\x1b]52;c;{}\x07", STANDARD.encode(text)))
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    Some(format!("\x1b]52;c;{encoded}\x07"))
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn emit_osc52(text: &str) -> bool {
     let stdout = std::io::stdout();
     if !stdout.is_terminal() {
@@ -253,7 +374,7 @@ mod tests {
         };
         let status = tokio::time::timeout(
             BROWSER_COPY_TIMEOUT + Duration::from_secs(1),
-            resolve_radius_url_copy(unresponsive, false, || true),
+            resolve_radius_url_copy(unresponsive, false, std::future::ready(true)),
         )
         .await
         .expect("the fallback must run before the outer deadline");
@@ -268,16 +389,124 @@ mod tests {
             native_tried.set(true);
             true
         };
-        let status = resolve_radius_url_copy(native, true, || {
+        let terminal_tried = std::cell::Cell::new(false);
+        let status = resolve_radius_url_copy(native, true, async {
             assert!(native_tried.get());
+            terminal_tried.set(true);
             false
         })
         .await;
+        assert!(terminal_tried.get());
         assert_eq!(status, BrowserUrlCopy::Copied);
         assert_eq!(
-            resolve_radius_url_copy(std::future::ready(false), true, || false).await,
+            resolve_radius_url_copy(std::future::ready(false), true, std::future::ready(false))
+                .await,
             BrowserUrlCopy::Failed
         );
+    }
+
+    #[cfg(unix)]
+    struct DummyRadiusTerminal<'a> {
+        blocked: &'a std::cell::Cell<bool>,
+        output: &'a std::cell::RefCell<Vec<u8>>,
+        first_attempt: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    #[cfg(unix)]
+    impl Write for DummyRadiusTerminal<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(sender) = self.first_attempt.take() {
+                let _ = sender.send(());
+            }
+            if self.blocked.get() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.output.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn radius_remote_osc52_times_out_when_terminal_is_full() {
+        let (first_attempt, started) = tokio::sync::oneshot::channel();
+        let blocked = std::cell::Cell::new(true);
+        let output = std::cell::RefCell::new(Vec::new());
+        let terminal = DummyRadiusTerminal {
+            blocked: &blocked,
+            output: &output,
+            first_attempt: Some(first_attempt),
+        };
+        let sequence = osc52_sequence("https://radius.example/authorize?state=fixture").unwrap();
+        let incomplete_osc = AtomicBool::new(false);
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let copy = deliver_radius_url_copy(
+            sender,
+            std::future::ready(false),
+            true,
+            write_radius_osc52(terminal, sequence.as_bytes(), &incomplete_osc),
+        );
+        tokio::time::timeout(
+            RADIUS_TERMINAL_COPY_TIMEOUT + Duration::from_secs(1),
+            async {
+                tokio::join!(copy, async {
+                    started.await.unwrap();
+                    assert!(matches!(
+                        receiver.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
+                    assert_eq!(receiver.await.unwrap(), BrowserUrlCopy::Failed);
+                });
+            },
+        )
+        .await
+        .expect("terminal backpressure must not prevent the copy deadline");
+        assert!(output.borrow().is_empty());
+        assert!(!incomplete_osc.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn radius_remote_osc52_cancellation_drops_waiting_write() {
+        let (first_attempt, started) = tokio::sync::oneshot::channel();
+        let blocked = std::cell::Cell::new(true);
+        let output = std::cell::RefCell::new(Vec::new());
+        let terminal = DummyRadiusTerminal {
+            blocked: &blocked,
+            output: &output,
+            first_attempt: Some(first_attempt),
+        };
+        let sequence = osc52_sequence("https://radius.example/authorize?state=fixture").unwrap();
+        let incomplete_osc = AtomicBool::new(false);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let copy = deliver_radius_url_copy(
+            sender,
+            std::future::ready(false),
+            true,
+            write_radius_osc52(terminal, sequence.as_bytes(), &incomplete_osc),
+        );
+        tokio::join!(copy, async {
+            started.await.unwrap();
+            drop(receiver);
+            blocked.set(false);
+        });
+        assert!(output.borrow().is_empty(), "the URL must never be written");
+        assert!(!incomplete_osc.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn radius_remote_osc52_short_write_marks_sequence_for_abort() {
+        let sequence = osc52_sequence("https://radius.example/authorize?state=fixture").unwrap();
+        let mut terminal = [0; 8];
+        let incomplete_osc = AtomicBool::new(false);
+        assert!(!write_radius_osc52(&mut terminal[..], sequence.as_bytes(), &incomplete_osc).await);
+        assert_eq!(&terminal[..], &sequence.as_bytes()[..8]);
+        assert!(incomplete_osc.load(Ordering::Relaxed));
     }
 
     #[test]
