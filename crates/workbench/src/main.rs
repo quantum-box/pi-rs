@@ -3783,7 +3783,7 @@ async fn execute(
             let Some(mut event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
                 continue;
             };
-            backend::resize_extension_images(&mut event, args.model_image_resize()).await?;
+            backend::resize_extension_images(&mut event.text, &mut event.images, args.model_image_resize(), &cancel).await?;
             input = Some(event.text);
             images = event.images;
         }

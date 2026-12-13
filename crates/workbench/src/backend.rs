@@ -392,21 +392,37 @@ impl ControlState {
 }
 
 pub(super) async fn resize_extension_images(
-    input: &mut pi_rs::InputEvent,
+    text: &mut String,
+    images: &mut Vec<pi_rs::ImageContent>,
     profile: Option<ImageResizeProfile>,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     if let Some(profile) = profile
-        && !input.images.is_empty()
+        && !images.is_empty()
     {
-        let images = std::mem::take(&mut input.images);
-        input.images = tokio::task::spawn_blocking(move || {
-            images
-                .into_iter()
-                .map(|image| normalize_content(image, profile))
-                .collect::<Result<Vec<_>>>()
-        })
-        .await
-        .map_err(|error| Error::Config(format!("image preparation failed: {error}")))??;
+        let originals = std::mem::take(images);
+        let prepare = tokio::task::spawn_blocking(move || {
+            let mut prepared = Vec::with_capacity(originals.len());
+            let mut hints = Vec::new();
+            for image in originals {
+                match normalize_content(image, profile) {
+                    Ok(image) => prepared.push(image),
+                    Err(error) => hints.push(format!("[Image omitted: {error}]")),
+                }
+            }
+            (prepared, hints)
+        });
+        let (prepared, hints) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = prepare => result
+                .map_err(|error| Error::Config(format!("image preparation failed: {error}")))?,
+        };
+        *images = prepared;
+        if !hints.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&hints.join("\n"));
+        }
     }
     Ok(())
 }
@@ -1312,10 +1328,8 @@ async fn run_worker(
                             let mut starts_run = false;
                             for input in std::iter::once(input).chain(pending) {
                                 match input {
-                                    AgentInput::EnqueueAndContinue { message, reply } => {
-                                        let result = AgentInput::from(message).apply(&mut session, &mut observer);
-                                        starts_run |= result.is_ok();
-                                        replies.push((reply, result));
+                                    input @ AgentInput::EnqueueAndContinue { .. } => {
+                                        starts_run |= input.apply(&mut session, &mut observer).is_ok();
                                     }
                                     AgentInput::Enqueue { message, reply } => {
                                         let result = AgentInput::from(message).apply(&mut session, &mut observer);
@@ -1854,7 +1868,7 @@ async fn run_worker(
                                     }
                                     Submission::UserMessage(input) => {
                                         if let Some(mut input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
-                                            resize_extension_images(&mut input, args.model_image_resize()).await?;
+                                            resize_extension_images(&mut input.text, &mut input.images, args.model_image_resize(), &cancel).await?;
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
@@ -2002,7 +2016,7 @@ async fn run_worker(
                             let Some(mut input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
                                 return Ok(());
                             };
-                            resize_extension_images(&mut input, args.model_image_resize()).await?;
+                            resize_extension_images(&mut input.text, &mut input.images, args.model_image_resize(), &cancel).await?;
                             if input.images.is_empty() {
                                 text = Some(input.text);
                             } else {
@@ -2191,6 +2205,25 @@ async fn run_worker(
             }
             Ok::<(), Error>(())
         };
+        let image_control = active.clone();
+        let image_cancel = cancel.clone();
+        let operation = pi_rs::with_queue_image_preparer(
+            move |mut text, mut images| {
+                let profile = {
+                    let state = image_control.lock().expect("worker control");
+                    match state.live_model.as_ref().filter(|run| run.latest.is_some()) {
+                        Some(run) => run.args.model_image_resize(),
+                        None => state.input_image_profile,
+                    }
+                };
+                let cancel = image_cancel.clone();
+                async move {
+                    resize_extension_images(&mut text, &mut images, profile, &cancel).await?;
+                    Ok((text, images))
+                }
+            },
+            operation,
+        );
         let operation_phase = rpc_phase.clone();
         let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(

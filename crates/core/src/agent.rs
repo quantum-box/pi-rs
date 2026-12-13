@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -309,8 +309,32 @@ pub enum Notification<'a> {
     },
 }
 
+type PreparedQueuedImages = (String, Vec<crate::ImageContent>);
+type QueueImagePreparer = dyn Fn(String, Vec<crate::ImageContent>) -> BoxFuture<'static, Result<PreparedQueuedImages>>
+    + Send
+    + Sync;
+
 tokio::task_local! {
     static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(bool) + Send + Sync>;
+    static QUEUE_IMAGE_PREPARER: Arc<QueueImagePreparer>;
+}
+
+/// Prepare marked Workbench queue attachments before user message hooks and journaling.
+#[doc(hidden)]
+pub async fn with_queue_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>) -> P + Send + Sync + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedQueuedImages>> + Send + 'static,
+{
+    QUEUE_IMAGE_PREPARER
+        .scope(
+            Arc::new(move |text, images| Box::pin(prepare(text, images))),
+            operation,
+        )
+        .await
 }
 
 /// Observe an agent run becoming active and entering its settled lifecycle hook.
@@ -705,7 +729,29 @@ impl Agent<'_> {
             if cancel.is_cancelled() {
                 break;
             }
-            let event = self.edit_input_event(session, event?, observer).await;
+            let (event, prepare_images) = event?;
+            let event = match (event, QUEUE_IMAGE_PREPARER.try_with(Arc::clone)) {
+                (
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id,
+                    },
+                    Ok(prepare),
+                ) if prepare_images => {
+                    let (content, images) = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        result = prepare(content, images) => result?,
+                    };
+                    Session::user_input_event(content, images, input_id)?
+                }
+                (event, _) => event,
+            };
+            if cancel.is_cancelled() {
+                break;
+            }
+            let event = self.edit_input_event(session, event, observer).await;
             commit(session, event, observer)?;
             accepted = true;
         }
@@ -9579,9 +9625,11 @@ pub(crate) fn queue_input(
             }
             return Ok(());
         }
-        AgentInput::Enqueue { message, reply }
-        | AgentInput::EnqueueAndContinue { message, reply } => {
-            return reply_to_control(queue_message(session, message, observer), reply);
+        AgentInput::Enqueue { message, reply } => {
+            return reply_to_control(queue_message(session, message, false, observer), reply);
+        }
+        AgentInput::EnqueueAndContinue { message, reply } => {
+            return reply_to_control(queue_message(session, message, true, observer), reply);
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
             if message.delivery == crate::CustomMessageDelivery::TriggerTurn {
@@ -9626,7 +9674,7 @@ pub(crate) fn queue_input(
             return reply_to_control(result, reply);
         }
     };
-    queue_message(session, input, observer)
+    queue_message(session, input, false, observer)
 }
 
 pub(crate) fn clear_queued_inputs(
@@ -9652,9 +9700,12 @@ fn notify_queue(session: &Session, observer: &mut Observer<'_>) {
     });
 }
 
+const PREPARE_QUEUED_IMAGES: &str = "prepareImagesOnDelivery";
+
 fn queue_message(
     session: &mut Session,
     input: QueuedMessage,
+    prepare_images: bool,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
     if input.input.content.trim().is_empty() && input.images.is_empty() {
@@ -9691,12 +9742,20 @@ fn queue_message(
         }
         None => {}
     }
-    let event = if input.images.is_empty() {
-        Event::InputQueued { input: input.input }
+    if input.images.is_empty() {
+        commit(session, Event::InputQueued { input: input.input }, observer)?;
     } else {
-        Event::InputQueuedWithImages { input }
-    };
-    commit(session, event, observer)?;
+        let event = Event::InputQueuedWithImages { input };
+        if prepare_images {
+            let metadata = serde_json::json!({(PREPARE_QUEUED_IMAGES): true});
+            let record = session.append_with_record_metadata(event, metadata.clone())?;
+            with_record_event_metadata(record.id, Some(metadata), || {
+                observer(Notification::Committed(record));
+            });
+        } else {
+            commit(session, event, observer)?;
+        }
+    }
     notify_queue(session, observer);
     Ok(())
 }
@@ -9764,9 +9823,9 @@ fn ensure_queued_inputs_can_apply(session: &Session) -> Result<()> {
 fn pending_input_events(
     session: &Session,
     include_followups: bool,
-) -> impl Iterator<Item = Result<Event>> + use<> {
+) -> impl Iterator<Item = Result<(Event, bool)>> + use<> {
     enum Pending {
-        User(QueuedMessage),
+        User(QueuedMessage, bool),
         Custom(crate::QueuedCustomMessage),
     }
     let users = session.queued_inputs();
@@ -9776,12 +9835,17 @@ fn pending_input_events(
         match &record.event {
             Event::InputQueued { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.id) {
-                    pending.push(Pending::User(message.clone()));
+                    pending.push(Pending::User(message.clone(), false));
                 }
             }
             Event::InputQueuedWithImages { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.input.id) {
-                    pending.push(Pending::User(message.clone()));
+                    let prepare_images = session
+                        .record_metadata(record.id)
+                        .and_then(|metadata| metadata.get(PREPARE_QUEUED_IMAGES))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    pending.push(Pending::User(message.clone(), prepare_images));
                 }
             }
             Event::CustomMessageQueued { input } => {
@@ -9797,7 +9861,7 @@ fn pending_input_events(
     let mut seen = HashSet::new();
     pending.into_iter().filter_map(move |message| {
         let kind = match &message {
-            Pending::User(message) => message.input.kind,
+            Pending::User(message, _) => message.input.kind,
             Pending::Custom(message) => match message.delivery {
                 crate::CustomMessageDelivery::Steer => InputKind::Steer,
                 crate::CustomMessageDelivery::FollowUp => InputKind::FollowUp,
@@ -9812,16 +9876,19 @@ fn pending_input_events(
         if mode == crate::QueueMode::OneAtATime && !seen.insert(steering) {
             return None;
         }
-        let event = match message {
-            Pending::Custom(input) => Event::CustomMessageDelivered {
-                id: input.id,
-                message: input.message,
-            },
-            Pending::User(message) => {
+        let (event, prepare_images) = match message {
+            Pending::Custom(input) => (
+                Event::CustomMessageDelivered {
+                    id: input.id,
+                    message: input.message,
+                },
+                false,
+            ),
+            Pending::User(message, prepare_images) => {
                 if let Err(error) = message.validate() {
                     return Some(Err(error));
                 }
-                if message.images.is_empty() {
+                let event = if message.images.is_empty() {
                     Event::User {
                         content: message.input.content,
                         input_id: Some(message.input.id),
@@ -9832,10 +9899,11 @@ fn pending_input_events(
                         input_id: Some(message.input.id),
                         images: message.images,
                     }
-                }
+                };
+                (event, prepare_images)
             }
         };
-        Some(Ok(event))
+        Some(Ok((event, prepare_images)))
     })
 }
 
@@ -9846,7 +9914,7 @@ fn apply_inputs(
 ) -> Result<bool> {
     let mut accepted = false;
     for event in pending_input_events(session, include_followups) {
-        commit(session, event?, observer)?;
+        commit(session, event?.0, observer)?;
         accepted = true;
     }
     if accepted {
@@ -15023,6 +15091,7 @@ mod queue_tests {
                 kind: InputKind::Steer,
                 content: "user second".into(),
             }),
+            false,
             &mut |_| {},
         )
         .unwrap();

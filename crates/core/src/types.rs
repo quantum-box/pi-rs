@@ -85,6 +85,7 @@ pub enum AgentInput {
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     /// Start a queued continuation if the active run has just settled.
+    /// Its attachments use the Workbench image preparer at delivery.
     #[doc(hidden)]
     EnqueueAndContinue {
         message: QueuedMessage,

@@ -5956,6 +5956,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 }
 
 fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
+    check_terminal_extension_images(false);
+}
+
+fn extension_followup_resizes_for_the_live_model_in_both_modes() {
+    check_terminal_extension_images(true);
+}
+
+fn check_terminal_extension_images(switch_model: bool) {
     use base64::Engine;
 
     for mode in ["regular", "fullscreen"] {
@@ -5965,7 +5973,10 @@ fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
             home.join("models.json"),
-            br#"{"providers":{"ollama":{"models":[{"id":"fixture","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":16}}}}]}}}"#,
+            br#"{"providers":{"ollama":{"models":[
+                {"id":"fixture","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":16}}}},
+                {"id":"wide","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":64}}}}
+            ]}}}"#,
         )
         .unwrap();
         image::RgbImage::new(40, 20)
@@ -5974,7 +5985,7 @@ fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
         let extension = write_ui_extension_script(
             root.path(),
             r#"#!/usr/bin/env python3
-import base64, json, sys
+import base64, json, os, sys
 from pathlib import Path
 r = json.load(sys.stdin)
 if r["type"] == "describe":
@@ -5993,6 +6004,8 @@ elif r["type"] == "input":
         result = {"action":"transform","text":text,
                   "images":[{"mimeType":"image/png","data":base64.b64encode(
                       Path(__file__).with_name("fixture.png").read_bytes()).decode()}]}
+        if os.environ["PI_RS_TEST_BROKEN_EXTENSION_IMAGE"] == "1":
+            result["images"].append({"mimeType":"image/png","data":"iVBORw0KGgo="})
 elif r["type"] in ("context", "before_request"):
     result = r["request"]
 else:
@@ -6008,8 +6021,10 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         );
         listener.set_nonblocking(true).unwrap();
         let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (requests, received) = std::sync::mpsc::channel::<serde_json::Value>();
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
+            let mut first = true;
             loop {
                 let (mut socket, _) = match listener.accept() {
                     Ok(connection) => connection,
@@ -6046,15 +6061,28 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 }
                 let mut body = vec![0; size];
                 reader.read_exact(&mut body).unwrap();
+                requests
+                    .send(serde_json::from_slice(&body).unwrap())
+                    .unwrap();
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Extension input stream marker\"}}]}\n\n").unwrap();
-                let _ = gate.recv_timeout(Duration::from_secs(20));
-                return;
+                if first && gate.recv_timeout(Duration::from_secs(20)).is_err() {
+                    return;
+                }
+                socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap();
+                if !first {
+                    return;
+                }
+                first = false;
             }
         });
         let mut command = terminal_fixture_command(root.path(), "success");
         command
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
+            .env(
+                "PI_RS_TEST_BROKEN_EXTENSION_IMAGE",
+                if switch_model { "0" } else { "1" },
+            )
             .args(["--offline", "--no-trust", "--no-mcp", "--model", "fixture"])
             .args(["--tui-mode", mode, "--endpoint", &endpoint])
             .arg("--session")
@@ -6077,6 +6105,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             |text| {
                 let text = completion_terminal_text(text);
                 text.contains("Caption after input hook")
+                    && (switch_model || text.contains("[Image omitted:"))
                     && text.contains("Extension input stream marker")
             },
             String::new,
@@ -6099,18 +6128,42 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         let [image] = *images else {
             panic!("expected exactly one user message with one image");
         };
-        assert_eq!(*caption, "Caption after input hook");
-        let assert_resized = |image: &pi_rs::ImageContent| {
+        if switch_model {
+            assert_eq!(*caption, "Caption after input hook");
+        } else {
+            assert!(caption.starts_with("Caption after input hook\n\n[Image omitted: "));
+            assert!(caption.contains("cannot prepare model image"));
+        }
+        let image_width = |data: &str| {
             let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&image.data)
+                .decode(data)
                 .unwrap();
-            assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 16);
+            image::load_from_memory(&bytes).unwrap().width()
         };
-        assert_resized(image);
+        let assert_request_image = |request: &serde_json::Value, model: &str, text: &str, width| {
+            assert_eq!(request["model"], model);
+            let messages = request["messages"].as_array().unwrap();
+            let user = messages
+                .iter()
+                .rfind(|message| message["role"] == "user")
+                .unwrap();
+            let parts = user["content"].as_array().unwrap();
+            let [caption, image] = parts.as_slice() else {
+                panic!("expected text and one image: {parts:?}");
+            };
+            assert_eq!(caption["text"], text);
+            let url = image["image_url"]["url"].as_str().unwrap();
+            assert_eq!(image_width(url.split_once(";base64,").unwrap().1), width);
+        };
+        assert_eq!(image_width(&image.data), 16);
+        let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_request_image(&first, "fixture", *caption, 16);
 
         let path = "  /tmp/a  b.txt  ";
         let prose = "  indented  text  ";
-        for draft in [" \u{feff}/ops/followup keep  two spaces  ", path, prose] {
+        let drafts = [" \u{feff}/ops/followup keep  two spaces  ", path, prose];
+        let count = if switch_model { 1 } else { drafts.len() };
+        for draft in &drafts[..count] {
             write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
         }
         read_terminal_until(
@@ -6130,14 +6183,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 if !messages
                     .iter()
                     .map(|message| (message.input.kind, message.input.content.as_str()))
-                    .eq(expected)
+                    .eq(expected[..count].iter().copied())
                 {
                     return false;
                 }
-                let [image] = messages[0].images.as_slice() else {
-                    panic!("expected one image queued by the extension");
-                };
-                assert_resized(image);
+                assert_eq!(messages[0].images.len(), if switch_model { 1 } else { 2 });
+                if !switch_model {
+                    assert_eq!(image_width(&messages[0].images[0].data), 40);
+                }
                 assert!(
                     messages[1..]
                         .iter()
@@ -6147,9 +6200,31 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             },
             || "stream is held open by the model fixture".into(),
         );
-        drop(process);
+        if switch_model {
+            master.write_all(b"/model ollama/wide\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
+            release.send(()).unwrap();
+
+            let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_request_image(&second, "wide", "keep  two spaces", 40);
+            let session = pi_rs::Session::snapshot(&journal).unwrap();
+            let delivered = session
+                .records()
+                .iter()
+                .find_map(|record| match &record.event {
+                    pi_rs::Event::UserWithImages {
+                        content, images, ..
+                    } if content == "keep  two spaces" => Some(images),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(delivered.len(), 1);
+            assert_eq!(image_width(&delivered[0].data), 40);
+            assert!(session.queued_inputs().is_empty());
+        }
         drop(release);
         server.join().unwrap();
+        drop(process);
     }
 }
 
@@ -12342,6 +12417,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
         submitted_multi_component_extension_commands_reach_the_worker_in_both_modes,
         extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
+        extension_followup_resizes_for_the_live_model_in_both_modes,
         padded_absolute_path_prompt_preserves_the_draft_in_both_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
