@@ -117,9 +117,10 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
                     if request["type"] == "shutdown" {
-                        drop(worker.take());
-                        response(&request, Ok(None))?;
-                        break 'run;
+                        // Use the normal shutdown path to drain the old
+                        // worker's session_shutdown entries before the reply.
+                        deferred.push_front(request);
+                        continue 'run;
                     }
                     response(&request, Ok(None))?;
                     continue 'run;
@@ -492,9 +493,8 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
             if request["type"] == "shutdown" {
-                drop(worker.take());
-                response(&request, Ok(None))?;
-                break;
+                deferred.push_front(request);
+                continue;
             }
             response(&request, Ok(None))?;
             continue;
