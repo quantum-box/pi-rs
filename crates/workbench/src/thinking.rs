@@ -13,6 +13,12 @@ pub(super) fn reported(args: &Cli) -> Option<&[String]> {
 }
 
 pub(super) fn adopted_reasoning(args: &Cli) -> Option<bool> {
+    if args.uses_llama_chat_router() {
+        return Some(
+            args.llama_chat_model()
+                .is_some_and(|model| model.reasoning()),
+        );
+    }
     args.thinking_profile
         .as_ref()
         .filter(|(model, _, _)| model == &args.model)
@@ -24,7 +30,18 @@ pub(super) fn adopted_reasoning(args: &Cli) -> Option<bool> {
         })
 }
 
+fn llama_levels(args: &Cli) -> Vec<String> {
+    args.llama_chat_model()
+        .map_or_else(|| vec!["off".into()], |model| model.thinking_levels())
+}
+
 pub(super) fn available(args: &mut Cli) -> Vec<String> {
+    if args.uses_llama_chat_router() {
+        args.refresh_selected_llama_chat_catalog(
+            super::operation_models::LlamaCachePolicy::ReadOnly,
+        );
+        return llama_levels(args);
+    }
     let adapter = args
         .model_profiles
         .model_adapter(&args.provider, &args.model);
@@ -43,6 +60,18 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
         }
         levels
     };
+    if adapter == super::providers::Adapter::GoogleInteractions {
+        return metadata
+            .as_ref()
+            .and_then(|model| model.levels(adapter))
+            .unwrap_or_else(|| {
+                pi_rs::google::interactions_thinking_levels(&args.model)
+                    .unwrap_or(&["off"])
+                    .iter()
+                    .map(|level| (*level).into())
+                    .collect()
+            });
+    }
     if let Some(levels) = reported(args) {
         return filter_levels(levels.to_vec());
     }
@@ -99,6 +128,7 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
                 )
             }
         }
+        super::providers::Adapter::GoogleInteractions => vec!["off".into()],
         super::providers::Adapter::Google | super::providers::Adapter::GoogleVertex => {
             pi_rs::google::model_thinking_levels(&args.model)
         }
@@ -177,6 +207,12 @@ pub(super) fn ant_ling_default(args: &Cli) -> Option<String> {
 
 pub(super) fn adjust(args: &mut Cli) {
     if let Some(requested) = args.thinking.clone() {
+        if args.uses_llama_chat_router() {
+            if args.llama_chat_model().is_some() {
+                args.thinking = Some(clamp(&requested, &llama_levels(args)).into());
+            }
+            return;
+        }
         let levels = available(args);
         if reported(args).is_some()
             || args
