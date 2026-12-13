@@ -371,7 +371,8 @@ pub fn conversion_count_hint(entry: &Value) -> Option<u64> {
 
 /// Compare an imported conversion with a replay of the same source entry.
 /// Importer-generated request and operation UUIDs use a bijective mapping
-/// shared across the whole replay. Older imports may omit OpenAI diagnostics.
+/// shared across the whole replay. Older imports may omit OpenAI diagnostics
+/// or the reasoning-token breakdown already included in total output usage.
 fn conversion_equal(
     expected: &Event,
     actual: &Event,
@@ -428,6 +429,20 @@ fn conversion_equal(
             (None, None) => {}
             _ => return Ok(false),
         }
+    }
+    // Imports before #661 retained usage.reasoning in the source only.
+    // Accept its absence, never a different value or a changed token total.
+    let metadata = match kind.as_str() {
+        "model_finished" => Some("/metadata"),
+        "compacted" | "branch_summary" => Some("/usage_metadata/metadata"),
+        _ => None,
+    };
+    if let Some(path) = metadata
+        && let Some(stored) = actual.pointer(path).and_then(Value::as_object)
+        && !stored.contains_key("reasoning_output_tokens")
+        && let Some(replayed) = expected.pointer_mut(path).and_then(Value::as_object_mut)
+    {
+        replayed.remove("reasoning_output_tokens");
     }
     if kind == "model_finished"
         && let Some(diagnostics) = expected

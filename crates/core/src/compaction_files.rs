@@ -226,26 +226,26 @@ fn imported_nested_calls<'a>(session: &'a Session, result: &Record) -> Option<(u
     ) {
         return None;
     }
-    let record = |id: u64| session.records().get((id - 1) as usize);
-    let parent = record(result.parent?)?;
-    // With usage Pi emits a completion between the source and the result.
-    // Do not rely on its event kind: it is part of what we need to verify.
-    [Some(parent), parent.parent.and_then(record)]
-        .into_iter()
-        .flatten()
-        .find_map(|source| {
-            let Event::SourceEntry { format, entry } = &source.event else {
-                return None;
-            };
-            if format != "pi"
-                || entry["type"] != "message"
-                || entry["message"]["role"] != "toolResult"
-            {
-                return None;
+    // A valid source can be separated from the result by a usage event.
+    // Its type and count are precisely what replay must check. Find the
+    // preceding Pi source on this branch without crossing another result.
+    let mut parent = result.parent?;
+    loop {
+        let record = session.records().get(parent.checked_sub(1)? as usize)?;
+        match &record.event {
+            Event::SourceEntry { format, entry } if format == "pi" => {
+                if entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
+                    return None;
+                }
+                let calls = entry["message"]["nestedCalls"]["calls"].as_array()?;
+                return (!calls.is_empty()).then_some((record.id, calls.as_slice()));
             }
-            let calls = entry["message"]["nestedCalls"]["calls"].as_array()?;
-            (!calls.is_empty()).then_some((source.id, calls.as_slice()))
-        })
+            Event::ToolFinished { .. }
+            | Event::ToolReconciled { .. }
+            | Event::ImportedUnattributedToolResult { .. } => return None,
+            _ => parent = record.parent.filter(|id| *id < parent)?,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -676,9 +676,10 @@ mod tests {
             .filter(|record| matches!(record.event, Event::Compacted { .. }));
         let record = appended.next().expect("a summary was committed");
         assert!(appended.next().is_none());
-        assert!(!session.records()[before..].iter().any(|record|
-            matches!(record.event, Event::ToolPlanned { .. } | Event::ToolStarted { .. })
-        ));
+        assert!(!session.records()[before..].iter().any(|record| matches!(
+            record.event,
+            Event::ToolPlanned { .. } | Event::ToolStarted { .. }
+        )));
         assert!(matches!(&record.event, Event::Compacted { summary, .. }
             if summary.ends_with("<modified-files>\nlost.ts\n</modified-files>")));
         assert_eq!(
@@ -687,8 +688,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn compaction_rejects_corrupt_nested_call_provenance_before_commit() {
+    fn imported_nested_history(path: &Path) -> Vec<Value> {
         let session = import_pi(vec![
             json!({"type":"session","version":3,"id":"fixture"}),
             json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
@@ -698,7 +698,7 @@ mod tests {
             ]}}),
             json!({"type":"message","id":"first-result","parentId":"script","message":{
                 "role":"toolResult","toolCallId":"first","toolName":"codemode","content":[],
-                "usage":{"input":2,"output":1},
+                "usage":{"input":2,"output":1,"reasoning":1},
                 "nestedCalls":{"complete":true,"calls":[{"id":"first/1","name":"write","arguments":{"path":"first.ts"},"status":"ok"}]}
             }}),
             json!({"type":"message","id":"second-result","parentId":"first-result","message":{
@@ -707,66 +707,116 @@ mod tests {
             }}),
             json!({"type":"message","id":"new","parentId":"second-result","message":{"role":"user","content":"retained turn"}}),
         ]).unwrap();
-        let second_source = session
-            .records()
-            .iter()
-            .find(|record| {
-                matches!(&record.event,
-                Event::SourceEntry { entry, .. } if entry["id"] == "second-result")
-            })
-            .unwrap()
-            .id;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("native.jsonl");
-        session.export_jsonl(&path).unwrap();
-
-        let mut valid = read(&path).unwrap();
-        summarize_import(&mut valid).await.unwrap();
-        assert_eq!(
-            valid.record_metadata(valid.head()).unwrap()["details"],
-            json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
-        );
-
-        let mut entries: Vec<Value> = std::fs::read_to_string(&path)
+        session.export_jsonl(path).unwrap();
+        std::fs::read_to_string(path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        // Usage adds a ModelFinished between the source and the result.
-        // Swapping just that event must not hide the source from validation.
-        let mut swapped = entries.clone();
-        let completion = session.records().iter()
-            .find(|record| matches!(record.event, Event::ModelFinished { .. })
-                && record.parent.is_some_and(|id| matches!(&session.records()[(id - 1) as usize].event,
-                    Event::SourceEntry { entry, .. } if entry["id"] == "first-result")))
+            .collect()
+    }
+
+    fn usage_index(entries: &[Value]) -> usize {
+        let source = entries
+            .iter()
+            .position(|record| record["event"]["entry"]["id"] == "first-result")
             .unwrap();
-        let event = swapped.iter_mut().find(|entry| entry["id"] == completion.id).unwrap();
-        event["event"] = serde_json::to_value(Event::SessionInfo {
+        assert_eq!(entries[source + 1]["event"]["type"], "model_finished");
+        source + 1
+    }
+
+    async fn rejects_before_summary(path: &Path, entries: &[Value]) {
+        write_jsonl(path, entries);
+        let mut session = read(path).unwrap();
+        let before = session.records().len();
+        let error = summarize_import(&mut session).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Session(ref message)
+            if message.starts_with("invalid imported Pi conversion provenance")),
+            "{error:?}"
+        );
+        assert_eq!(session.records().len(), before);
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_files_with_legacy_or_current_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
+        let usage = usage_index(&entries);
+        let field = "reasoning_output_tokens";
+        assert_eq!(entries[usage]["event"]["metadata"][field], 1);
+        for legacy in [false, true] {
+            if legacy {
+                entries[usage]["event"]["metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+                write_jsonl(&path, &entries);
+            }
+            let mut valid = read(&path).unwrap();
+            summarize_import(&mut valid).await.unwrap();
+            assert_eq!(
+                valid.record_metadata(valid.head()).unwrap()["details"],
+                json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+            );
+        }
+        entries[usage]["event"]["metadata"][field] = json!(9);
+        rejects_before_summary(&path, &entries).await;
+    }
+
+    #[tokio::test]
+    async fn compaction_checks_the_entire_imported_result_conversion() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
+        let usage = usage_index(&entries);
+        let mut swapped = entries.clone();
+        swapped[usage]["event"] = serde_json::to_value(Event::SessionInfo {
             name: Some("replacement".into()),
             cwd: None,
-        }).unwrap();
-        write_jsonl(&path, &swapped);
-        let mut replaced = read(&path).unwrap();
-        let before = replaced.records().len();
-        let error = summarize_import(&mut replaced).await.unwrap_err();
-        assert!(matches!(error, Error::Session(message)
-            if message.starts_with("invalid imported Pi conversion provenance")));
-        assert_eq!(replaced.records().len(), before);
+        })
+        .unwrap();
+        rejects_before_summary(&path, &swapped).await;
 
+        // Inserting a second, individually valid usage event must also
+        // fail. Both its UUID and the following record links are consistent.
+        let mut extra = entries[usage].clone();
+        let id = extra["id"].as_u64().unwrap();
+        extra["id"] = json!(id + 1);
+        extra["parent"] = json!(id);
+        extra["event"]["request_id"] = json!(Uuid::new_v4());
+        for following in &mut entries[usage + 1..] {
+            following["id"] = json!(following["id"].as_u64().unwrap() + 1);
+            following["parent"] = json!(following["parent"].as_u64().unwrap() + 1);
+        }
+        entries.insert(usage + 1, extra);
+        rejects_before_summary(&path, &entries).await;
+    }
+
+    fn corrupt_conversion_count() -> Session {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
         let second = entries
             .iter_mut()
-            .find(|entry| entry["id"].as_u64() == Some(second_source))
+            .find(|entry| entry["event"]["entry"]["id"] == "second-result")
             .unwrap();
         let count = &mut second["piRsRecordMetadata"]["pi_rs_import_conversion_count_v1"];
         assert_eq!(*count, json!(1));
         *count = json!(0);
         write_jsonl(&path, &entries);
+        read(&path).unwrap()
+    }
 
-        let mut corrupted = read(&path).unwrap();
+    #[tokio::test]
+    async fn compaction_rejects_corrupt_nested_call_provenance_before_commit() {
+        let mut corrupted = corrupt_conversion_count();
         let head = corrupted.head();
         let records = corrupted.records().len();
         let mut registry = pi_rs::Registry::default();
-        registry.register(std::sync::Arc::new(RejectMigration)).unwrap();
+        registry
+            .register(std::sync::Arc::new(RejectMigration))
+            .unwrap();
         let agent = pi_rs::Agent {
             model: &SummaryModel,
             model_name: "fixture",
@@ -774,12 +824,36 @@ mod tests {
             system_prompt: "",
             limits: Default::default(),
         };
-        let error = agent.summarize(&mut corrupted, 1, &pi_rs::CancellationToken::new(), &mut |_| {}).await.unwrap_err();
-        assert!(matches!(error, Error::Session(message)
-            if message == "invalid imported Pi conversion provenance"));
-        assert_eq!(corrupted.head(), head);
-        assert_eq!(corrupted.records().len(), records);
+        let cancel = pi_rs::CancellationToken::new();
+        for supplied in [false, true] {
+            let result = if supplied {
+                agent
+                    .compact_configured_with_host(
+                        &mut corrupted,
+                        "supplied".into(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .await
+            } else {
+                agent
+                    .summarize(&mut corrupted, 1, &cancel, &mut |_| {})
+                    .await
+            };
+            assert!(
+                matches!(result, Err(Error::Session(ref message))
+                if message == "invalid imported Pi conversion provenance"),
+                "{result:?}"
+            );
+            assert_eq!(corrupted.head(), head);
+            assert_eq!(corrupted.records().len(), records);
+        }
+    }
 
+    #[tokio::test]
+    async fn silent_overflow_never_skips_corrupt_imports() {
+        let mut corrupted = corrupt_conversion_count();
+        let records = corrupted.records().len();
         // A normal answer can reveal the overflow. The error must not be
         // converted into a durable "skipped" result or a second model call.
         let registry = pi_rs::Registry::default();
@@ -800,13 +874,29 @@ mod tests {
             },
         };
         let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let error = agent.run(&mut corrupted, Some("next".into()), &mut rx,
-            &pi_rs::CancellationToken::new(), &mut |_| {}).await.unwrap_err();
-        assert!(matches!(error, Error::Session(ref message)
-            if message == "invalid imported Pi conversion provenance"), "{error:?}");
+        let error = agent
+            .run(
+                &mut corrupted,
+                Some("next".into()),
+                &mut rx,
+                &pi_rs::CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Session(ref message)
+            if message == "invalid imported Pi conversion provenance"),
+            "{error:?}"
+        );
         let appended = &corrupted.records()[records..];
-        assert_eq!(appended.iter().filter(|entry| matches!(entry.event,
-            Event::ModelRequested { .. })).count(), 1);
+        assert_eq!(
+            appended
+                .iter()
+                .filter(|entry| matches!(entry.event, Event::ModelRequested { .. }))
+                .count(),
+            1
+        );
         assert!(!appended.iter().any(|entry| matches!(&entry.event,
             Event::SourceEntry { format, .. } if format.starts_with("pi-rs:silent-overflow"))));
     }
@@ -818,8 +908,10 @@ mod tests {
         fn id(&self) -> &str {
             "unexpected-migration"
         }
-        fn migrate(&self, _: Option<&pi_rs::ExtensionState>)
-            -> pi_rs::ExtensionResult<Option<pi_rs::ExtensionState>> {
+        fn migrate(
+            &self,
+            _: Option<&pi_rs::ExtensionState>,
+        ) -> pi_rs::ExtensionResult<Option<pi_rs::ExtensionState>> {
             Err("migration ran before journal verification".into())
         }
     }
@@ -833,7 +925,10 @@ mod tests {
                 Ok(pi_rs::ModelEvent::Text("answer".into())),
                 Ok(pi_rs::ModelEvent::Complete {
                     calls: vec![],
-                    usage: Some(pi_rs::Usage {input_tokens: 100_001, output_tokens: 2}),
+                    usage: Some(pi_rs::Usage {
+                        input_tokens: 100_001,
+                        output_tokens: 2,
+                    }),
                 }),
             ])))
         }

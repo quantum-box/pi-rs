@@ -5865,12 +5865,13 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let states = self.migrate(session, observer)?;
-        let retention = configured_retention(
+        let SummaryPrefix { retention, files } = *configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
-        )?;
+        )?
+        .prepare_summary(session)?;
+        let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host::<AgentInput>(
             session,
             Compaction {
@@ -5880,7 +5881,7 @@ impl Agent<'_> {
             &states,
             None,
             Some(retention),
-            CompactionSource::Existing,
+            CompactionSource::Prepared(files),
             None,
             cancel,
             observer,
@@ -7062,7 +7063,7 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
-                CompactionSource::Generated(files),
+                CompactionSource::Prepared(files),
                 prestart.map(|prior| prior.tokens_before),
                 cancel,
                 observer,
@@ -7129,7 +7130,7 @@ impl Agent<'_> {
                     .transpose()?,
                 None,
             ),
-            CompactionSource::Generated(files) => (Some(files), None),
+            CompactionSource::Prepared(files) => (Some(files), None),
             CompactionSource::Extension(result) => (None, Some(result)),
         };
         let original_summary = compaction.summary.clone();
@@ -7798,7 +7799,7 @@ fn has_summary_prefix(session: &Session, boundary: Option<u64>) -> bool {
 enum CompactionSource<'a> {
     /// A caller-supplied summary or one recovered from a prior model request.
     Existing,
-    Generated(crate::compaction_files::FileOperations),
+    Prepared(crate::compaction_files::FileOperations),
     Extension(&'a crate::ExtensionCompaction),
 }
 
