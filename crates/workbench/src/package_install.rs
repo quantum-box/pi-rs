@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 pub enum PackageSource {
     /// An absolute directory selected by the host after resolving symlinks.
     Local(PathBuf),
-    /// A Git URL without embedded credentials and a full commit object ID.
+    /// A Git URL without embedded credentials or a `git@host:path` SSH source,
+    /// with a full commit object ID.
     Git { url: String, commit: String },
     /// An exact version from Cargo's crates.io source.
     Registry { name: String, version: String },
@@ -136,8 +137,15 @@ pub async fn install_or_reuse(
         }
         PackageSource::Git { url, commit } => {
             require_fetch(permissions)?;
-            let url_parts = Url::parse(url).expect("validated Git URL");
-            if url_parts.scheme() == "ssh"
+            let transport = if scp_git_source(url).is_some() {
+                "ssh".to_owned()
+            } else {
+                Url::parse(url)
+                    .expect("validated Git URL")
+                    .scheme()
+                    .to_owned()
+            };
+            if transport == "ssh"
                 && !permissions.git.as_ref().is_some_and(|tool| {
                     tool.environment
                         .contains_key(std::ffi::OsStr::new("GIT_SSH_COMMAND"))
@@ -147,7 +155,7 @@ pub async fn install_or_reuse(
                     "SSH package installation requires a host-configured GIT_SSH_COMMAND".into(),
                 ));
             }
-            git_transport = Some(url_parts.scheme().to_owned());
+            git_transport = Some(transport);
             InstallSource::Git {
                 url,
                 reference: commit,
@@ -221,7 +229,34 @@ fn require_fetch(permissions: &PackageInstallPermissions) -> Result<()> {
     Ok(())
 }
 
-fn validate_source(source: PackageSource) -> Result<PackageSource> {
+/// Recognize the native Pi SSH shorthand without changing the repository path.
+/// Git treats the portion after the colon as relative to the remote home
+/// unless it begins with a slash. That distinction also stays in the cache key.
+pub(crate) fn scp_git_source(raw: &str) -> Option<(&str, &str)> {
+    let address = raw.strip_prefix("git@")?;
+    if raw.contains(char::is_control) || raw.contains("://") {
+        return None;
+    }
+    let (host, path) = if address.starts_with('[') {
+        let end = address.find(']')?;
+        let (host, tail) = address.split_at(end + 1);
+        host[1..end].parse::<std::net::Ipv6Addr>().ok()?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        let (host, path) = address.split_once(':')?;
+        if !host.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        (host, path)
+    };
+    (!path.trim_matches('/').trim().is_empty() && !path.starts_with('-')).then_some((host, path))
+}
+
+pub(crate) fn validate_source(source: PackageSource) -> Result<PackageSource> {
     match source {
         PackageSource::Local(path) => {
             if !path.is_absolute() {
@@ -235,32 +270,42 @@ fn validate_source(source: PackageSource) -> Result<PackageSource> {
                     "local package source must be a directory".into(),
                 ));
             }
+            if path.to_str().is_none() {
+                return Err(Error::Config(
+                    "local package source path must be UTF-8 for the cache receipt".into(),
+                ));
+            }
             Ok(PackageSource::Local(path))
         }
         PackageSource::Git { url, commit } => {
-            let url =
-                Url::parse(&url).map_err(|_| Error::Config("invalid package Git URL".into()))?;
-            let supported = matches!(url.scheme(), "https" | "http" | "file" | "ssh" | "git");
-            if !supported
-                || url.fragment().is_some()
-                || url.query().is_some()
-                || url.password().is_some()
-                || (url.scheme() != "ssh" && !url.username().is_empty())
-                || (url.scheme() == "file" && url.to_file_path().is_err())
-                || (url.scheme() != "file" && url.host().is_none())
-            {
-                return Err(Error::Config(
-                    "package Git URL must use an approved transport without embedded credentials"
-                        .into(),
-                ));
-            }
+            let url = if scp_git_source(&url).is_some() {
+                url
+            } else {
+                let url = Url::parse(&url)
+                    .map_err(|_| Error::Config("invalid package Git URL".into()))?;
+                let supported = matches!(url.scheme(), "https" | "http" | "file" | "ssh" | "git");
+                if !supported
+                    || url.fragment().is_some()
+                    || url.query().is_some()
+                    || url.password().is_some()
+                    || (url.scheme() != "ssh" && !url.username().is_empty())
+                    || (url.scheme() == "file" && url.to_file_path().is_err())
+                    || (url.scheme() != "file" && url.host().is_none())
+                {
+                    return Err(Error::Config(
+                        "package Git URL must use an approved transport without embedded credentials"
+                            .into(),
+                    ));
+                }
+                url.to_string()
+            };
             if !matches!(commit.len(), 40 | 64) || !cli::is_git_commit_prefix(&commit) {
                 return Err(Error::Config(
                     "package Git source requires a full commit ID".into(),
                 ));
             }
             Ok(PackageSource::Git {
-                url: url.to_string(),
+                url,
                 commit: commit.to_ascii_lowercase(),
             })
         }

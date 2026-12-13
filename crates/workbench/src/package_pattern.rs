@@ -73,7 +73,7 @@ fn strip_resource_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
     Some(relative)
 }
 
-fn relative_path<'a>(
+pub(crate) fn relative_path<'a>(
     path: &'a Path,
     root: &Path,
     comparison: &'a Path,
