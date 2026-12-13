@@ -8516,6 +8516,7 @@ struct NestedHost {
 }
 #[derive(Clone)]
 struct ProgressReporter {
+    operation_id: Uuid,
     sender: ProgressSink,
     tool_call_id: String,
     tool_name: String,
@@ -8536,7 +8537,7 @@ impl ProgressReporter {
         let mut settlement = self.settlement.lock().expect("tool progress settlement");
         settlement.closed = true;
         let mut pending = settlement.pending.take()?;
-        if let TurnProgress::Event(event) = &mut pending
+        if let TurnProgress::Event(_, event) = &mut pending
             && let crate::LifecycleEvent::ToolExecutionUpdate { partial_result, .. } =
                 event.as_mut()
             && let Some(count) = partial_result.pointer_mut("/details/omittedCalls")
@@ -8568,7 +8569,7 @@ impl ProgressReporter {
         // without allocating a second copy of its serialized representation.
         serde_json::to_writer(ProgressSizeLimit(1024 * 1024 - counter_bytes), &event)
             .map_err(|_| "tool progress event exceeds size limit".to_owned())?;
-        Ok(TurnProgress::Event(Box::new(event)))
+        Ok(TurnProgress::Event(self.operation_id, Box::new(event)))
     }
 
     fn report(
@@ -8622,12 +8623,22 @@ impl std::io::Write for ProgressSizeLimit {
 enum ProgressSink {
     Turn(mpsc::Sender<TurnProgress>),
 }
+// Scope the operation ID only while the synchronous observer runs. The
+// public lifecycle payload and the RPC tool-attempt marker stay unchanged.
+tokio::task_local! {
+    pub(crate) static TOOL_PROGRESS_OPERATION_ID: Uuid;
+}
+
+fn notify_tool_update(observer: &mut Observer<'_>, id: Uuid, event: &crate::LifecycleEvent) {
+    TOOL_PROGRESS_OPERATION_ID.sync_scope(id, || observer(Notification::ToolProgress(event)));
+}
+
 enum TurnProgress {
     Custom(
         crate::QueuedCustomMessage,
         oneshot::Sender<std::result::Result<(), String>>,
     ),
-    Event(Box<crate::LifecycleEvent>),
+    Event(Uuid, Box<crate::LifecycleEvent>),
     Flush(oneshot::Sender<()>),
 }
 #[async_trait::async_trait]
