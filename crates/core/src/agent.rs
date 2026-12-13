@@ -1573,7 +1573,7 @@ impl<'agent> Agent<'agent> {
                     };
                     let ui_events = crate::ui_prompt::RunEvents::default();
                     let result = ui_events
-                        .scope(Box::pin(self.drive(
+                        .scope(self.drive(
                             session,
                             run_id,
                             DriveStart {
@@ -1590,7 +1590,7 @@ impl<'agent> Agent<'agent> {
                             &mut retry_observer,
                             tool_call_sink,
                             &mut reply_failed,
-                        )))
+                        ))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
                     result.map(|reply| match reply {
@@ -2234,7 +2234,8 @@ impl<'agent> Agent<'agent> {
         cancel: &'run CancellationToken,
         observer: &'run mut Observer<'run>,
         tool_call_sink: Option<&'run crate::sdk::ModelToolCallSink>,
-    ) -> impl std::future::Future<Output = Result<String>> + use<'run, 'agent, T> {
+        provider_reply_failed: &'run mut bool,
+    ) -> impl std::future::Future<Output = Result<DriveReply>> + use<'run, 'agent, T> {
         Box::pin(self.drive_inner(
             session,
             run_id,
@@ -2243,6 +2244,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             observer,
             tool_call_sink,
+            provider_reply_failed,
         ))
     }
 
