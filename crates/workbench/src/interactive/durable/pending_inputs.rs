@@ -337,6 +337,61 @@ mod tests {
     }
 
     #[test]
+    fn regular_preview_yields_to_short_modals_and_returns_with_remapped_binding() {
+        let mut args = Cli::parse_from(["pi"]);
+        args.tui_mode = Some(TuiMode::Regular);
+        let mut keys = Keys::default();
+        keys.set_test_binding("app.message.dequeue", "ctrl+alt+q");
+        let theme = Theme::system();
+        let mut view = View::default();
+        let session = Uuid::new_v4();
+        view.durable_queue.observe(&pending(session));
+        let request = refresh(&mut view.durable_queue).unwrap();
+        view.durable_queue.observe(&answer(request, session));
+
+        let assert_preview = |view: &View| {
+            let overlay = view.regular_overlay(&args, &theme, 80, 4, 7, &keys);
+            assert!(overlay.rows.is_empty());
+            assert_eq!(overlay.widgets.len(), 3);
+            assert_eq!(overlay.widgets[0].spans[0].text, "Steering: first");
+            assert_eq!(overlay.widgets[1].spans[0].text, "Follow-up: [2 images]");
+            assert_eq!(
+                overlay.widgets[2].spans[0].text,
+                "↳ Ctrl+Alt+Q to edit all queued messages"
+            );
+            let short = view.regular_overlay(&args, &theme, 80, 3, 7, &keys);
+            assert_eq!(short.widgets.len(), 2);
+            assert!(short.widgets[1].spans[0].text.starts_with("+1 more"));
+        };
+        assert_preview(&view);
+
+        let mut picker = Picker::sessions(
+            vec![Item {
+                label: "held-session".into(),
+                selection: Selection::Resume(PathBuf::from("held.jsonl")),
+            }],
+            PathBuf::from("active.jsonl"),
+            Default::default(),
+        );
+        picker.paste("held");
+        view.picker = Some(picker);
+        let overlay = view.regular_overlay(&args, &theme, 16, 2, 7, &keys);
+        assert!(overlay.widgets.is_empty());
+        assert_eq!(overlay.cursor, Some((0, 4)));
+        assert_eq!(overlay.rows.len(), 2);
+        assert_eq!(overlay.rows[1].background, Some(theme.color("selectedBg")));
+
+        view.picker = None;
+        view.dialogs
+            .push_back(crate::ui::dialog::Dialog::secret("Code".into()));
+        let overlay = view.regular_overlay(&args, &theme, 80, 4, 7, &keys);
+        assert!(overlay.widgets.is_empty());
+        assert!(!overlay.rows.is_empty());
+        view.dialogs.clear();
+        assert_preview(&view);
+    }
+
+    #[test]
     fn preview_uses_dim_theme_and_limits_rows_to_editor_space() {
         let mut queue = InputQueue::default();
         let session = Uuid::new_v4();
