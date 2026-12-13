@@ -1,4 +1,4 @@
-//! Persistent native frontend worker. Journal locks are held only during a run.
+//! Persistent native frontend worker. Idle workers release the journal between requests.
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::{
@@ -1189,18 +1189,17 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
-    notify_session_lifecycle(
+    notify_worker_start(
         &args,
         &runtime,
-        LifecycleEvent::SessionStart {
-            reason: startup_reason,
-            previous_session_file,
-        },
+        &snapshot,
+        startup_reason,
+        previous_session_file,
     )
-    .await;
+    .await?;
     let mut session = Session::snapshot(&args.session)?;
-    // The terminal recovers its journal before spawning this worker. Only
-    // reopen for writing when a discovery hook may save state.
+    // Startup entry writes have already released their journal locks.
+    // Discovery needs its own writer only if it can save state.
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
         session = args.open_session()?;
     }
@@ -1515,15 +1514,14 @@ async fn run_worker(
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
                 ui.refresh_themes(&base_theme_paths);
-                notify_session_lifecycle(
+                notify_worker_start(
                     &args,
                     &runtime,
-                    LifecycleEvent::SessionStart {
-                        reason: SessionStartReason::Resume,
-                        previous_session_file: Some(previous_session),
-                    },
+                    &snapshot,
+                    SessionStartReason::Resume,
+                    Some(previous_session),
                 )
-                .await;
+                .await?;
                 let mut session = Session::snapshot(&args.session)?;
                 if session.host_binding().is_none() {
                     session = args.open_session()?;
@@ -2341,6 +2339,56 @@ fn pending_worker_run(session: &Session) -> Option<Uuid> {
         .pending_extension_boundary_run()
         .or_else(|| session.pending_before_agent_start_run())
         .or_else(|| session.pending_custom_trigger())
+}
+
+async fn notify_worker_start(
+    args: &Cli,
+    runtime: &runtime::Runtime,
+    snapshot: &Mutex<SessionSnapshot>,
+    reason: SessionStartReason,
+    previous_session_file: Option<PathBuf>,
+) -> Result<()> {
+    if !runtime.registry.has_session_lifecycle_hooks() {
+        return Ok(());
+    }
+    let read = || {
+        if args.resume_requires_existing() {
+            super::program_resume::snapshot_bound_session(args)
+        } else {
+            Session::snapshot(&args.session)
+        }
+    };
+    let mut initial = read()?;
+    if initial.host_binding().is_some() {
+        return Ok(());
+    }
+    let id = initial.session_id();
+    pi_rs::notify_worker_session_start(
+        &runtime.registry,
+        &mut initial,
+        LifecycleEvent::SessionStart {
+            reason,
+            previous_session_file,
+        },
+        args.tool_timeout(),
+        &mut |event| observe_snapshot(event, args.trace, snapshot),
+        args.terminal_managed_worker,
+        |write| {
+            if !write {
+                return read();
+            }
+            let session = if args.resume_requires_existing() {
+                super::program_resume::open_bound_session(args)?
+            } else {
+                Session::open_existing(&args.session)?
+            };
+            if session.session_id() == id && session.host_binding().is_none() {
+                refresh_snapshot(snapshot, &session);
+            }
+            Ok(session)
+        },
+    )
+    .await
 }
 
 async fn notify_session_lifecycle(args: &Cli, runtime: &runtime::Runtime, event: LifecycleEvent) {

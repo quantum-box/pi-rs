@@ -6976,7 +6976,12 @@ Idle session start, shutdown, and name-change notifications delivered through
 the session-owned lifecycle API also support custom entries. Single-command
 workbench startup and shutdown use this path. The owned SDK also exposes entry
 access to scoped startup and idle input callbacks through their session owner.
-Persistent workers and other callback types do not yet expose it.
+Terminal and RPC workers also expose both operations to `session_start`
+callbacks. Each request uses the current branch, and a write holds the journal
+lock only while the worker commits it. RPC publishes the new `entry_appended`
+event before acknowledging the append. Existing terminal UI actions remain
+available. Managed journals stay with their host. Persistent workers do not
+offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered
 by type, including entries appended earlier in the callback. Responses over
 8 MiB are rejected. An executable

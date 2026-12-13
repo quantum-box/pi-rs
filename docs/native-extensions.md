@@ -37,7 +37,11 @@ and restart. An SDK host can also call `AgentSession::append_custom_entry`.
 [`bookmark_entry.rs`](../crates/extensions/examples/bookmark_entry.rs) shows an
 executable extension. Session-owned resource discovery callbacks can also call
 `ToolHost::append_entry` immediately and read active-branch entries through the
-host. Other callback and tool paths do not yet all expose these operations; see
+host. Terminal and RPC workers also offer both operations during `session_start`.
+Executable extensions opt in with `lifecycle_host_calls` and can use
+`list_custom_entries` and `append_entry` in the same callback. Each write is
+committed before acknowledgement. Other callback and tool paths do not yet
+all expose these operations. See
 the [native parity details](native-parity.md#active-run-native-custom-messages).
 
 Commands can also add messages to the next model context. Implement

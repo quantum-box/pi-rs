@@ -2121,6 +2121,114 @@ fn abort_cancels_queued_run_during_prestart() {
 }
 
 #[cfg(unix)]
+#[test]
+fn rpc_worker_start_reads_and_streams_one_custom_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("session.jsonl");
+    {
+        let mut session = pi_rs::Session::open(&journal).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        for kind in ["fixture", "other"] {
+            session
+                .append_custom_entry(pi_rs::CustomEntry {
+                    custom_type: kind.to_owned(),
+                    data: Some(json!(1)),
+                })
+                .unwrap();
+        }
+    }
+    let extension = root.path().join("startup.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, sys
+if '--pi-rs-extension-v1' in sys.argv:
+    request = json.load(sys.stdin)
+    result = None
+    if request['type'] == 'describe':
+        result = {'id':'startup','dependencies':[],'commands':[],'tools':[],
+                  'lifecycle_hook':True,'session_lifecycle_hook':True,'lifecycle_host_calls':True,
+                  'resource_discovery_hook':True}
+    elif request['type'] == 'discover_resources':
+        result = {'skillPaths':[],'promptPaths':[],'themePaths':[]}
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    frame = json.loads(sys.stdin.readline())
+    def call(**data):
+        print(json.dumps(data),flush=True)
+        return json.loads(sys.stdin.readline())['Ok']
+    def read():
+        return [row['entry']['data'] for row in call(type='list_custom_entries',custom_type='fixture')]
+    if frame['request']['event']['type'] == 'session_start':
+        assert frame['has_custom_entries'] and frame['has_custom_entry_read']
+        assert not frame['has_ui'] and not frame['has_custom_messages']
+        assert read() == [1]
+        assert call(type='append_entry',entry={'customType':'fixture','data':2}) is None
+        assert read() == [1,2]
+        import pathlib
+        pathlib.Path(__file__).with_suffix('.ok').touch()
+    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut rpc = Rpc::start_inner(
+        root.path(),
+        false,
+        &[
+            "--offline",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    // The discovery hook makes get_commands wait for startup.
+    let mut streamed = Vec::new();
+    for command in ["get_commands", "get_entries", "get_messages"] {
+        rpc.send(json!({"id":command,"type":command}));
+        loop {
+            let event = rpc.next();
+            if event["type"] == "entry_appended" && event["entry"]["customType"] == "fixture" {
+                streamed.push(event["entry"].clone());
+            }
+            assert_ne!(event["type"], "extension_error", "{event}");
+            if event["id"] != command {
+                continue;
+            }
+            assert_eq!(event["success"], true, "{event}");
+            match command {
+                "get_commands" => {
+                    assert!(extension.with_extension("ok").exists());
+                    assert_eq!(streamed.len(), 1, "{streamed:?}");
+                    assert_eq!(streamed[0]["data"], 2);
+                }
+                "get_entries" => {
+                    let entries: Vec<_> = event["data"]["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| e["customType"] == "fixture")
+                        .collect();
+                    assert_eq!(entries.len(), 2);
+                    assert_eq!(entries[0]["data"], 1);
+                    assert_eq!(entries[1], &streamed[0]);
+                }
+                _ => assert_eq!(event["data"]["messages"], json!([])),
+            }
+            break;
+        }
+    }
+    assert_eq!(streamed.len(), 1);
+    // The idle worker has not retained a journal lock.
+    drop(pi_rs::Session::open_existing(&journal).unwrap());
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
 fn startup_discovery_hook(root: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let extension = root.join("discovery.py");

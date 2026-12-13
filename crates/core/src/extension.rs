@@ -441,6 +441,12 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn has_ui(&self) -> bool {
+        self.messages.has_ui()
+    }
+    async fn ui(&self, request: crate::UiRequest) -> ExtensionResult<crate::UiResponse> {
+        self.messages.ui(request).await
+    }
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
         self.messages.call(name, arguments).await
     }
