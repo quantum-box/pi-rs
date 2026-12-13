@@ -58,6 +58,23 @@ or pass `false` to save the message without a turn. Native tools and supported
 callbacks can call `ToolHost::send_message` with steering, follow-up, next-turn,
 trigger-turn, or after-turn delivery. Supported callbacks and recovery behavior
 are listed in the [native parity details](native-parity.md#active-run-native-custom-messages).
+Use `ExtensionCommandAction::SendUserMessage` with an
+`ExtensionUserMessage` to submit an idle prompt with user role. Its content
+can be text or text and image blocks. The SDK runs it through
+`AgentSession::extension_command_and_run` or `invoke_registered_command`.
+Workbench also supports this command action in the terminal, print, JSON,
+and RPC modes.
+
+A command that returns only user inputs can opt into running during an active
+Workbench turn with `command_accepts_active_input`. For an executable
+extension, list the command names in the descriptor's `active_input_commands`.
+Every active submission must set `deliver_as` to `Steer` or `FollowUp`.
+Native tools can call `ToolHost::send_user_message` during a run. Executable
+tools receive the optional `has_user_messages` duplex capability and send
+a `send_user_message` frame with a `message` object. Its wire fields are
+`content` and optional `deliverAs`. Successful active host calls acknowledge
+either a durable queue entry or an input handled by an input hook.
+
 To render a displayed message in the terminal, advertise its type through
 `custom_message_renderer_types` and implement `render_custom_message`. The
 first extension in load order for that type receives the message including
@@ -700,6 +717,34 @@ pi -e ./target/debug/examples/parallel_read
 The `parallel_read` tool accepts a `paths` array and reads those files through
 the host's registered `read` tool.
 
+## Register tools at runtime
+
+Opt in with `supports_tool_registration_on_start` and call
+`host.register_tool(Arc::new(tool))` from `lifecycle_with_host` during
+`session_start`. To publish from an idle slash command, opt in
+with `supports_dynamic_tool_commands` and implement
+`command_effects_with_tool_registration`. Registration takes effect when the
+host accepts it. `host.tools()` and the SDK inventory can then see the tool.
+The callback's registration scope closes when the callback returns or times
+out.
+
+The host validates the tool name and object schema, rejects conflicts with
+other extensions and applies its active tool selection. The tool may replace
+an earlier registration from the same extension. Registration lives in
+memory. Recreate the definitions on a full reload as needed.
+
+Executables built with `serve_extension` use the same methods. Implement
+`resolve_tool` so a later process can reconstruct a dynamically named tool
+from its name. The binary checks that the resolved definition matches the
+registration before publishing it. Keep the executable behavior stable for
+that name across process invocations, or use the extension state supplied
+with execution. On the wire, executables advertise
+`dynamic_tool_registration_v1` for startup or `dynamic_tool_commands_v1` for
+idle commands. The host sets `has_tool_registration` when it accepts a
+`register_tool` frame containing the same tool object used by `Describe`.
+The `command_with_tool_registration_v1` request returns the classified
+command result.
+
 ## Create and install a native package
 
 ```sh
@@ -813,3 +858,24 @@ such as `previousSessionFile`, `entryId`, and `turnIndex`. Older executables
 that do not advertise this capability continue receiving the previous
 snake_case fields. New executables accept either format, and return tree
 decisions in the format requested by the host, so older hosts remain usable.
+
+## Recording external model usage
+
+A session-owned extension callback or tool can call
+`ToolHost::append_usage(UsageRecord { kind, provider, model, usage, note })`.
+Use it for model usage incurred outside the current session's messages, such
+as a subagent's separate run. `RecordedUsage` separates uncached input,
+output, cache reads and cache writes, and preserves the supplied total and
+cost breakdown. The call completes after the usage entry is committed.
+Use `supports_usage_records()` to check availability from a callback.
+
+Executable extensions using the duplex protocol receive `has_usage_records`
+when the host supports the call. Send an `append_usage` frame with a `record`
+field and wait for the ordinary result acknowledgement. The record uses Pi's
+field names, including `cacheRead`, `cacheWrite`, and `totalTokens`. Commands
+can return a `Usage { record }` action through the ordered command-effects API.
+
+The entry follows the active branch and stays out of model context. Session
+statistics, the terminal footer and the `/session` model breakdown include the
+recorded usage. Set `kind` to describe the source. The `cache_warm` kind uses
+the terminal's cache warming notice.

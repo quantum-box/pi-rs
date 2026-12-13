@@ -12,6 +12,10 @@ use crate::{
     CancellationToken, Error, ExtensionState, ModelRequest, Outcome, Result, ToolReply, ToolSpec,
 };
 
+mod tool_registration;
+pub(crate) use tool_registration::RegistrationScope;
+use tool_registration::{RegisteredTools, ToolSelection};
+
 pub type ExtensionResult<T> = std::result::Result<T, String>;
 
 /// Distinguishes a command's reported failure from failures contacting its host.
@@ -255,6 +259,9 @@ pub struct QueuedCustomMessage {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtensionCommandAction {
+    Usage {
+        record: UsageRecord,
+    },
     Entry {
         entry: CustomEntry,
     },
@@ -264,6 +271,10 @@ pub enum ExtensionCommandAction {
     /// Add a message and ask the host to start a model turn.
     TriggerMessage {
         message: CustomMessage,
+    },
+    /// Submit an idle command's input as a user prompt.
+    SendUserMessage {
+        message: crate::ExtensionUserMessage,
     },
 }
 
@@ -310,13 +321,115 @@ pub struct ExtensionResources {
 }
 
 pub(crate) struct SessionEntryHost {
+    pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) messages: Arc<dyn ToolHost>,
     pub(crate) entries: tokio::sync::mpsc::Sender<SessionEntryRequest>,
 }
 
+/// Model usage incurred outside the session's own messages.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageRecord {
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    pub usage: RecordedUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Pi usage counters, with uncached input counted separately from cache traffic.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total_tokens: u64,
+    pub cost: RecordedUsageCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
+}
+
+impl RecordedUsage {
+    pub fn input_with_cache(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedUsageCost {
+    #[serde(flatten)]
+    pub breakdown: crate::UsageCostBreakdown,
+    pub total: serde_json::Number,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_from_provider: Option<bool>,
+}
+
+impl RecordedUsageCost {
+    /// Cost used in session accounting. The original value remains in the wire record.
+    pub fn reported_total(&self) -> Option<f64> {
+        self.total
+            .as_f64()
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    }
+}
+
+pub(crate) enum SessionAppend {
+    Custom(CustomEntry),
+    Usage(Box<UsageRecord>, Option<CancellationToken>),
+}
+
+impl SessionAppend {
+    pub(crate) fn acknowledge(
+        self,
+        session: &mut crate::Session,
+        reply: tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+        on_commit: impl FnOnce(&crate::Session, &crate::Record),
+    ) -> Result<()> {
+        if reply.is_closed() {
+            return Ok(());
+        }
+        if matches!(self, Self::Custom(_))
+            && let Err(error) = session.ensure_settled()
+        {
+            return acknowledge_write(Err(error), reply, true);
+        }
+        let usage = matches!(self, Self::Usage(..));
+        let result = match self {
+            Self::Custom(entry) => session.append_custom_entry(entry),
+            Self::Usage(_, Some(scope)) if scope.is_cancelled() => Err(Error::Cancelled),
+            Self::Usage(record, _) => session.append_usage(*record).map(|_| ()),
+        };
+        if result.is_ok() {
+            on_commit(
+                session,
+                session.records().last().expect("appended session entry"),
+            );
+        }
+        acknowledge_write(result, reply, usage && session.ensure_writable().is_ok())
+    }
+}
+
+pub(crate) fn acknowledge_write(
+    result: Result<()>,
+    reply: tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+    recoverable: bool,
+) -> Result<()> {
+    let _ = reply.send(result.as_ref().map_err(ToString::to_string).copied());
+    if recoverable { Ok(()) } else { result }
+}
+
 pub(crate) enum SessionEntryRequest {
     Append(
-        CustomEntry,
+        SessionAppend,
         tokio::sync::oneshot::Sender<ExtensionResult<()>>,
     ),
     List(
@@ -366,10 +479,7 @@ pub(crate) async fn branch_custom_entries(
 async fn drive_session_entry_callback<F, T>(
     session: &mut crate::Session,
     observer: &mut crate::Observer<'_>,
-    mut incoming: tokio::sync::mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        tokio::sync::oneshot::Sender<ExtensionResult<()>>,
-    )>,
+    mut incoming: tokio::sync::mpsc::Receiver<crate::agent::CallbackWriteRequest>,
     mut entries: tokio::sync::mpsc::Receiver<SessionEntryRequest>,
     future: F,
 ) -> Result<T>
@@ -379,8 +489,8 @@ where
     enum Request {
         Entry(SessionEntryRequest),
         Message(
-            crate::QueuedCustomMessage,
-            tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+            crate::agent::CallbackWrite,
+            tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
         ),
     }
     tokio::pin!(future);
@@ -396,13 +506,7 @@ where
                 }
             } => match request {
             Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
-                if reply.is_closed() { continue; }
-                if let Err(error) = session.ensure_settled() {
-                    let _ = reply.send(Err(error.to_string()));
-                    continue;
-                }
-                let persisted = session.append_custom_entry(entry).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom entry"))));
-                match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                entry.acknowledge(session, reply, |_, record| observer(crate::Notification::Committed(record)))?;
             }
             Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
                 if reply.is_closed() { continue; }
@@ -414,12 +518,7 @@ where
                 }
             }
             Request::Message(input, reply) => {
-                let persisted = if matches!(input.delivery, CustomMessageDelivery::NextTurn | CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom message"))))
-                };
-                match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                input.acknowledge(session, observer, true, reply)?;
             }}
         }
     }
@@ -455,14 +554,32 @@ impl ToolHost for SessionEntryHost {
     }
     async fn append_entry(&self, entry: CustomEntry) -> ExtensionResult<()> {
         crate::journal::validate_custom_entry(&entry).map_err(|error| error.to_string())?;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.entries
-            .send(SessionEntryRequest::Append(entry, reply))
-            .await
-            .map_err(|_| "extension callback has finished".to_owned())?;
-        response
-            .await
-            .map_err(|_| "custom entry acknowledgement was lost".to_owned())?
+        self.append(SessionAppend::Custom(entry)).await
+    }
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            messages: self.messages.clone(),
+            entries: self.entries.clone(),
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        !self.entries.is_closed()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn append_usage(&self, record: UsageRecord) -> ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("extension callback has ended".into());
+        }
+        self.append(SessionAppend::Usage(
+            Box::new(record),
+            self.usage_scope.clone(),
+        ))
+        .await
     }
     fn supports_custom_entry_read(&self) -> bool {
         true
@@ -482,6 +599,19 @@ impl ToolHost for SessionEntryHost {
         response
             .await
             .map_err(|_| "custom entry response was lost".to_owned())?
+    }
+}
+
+impl SessionEntryHost {
+    async fn append(&self, entry: SessionAppend) -> ExtensionResult<()> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.entries
+            .send(SessionEntryRequest::Append(entry, reply))
+            .await
+            .map_err(|_| "extension callback has finished".to_owned())?;
+        response
+            .await
+            .map_err(|_| "custom entry acknowledgement was lost".to_owned())?
     }
 }
 
@@ -564,6 +694,16 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+    /// Whether this callback can publish tools for its owning extension.
+    fn supports_tool_registration(&self) -> bool {
+        false
+    }
+    /// Publish a tool immediately. Registering the same name replaces a tool
+    /// owned by this extension. The session host controls tool selection.
+    fn register_tool(&self, _tool: Arc<dyn Tool>) -> ExtensionResult<()> {
+        Err("tool registration is unavailable in this callback".into())
+    }
+
     /// Result schemas for callable tools that declare their programmatic output.
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
         BTreeMap::new()
@@ -607,6 +747,18 @@ pub trait ToolHost: Send + Sync {
     ) -> ExtensionResult<()> {
         Err("custom message delivery is unavailable".into())
     }
+    /// Whether this host can submit user input during the current run.
+    fn supports_user_messages(&self) -> bool {
+        false
+    }
+    /// Submit text and images as user input at the selected queue boundary.
+    /// The delivery mode is required during a run.
+    async fn send_user_message(
+        &self,
+        _message: crate::ExtensionUserMessage,
+    ) -> ExtensionResult<()> {
+        Err("user message delivery is unavailable".into())
+    }
     /// Whether this callback can persist non-message custom entries.
     fn supports_custom_entries(&self) -> bool {
         false
@@ -622,6 +774,14 @@ pub trait ToolHost: Send + Sync {
     /// callback returns.
     async fn append_entry(&self, _entry: CustomEntry) -> ExtensionResult<()> {
         Err("custom entry persistence is unavailable".into())
+    }
+    /// Whether this callback can record external model usage.
+    fn supports_usage_records(&self) -> bool {
+        false
+    }
+    /// Persist usage on the active branch without adding model context.
+    async fn append_usage(&self, _record: UsageRecord) -> ExtensionResult<()> {
+        Err("usage recording is unavailable".into())
     }
     /// Whether the host can read branch-local custom entries.
     fn supports_custom_entry_read(&self) -> bool {
@@ -649,6 +809,10 @@ pub trait ToolHost: Send + Sync {
         Err("keyed custom messages are unavailable".into())
     }
     /// Scope a callback host to the extension being invoked.
+    #[doc(hidden)]
+    fn with_callback_lifetime(&self, _lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        None
+    }
     fn for_extension(&self, _extension_id: &str) -> Option<Arc<dyn ToolHost>> {
         None
     }
@@ -1469,6 +1633,11 @@ pub trait Extension: Send + Sync {
 
     fn id(&self) -> &str;
 
+    /// Declare selectable virtual models when this native extension is registered.
+    fn virtual_models(&self) -> Vec<crate::VirtualModel> {
+        Vec::new()
+    }
+
     fn dependencies(&self) -> &[&str] {
         &[]
     }
@@ -1540,6 +1709,12 @@ pub trait Extension: Send + Sync {
         false
     }
 
+    /// Whether this command can be invoked while an agent run owns the session.
+    /// While active it may only return user input effects with explicit delivery.
+    fn command_accepts_active_input(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The default maps state-only and custom-entry commands to ordered effects.
     fn command_effects(
         &self,
@@ -1569,8 +1744,37 @@ pub trait Extension: Send + Sync {
             .map_err(CommandCallbackFailure::Callback)
     }
 
+    /// Opt in to publishing tools from the session-start callback host.
+    fn supports_tool_registration_on_start(&self) -> bool {
+        false
+    }
+
+    /// Opt in to commands that can register tools using their callback host.
+    fn supports_dynamic_tool_commands(&self) -> bool {
+        false
+    }
+
+    /// Invoke an opted-in command with an extension-scoped tool registrar.
+    fn command_effects_with_tool_registration(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        _host: Arc<dyn ToolHost>,
+    ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
+        self.command_effects_classified(name, arguments, previous)
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         Vec::new()
+    }
+
+    /// Resolve a tool by name for stateless executable-extension requests.
+    /// Executable extensions can override this to reconstruct dynamic tools.
+    fn resolve_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools()
+            .into_iter()
+            .find(|tool| tool.spec().name == name)
     }
 
     /// Opt in to receiving input before template expansion and model processing.
@@ -2392,6 +2596,8 @@ pub(crate) struct RegisteredTool {
     pub tool: Arc<dyn Tool>,
     pub spec: ToolSpec,
     pub constrained_sampling: Option<crate::ToolConstraint>,
+    pub dynamic: bool,
+    static_registration: Option<Arc<RegisteredTool>>,
     pub validator: jsonschema::Validator,
 }
 
@@ -2415,7 +2621,12 @@ pub trait RegistryRefresher: Send + Sync {
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
-    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
+    tools: Arc<RegisteredTools>,
+    dynamic_tool_selection: Option<Arc<ToolSelection>>,
+    dynamic_tool_advertisement: bool,
+    disable_dynamic_tools: bool,
+    filtered_tool_names: Arc<BTreeSet<String>>,
+    prompt_tool_revision: u64,
     active: Option<BTreeSet<String>>,
     pub(crate) ui: Option<Arc<dyn crate::ExtensionUi>>,
     refresher: Option<Arc<dyn RegistryRefresher>>,
@@ -2424,6 +2635,7 @@ pub struct Registry {
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
     branch_models: Arc<RwLock<BranchModels>>,
+    pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) host_system_prompt: Option<Arc<crate::journal::HostSystemPrompt>>,
@@ -2445,8 +2657,11 @@ impl Registry {
     }
 
     pub(crate) fn prepare_session_reload(&mut self, current: &Self) {
+        self.isolate_tool_runtime();
         self.branch_models = current.branch_models.clone();
         self.branch_reservations = current.branch_reservations.clone();
+        self.virtual_models.catalog = current.virtual_models.catalog.clone();
+        self.virtual_models.thinking = current.virtual_models.thinking.clone();
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
@@ -2458,9 +2673,10 @@ impl Registry {
         }
         if self.active.is_none() {
             self.active = current.active.as_ref().map(|active| {
+                let tools = self.tool_snapshot();
                 active
                     .iter()
-                    .filter(|name| self.tools.contains_key(*name))
+                    .filter(|name| tools.contains_key(*name))
                     .cloned()
                     .collect()
             });
@@ -2477,6 +2693,7 @@ impl Registry {
         let prompt = crate::journal::HostSystemPrompt::new(preamble, sections);
         let rendered = prompt.rendered.clone();
         self.host_system_prompt = Some(Arc::new(prompt));
+        self.prompt_tool_revision = self.tools.revision();
         rendered
     }
 
@@ -2484,7 +2701,7 @@ impl Registry {
     pub fn tool_renderers(&self) -> crate::ToolRendererRegistry {
         crate::ToolRendererRegistry {
             extensions: self.extensions.clone(),
-            tools: self.tools.clone(),
+            tools: self.tool_snapshot(),
         }
     }
 
@@ -2789,6 +3006,11 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        let virtual_client = self
+            .virtual_models
+            .get(provider, name)
+            .cloned()
+            .map(|client| client as Arc<dyn crate::Model>);
         let key = (Some(session_id), Some(provider.to_owned()), name.to_owned());
         let reservation_key = (session_id, provider.to_owned(), name.to_owned());
         {
@@ -2797,10 +3019,12 @@ impl Registry {
                 .write()
                 .expect("branch reservations");
             let models = self.branch_models.read().expect("branch models");
-            let existing = models.named.get(&key);
+            let existing = virtual_client
+                .as_ref()
+                .or_else(|| models.named.get(&key).map(|(client, _)| client));
             if reservations.contains_key(&reservation_key)
                 || reservations.contains_key(&(session_id, String::new(), String::new()))
-                || existing.is_some_and(|(existing, _)| !Arc::ptr_eq(existing, &model))
+                || existing.is_some_and(|existing| !Arc::ptr_eq(existing, &model))
                 || (require_existing && existing.is_none())
             {
                 return Err(Error::Config(format!(
@@ -2819,7 +3043,7 @@ impl Registry {
             .read()
             .expect("branch reservations");
         let revoked = reservations.get(&_reservation.key) == Some(&true);
-        if !revoked {
+        if !revoked && virtual_client.is_none() {
             self.branch_models
                 .write()
                 .expect("branch models")
@@ -2899,6 +3123,11 @@ impl Registry {
             name.trim().is_empty() || provider.as_ref().is_some_and(|p| p.trim().is_empty())
         }) {
             return Err(Error::Config("provider or model name is empty".into()));
+        }
+        for (provider, name, _) in &bindings {
+            if let Some(provider) = provider {
+                self.ensure_physical_identity(provider, name)?;
+            }
         }
         let session_id = reservation.key.0;
         if let Some((provider, name, client)) = guarded
@@ -3004,6 +3233,13 @@ impl Registry {
         Ok((result, revoked))
     }
 
+    fn ensure_physical_identity(&self, provider: &str, name: &str) -> Result<()> {
+        if self.virtual_models.get(provider, name).is_some() {
+            return Err(Error::Config(format!("duplicate model {provider}/{name}")));
+        }
+        Ok(())
+    }
+
     /// Register a session-specific provider client and its effective run limits.
     pub fn register_session_provider_model_with_limits(
         &self,
@@ -3016,6 +3252,7 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        self.ensure_physical_identity(provider, name)?;
         let reservations = self
             .branch_reservations
             .read()
@@ -3041,6 +3278,11 @@ impl Registry {
         provider: &str,
         name: &str,
     ) -> Option<(Arc<dyn crate::Model>, Option<crate::Limits>)> {
+        // Older registry snapshots can still update the shared physical map.
+        // A virtual declaration is authoritative in the current snapshot.
+        if let Some(model) = self.virtual_models.get(provider, name) {
+            return Some((model.clone(), None));
+        }
         self.branch_models
             .read()
             .expect("branch models")
@@ -3214,7 +3456,9 @@ impl Registry {
                 let (sender, incoming) = tokio::sync::mpsc::channel(32);
                 let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
                 let host = Arc::new(SessionEntryHost {
+                    usage_scope: None,
                     messages: Arc::new(crate::agent::LifecycleMessageHost {
+                        usage_scope: None,
                         sender,
                         idle: true,
                         classifier: self.classifier.clone(),
@@ -3322,7 +3566,9 @@ impl Registry {
             let (sender, incoming) = tokio::sync::mpsc::channel(32);
             let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
             let host = Arc::new(SessionEntryHost {
+                usage_scope: None,
                 messages: Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
                     sender,
                     idle: true,
                     classifier: self.classifier.clone(),
@@ -3577,13 +3823,75 @@ impl Registry {
         prepare_input(&self.extensions, event, states).await
     }
 
+    /// Run input hooks while the caller services writes to the session.
+    pub async fn prepare_input_in_session(
+        &self,
+        event: InputEvent,
+        session: &mut crate::Session,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<Option<InputEvent>> {
+        let states = session.extension_states();
+        let (sender, incoming) = tokio::sync::mpsc::channel(32);
+        let (entries, entry_requests) = tokio::sync::mpsc::channel(32);
+        let host = Arc::new(SessionEntryHost {
+            usage_scope: None,
+            messages: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
+                classifier: self.classifier.clone(),
+                idle: true,
+                sender,
+            }),
+            entries,
+        });
+        drive_session_entry_callback(
+            session,
+            observer,
+            incoming,
+            entry_requests,
+            self.prepare_input_with_host(event, &states, host),
+        )
+        .await?
+    }
+
+    /// Run queued input hooks while the owner of the session services usage writes.
+    #[doc(hidden)]
+    pub async fn prepare_queued_input(
+        &self,
+        event: InputEvent,
+        states: &ExtensionStates,
+        inputs: tokio::sync::mpsc::Sender<crate::AgentInput>,
+        session_id: uuid::Uuid,
+        run: CancellationToken,
+    ) -> Result<Option<InputEvent>> {
+        let host = Arc::new(crate::sdk::InputMessageHost {
+            classifier: self.classifier.clone(),
+            input: inputs,
+            session_id: Some(session_id),
+            custom_messages: false,
+            run: run.clone(),
+            callback: None,
+        });
+        self.prepare_input_with_host_scoped(event, states, host, &run)
+            .await
+    }
+
     pub(crate) async fn prepare_input_with_host(
         &self,
         event: InputEvent,
         states: &ExtensionStates,
         host: Arc<dyn ToolHost>,
     ) -> Result<Option<InputEvent>> {
-        prepare_input_inner(&self.extensions, event, states, Some(host)).await
+        prepare_input_with_host(&self.extensions, event, states, host).await
+    }
+
+    pub(crate) async fn prepare_input_with_host_scoped(
+        &self,
+        event: InputEvent,
+        states: &ExtensionStates,
+        host: Arc<dyn ToolHost>,
+        parent: &CancellationToken,
+    ) -> Result<Option<InputEvent>> {
+        prepare_input_inner(&self.extensions, event, states, Some(host), Some(parent)).await
     }
 
     pub fn set_refresher(&mut self, refresher: Arc<dyn RegistryRefresher>) {
@@ -3601,6 +3909,67 @@ impl Registry {
             Some(refresher) => refresher.refresh_for_dispatch(self).await,
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn resolve_extension_command<'a>(
+        &self,
+        input: &'a str,
+    ) -> Option<(RegisteredCommand, &'a str)> {
+        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let name = name.strip_prefix('/')?;
+        let command = self
+            .registered_commands()
+            .into_iter()
+            .find(|command| command.invocation_name == name)?;
+        Some((command, arguments.trim_start()))
+    }
+
+    /// Whether the host needs to process active user input commands off its input reader.
+    pub fn has_active_input_commands(&self) -> bool {
+        self.extensions.iter().any(|extension| {
+            extension
+                .command_names()
+                .into_iter()
+                .any(|name| extension.command_accepts_active_input(name))
+        })
+    }
+
+    /// Dispatch an opted-in user input command against a snapshot of branch state.
+    /// The caller submits the resulting inputs through the session owner.
+    pub fn active_input_command(
+        &self,
+        input: &str,
+        states: &ExtensionStates,
+    ) -> crate::Result<Option<Vec<InputEvent>>> {
+        let Some((command, arguments)) = self.resolve_extension_command(input) else {
+            return Ok(None);
+        };
+        let Some(extension) = self.extensions.iter().find(|extension| {
+            extension.id() == command.extension_id
+                && extension.command_accepts_active_input(&command.name)
+        }) else {
+            return Ok(None);
+        };
+        let effects = hook(
+            extension.as_ref(),
+            extension.command_effects(&command.name, arguments, states.get(&command.extension_id)),
+        )?;
+        if effects.state.is_some() {
+            return Err(Error::Config(
+                "active input commands cannot update extension state".into(),
+            ));
+        }
+        effects
+            .actions
+            .into_iter()
+            .map(|action| match action {
+                ExtensionCommandAction::SendUserMessage { message } => message.into_input(true),
+                _ => Err(Error::Config(
+                    "active input commands can only submit user messages".into(),
+                )),
+            })
+            .collect::<crate::Result<_>>()
+            .map(Some)
     }
 
     /// Resolve command collisions in extension registration order, as Pi does.
@@ -3701,7 +4070,20 @@ impl Registry {
 
     /// Restrict the advertised and executable tools while retaining extension hooks.
     pub fn retain_tools(&mut self, mut keep: impl FnMut(&ToolSpec) -> bool) {
-        self.tools.retain(|_, tool| keep(&tool.spec));
+        let snapshot = self.tool_snapshot();
+        let removed = snapshot
+            .values()
+            .filter(|tool| !keep(&tool.spec))
+            .map(|tool| tool.spec.name.clone())
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            Arc::make_mut(&mut self.filtered_tool_names).extend(removed.iter().cloned());
+            Arc::make_mut(&mut self.tools).edit(|tools| {
+                for name in removed {
+                    tools.remove(&name);
+                }
+            });
+        }
     }
 
     /// Select model-facing tools while retaining callable tools for orchestration.
@@ -3711,10 +4093,11 @@ impl Registry {
             return Err(Error::Config("active tool is not registered".into()));
         }
         self.active = Some(names);
+        self.dynamic_tool_advertisement = false;
         Ok(())
     }
     pub fn active_tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
@@ -3723,7 +4106,7 @@ impl Registry {
     /// Registered declarations selected for model advertisement. These are
     /// requests to the provider, not evidence of the provider's decision.
     pub fn active_tool_declarations(&self) -> Vec<crate::ToolDeclaration> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter(|(name, tool)| self.tool_is_active(name, tool))
             .map(|(_, tool)| crate::ToolDeclaration {
@@ -3742,26 +4125,28 @@ impl Registry {
             .map(|spec| crate::ToolDeclaration {
                 spec: spec.clone(),
                 constrained_sampling: self
-                    .tools
-                    .get(&spec.name)
+                    .tool(&spec.name)
                     .and_then(|tool| tool.constrained_sampling.clone()),
             })
             .collect()
     }
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|tool| tool.spec.clone()).collect()
+        self.tool_snapshot()
+            .values()
+            .map(|tool| tool.spec.clone())
+            .collect()
     }
 
     /// Names offered to nested tool calls, ordered by name. Inactive tools
     /// remain registered for orchestration. Host policies still apply at dispatch.
     pub fn callable_tool_names(&self) -> Vec<String> {
-        self.tools.keys().cloned().collect()
+        self.tool_snapshot().keys().cloned().collect()
     }
 
     /// Output schemas declared for programmatic calls, keyed by registered name.
     /// Queries each tool just as the scheduler does when preparing a turn.
     pub fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter_map(|(name, registered)| {
                 registered
@@ -3775,7 +4160,7 @@ impl Registry {
     /// Return each registered tool's owner and model-advertisement status.
     /// The result is ordered by tool name and includes inactive tools.
     pub fn registered_tool_info(&self) -> Vec<RegisteredToolInfo> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .map(|(name, tool)| self.tool_info(name, tool))
             .collect()
@@ -3783,27 +4168,32 @@ impl Registry {
 
     /// Look up a configured tool by its exact registered name, including inactive tools.
     pub fn registered_tool(&self, name: &str) -> Option<RegisteredToolInfo> {
-        self.tools.get(name).map(|tool| self.tool_info(name, tool))
+        self.tool(name).map(|tool| self.tool_info(name, &tool))
     }
 
     fn tool_is_active(&self, name: &str, tool: &RegisteredTool) -> bool {
         tool.tool.is_model_declarable()
-            && self
-                .active
+            && if let Some(select) = self
+                .dynamic_tool_selection
                 .as_ref()
-                .is_none_or(|active| active.contains(name))
+                .filter(|_| tool.dynamic && self.dynamic_tool_advertisement)
+            {
+                select(&tool.spec) == Some(true)
+            } else {
+                self.active
+                    .as_ref()
+                    .is_none_or(|active| active.contains(name))
+            }
     }
 
     /// Whether the registered implementation can reach other tools.
     pub fn tool_reaches_tools(&self, name: &str) -> bool {
-        self.tools
-            .get(name)
+        self.tool(name)
             .is_some_and(|tool| tool.tool.reaches_tools())
     }
 
     pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {
-        self.tools
-            .get(name)
+        self.tool(name)
             .is_some_and(|tool| tool.tool.is_model_declarable())
     }
 
@@ -3833,11 +4223,11 @@ impl Registry {
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tool_snapshot().contains_key(name)
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.tools
+        self.tool_snapshot()
             .values()
             .all(|tool| tool.tool.execution() == ToolExecution::ParallelRead)
     }
@@ -3848,17 +4238,21 @@ impl Registry {
         let mut tools = BTreeMap::new();
         for name in names {
             let tool = self
-                .tools
-                .get(name)
+                .tool(name)
                 .filter(|tool| tool.tool.execution() == ToolExecution::ParallelRead)
                 .ok_or_else(|| {
                     Error::Config("review requested a tool outside the read-only profile".into())
                 })?;
-            tools.insert(name.clone(), tool.clone());
+            tools.insert(name.clone(), tool);
         }
         Ok(Self {
             extensions: self.extensions.clone(),
-            tools,
+            tools: Arc::new(RegisteredTools::from(tools)),
+            dynamic_tool_selection: None,
+            dynamic_tool_advertisement: false,
+            disable_dynamic_tools: true,
+            filtered_tool_names: self.filtered_tool_names.clone(),
+            prompt_tool_revision: 0,
             active: None,
             ui: self.ui.clone(),
             refresher: None,
@@ -3867,6 +4261,7 @@ impl Registry {
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
             branch_models: self.branch_models.clone(),
+            virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
             classifier: None,
             host_system_prompt: None,
@@ -3901,10 +4296,9 @@ impl Registry {
             )));
         }
         self.extensions.remove(index);
-        self.tools.retain(|_, tool| tool.owner != id);
-        if let Some(active) = &mut self.active {
-            active.retain(|name| self.tools.contains_key(name));
-        }
+        self.virtual_models.remove(id);
+        self.remove_owned_tools(id);
+        self.prune_active_tools();
         if self
             .registered_mcp_servers()
             .iter()
@@ -3929,6 +4323,7 @@ impl Registry {
         };
         let mut candidate = self.clone();
         candidate.extensions.remove(index);
+        candidate.virtual_models.remove(extension.id());
         if candidate
             .registered_mcp_servers()
             .iter()
@@ -3938,15 +4333,11 @@ impl Registry {
             runtime.registrations_mut().remove_owner(extension.id());
             candidate.mcp_servers = Arc::new(runtime);
         }
-        candidate
-            .tools
-            .retain(|_, tool| tool.owner != extension.id());
+        candidate.remove_owned_tools(extension.id());
         candidate.register(extension)?;
         let replacement = candidate.extensions.pop().expect("registered extension");
         candidate.extensions.insert(index, replacement);
-        if let Some(active) = &mut candidate.active {
-            active.retain(|name| candidate.tools.contains_key(name));
-        }
+        candidate.prune_active_tools();
         *self = candidate;
         Ok(true)
     }
@@ -3954,10 +4345,9 @@ impl Registry {
     /// Remove an extension and its declarations. The caller owns its shutdown.
     pub fn unregister(&mut self, id: &str) {
         self.extensions.retain(|extension| extension.id() != id);
-        self.tools.retain(|_, tool| tool.owner != id);
-        if let Some(active) = &mut self.active {
-            active.retain(|name| self.tools.contains_key(name));
-        }
+        self.virtual_models.remove(id);
+        self.remove_owned_tools(id);
+        self.prune_active_tools();
     }
 
     pub fn register(&mut self, extension: Arc<dyn Extension>) -> Result<()> {
@@ -4000,40 +4390,21 @@ impl Registry {
                 "extension {id:?} has invalid or duplicate commands"
             )));
         }
+        let current = self.tool_snapshot();
         let mut tools = BTreeMap::new();
         for tool in extension.tools() {
-            let spec = tool.spec();
-            let constrained_sampling = tool.constrained_sampling();
-            let name = &spec.name;
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                || self.tools.contains_key(name)
-                || tools.contains_key(name)
-            {
+            let registered = RegisteredTool::new(id, tool, false)?;
+            let name = &registered.spec.name;
+            if current.contains_key(name) || tools.contains_key(name) {
                 return Err(Error::Config(format!(
                     "invalid or duplicate tool name {name:?}"
                 )));
             }
-            if spec.parameters.get("type").and_then(Value::as_str) != Some("object") {
-                return Err(Error::Config(format!(
-                    "tool {name} requires an object schema"
-                )));
-            }
-            let validator = jsonschema::validator_for(&spec.parameters)
-                .map_err(|_| Error::Config(format!("invalid JSON Schema for {name}")))?;
-            tools.insert(
-                name.clone(),
-                Arc::new(RegisteredTool {
-                    owner: extension.id().to_owned(),
-                    tool,
-                    spec,
-                    constrained_sampling,
-                    validator,
-                }),
-            );
+            tools.insert(name.clone(), Arc::new(registered));
+        }
+        let mut virtual_models = self.virtual_models.clone();
+        for model in extension.virtual_models() {
+            virtual_models.register(id, model)?;
         }
         if !self.omit_mcp_declarations {
             let servers = extension.mcp_server_declarations();
@@ -4049,7 +4420,10 @@ impl Registry {
                 self.mcp_servers = Arc::new(runtime);
             }
         }
-        self.tools.extend(tools);
+        if !tools.is_empty() {
+            Arc::make_mut(&mut self.tools).edit(|current| current.extend(tools));
+        }
+        self.virtual_models = virtual_models;
         self.extensions.push(extension);
         Ok(())
     }
@@ -4060,7 +4434,7 @@ pub(crate) async fn prepare_input(
     event: InputEvent,
     states: &ExtensionStates,
 ) -> Result<Option<InputEvent>> {
-    prepare_input_inner(extensions, event, states, None).await
+    prepare_input_inner(extensions, event, states, None, None).await
 }
 
 pub(crate) async fn prepare_input_with_host(
@@ -4069,7 +4443,7 @@ pub(crate) async fn prepare_input_with_host(
     states: &ExtensionStates,
     host: Arc<dyn ToolHost>,
 ) -> Result<Option<InputEvent>> {
-    prepare_input_inner(extensions, event, states, Some(host)).await
+    prepare_input_inner(extensions, event, states, Some(host), None).await
 }
 
 async fn prepare_input_inner(
@@ -4077,6 +4451,7 @@ async fn prepare_input_inner(
     mut event: InputEvent,
     states: &ExtensionStates,
     host: Option<Arc<dyn ToolHost>>,
+    parent: Option<&CancellationToken>,
 ) -> Result<Option<InputEvent>> {
     for extension in extensions
         .iter()
@@ -4086,11 +4461,17 @@ async fn prepare_input_inner(
         let response = crate::sdk::scope_extension_callback(owner, async {
             match &host {
                 Some(host) => {
+                    let lifetime =
+                        parent.map_or_else(CancellationToken::new, CancellationToken::child_token);
+                    let _revoke = lifetime.clone().drop_guard();
+                    let scoped = host
+                        .with_callback_lifetime(lifetime)
+                        .unwrap_or_else(|| host.clone());
                     extension
                         .input_with_host(
                             &event,
                             states.get(extension.id()),
-                            crate::sdk::scope_callback_host(host.clone()),
+                            crate::sdk::scope_callback_host(scoped),
                         )
                         .await
                 }

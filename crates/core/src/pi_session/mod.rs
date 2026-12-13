@@ -287,6 +287,52 @@ mod tests {
     }
 
     #[test]
+    fn sdk_branch_export_preserves_only_the_selected_usage_records() {
+        let session = session();
+        let mut journal = session.journal().unwrap();
+        journal
+            .append_user_with_images("shared prompt".into(), vec![], None)
+            .unwrap();
+        let parent = journal.head();
+        let usage = json!({
+            "input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4,
+            "cacheWrite1h": 2, "reasoning": 1, "imageOutput": 1, "totalTokens": 10,
+            "cost": {"input": 0, "output": 0.25, "cacheRead": 0, "cacheWrite": 0,
+                     "total": 0.25, "totalFromProvider": true}
+        });
+        let mut leaves = Vec::new();
+        for note in ["first branch", "second branch"] {
+            journal.checkout(parent).unwrap();
+            let record = serde_json::from_value(json!({
+                "kind": "delegate", "provider": "fixture", "model": "child",
+                "note": note, "usage": usage
+            }))
+            .unwrap();
+            leaves.push((journal.append_usage(record).unwrap().id, note));
+        }
+        assert_eq!(journal.statistics().tokens.total, 20);
+        drop(journal);
+
+        for (leaf, note) in leaves {
+            session.journal().unwrap().checkout(leaf).unwrap();
+            let export = session.export_branch_jsonl().unwrap();
+            let entries: Vec<Value> = export
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(entries.len(), 3, "{export}");
+            assert_eq!(entries[1]["message"]["role"], "user");
+            assert_eq!(entries[2]["type"], "usage");
+            assert_eq!(entries[2]["parentId"], entries[1]["id"]);
+            assert_eq!(entries[2]["kind"], "delegate");
+            assert_eq!(entries[2]["provider"], "fixture");
+            assert_eq!(entries[2]["model"], "child");
+            assert_eq!(entries[2]["note"], note);
+            assert_eq!(entries[2]["usage"], usage);
+        }
+    }
+
+    #[test]
     fn sdk_branch_export_denies_managed_journals() {
         let session = session();
         session

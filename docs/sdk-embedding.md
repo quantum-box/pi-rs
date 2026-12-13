@@ -380,6 +380,30 @@ workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
 
+## Switch sessions with extension hooks
+
+On an idle `AgentSession`, call `new_session_with_hooks(builder, destination)`
+to start a fresh session, or `switch_session_with_hooks(builder, path)` to
+resume an existing native journal. For a new session, pass `None` for
+in-memory storage or `Some(path)` for an unused journal path. The host chooses
+the path and supplies the new session's model clients, extensions and UI in
+the `SessionBuilder`.
+
+The current session receives `session_before_switch` before any destination
+journal I/O. An extension veto returns `Error::Cancelled` and leaves the
+current session active. Destination preparation errors also leave it active.
+After the replacement is installed, the SDK shuts down the source and
+starts the destination with the corresponding `new` or `resume` lifecycle
+reason. Errors or cancellation during that final step leave the replacement
+installed. A subsequent `start().await` or operation that starts the session
+can finish pending startup.
+
+After replacement, take new controls and event subscriptions from the
+`AgentSession`. A Tauri host that keeps a cloned control outside its session
+mutex can rebind it when the session changes. Keep the builder and path
+selection in the Rust backend so the host retains control of credentials
+and journal access.
+
 ## Fork picker
 
 Call `AgentSession::fork_messages()` to get the original text of user messages
@@ -489,6 +513,23 @@ checkout, fork, or reopen, and returns `off` when no level is set. The
 call requires a resolved model binding and a ready journal and makes no model
 request. A Tauri command can call it while holding the host's session lock.
 
+Use `session.thinking_options(&catalog)?` for a single serializable picker
+snapshot. Pass the host's current catalog. A Tauri command can return
+`Option<SessionThinkingOptions>` directly. A provider-less selection or a
+model outside the catalog returns `None`. An unavailable session or an
+unreconciled model returns the same error as `thinking_level()`.
+
+The result preserves the effective `level` even if the catalog has changed.
+The `provider` and `model` identify the selection. `supportsThinking` reflects
+the optional reasoning flag. When `levelsDeclared` is true, `levels` keeps
+the host's order, including an empty list. Otherwise a known reasoning
+flag gives Pi's display defaults of `off` through `high` or just `off` for a
+non-reasoning model. An unknown flag without a list yields `null` for
+`levels`. These defaults leave `catalog.thinking_levels` unchanged.
+Check the host's binding policy before enabling choices. In particular,
+a reasoning model from a file still needs a declared map for
+`ModelFileSnapshot::bind_thinking`.
+
 `AgentSession::set_thinking_level` and `cycle_thinking_level` use
 `ThinkingLevelCapabilities` for the current registered provider and model.
 For a legacy provider-less selection, select an explicit provider model first.
@@ -519,8 +560,9 @@ thinking level or model. The dedicated subscription returns a serializable
 including a model switch that changes the effective level. The SDK publishes
 before selection hooks and supports subscribers in sessions without extensions.
 A clamp to the current level and a rejected selection produce no update.
-After a binding is revoked during a journal write, an authorized replacement
-is compared with the effective level in use before the revocation.
+After a binding is revoked during a journal write, the subscription and the
+`thinking_level_select` hook compare an authorized replacement with the
+same effective level in use before the revocation.
 
 Tauri hosts can forward the event over an IPC channel and Rust hosts targeting
 WASM can consume the same subscription. Read the active selection for initial
