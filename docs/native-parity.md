@@ -365,7 +365,8 @@ conversation branch.
 Model-generated compaction summaries include Pi-style `read-files` and
 `modified-files` sections for projected `read`, `write`, and `edit` calls in
 the summarized prefix, including native nested calls and Pi JSONL
-`toolResult.nestedCalls` from verified imports of visible tool results.
+`toolResult.nestedCalls` from verified imports of visible tool results,
+including results kept by a prior compaction that discarded their assistant.
 Only nested calls with a recorded, nonempty string `arguments.path` contribute,
 regardless of the completeness flag or call status. Modified files are
 excluded from the read-only list. Paths are deduplicated and sorted using
@@ -5259,11 +5260,11 @@ Pi's treatment of unsuccessful responses.
 Model metadata can retain an optional USD total, preserving old journals that
 omit it. Pi imports preserve the reported total for assistant and tool-result
 messages, standalone usage, compaction and branch summaries. Session statistics
-sum each measured request once across all branches and exclude a duplicate
-imported usage completion immediately following its tool result. When a Pi
+sum each measured request once across all branches and exclude duplicate
+imported usage completions before or after their tool result. When a Pi
 source supplies only cost components, statistics recover their sum after
-verifying the conversion against that source. A duplicate after a verified
-tool result leaves other verified costs in the subtotal. Missing prices,
+verifying the conversion against that source with the same duplicate filter.
+Other verified costs remain in the subtotal. Missing prices,
 invalid negative prices or unconfirmed usage keep the total unknown. An empty
 session has zero recorded cost.
 

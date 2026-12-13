@@ -999,24 +999,25 @@ pub(crate) fn validate_conversions(
     session: &crate::Session,
     relevant: &std::collections::HashSet<u64>,
 ) -> Result<BTreeMap<u64, u64>> {
-    validate_conversions_inner(session, relevant, true)
+    validate_conversions_inner(session, relevant, None)
 }
 
-/// Verify conversions for statistics, which already excludes duplicate usage.
-/// Extra completions after a tool result do not change its verified conversion.
+/// Replay with the same duplicate tool usage that statistics excludes.
 pub(crate) fn validate_conversions_for_cost_recovery(
     session: &crate::Session,
     relevant: &std::collections::HashSet<u64>,
+    duplicates: &BTreeMap<u64, u64>,
 ) -> Result<BTreeMap<u64, u64>> {
-    validate_conversions_inner(session, relevant, false)
+    validate_conversions_inner(session, relevant, Some(duplicates))
 }
 
 fn validate_conversions_inner(
     session: &crate::Session,
     relevant: &std::collections::HashSet<u64>,
-    reject_trailing_tool_usage_duplicates: bool,
+    duplicates: Option<&BTreeMap<u64, u64>>,
 ) -> Result<BTreeMap<u64, u64>> {
     let records = session.records();
+    let duplicate_of = |id| duplicates.and_then(|ids| ids.get(&id)).copied();
     let sources: Vec<_> = records
         .iter()
         .filter(
@@ -1345,11 +1346,26 @@ fn validate_conversions_inner(
             |ancestor, parent| is_ancestor(ancestor as u64, parent as u64),
         )?;
         let mut count = events.len() as u64;
+        // A tool-result conversion can have duplicate usage completions between
+        // its original usage and its typed result. Keep physical IDs for the
+        // result and all subsequent source references.
+        let usage_id = record.id + 1;
+        let extra_usage = records
+            .get(usage_id as usize..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|actual| duplicate_of(actual.id) == Some(usage_id))
+            .count() as u64;
+        let conversion_id = |offset: usize| {
+            record.id + offset as u64 + 1 + if offset == 0 { 0 } else { extra_usage }
+        };
+        let conversion_parent =
+            |actual: &crate::Record| actual.parent.map(|id| duplicate_of(id).unwrap_or(id));
         if marker.is_none() {
             let mut local_ids = PersistentMap::new();
             let mut local_reverse = PersistentMap::new();
             let mut parent = record.id;
-            let mut matches = count <= records.len() as u64 - record.id;
+            let mut matches = count + extra_usage <= records.len() as u64 - record.id;
             for (offset, event) in
                 events
                     .iter()
@@ -1364,8 +1380,8 @@ fn validate_conversions_inner(
                     matches = false;
                     break;
                 }
-                let actual = &records[record.id as usize + offset];
-                if actual.parent != Some(parent)
+                let actual = &records[(conversion_id(offset) - 1) as usize];
+                if conversion_parent(actual) != Some(parent)
                     || actual.timestamp != record.timestamp
                     || actual.run_id.is_some()
                     || matches!(
@@ -1420,7 +1436,7 @@ fn validate_conversions_inner(
                 // append a timestamp-distinct native selection directly.
                 count = 0;
                 verified.insert(record.id, 0);
-            } else if relevant.contains(&record.id) {
+            } else if relevant.contains(&record.id) || extra_usage != 0 {
                 return Err(Error::Session(
                     "ambiguous legacy imported Pi conversion provenance".into(),
                 ));
@@ -1429,7 +1445,9 @@ fn validate_conversions_inner(
         if needed.contains(&record.id)
             && let Some(marker) = marker
         {
-            if marker.as_u64() != Some(count) || count > records.len() as u64 - record.id {
+            if marker.as_u64() != Some(count)
+                || count + extra_usage > records.len() as u64 - record.id
+            {
                 return Err(Error::Session(
                     "invalid imported Pi conversion provenance".into(),
                 ));
@@ -1444,8 +1462,8 @@ fn validate_conversions_inner(
                         "cannot verify imported Pi tool operation identity".into(),
                     ));
                 }
-                let actual = &records[record.id as usize + offset];
-                if actual.parent != Some(parent)
+                let actual = &records[(conversion_id(offset) - 1) as usize];
+                if conversion_parent(actual) != Some(parent)
                     || actual.timestamp != record.timestamp
                     || actual.run_id.is_some()
                     || matches!(
@@ -1463,7 +1481,7 @@ fn validate_conversions_inner(
             }
             verified.insert(record.id, count);
         }
-        if reject_trailing_tool_usage_duplicates
+        if duplicates.is_none()
             && entry["type"] == "message"
             && entry["message"]["role"] == "toolResult"
             && entry["message"]["usage"].is_object()
@@ -1491,10 +1509,10 @@ fn validate_conversions_inner(
                     | Event::ToolReconciled { .. }
                     | Event::ImportedUnattributedToolResult { .. }
             ) {
-                branch.context_target = Some(record.id + offset as u64 + 1);
+                branch.context_target = Some(conversion_id(offset));
             }
         }
-        branch.head = record.id + count;
+        branch.head = record.id + count + extra_usage;
         branch.ancestry_index = record.id as usize;
         if let Some(name) = source_names.get(&record.id) {
             branches.insert(

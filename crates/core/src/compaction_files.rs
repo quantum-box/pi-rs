@@ -33,10 +33,11 @@ impl FileOperations {
     pub(crate) fn collect(session: &Session, boundary: Option<u64>) -> Result<Self> {
         let branch = session.branch();
         let mut files = Self::default();
-        if let Some(previous) = branch
+        let previous = branch
             .iter()
             .rev()
-            .find(|record| matches!(record.event, Event::Compacted { .. }))
+            .find(|record| matches!(record.event, Event::Compacted { .. }));
+        if let Some(previous) = previous
             && let Some(metadata) = session.record_metadata(previous.id)
             && (metadata["fromExtension"] != true || metadata["nativeGeneratedFileDetails"] == true)
         {
@@ -63,7 +64,6 @@ impl FileOperations {
                 if format == "pi" && entry["type"] == "session")
         });
         let mut stack = Vec::new();
-        let mut imported_results = Vec::new();
         for (source, message) in messages
             .iter()
             .filter(|(id, _)| boundary.is_none_or(|cut| *id < cut))
@@ -80,28 +80,34 @@ impl FileOperations {
                 ) => stack.push(*operation_id),
                 _ => {}
             }
-            if import_header.is_some_and(|header| header.id < *source)
-                && (matches!(message, Message::Tool { .. })
-                    || matches!(record.event, Event::ImportedUnattributedToolResult { .. }))
-                && let Some((source_id, calls)) = imported_nested_calls(session, record)
-            {
-                imported_results.push((source_id, *source, calls));
-            }
         }
-        if !imported_results.is_empty() {
-            let sources = imported_results.iter().map(|(id, _, _)| *id).collect();
-            let counts = crate::pi_import::validate_conversions(session, &sources)?;
-            for (source_id, result_id, calls) in imported_results {
-                // The tool result is the last record in its source conversion.
-                if counts.get(&source_id) != Some(&(result_id - source_id)) {
-                    continue;
-                }
-                for call in calls {
-                    if let Some(name) = call["name"].as_str() {
-                        files.add_call(name, || file_path(&call["arguments"]).map(str::to_owned));
+        if let Some(header) = import_header {
+            // Pi retains nested calls on the result entry even when the prior
+            // compaction dropped its assistant. Use the edited retained tail
+            // before provider tool pairing when the checkpoint has a retained tail.
+            let entries = if previous.is_some_and(|record| {
+                matches!(
+                    record.event,
+                    Event::Compacted {
+                        retain_from: Some(_),
+                        ..
                     }
-                }
-            }
+                )
+            }) {
+                crate::journal::conversation_entries_unrepaired(&branch, session.operations())
+            } else {
+                messages
+            };
+            let imported_results: Vec<_> = entries
+                .iter()
+                .filter(|(id, _)| header.id < *id && boundary.is_none_or(|cut| *id < cut))
+                .filter_map(|(id, _)| {
+                    let record = &session.records()[(*id - 1) as usize];
+                    let (source, calls) = imported_nested_calls(session, record)?;
+                    Some((source, *id, calls))
+                })
+                .collect();
+            files.add_imported_results(session, imported_results)?;
         }
         let mut children: HashMap<Uuid, Vec<&crate::Invocation>> = HashMap::new();
         for record in &branch {
@@ -133,6 +139,30 @@ impl FileOperations {
         }
         files.read.retain(|path| !files.modified.contains(path));
         Ok(files)
+    }
+
+    fn add_imported_results(
+        &mut self,
+        session: &Session,
+        results: Vec<(u64, u64, &[Value])>,
+    ) -> Result<()> {
+        if results.is_empty() {
+            return Ok(());
+        }
+        let sources = results.iter().map(|(id, _, _)| *id).collect();
+        let counts = crate::pi_import::validate_conversions(session, &sources)?;
+        for (source_id, result_id, calls) in results {
+            // The tool result is the last record in its source conversion.
+            if counts.get(&source_id) != Some(&(result_id - source_id)) {
+                continue;
+            }
+            for call in calls {
+                if let Some(name) = call["name"].as_str() {
+                    self.add_call(name, || file_path(&call["arguments"]).map(str::to_owned));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn sorted(values: &HashSet<String>) -> Vec<&str> {

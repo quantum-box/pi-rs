@@ -630,6 +630,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recompaction_tracks_nested_files_from_a_retained_tool_result() {
+        for omit_result in [false, true] {
+            let mut entries = vec![
+                json!({"type":"session","version":3,"id":"fixture"}),
+                json!({"type":"message","id":"script","parentId":null,"message":{"role":"assistant","content":[
+                    {"type":"toolCall","id":"old","name":"codemode","arguments":{}},
+                    {"type":"toolCall","id":"kept","name":"codemode","arguments":{}}
+                ]}}),
+                json!({"type":"message","id":"old-result","parentId":"script","message":{
+                    "role":"toolResult","toolCallId":"old","toolName":"codemode","content":[],
+                    "nestedCalls":{"calls":[{"name":"write","arguments":{"path":"already-discarded.ts"}}]}
+                }}),
+                json!({"type":"message","id":"kept-result","parentId":"old-result","message":{
+                    "role":"toolResult","toolCallId":"kept","toolName":"codemode","content":[],
+                    "nestedCalls":{"calls":[
+                        {"name":"write","arguments":{"path":"kept.ts"}},
+                        {"name":"edit","arguments":{"path":42}},
+                        {"name":"write","argumentsBytes":40000}
+                    ]}
+                }}),
+                json!({"type":"compaction","id":"previous","parentId":"kept-result",
+                    "firstKeptEntryId":"kept-result","summary":"earlier summary"}),
+            ];
+            if omit_result {
+                entries.push(json!({"type":"context_edit","id":"omit","parentId":"previous",
+                    "targetId":"kept-result","replacement":null}));
+            }
+            let parent = if omit_result { "omit" } else { "previous" };
+            entries.extend([
+                json!({"type":"message","id":"summarized","parentId":parent,
+                    "message":{"role":"user","content":"summarized turn"}}),
+                json!({"type":"message","id":"latest","parentId":"summarized",
+                    "message":{"role":"user","content":"retained turn"}}),
+            ]);
+            let mut session = import_pi(entries).unwrap();
+            summarize_import(&mut session).await.unwrap();
+            let record = session
+                .records()
+                .iter()
+                .rev()
+                .find(|record| matches!(record.event, Event::Compacted { .. }))
+                .unwrap();
+            let expected_summary = if omit_result {
+                "summary"
+            } else {
+                "summary\n\n<modified-files>\nkept.ts\n</modified-files>"
+            };
+            let modified: &[&str] = if omit_result { &[] } else { &["kept.ts"] };
+            assert!(matches!(&record.event, Event::Compacted { summary, .. }
+                if summary == expected_summary));
+            assert_eq!(
+                session.record_metadata(record.id).unwrap()["details"],
+                json!({"readFiles": [], "modifiedFiles": modified})
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn compaction_tracks_nested_files_from_unattributed_imported_result() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("pi.jsonl");
@@ -4246,48 +4304,62 @@ mod tests {
         ])
         .unwrap();
         session.export_jsonl(&path).unwrap();
-        let mut entries: Vec<Value> = std::fs::read_to_string(&path)
+        let entries: Vec<Value> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         let usage = usage_index(&entries);
         assert_eq!(entries[usage + 1]["event"]["type"], "tool_finished");
-        let mut duplicate = entries[usage].clone();
-        duplicate["event"]["request_id"] = json!(Uuid::new_v4());
-        insert_after(&mut entries, usage + 1, duplicate);
-        write_jsonl(&path, &entries);
+        for (before, after) in [(1, 0), (0, 1), (1, 1), (3, 4)] {
+            let mut rows = entries.clone();
+            for index in
+                std::iter::repeat_n(usage + 1, after).chain(std::iter::repeat_n(usage, before))
+            {
+                let mut duplicate = entries[usage].clone();
+                duplicate["event"]["request_id"] = json!(Uuid::new_v4());
+                insert_after(&mut rows, index, duplicate);
+            }
+            write_jsonl(&path, &rows);
 
-        let reopened = read(&path).unwrap();
-        let error = reopened.validated_pi_conversion_counts().unwrap_err();
-        assert!(
-            matches!(error, Error::Session(ref message) if message.ends_with("duplicate tool result usage")),
-            "{error:?}"
-        );
-        assert_eq!(reopened.statistics().cost, Some(0.5));
-        assert_eq!(reopened.branch_statistics().cost, Some(0.5));
-        let summary = super::super::sessions::summary(&path, &reopened);
-        assert_eq!(summary.cost, 0.5);
-        assert_eq!(summary.total_tokens, 19);
-        let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
-        assert_eq!(
-            serde_json::to_value(breakdown).unwrap(),
-            json!([
-                {"key":"fixture/model","cost":0.5,"tokens":16},
-                {"key":"Tools/summaries","cost":0.0,"tokens":3}
-            ])
-        );
+            let reopened = read(&path).unwrap();
+            let error = reopened.validated_pi_conversion_counts().unwrap_err();
+            assert!(
+                matches!(error, Error::Session(ref message)
+                    if message.starts_with("invalid imported Pi conversion provenance")),
+                "{error:?}"
+            );
+            assert_eq!(reopened.statistics().cost, Some(0.5));
+            assert_eq!(reopened.branch_statistics().cost, Some(0.5));
+            let summary = super::super::sessions::summary(&path, &reopened);
+            assert_eq!(summary.cost, 0.5);
+            assert_eq!(summary.total_tokens, 19);
+            let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
+            assert_eq!(
+                serde_json::to_value(breakdown).unwrap(),
+                json!([
+                    {"key":"fixture/model","cost":0.5,"tokens":16},
+                    {"key":"Tools/summaries","cost":0.0,"tokens":3}
+                ])
+            );
 
-        let standalone = entries
-            .iter_mut()
-            .find(|row| row["event"]["entry"]["id"] == "standalone")
-            .unwrap();
-        standalone["event"]["entry"]["usage"]["cost"]["input"] = json!(0.5);
-        write_jsonl(&path, &entries);
-        let reopened = read(&path).unwrap();
-        assert_eq!(reopened.statistics().cost, None);
-        let summary = super::super::sessions::summary(&path, &reopened);
-        assert_eq!(summary.cost, 0.0);
+            let mut missing_result = rows.clone();
+            missing_result[usage + before + 1]["event"] =
+                serde_json::to_value(Event::SessionInfo { name: None, cwd: None }).unwrap();
+            write_jsonl(&path, &missing_result);
+            assert_eq!(read(&path).unwrap().statistics().cost, None);
+
+            let standalone = rows
+                .iter_mut()
+                .find(|row| row["event"]["entry"]["id"] == "standalone")
+                .unwrap();
+            standalone["event"]["entry"]["usage"]["cost"]["input"] = json!(0.5);
+            write_jsonl(&path, &rows);
+            let reopened = read(&path).unwrap();
+            assert_eq!(reopened.statistics().cost, None);
+            let summary = super::super::sessions::summary(&path, &reopened);
+            assert_eq!(summary.cost, 0.0);
+        }
     }
 
     #[test]
