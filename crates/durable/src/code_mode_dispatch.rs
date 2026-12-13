@@ -234,20 +234,31 @@ impl CodeModeDispatch {
                 continue;
             }
             let key = format!("code-mode-{id}");
-            if self.journal.child_deadline(id).is_some_and(|at| {
-                let now = crate::runtime::wall_time_millis().max(self.last_clock);
-                now >= at || self.expired_children.contains(&id)
-            }) {
-                if let Some(child) = host.admitted_code_mode_child(&key)? {
-                    self.active.insert(id, CodeModeChild::Task(child));
-                } else {
-                    self.rejected
-                        .insert(id, CodeModeDeliveryResult::ChildTimedOut);
-                }
+            let now = crate::runtime::wall_time_millis().max(self.last_clock);
+            let new_deadline = now.saturating_add(self.child_timeout);
+            let namespace = self.namespace_for(&call.name);
+            if let Some((child, deadline)) = host.admitted_code_mode_child(
+                &key,
+                namespace.as_deref(),
+                &call.name,
+                &call.arguments,
+            )? {
+                self.record_child_deadline(host, id, deadline.unwrap_or(new_deadline))
+                    .await?;
+                self.active.insert(id, CodeModeChild::Task(child));
                 continue;
             }
-            let Some(namespace) = self.namespace_for(&call.name) else {
-                self.start_child_deadline(host, id).await?;
+            if self
+                .journal
+                .child_deadline(id)
+                .is_some_and(|at| now >= at || self.expired_children.contains(&id))
+            {
+                self.rejected
+                    .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                continue;
+            }
+            let Some(namespace) = namespace else {
+                self.record_child_deadline(host, id, new_deadline).await?;
                 match host.start_child_now(&key, &call.name, call.arguments).await {
                     Ok(child) => {
                         self.active.insert(id, CodeModeChild::Task(child));
@@ -261,18 +272,40 @@ impl CodeModeDispatch {
             };
             let saved_deadline = self.journal.namespace_deadline(id);
             match host
-                .start_namespaced_child_now(NamespacedChildRequest {
-                    namespace,
-                    name: call.name.clone(),
-                    key,
-                    input: call.arguments.clone(),
-                    until_millis: saved_deadline,
-                })
+                .start_code_mode_namespaced_child_now(
+                    NamespacedChildRequest {
+                        namespace: namespace.clone(),
+                        name: call.name.clone(),
+                        key: key.clone(),
+                        input: call.arguments.clone(),
+                        until_millis: saved_deadline,
+                    },
+                    new_deadline,
+                )
                 .await
             {
-                Ok(NamespacedChild::Started { call, .. }) => {
-                    self.start_child_deadline(host, id).await?;
-                    self.active.insert(id, CodeModeChild::Task(call));
+                Ok(NamespacedChild::Started {
+                    call: admitted_call,
+                    ..
+                }) => {
+                    let (admitted, deadline) = host
+                        .admitted_code_mode_child(
+                            &key,
+                            Some(&namespace),
+                            &call.name,
+                            &call.arguments,
+                        )?
+                        .ok_or("Code Mode namespace admission is missing")?;
+                    if admitted.task_id() != admitted_call.task_id() {
+                        return Err("Code Mode namespace child changed at admission".into());
+                    }
+                    self.record_child_deadline(
+                        host,
+                        id,
+                        deadline.ok_or("Code Mode namespace admission has no deadline")?,
+                    )
+                    .await?;
+                    self.active.insert(id, CodeModeChild::Task(admitted_call));
                 }
                 Ok(NamespacedChild::Pending {
                     observed,
@@ -414,17 +447,17 @@ impl CodeModeDispatch {
         Ok(DispatchNext::Vm(CodeModeNext::Running))
     }
 
-    async fn start_child_deadline(
+    async fn record_child_deadline(
         &mut self,
         host: &dyn DurableTaskHost,
         id: u32,
+        deadline: i64,
     ) -> Result<(), String> {
         if self.journal.child_deadline(id).is_none() {
-            let now = crate::runtime::wall_time_millis().max(self.last_clock);
             self.journal = host
                 .commit_code_mode_journal(CodeModeJournalBatch {
                     expected_revision: self.journal.revision(),
-                    child_deadlines: vec![(id, now.saturating_add(self.child_timeout))],
+                    child_deadlines: vec![(id, deadline)],
                     ..Default::default()
                 })
                 .await?;
