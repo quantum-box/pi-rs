@@ -1,8 +1,5 @@
 //! Read-only Git package notices for native interactive startup.
-use super::{
-    Cli, Installed, config, configured_resource_declarations, git_reference, index, key,
-    source_identity,
-};
+use super::{Cli, Installed, config, configured_resource_declarations, git_reference, index, key};
 use futures_util::{StreamExt, stream};
 use pi_rs::CancellationToken;
 use pi_rs_workbench::{package_install::cli::run_git_update_probe, process_cleanup::Children};
@@ -139,11 +136,11 @@ fn installed_candidates(
     };
     let mut seen = BTreeSet::new();
     declarations
-        .into_iter()
+        .iter()
         .take_while(|_| active())
-        // The first selected checkout wins even when it is pinned. A later
-        // user declaration cannot turn that pin into an update candidate.
-        .filter(|entry| seen.insert(source_identity(&entry.source)))
+        // A project delta can retain user declarations for separate cached
+        // revisions. The full source identifies the checkout, including its pin.
+        .filter(|&entry| seen.insert(entry.source.as_str()))
         .filter_map(|entry| candidate(&entry.source, cache, installed))
         .collect()
 }
@@ -387,59 +384,161 @@ fn git(directory: &Path) -> Command {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{PackageResources, resources};
     use super::*;
     use clap::Parser;
     use serde_json::json;
 
     #[test]
     fn package_update_notice_respects_the_first_usable_project_delta() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = dunce::canonicalize(tmp.path()).unwrap();
+        const CHILD: &str = "PI_RS_PACKAGE_NOTICE_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        "packages::package_update_notice::tests::",
+                        "package_update_notice_respects_the_first_usable_project_delta"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, tmp.path())
+                .env("PI_RS_HOME", tmp.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        };
+        let home = dunce::canonicalize(home).unwrap();
+        let cache = home.join("packages");
         let mut args = Cli::parse_from(["pi"]);
         args.trusted = true;
-        args.workspace = cache.join("project");
+        args.workspace = home.join("project");
         let source = "git:https://example.invalid/team/repo.git";
         let pin = format!("{source}#v1");
-        args.settings = serde_json::from_value(json!({
-            "value": {},
-            "resource_layers": [
-                [config::agent_dir(), {"packages": [pin, source]}],
-                [args.workspace.join(".pi"), {"packages": [
-                    {"source": format!("{source}#project"), "autoload": false}
-                ]}]
-            ],
-            "diagnostics": [],
-            "live_auto_retry": null,
-            "live_auto_compaction": null
-        }))
-        .unwrap();
+        let user = json!([pin, source, source]);
+        let delta = json!({"source": format!("{source}#project"), "autoload": false});
+        let set_packages = |args: &mut Cli, user: &serde_json::Value, project: serde_json::Value| {
+            args.settings = serde_json::from_value(json!({
+                "value": {},
+                "resource_layers": [
+                    [config::agent_dir(), {"packages": user}],
+                    [args.workspace.join(".pi"), {"packages": project}]
+                ],
+                "diagnostics": [],
+                "live_auto_retry": null,
+                "live_auto_compaction": null
+            }))
+            .unwrap();
+        };
+        set_packages(&mut args, &user, json!([delta]));
 
-        let mut index = serde_json::Map::new();
-        for name in [pin.as_str(), source] {
-            let root = cache.join(key(name)).join("install-fixture/source");
+        let skill_path = |root: &Path, name: &str| root.join("skills").join(name).join("SKILL.md");
+        let checkout = |source: &str, skills: &[&str]| {
+            let root = cache.join(key(source)).join("install-fixture/source");
             let git = root.join(".git");
             std::fs::create_dir_all(git.join("objects")).unwrap();
             std::fs::write(git.join("config"), "").unwrap();
             std::fs::write(git.join("HEAD"), "").unwrap();
             std::fs::write(root.join("pi-package.json"), "{}").unwrap();
-            index.insert(
-                key(name),
-                json!({"source": name, "root": root, "resources": {}}),
-            );
-        }
+            let skills = skills
+                .iter()
+                .map(|name| {
+                    let path = skill_path(&root, name);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(
+                        &path,
+                        format!("---\nname: {name}\ndescription: Fixture skill\n---\n"),
+                    )
+                    .unwrap();
+                    path
+                })
+                .collect();
+            Installed {
+                source: source.to_owned(),
+                root,
+                version: None,
+                resources: PackageResources {
+                    skills,
+                    ..PackageResources::default()
+                },
+            }
+        };
+        let pinned = checkout(&pin, &["shared"]);
+        let unpinned = checkout(source, &["shared", "latest"]);
+        let shared = skill_path(&pinned.root, "shared");
+        let latest = skill_path(&unpinned.root, "latest");
+        let installed = [&pinned, &unpinned]
+            .into_iter()
+            .map(|package| (key(&package.source), serde_json::to_value(package).unwrap()))
+            .collect();
+        std::fs::write(
+            cache.join("index.json"),
+            serde_json::to_vec(&installed).unwrap(),
+        )
+        .unwrap();
+
         let cancel = CancellationToken::new();
         let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
-        let select = |deadline| installed_candidates(&args, &cache, &index, &cancel, deadline);
-        assert!(
-            select(deadline).is_empty(),
-            "the selected checkout is pinned"
+        let select = |args: &Cli, deadline| {
+            installed_candidates(args, &cache, &installed, &cancel, deadline)
+        };
+        let assert_unpinned = |args: &Cli| {
+            let selected = select(args, deadline);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].git_dir, unpinned.root.join(".git"));
+            assert_eq!(selected[0].name, "example.invalid/team/repo");
+        };
+
+        // A project delta retains both cached user revisions. The pinned
+        // checkout wins for the shared resource and the unpinned skill still loads.
+        assert_eq!(
+            resources(&args).unwrap().skills,
+            [shared.clone(), latest.clone()]
         );
+        assert_unpinned(&args);
+
+        let mut excluding_delta = delta.clone();
+        excluding_delta["skills"] = json!(["-skills/shared/SKILL.md"]);
+        set_packages(&mut args, &user, json!([excluding_delta]));
+        assert_eq!(resources(&args).unwrap().skills, [latest.clone()]);
+        assert_unpinned(&args);
+
+        // An unpinned index entry cannot use the pinned checkout as its cache.
+        let mut aliased = installed.clone();
+        aliased.get_mut(&key(source)).unwrap()["root"] = json!(pinned.root);
+        assert!(installed_candidates(&args, &cache, &aliased, &cancel, deadline).is_empty());
+
+        // Ignoring an untrusted delta leaves the first user declaration in effect.
+        args.trusted = false;
+        assert_eq!(resources(&args).unwrap().skills, [shared.clone()]);
+        assert!(select(&args, deadline).is_empty());
+
+        // The last project declaration replaces the delta and shadows the user source.
+        args.trusted = true;
+        set_packages(
+            &mut args,
+            &json!([source]),
+            json!([delta, {"source": pin, "autoload": true}]),
+        );
+        assert_eq!(resources(&args).unwrap().skills, [shared.clone()]);
+        assert!(select(&args, deadline).is_empty());
+
+        // A missing pin makes the delta and user declarations share one checkout.
+        set_packages(&mut args, &user, json!([excluding_delta]));
         std::fs::rename(cache.join(key(&pin)), cache.join("old-pin")).unwrap();
-        let selected = select(deadline);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "example.invalid/team/repo");
-        assert!(select(std::time::Instant::now()).is_empty());
+        assert_eq!(resources(&args).unwrap().skills, [latest]);
+        assert_unpinned(&args);
+
+        assert!(select(&args, std::time::Instant::now()).is_empty());
         cancel.cancel();
-        assert!(select(deadline).is_empty());
+        assert!(select(&args, deadline).is_empty());
     }
 }
