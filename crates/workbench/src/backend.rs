@@ -2032,15 +2032,25 @@ async fn run_worker(
                     }
                     if queued_only {
                         begin_prompt_preparation()?;
-                        if !agent
-                            .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
-                            .await?
-                        {
+                        let delivered = agent
+                            .apply_queued_inputs_with_lifecycle(session, &cancel, &mut |event| {
+                                // Delivery can commit input before returning Cancelled.
+                                if let pi_rs::Notification::Committed(record) = &event
+                                    && matches!(
+                                        &record.event,
+                                        pi_rs::Event::User { input_id: Some(_), .. }
+                                            | pi_rs::Event::UserWithImages { input_id: Some(_), .. }
+                                            | pi_rs::Event::CustomMessageDelivered { .. }
+                                    )
+                                {
+                                    agent_preflight = false;
+                                }
+                                observer(event);
+                            })
+                            .await?;
+                        if !delivered {
                             return Ok(());
                         }
-                        // Delivered inputs were already acknowledged. Settle even
-                        // if the run is cancelled during its start hooks.
-                        agent_preflight = false;
                     }
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;

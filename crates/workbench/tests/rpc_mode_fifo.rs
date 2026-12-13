@@ -2114,16 +2114,15 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 }
 
 fn rpc_at_manual_compaction(
+    root: &std::path::Path,
     gate_queue_resume: bool,
+    extension: Option<&std::path::Path>,
 ) -> (
-    tempfile::TempDir,
     Rpc,
     mpsc::Receiver<Value>,
     mpsc::Sender<()>,
     std::thread::JoinHandle<std::net::TcpListener>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
     let journal = root.join("session.jsonl");
     std::fs::write(
         root.join("settings.json"),
@@ -2133,6 +2132,11 @@ fn rpc_at_manual_compaction(
     let listener = loopback_model(root);
     let (send_request, requests) = mpsc::channel();
     let (release_summary, summary_gate) = mpsc::channel();
+    let model_requests = if gate_queue_resume || extension.is_some() {
+        3
+    } else {
+        4
+    };
     let server = std::thread::spawn(move || {
         for (turn, answer) in [
             "first answer",
@@ -2141,7 +2145,7 @@ fn rpc_at_manual_compaction(
             "normal response",
         ]
         .into_iter()
-        .take(if gate_queue_resume { 3 } else { 4 })
+        .take(model_requests)
         .enumerate()
         {
             let (socket, request) = read_loopback_request(&listener);
@@ -2161,21 +2165,26 @@ fn rpc_at_manual_compaction(
         }
         listener
     });
+    let mut args = vec![
+        "--offline",
+        "--no-skills",
+        "--provider",
+        "fixture",
+        "--model",
+        "fixture-model",
+        "--session",
+        journal.to_str().unwrap(),
+    ];
+    if let Some(extension) = extension {
+        args.extend(["--extension", extension.to_str().unwrap()]);
+    } else {
+        args.push("--no-extensions");
+    }
     let mut rpc = Rpc::start_with_gate(
         root,
         false,
         false,
-        &[
-            "--offline",
-            "--no-skills",
-            "--no-extensions",
-            "--provider",
-            "fixture",
-            "--model",
-            "fixture-model",
-            "--session",
-            journal.to_str().unwrap(),
-        ],
+        &args,
         gate_queue_resume.then_some(("PI_RS_TEST_RPC_QUEUE_RESUME_GATE", root)),
     );
 
@@ -2197,12 +2206,14 @@ fn rpc_at_manual_compaction(
 
     rpc.send(json!({"type":"compact","id":"compact"}));
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
-    (dir, rpc, requests, release_summary, server)
+    (rpc, requests, release_summary, server)
 }
 
 #[test]
 fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
-    let (dir, mut rpc, requests, release_summary, server) = rpc_at_manual_compaction(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rpc, requests, release_summary, server) =
+        rpc_at_manual_compaction(dir.path(), false, None);
     let journal = dir.path().join("session.jsonl");
     rpc.send(json!({"type":"get_state","id":"compacting"}));
     assert_eq!(rpc.response("compacting")["data"]["isCompacting"], true);
@@ -2247,7 +2258,8 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn clear_queue_before_automatic_resume_does_not_emit_agent_settled() {
-    let (dir, mut rpc, _, release_summary, server) = rpc_at_manual_compaction(true);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rpc, _, release_summary, server) = rpc_at_manual_compaction(dir.path(), true, None);
     rpc.send(json!({"type":"follow_up","id":"queued","message":"clear this follow-up"}));
     assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
 
@@ -2283,6 +2295,98 @@ fn clear_queue_before_automatic_resume_does_not_emit_agent_settled() {
         }
     }
     assert!(rpc.child.wait().unwrap().success());
+    let model = server.join().unwrap();
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn abort_during_resumed_message_start_settles_committed_follow_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let extension = root.join("gate-delivery.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+result = None
+if request["type"] == "describe":
+    result = {"id":"gate-delivery","dependencies":[],"commands":[],"tools":[],
+              "message_lifecycle_hook":True}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+elif request["type"] == "message_lifecycle":
+    event = request["event"]
+    if event["type"] == "message_start" and event["message"] == {"role":"user","content":"queued follow-up"}:
+        (root / "delivery-entered").touch()
+        deadline = time.monotonic() + 20
+        while not (root / "release-delivery").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("message_start hook was not released")
+            time.sleep(0.01)
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut rpc, _, release_summary, server) =
+        rpc_at_manual_compaction(root, false, Some(&extension));
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"queued follow-up"}));
+    assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
+    release_summary.send(()).unwrap();
+    assert_eq!(rpc.response("compact")["data"]["summary"], "manual summary");
+    wait_for_callback_file(
+        root,
+        "message_start",
+        "delivery-entered",
+        Duration::from_secs(20),
+    );
+
+    // The worker control reader processes both commands in order.
+    rpc.send(json!({"type":"abort","id":"abort"}));
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    let mut settled = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], true, "{event}");
+            settled = true;
+        }
+        match event["id"].as_str() {
+            Some("barrier") => {
+                assert_eq!(event["success"], true, "{event}");
+                std::fs::write(root.join("release-delivery"), "").unwrap();
+            }
+            Some("abort") => {
+                assert!(settled, "{event}");
+                assert_abort_response(&event, json!("abort"));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+
+    let session = pi_rs::Session::open(root.join("session.jsonl")).unwrap();
+    assert!(session.records().iter().any(|record| {
+        matches!(&record.event, pi_rs::Event::User { content, input_id: Some(_) }
+            if content == "queued follow-up")
+    }));
+    assert!(session.queued_inputs().is_empty());
+
     let model = server.join().unwrap();
     model.set_nonblocking(true).unwrap();
     assert_eq!(

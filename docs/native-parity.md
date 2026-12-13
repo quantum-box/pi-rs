@@ -913,9 +913,10 @@ and end in queue order after `agent_start`, with one `turn_start` for the group.
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
 waiting responses follow `agent_settled` in arrival order when the prompt
-started. A preflight failure can finish without an `agent_settled` event. An `abort` received
-during the `agent_settled` lifecycle hook responds immediately, before that
-event and before responses already waiting for settlement, matching Pi.
+started or an automatic resume committed a queued input. A preflight failure
+can finish without an `agent_settled` event. An `abort` received during the
+`agent_settled` lifecycle hook responds immediately, before that event and
+before responses already waiting for settlement, matching Pi.
 Once the worker becomes idle, an `abort` waits if its operation's settlement
 event has not yet reached the controller. The event and earlier waiting
 responses precede it. An `abort` after the event responds immediately. The controller reads
