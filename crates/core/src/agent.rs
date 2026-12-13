@@ -12863,7 +12863,7 @@ mod tree_tests {
     }
 
     async fn assert_routed_compaction_abort_resumes(reason: crate::CompactionTrigger) {
-        let overflow = reason == crate::CompactionTrigger::Overflow;
+        let overflow = matches!(reason, crate::CompactionTrigger::Overflow);
         let router = Arc::new(CompactionRouter::default());
         let mut registry = Registry::default();
         let mut catalog = crate::ModelCatalogBuilder::new();
@@ -12954,7 +12954,10 @@ mod tree_tests {
                         reason: actual,
                         update: AutoCompactionUpdate::Failed { aborted: true, .. },
                     } => {
-                        assert_eq!(actual, reason);
+                        assert!(matches!((actual, reason),
+                            (crate::CompactionTrigger::Overflow, crate::CompactionTrigger::Overflow)
+                            | (crate::CompactionTrigger::Threshold, crate::CompactionTrigger::Threshold)
+                        ));
                         aborted += 1;
                         if !overflow {
                             std::fs::copy(&path, &restart).unwrap();
