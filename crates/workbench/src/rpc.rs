@@ -335,13 +335,7 @@ pub(super) fn run(
             && let Some((request, deadline)) = &pending_shutdown
         {
             if let Some(active) = &mut worker {
-                // A prompt cannot acknowledge startup until discovery returns.
-                // Stop it immediately so shutdown can cancel that discovery.
-                // Independently dispatched commands and queued inputs can
-                // still acknowledge their writes during the grace period.
-                if pending_inputs.iter().all(|pending| pending.starts_run)
-                    || Instant::now() >= *deadline
-                {
+                if pending_inputs.is_empty() || Instant::now() >= *deadline {
                     // Reuse the bounded worker shutdown and let the exit path
                     // forward buffered replies before failing any missing ones.
                     active.stop();
@@ -479,12 +473,15 @@ pub(super) fn run(
             } else {
                 if request["type"] == "shutdown" {
                     shutdown_waiting = true;
-                    // Cancel the operation while retaining FIFO acknowledgement:
-                    // the worker drains any accepted selection at settlement.
-                    if pending_thinking.is_some()
-                        && let Some(active) = &mut worker
-                    {
-                        let _ = active.send(json!({"type":"cancel"}));
+                    if let Some(active) = &mut worker {
+                        let command = if pending_thinking.is_some() {
+                            // The worker drains an accepted selection at settlement.
+                            "cancel"
+                        } else {
+                            // Unblock the journal owner so an earlier mode can apply.
+                            "cancel_mcp_refresh"
+                        };
+                        let _ = active.send(json!({"type":command}));
                     }
                 }
                 deferred.push_back(request);
@@ -600,8 +597,8 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            let mut pending = PendingInput::new(request);
-            match submit_prompt(&mut pending, &args, &mut worker, active_command) {
+            let pending = PendingInput::new(request);
+            match submit_prompt(&pending, &args, &mut worker, active_command) {
                 Ok(()) => pending_inputs.push(pending),
                 Err(error) => response(&pending.request, Err(error))?,
             }
@@ -822,6 +819,9 @@ pub(super) fn run(
         }
         if request["type"] == "shutdown" {
             shutdown_waiting = true;
+            if let Some(active) = &mut worker {
+                let _ = active.send(json!({"type":"cancel_mcp_refresh"}));
+            }
             pending_shutdown = Some((request, Instant::now() + SHUTDOWN_INPUT_GRACE));
             continue;
         }
@@ -1103,7 +1103,6 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
 struct PendingInput {
     request: Value,
     worker_id: Value,
-    starts_run: bool,
 }
 
 impl PendingInput {
@@ -1111,7 +1110,6 @@ impl PendingInput {
         Self {
             request,
             worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
-            starts_run: false,
         }
     }
 }
@@ -1134,7 +1132,7 @@ fn acknowledge_input(pending: &mut Vec<PendingInput>, event: &mut Value) {
 pub(super) const STREAMING_BEHAVIOR_REQUIRED: &str = "streamingBehavior is required while running";
 
 fn submit_prompt(
-    pending: &mut PendingInput,
+    pending: &PendingInput,
     args: &Cli,
     worker: &mut Option<Worker>,
     active_command: Option<super::process::RpcModelRun>,
@@ -1199,7 +1197,6 @@ fn submit_prompt(
             }),
         )
     } else {
-        pending.starts_run = true;
         Worker::submit(
             worker,
             args,

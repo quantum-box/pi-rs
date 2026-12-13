@@ -922,10 +922,12 @@ responses are matched to the operation that produced them. Abort requests and
 cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
-An explicit RPC shutdown gives queued inputs and concurrent commands up to
-five seconds to reply. A prompt waiting for initial discovery can be stopped
-immediately. On shutdown or stdin EOF the worker cancels unfinished command
-callbacks and drains replies for commands already handed to the journal owner.
+An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
+commands up to five seconds to reply. It interrupts an outstanding MCP catalog
+refresh during prompt preparation so queued inputs can reach the journal owner
+during that grace period. On shutdown or stdin EOF the worker cancels
+unfinished command callbacks and drains replies for commands already handed to
+the journal owner.
 RPC forwards buffered replies and reports missing replies as errors before
 acknowledging shutdown. The normal worker shutdown deadline still applies.
 

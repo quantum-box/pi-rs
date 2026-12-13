@@ -258,6 +258,7 @@ enum Request {
     CancelRpc {
         operation: u64,
     },
+    CancelMcpRefresh,
     Shutdown {
         #[serde(default)]
         force: bool,
@@ -307,6 +308,7 @@ impl ToolRenderOptions {
 struct ReaderControls {
     rpc_commands: Arc<queue::RpcCommands>,
     stop_notify: Arc<tokio::sync::Notify>,
+    shutdown_mcp_refresh: CancellationToken,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     render_transcript: bool,
     auto_compaction: pi_rs::AutoCompactionControl,
@@ -1190,6 +1192,7 @@ async fn run_worker(
     let (shell_completed, mut shell_results) = mpsc::channel(1);
     let stop_notify = Arc::new(tokio::sync::Notify::new());
     let rpc_commands = Arc::new(queue::RpcCommands::default());
+    let shutdown_mcp_refresh = CancellationToken::new();
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
@@ -1215,6 +1218,7 @@ async fn run_worker(
         ReaderControls {
             rpc_commands: rpc_commands.clone(),
             stop_notify: stop_notify.clone(),
+            shutdown_mcp_refresh: shutdown_mcp_refresh.clone(),
             snapshot: snapshot.clone(),
             render_transcript: args.terminal_managed_worker,
             auto_compaction: runtime.auto_compaction.clone(),
@@ -1747,7 +1751,7 @@ async fn run_worker(
                         | Request::McpStatus { inspect: false }
                 )
             {
-                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, None).await?;
             }
             let session = run_session.insert(args.open_session()?);
             let command_scope = extension_input_enabled
@@ -1791,7 +1795,13 @@ async fn run_worker(
                 session
                     .wait_with_live_model(
                         &mut |event| observe_snapshot(event, args.trace, &snapshot),
-                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel),
+                        prepare_worker_mcp(
+                            &mut runtime,
+                            &args,
+                            ui.as_ref(),
+                            &cancel,
+                            Some(&shutdown_mcp_refresh),
+                        ),
                     )
                     .await?;
                 snapshot.lock().expect("session snapshot").share_base =
@@ -2475,13 +2485,24 @@ async fn prepare_worker_mcp(
     args: &Cli,
     ui: &dyn pi_rs::ExtensionUi,
     cancel: &CancellationToken,
+    shutdown_mcp_refresh: Option<&CancellationToken>,
 ) -> Result<()> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
         result = async {
             runtime.authorize_pending_mcp(args, ui, cancel).await?;
-            runtime.refresh_mcp(args).await
+            let refresh = runtime.refresh_mcp(args);
+            if let Some(shutdown) = shutdown_mcp_refresh {
+                tokio::select! {
+                    biased;
+                    // Let a ready refresh (including disabled MCP) finish.
+                    result = refresh => result,
+                    _ = shutdown.cancelled() => Err(Error::Cancelled),
+                }
+            } else {
+                refresh.await
+            }
         } => result,
     }
 }
@@ -2861,6 +2882,7 @@ fn read_requests(
     let ReaderControls {
         rpc_commands,
         stop_notify,
+        shutdown_mcp_refresh,
         auto_compaction,
         retry,
         command_catalog,
@@ -3422,6 +3444,7 @@ fn read_requests(
                         rpc_phase.as_ref().map(|phase| phase.snapshot().0),
                     );
                 }
+                Request::CancelMcpRefresh => shutdown_mcp_refresh.cancel(),
                 Request::Shutdown {
                     force,
                     reason,

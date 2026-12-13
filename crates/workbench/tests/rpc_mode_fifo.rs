@@ -2767,6 +2767,208 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     server.join().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn shutdown_cancels_prompt_mcp_refresh_and_saves_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = loopback_model(root);
+    let gate = root.join("refresh-entered");
+    let server = r#"
+import json, pathlib, sys
+lists = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fixture", "version": "1"},
+        }
+    elif request["method"] == "tools/list":
+        lists += 1
+        if lists > 1:
+            pathlib.Path(sys.argv[1]).touch()
+            continue
+        result = {"tools": [{"name": "sample", "inputSchema": {"type": "object"}}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+    std::fs::write(
+        root.join("mcp.json"),
+        json!({"mcpServers":{"fixture":{
+            "command":"python3","args":["-c",server,gate.to_str().unwrap()],"timeout":60
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let session = root.join("session.jsonl");
+    let mut rpc = Rpc::start_configured(
+        root,
+        false,
+        true,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"blocked before preflight"}));
+    wait_for_callback_file(
+        root,
+        "MCP tools/list",
+        "refresh-entered",
+        Duration::from_secs(20),
+    );
+
+    rpc.send(json!({"type":"steer","id":"steer","message":"save this steer"}));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    // The fixture never replies to the refresh. Require the journal reply
+    // within the five-second shutdown grace, even with the MCP request held.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut prompt_seen = false;
+    let mut steer_seen = false;
+    while !(prompt_seen && steer_seen) {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("MCP refresh held prompt or steer through shutdown");
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] != "response" {
+            continue;
+        }
+        match event["id"].as_str() {
+            Some("prompt") => {
+                assert!(!prompt_seen, "{event}");
+                assert_eq!(event["success"], false, "{event}");
+                assert!(
+                    event["error"].as_str().unwrap().contains("cancel"),
+                    "{event}"
+                );
+                prompt_seen = true;
+            }
+            Some("steer") => {
+                assert!(!steer_seen, "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                steer_seen = true;
+            }
+            _ => panic!("unexpected response before the prompt and steer replied: {event}"),
+        }
+    }
+    loop {
+        let event = rpc.next();
+        if event["type"] == "response" {
+            assert_eq!(
+                event,
+                json!({"type":"response","command":"shutdown","id":"shutdown","success":true})
+            );
+            break;
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    let saved = pi_rs::Session::snapshot(&session).unwrap();
+    let queued = saved.queued_inputs();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].input.kind, pi_rs::InputKind::Steer);
+    assert_eq!(queued[0].input.content, "save this steer");
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_allows_prompt_input_hook_to_return_handled() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _model = loopback_model(root);
+    let script = root.join("hook.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"gate","dependencies":[],"commands":[],"tools":[],"input_hook":True}
+elif request["type"] == "input":
+    root = pathlib.Path(os.environ["PI_RS_HOME"])
+    (root / "hook-entered").touch()
+    deadline = time.monotonic() + 20
+    while not (root / "hook-release").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("input hook was not released")
+        time.sleep(0.01)
+    result = {"action":"handled"}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut rpc = Rpc::start_with_args(
+        root,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--extension",
+            script.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"handled by the hook"}));
+    wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    // The worker reads abort_retry after the controller handles shutdown.
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        if event["type"] == "response" {
+            assert_eq!(event["id"], "barrier", "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    let mut prompt_seen = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] != "response" {
+            continue;
+        }
+        match event["id"].as_str() {
+            Some("prompt") => {
+                assert!(!prompt_seen, "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                prompt_seen = true;
+            }
+            Some("shutdown") => {
+                assert!(prompt_seen, "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            _ => panic!("unexpected response during shutdown: {event}"),
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+}
+
 #[test]
 fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
     use std::net::TcpListener;
