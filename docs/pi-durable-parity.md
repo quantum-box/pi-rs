@@ -531,8 +531,10 @@ replays the saved deliveries. Each result advances its
 logical clock before settling the corresponding promise. Finishing the script
 cancels unfinished owned children. Hosts with foreground conversation or native
 model-operation capabilities continue through their ordinary invocation path.
-Pending namespace admission and the end-to-end process-kill cases for native
-JavaScript remain open. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+A macOS standalone-host exercise killed the process after the first result was
+journalled, reopened the same SQLite store, and verified the result order and
+clock in QuickJS. Pending namespace admission and the production conversation
+entry point still need coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
 cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
