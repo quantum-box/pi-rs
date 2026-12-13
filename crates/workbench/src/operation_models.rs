@@ -1389,17 +1389,65 @@ pub(super) fn llama_chat_base(root: &Url) -> Url {
     llama_cpp::endpoint(root, "v1")
 }
 
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+struct LlamaTemplateThinking {
+    // Keep the existing cache field so older snapshots retain their binary observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_efforts: Option<LlamaThinkingEfforts>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(super) struct LlamaThinkingEfforts {
+    levels: Vec<String>,
+    off_none: bool,
+}
+
+impl LlamaThinkingEfforts {
+    pub(super) fn active_effort<'a>(&self, level: Option<&'a str>) -> Option<&'a str> {
+        level.filter(|level| self.levels.iter().any(|active| active == level))
+    }
+
+    pub(super) fn off_effort(&self) -> Option<&'static str> {
+        self.off_none.then_some("none")
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct LlamaChatModel {
-    pub id: String,
     pub context_window: u32,
     pub images: bool,
+    thinking: LlamaTemplateThinking,
     pub rank: Option<u8>,
     pub label: Option<String>,
+}
+
+impl LlamaChatModel {
+    pub(super) fn reasoning(&self) -> bool {
+        self.thinking.template_reasoning.unwrap_or(false)
+    }
+
+    pub(super) fn thinking_efforts(&self) -> Option<&LlamaThinkingEfforts> {
+        self.thinking.template_efforts.as_ref()
+    }
+
+    pub(super) fn thinking_levels(&self) -> Vec<String> {
+        let mut levels = vec!["off".into()];
+        if let Some(efforts) = self.thinking_efforts() {
+            levels.extend(efforts.levels.iter().cloned());
+        } else if self.reasoning() {
+            levels.push("medium".into());
+        }
+        levels
+    }
 }
 
 pub(super) struct LlamaChatCatalog {
     endpoint: String,
     credential: Option<Credential>,
+    scope: Option<String>,
+    cache_revision: Option<llama_discovery::CacheRevision>,
     pub models: indexmap::IndexMap<String, LlamaChatModel>,
 }
 
@@ -1441,7 +1489,7 @@ pub(super) async fn llama_chat_models(
         Some(credential) => credential.literal().map(|token| Some(token.to_owned())),
         None => Some(None),
     };
-    let models = if let Some(token) = token {
+    let (scope, cache_revision, models) = if let Some(token) = token {
         let client = live
             .then(|| {
                 Operations::route_http_client(
@@ -1454,23 +1502,28 @@ pub(super) async fn llama_chat_models(
             })
             .flatten();
         let cache = super::config::agent_dir().join("llama-classifier-models.json");
+        let previous = args
+            .llama_chat_catalog
+            .as_ref()
+            .filter(|catalog| catalog.matches(args, provider, endpoint))
+            .cloned();
         llama_discovery::chat_catalogue(
             client.as_ref(),
             root,
             token.as_deref(),
             cache,
             cache_policy,
+            previous,
         )
         .await
-        .into_iter()
-        .map(|model| (model.id.clone(), model))
-        .collect()
     } else {
         Default::default()
     };
     Some(Arc::new(LlamaChatCatalog {
         endpoint: endpoint.to_owned(),
         credential,
+        scope,
+        cache_revision,
         models,
     }))
 }
