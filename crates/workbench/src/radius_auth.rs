@@ -1,4 +1,6 @@
 //! OAuth and endpoint-bound credential storage for the Radius gateway.
+use std::io::ErrorKind;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -6,16 +8,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pi_rs::{CancellationToken, Error, Result};
+use pi_rs_workbench::oauth_callback::{self, Callback};
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub(super) const DEFAULT_GATEWAY: &str = "https://radius.pi.dev/";
 pub(super) const DEFAULT_MODEL_ENDPOINT: &str = "https://radius.pi.dev/v1/messages";
-const CALLBACK: &str = "http://127.0.0.1:1456/oauth/callback";
+const CALLBACK_PORT: u16 = 1456;
+const CALLBACK_PATH: &str = "/oauth/callback";
+pub(super) const MANUAL_REDIRECT_PROMPT: &str =
+    "Paste the full redirect URL if the callback does not complete";
 const CLIENT_ID: &str = "pi-gateway";
 const SCOPE: &str = "gateway offline_access";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -52,15 +59,17 @@ pub(super) enum Method {
     Device,
 }
 
+pub(super) type ManualRedirect = oneshot::Sender<Result<String>>;
+
 pub(super) enum Notice {
-    Browser(Url),
+    Browser(Url, ManualRedirect),
     Device { verification: Url, code: String },
 }
 
 impl std::fmt::Display for Notice {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Browser(url) => write!(output, "Continue in your browser: {url}"),
+            Self::Browser(url, _) => write!(output, "Continue in your browser: {url}"),
             Self::Device { verification, code } => {
                 write!(output, "Enter code {code} at {verification}")
             }
@@ -251,11 +260,19 @@ impl Gateway {
         Ok(self.credential()?.map(|credential| credential.login_id()))
     }
 
-    pub(super) async fn login(&self, method: Method, announce: impl Fn(Notice)) -> Result<()> {
-        let token = match method {
-            Method::Browser => return self.login_browser(announce).await,
-            Method::Device => self.login_device(announce).await?,
-        };
+    pub(super) async fn login(&self, method: Method, announce: impl FnOnce(Notice)) -> Result<()> {
+        match method {
+            Method::Browser => {
+                self.login_browser(CALLBACK_PORT, true, announce, async |token| {
+                    self.save_login(token).await
+                })
+                .await
+            }
+            Method::Device => self.save_login(self.login_device(announce).await?).await,
+        }
+    }
+
+    async fn save_login(&self, token: Token) -> Result<()> {
         let credential = self.credential_from_token(token, None)?;
         let _guard = auth_lock().await?;
         save_at(&auth_path(), &credential).await
@@ -458,7 +475,13 @@ impl Gateway {
         .map_err(|_| Error::Config("Radius refresh task failed".into()))?
     }
 
-    async fn login_browser(&self, announce: impl Fn(Notice)) -> Result<()> {
+    async fn login_browser(
+        &self,
+        preferred_port: u16,
+        open_browser: bool,
+        announce: impl FnOnce(Notice),
+        complete: impl AsyncFnOnce(Token) -> Result<()>,
+    ) -> Result<()> {
         let response = self
             .client
             .get(self.url("/v1/oauth"))
@@ -472,8 +495,12 @@ impl Gateway {
         })?;
         let mut authorization = trusted_url(authorization)?;
         authorization.set_query(None);
-        let callback = Url::parse(CALLBACK).expect("valid Radius callback");
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1456)).await?;
+        let listener = bind_browser_callback(preferred_port).await?;
+        let callback = Url::parse(&format!(
+            "http://{}{CALLBACK_PATH}",
+            listener.local_addr()?
+        ))
+        .expect("valid Radius callback");
         let state = Uuid::new_v4().to_string();
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -481,30 +508,40 @@ impl Gateway {
             .query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", CLIENT_ID)
-            .append_pair("redirect_uri", CALLBACK)
+            .append_pair("redirect_uri", callback.as_str())
             .append_pair("scope", SCOPE)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("handoff", "url")
             .append_pair("state", &state);
-        announce(Notice::Browser(authorization.clone()));
-        let _ = pi_rs_workbench::oauth_callback::open_browser(authorization.as_str()).await;
-        let incoming = tokio::time::timeout(
-            Duration::from_secs(600),
-            pi_rs_workbench::oauth_callback::receive(&listener, &callback, &state),
-        )
+        let (send, manual) = oneshot::channel();
+        announce(Notice::Browser(authorization.clone(), send));
+        let (redirect, incoming) = tokio::time::timeout(Duration::from_secs(600), async {
+            let wait = wait_for_browser_redirect(&listener, &callback, &state, manual);
+            tokio::pin!(wait);
+            let launch = async {
+                if open_browser {
+                    let _ = oauth_callback::open_browser(authorization.as_str()).await;
+                }
+            };
+            tokio::select! {
+                () = launch => wait.await,
+                result = &mut wait => result,
+            }
+        })
         .await
         .map_err(|_| Error::Config("Radius login timed out".into()))??;
+        drop(listener);
         let result = async {
-            let code = incoming
-                .code()
-                .filter(|code| !code.is_empty())
+            let code = redirect
+                .query_pairs()
+                .find_map(|(key, value)| (key == "code" && !value.is_empty()).then_some(value))
                 .ok_or_else(|| Error::Config("Radius login was declined".into()))?;
             let result = self
                 .token(&[
                     ("grant_type", "authorization_code"),
                     ("client_id", CLIENT_ID),
-                    ("redirect_uri", CALLBACK),
+                    ("redirect_uri", callback.as_str()),
                     ("code", &code),
                     ("code_verifier", &verifier),
                 ])
@@ -512,16 +549,16 @@ impl Gateway {
             let TokenResult::Granted(token) = result else {
                 return Err(Error::Config("Radius login did not return a token".into()));
             };
-            let credential = self.credential_from_token(token, None)?;
-            let _guard = auth_lock().await?;
-            save_at(&auth_path(), &credential).await
+            complete(token).await
         }
         .await;
-        incoming.reply(result.is_ok()).await;
+        if let Some(incoming) = incoming {
+            incoming.reply(result.is_ok()).await;
+        }
         result
     }
 
-    async fn login_device(&self, announce: impl Fn(Notice)) -> Result<Token> {
+    async fn login_device(&self, announce: impl FnOnce(Notice)) -> Result<Token> {
         #[derive(Deserialize)]
         struct DeviceCode {
             device_code: String,
@@ -711,6 +748,38 @@ pub(super) fn model_endpoint(origin: &Url) -> Url {
     origin.join(path).expect("valid Radius endpoint")
 }
 
+async fn bind_browser_callback(preferred_port: u16) -> std::io::Result<TcpListener> {
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, preferred_port)).await {
+        Err(error) if error.kind() == ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+        }
+        result => result,
+    }
+}
+
+async fn wait_for_browser_redirect(
+    listener: &TcpListener,
+    callback: &Url,
+    state: &str,
+    manual: oneshot::Receiver<Result<String>>,
+) -> Result<(Url, Option<Callback>)> {
+    let receive = oauth_callback::receive(listener, callback, state);
+    tokio::pin!(receive);
+    let incoming = tokio::select! {
+        biased;
+        incoming = &mut receive => incoming?,
+        input = manual => {
+            if let Ok(input) = input {
+                let url = oauth_callback::manual_redirect(&input?, callback, state)
+                    .ok_or_else(|| Error::Config("Invalid Radius redirect URL".into()))?;
+                return Ok((url, None));
+            }
+            receive.await?
+        }
+    };
+    Ok((incoming.url.clone(), Some(incoming)))
+}
+
 fn trusted_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|_| Error::Config("Invalid Radius OAuth URL".into()))?;
     let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -810,6 +879,170 @@ fn request_error() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn browser_login_prefers_an_available_port() {
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let preferred = probe.local_addr().unwrap();
+        drop(probe);
+
+        let callback = bind_browser_callback(preferred.port()).await.unwrap();
+        assert_eq!(callback.local_addr().unwrap(), preferred);
+    }
+
+    #[tokio::test]
+    async fn browser_login_exchanges_the_selected_redirect_for_callback_or_paste() {
+        use std::collections::HashMap;
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let preferred_port = occupied.local_addr().unwrap().port();
+        for manual in [false, true] {
+            let mock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let origin = Url::parse(&format!("http://{}/", mock.local_addr().unwrap())).unwrap();
+            let gateway = Gateway::build(origin, &[], None).unwrap();
+
+            let mock_gateway = async {
+                let (mut discovery, _) = mock.accept().await.unwrap();
+                let mut request = BufReader::new(&mut discovery);
+                let mut line = String::new();
+                request.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /v1/oauth HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert!(request.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = serde_json::json!({
+                    "authorizationEndpoint": gateway.url("/authorize").as_str(),
+                })
+                .to_string();
+                discovery
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                drop(discovery);
+
+                let (mut exchange, _) = mock.accept().await.unwrap();
+                let form = read_refresh_form(&mut exchange).await;
+                let body = r#"{"access_token":"fixture-access","refresh_token":"fixture-refresh","expires_in":3600}"#;
+                exchange
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                form
+            };
+
+            let (announce, notified) = oneshot::channel();
+            let (complete, mut completed) = oneshot::channel();
+            let login = gateway.login_browser(
+                preferred_port,
+                false,
+                |notice| assert!(announce.send(notice).is_ok()),
+                async move |token| {
+                    assert_eq!(token.access_token, "fixture-access");
+                    complete.send(()).unwrap();
+                    Ok(())
+                },
+            );
+            let redirect = async {
+                let Notice::Browser(authorize, input) = notified.await.unwrap() else {
+                    panic!("expected browser sign-in notice");
+                };
+                assert_eq!(authorize.path(), "/authorize");
+                let params: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+                let mut redirect = Url::parse(&params["redirect_uri"]).unwrap();
+                assert_eq!(redirect.scheme(), "http");
+                assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+                assert_ne!(redirect.port().unwrap(), preferred_port);
+                assert_eq!(redirect.path(), CALLBACK_PATH);
+                assert_eq!(params["code_challenge_method"], "S256");
+
+                redirect
+                    .query_pairs_mut()
+                    .append_pair("state", &params["state"])
+                    .append_pair("code", "fixture-code");
+                if manual {
+                    input.send(Ok(format!(" {redirect}\n"))).unwrap();
+                } else {
+                    drop(input);
+                    let page = gateway.client.get(redirect).send().await.unwrap();
+                    assert_eq!(page.status(), StatusCode::OK);
+                    assert!(completed.try_recv().is_ok());
+                    assert!(page.text().await.unwrap().contains("Signed in"));
+                }
+                params
+            };
+
+            let (result, params, form) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(login, redirect, mock_gateway)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            if manual {
+                assert!(completed.try_recv().is_ok());
+            }
+            let form = Url::parse(&format!("http://127.0.0.1/?{form}")).unwrap();
+            let form: HashMap<_, _> = form.query_pairs().into_owned().collect();
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["client_id"], CLIENT_ID);
+            assert_eq!(form["redirect_uri"], params["redirect_uri"]);
+            assert_eq!(form["code"], "fixture-code");
+            assert_eq!(
+                URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),
+                params["code_challenge"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_login_rejects_invalid_pasted_redirects_and_honors_cancellation() {
+        let listener = bind_browser_callback(0).await.unwrap();
+        let callback = Url::parse(&format!(
+            "http://{}{CALLBACK_PATH}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        for value in [
+            "fixture-code".to_owned(),
+            format!("{callback}?code=fixture-code&state=wrong"),
+            format!("{callback}?code=fixture-code&state=expected&state=expected"),
+            format!("{callback}?code=one&code=two&state=expected"),
+            format!("{callback}?code=fixture-code&error=access_denied&state=expected"),
+            format!("{callback}?code=fixture-code&state=expected#fragment"),
+            format!("http://localhost:{}{CALLBACK_PATH}?code=fixture-code&state=expected", callback.port().unwrap()),
+            format!("{}?code=fixture-code&state=expected", callback.join("/wrong").unwrap()),
+        ] {
+            let (send, manual) = oneshot::channel();
+            send.send(Ok(value)).unwrap();
+            assert!(matches!(
+                wait_for_browser_redirect(&listener, &callback, "expected", manual).await,
+                Err(Error::Config(message)) if message == "Invalid Radius redirect URL"
+            ));
+        }
+        let (send, manual) = oneshot::channel();
+        send.send(Err(Error::Cancelled)).unwrap();
+        assert!(matches!(
+            wait_for_browser_redirect(&listener, &callback, "expected", manual).await,
+            Err(Error::Cancelled)
+        ));
+    }
 
     #[test]
     fn pending_entry_matches_upstream_interop_fixture() {

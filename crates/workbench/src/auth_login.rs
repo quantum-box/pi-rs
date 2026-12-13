@@ -69,21 +69,19 @@ fn read_authorization_line(sender: oneshot::Sender<String>, is_openrouter: bool)
     });
 }
 
-struct GoogleRedirectPrompt {
+struct RedirectPrompt {
     cancel: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl GoogleRedirectPrompt {
-    fn start(sender: google_ai_ultra_auth::ManualRedirect) -> Self {
+impl RedirectPrompt {
+    fn start(label: &'static str, sender: oneshot::Sender<Result<String>>) -> Self {
         let cancel = CancellationToken::new();
         let prompt_cancel = cancel.clone();
         let thread = std::thread::spawn(move || {
-            let result = read_prompt(
-                "Paste the final redirect URL if the browser is on another machine",
-                true,
-                &prompt_cancel,
-            );
+            let result = read_prompt_until(label, true, || {
+                prompt_cancel.is_cancelled() || sender.is_closed()
+            });
             let _ = sender.send(result);
         });
         Self {
@@ -93,7 +91,7 @@ impl GoogleRedirectPrompt {
     }
 }
 
-impl Drop for GoogleRedirectPrompt {
+impl Drop for RedirectPrompt {
     fn drop(&mut self) {
         self.cancel.cancel();
         if let Some(thread) = self.thread.take() {
@@ -215,7 +213,10 @@ pub(super) async fn oauth(
                     return None;
                 }
                 let (send, receive) = oneshot::channel();
-                prompt = Some(GoogleRedirectPrompt::start(send));
+                prompt = Some(RedirectPrompt::start(
+                    "Paste the final redirect URL if the browser is on another machine",
+                    send,
+                ));
                 Some(receive)
             },
         )
@@ -243,9 +244,18 @@ pub(super) async fn oauth(
         } else {
             radius_auth::Method::Browser
         };
+        let mut prompt = None;
         gateway
             .login(method, |notice| match notice {
-                radius_auth::Notice::Browser(url) => eprintln!("Continue in your browser: {url}"),
+                radius_auth::Notice::Browser(url, input) => {
+                    eprintln!("Continue in your browser: {url}");
+                    if options.interactive || io::stdin().is_terminal() {
+                        prompt = Some(RedirectPrompt::start(
+                            radius_auth::MANUAL_REDIRECT_PROMPT,
+                            input,
+                        ));
+                    }
+                }
                 radius_auth::Notice::Device { verification, code } => {
                     announce_device(&verification, &code)
                 }
@@ -496,6 +506,10 @@ fn choose(label: &str, choices: &[&str], cancel: &CancellationToken) -> Result<u
 }
 
 fn read_prompt(label: &str, secret: bool, cancel: &CancellationToken) -> Result<String> {
+    read_prompt_until(label, secret, || cancel.is_cancelled())
+}
+
+fn read_prompt_until(label: &str, secret: bool, cancelled: impl Fn() -> bool) -> Result<String> {
     struct RawMode;
     impl Drop for RawMode {
         fn drop(&mut self) {
@@ -510,7 +524,9 @@ fn read_prompt(label: &str, secret: bool, cancel: &CancellationToken) -> Result<
     out.flush()?;
     let mut value = String::new();
     loop {
-        check_cancelled(cancel)?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !crossterm::event::poll(Duration::from_millis(50))? {
             continue;
         }

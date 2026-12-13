@@ -746,6 +746,7 @@ enum LocalEditor {
     OpenRouterCode(Option<tokio::sync::oneshot::Sender<String>>),
     AnthropicCode(Option<tokio::sync::oneshot::Sender<String>>),
     CodexCode(Option<tokio::sync::oneshot::Sender<String>>),
+    RadiusRedirect(Option<radius_auth::ManualRedirect>),
     GoogleAiUltraRedirect(Option<super::google_ai_ultra_auth::ManualRedirect>),
 }
 
@@ -841,6 +842,7 @@ enum RemoteEvent {
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
+    RadiusRedirect(String, radius_auth::ManualRedirect),
     GoogleAiUltraRedirect {
         authorization_url: reqwest::Url,
         input: super::google_ai_ultra_auth::ManualRedirect,
@@ -8374,6 +8376,18 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
+                Ok(RemoteEvent::RadiusRedirect(notice, input)) => {
+                    view.append(&notice);
+                    view.local_editor = Some((
+                        LocalEditor::RadiusRedirect(Some(input)),
+                        crate::ui::dialog::Dialog::masked_input(
+                            "Sign in to Radius".into(),
+                            radius_auth::MANUAL_REDIRECT_PROMPT,
+                            None,
+                        ),
+                    ));
+                    dirty = true;
+                }
                 Ok(RemoteEvent::GoogleAiUltraRedirect {
                     authorization_url,
                     input,
@@ -8408,7 +8422,7 @@ pub(super) async fn run(
                 }
                 Ok(RemoteEvent::Finished(result)) => {
                     view.remote_task = None;
-                    clear_openrouter_editor(&mut view);
+                    clear_auth_editor(&mut view);
                     match result {
                         Ok(lines) => {
                             for line in lines {
@@ -8421,7 +8435,7 @@ pub(super) async fn run(
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     view.remote_task = None;
-                    clear_openrouter_editor(&mut view);
+                    clear_auth_editor(&mut view);
                     view.append("Operation stopped");
                     dirty = true;
                 }
@@ -9022,7 +9036,8 @@ pub(super) async fn run(
                                     if let Some(sender) = sender.take() { let _ = sender.send(text); }
                                     Ok(())
                                 }
-                                LocalEditor::GoogleAiUltraRedirect(sender) => {
+                                LocalEditor::RadiusRedirect(sender)
+                                | LocalEditor::GoogleAiUltraRedirect(sender) => {
                                     if let Some(sender) = sender.take() {
                                         let _ = sender.send(Ok(text));
                                     }
@@ -9082,6 +9097,7 @@ pub(super) async fn run(
                                 editor,
                                 LocalEditor::AnthropicCode(_)
                                     | LocalEditor::CodexCode(_)
+                                    | LocalEditor::RadiusRedirect(_)
                                     | LocalEditor::GoogleAiUltraRedirect(_)
                             ) {
                                 interrupt_remote_task(&mut view);
@@ -11224,7 +11240,7 @@ fn interrupt_remote_task(view: &mut View) {
     if task.cancel_before_commit() {
         let message = task.cancelled;
         view.remote_task = None;
-        clear_openrouter_editor(view);
+        clear_auth_editor(view);
         view.append(message);
     } else if task.meta_login_control.is_some() {
         view.append(if task.status == "Signing in to xAI" {
@@ -11245,13 +11261,14 @@ fn interrupt_remote_task(view: &mut View) {
     }
 }
 
-fn clear_openrouter_editor(view: &mut View) {
+fn clear_auth_editor(view: &mut View) {
     if matches!(
         view.local_editor,
         Some((
             LocalEditor::OpenRouterCode(_)
                 | LocalEditor::AnthropicCode(_)
                 | LocalEditor::CodexCode(_)
+                | LocalEditor::RadiusRedirect(_)
                 | LocalEditor::GoogleAiUltraRedirect(_),
             _
         ))
@@ -11272,7 +11289,14 @@ fn start_radius_login(
         move |sender| async move {
             gateway
                 .login(method, |notice| {
-                    let _ = sender.send(RemoteEvent::Notice(notice.to_string()));
+                    let message = notice.to_string();
+                    let event = match notice {
+                        radius_auth::Notice::Browser(_, input) => {
+                            RemoteEvent::RadiusRedirect(message, input)
+                        }
+                        radius_auth::Notice::Device { .. } => RemoteEvent::Notice(message),
+                    };
+                    let _ = sender.send(event);
                 })
                 .await?;
             Ok(vec!["Signed in to Radius".into()])
