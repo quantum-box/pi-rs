@@ -5781,6 +5781,13 @@ journal ID of the source entry.
 
 ### Branch summary checkpoint
 
+Pi exposes `abortBranchSummary()` for the tree preparation hook and branch
+summarization. Native hosts can use `SessionControl::abort_branch_summary()`
+while the owned session navigates the tree. It targets preparation up to the
+commit boundary. The SDK reports cancellation as `Error::Cancelled` and
+retains the selected branch and any extension writes already committed.
+[Upstream cancellation and navigation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L4269-L4396)
+
 Selecting a different tree position offers checkout without a summary, model
 summarization, or summarization with custom instructions. The
 `branchSummary.skipPrompt` setting selects direct checkout, and
@@ -8528,6 +8535,20 @@ label through `TreeNavigationOptions`. The same options reach the
 pre-navigation extension hook. Branch-local input extension state and
 model selection are restored after navigation. Subscribers receive the
 committed records, and `SessionControl::abort` cancels a pending summary.
+
+`AgentSession::subscribe_branch_summary_retry` exposes the branch-summary
+retry phases on a bounded SDK stream. A scheduled retry emits `Scheduled`
+with the attempt, maximum attempts, delay and error. `AttemptStarted` marks
+the end of backoff and the start of retry preparation. Every sequence ends
+with one `Finished`, including preparation errors, cancellation and dropped
+navigation futures. Branch summaries that schedule no retry publish no phases.
+The generic retry notifications and the compaction stream keep their
+existing scope. `abort_branch_summary()` or `abort_retry()` during backoff
+ends the sequence before another request or branch transition.
+Serialized events match Pi's three `summarization_retry_*` payloads,
+including `source: "branchSummary"` only when a retry attempt starts.
+[Pi retry callbacks](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994) ·
+[Pi branch-summary wiring](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4311-L4323)
 
 ### Session lifecycle extension checkpoint
 
