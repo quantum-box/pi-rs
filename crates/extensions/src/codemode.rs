@@ -4613,6 +4613,7 @@ mod tests {
                     "mcp__docs__deep__count",
                     "mcp__docs_v2__search",
                     "mcp__docsv2__search",
+                    "mcp__docsv2__unique",
                     "mcp__name__list_users",
                     "mcp__length__list_users",
                 ]
@@ -4626,6 +4627,9 @@ mod tests {
             }
 
             async fn call(&self, name: &str, arguments: Value) -> Outcome {
+                if matches!(name, "mcp__docs_v2__search" | "mcp__docsv2__search") {
+                    return Outcome::Succeeded(name.into());
+                }
                 assert_eq!(name, "web-search");
                 assert_eq!(arguments["query"], "example");
                 Outcome::Succeeded("found".into())
@@ -4653,8 +4657,18 @@ mod tests {
                 ]) {
                     if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
                 }
+                for (const server of ["docs_v2", "docsv2"]) {
+                    const expected = "mcp__" + server + "__search";
+                    if (await tools.MCP[server + "__Search"]() !== expected ||
+                        await tools["mcp__" + server + "__Search"]() !== expected) {
+                        throw new Error("wrong server " + server);
+                    }
+                }
                 for (const [read, hint] of [
                     [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.docs_v2__Unique, "does not exist"],
+                    [() => tools.mcp__docs_v2__Unique, "does not exist"],
+                    [() => tools.mcp.DocsV2__Unique, "Ambiguous namespace"],
                     [() => tools.mcp.DocsV2.search, "Ambiguous namespace"],
                     [() => tools.MCP__DOCSV2.search, "Ambiguous namespace"],
                     [() => docs(), "is a namespace"],
@@ -4812,6 +4826,9 @@ mod tests {
                         (await describeTool("ambiguous_tool")) !== undefined) {
                         throw new Error("incorrect alias resolution");
                     }
+                    let aliasError;
+                    try { await tools.ambiguous_tool(); } catch (e) { aliasError = e; }
+                    if (aliasError?.message !== "ambiguous tool alias") throw new Error("ambiguous alias ran");
                     const called = [await tools["foo-bar"](), await tools.foo_bar(), await tools["3d"]()];
                     if (called.join(",") !== "foo-bar,7,3d") throw new Error(called.join(","));
                     return "called exact keys";

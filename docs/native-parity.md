@@ -2810,7 +2810,8 @@ spelling of a tool or model helper. For example, `tools.WebSearch` calls
 `web-search` and `models.Classify` refers to `models.classify`. The host
 still receives the registered tool name. The same lookup works in nested
 namespaces such as `tools.MCP.Docs.ListUsers` for `mcp__docs__list_users`.
-Each namespace segment prefers the exact spelling. If both `docs_v2` and
+Each namespace segment prefers the exact spelling even when a script mixes
+`.` and `__` in one access. If both `docs_v2` and
 `docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
 Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
 membership checks. A missing or ambiguous member reports suggestions before

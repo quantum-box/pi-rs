@@ -76,8 +76,15 @@
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
+                // A mixed spelling such as tools.mcp.docs_v2__Search
+                // must select the server before looking up the leaf.
+                const split = prefix === undefined ? -1 : key.lastIndexOf("__");
+                if (split !== -1) {
+                    const parent = namespace(prefix + key.slice(0, split));
+                    if (parent) return parent[key.slice(split + 2)];
+                }
                 const wanted = comparable(key);
-                const matches = candidates.filter(item => item.key === wanted);
+                const matches = split === -1 ? candidates.filter(item => item.key === wanted) : [];
                 if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     return object[matches[0].name];
                 }
