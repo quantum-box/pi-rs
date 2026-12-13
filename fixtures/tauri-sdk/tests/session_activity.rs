@@ -148,6 +148,15 @@ fn default_handler_exposes_idle_wait_during_prompt_and_after_close() {
 
 #[test]
 fn a_separate_ipc_can_read_activity_and_wait_while_the_prompt_holds_managed_session() {
+    check_activity_during_prompt(false);
+}
+
+#[test]
+fn pending_idle_ipc_succeeds_after_abort_without_close() {
+    check_activity_during_prompt(true);
+}
+
+fn check_activity_during_prompt(abort: bool) {
     let (entered, blocked) = mpsc::channel();
     let (release, wait_for_release) = oneshot::channel();
     let model = Arc::new(BlockedModel {
@@ -163,6 +172,7 @@ fn a_separate_ipc_can_read_activity_and_wait_while_the_prompt_holds_managed_sess
         .manage(WaitProbe(Mutex::new(Some(polled))))
         .invoke_handler(tauri::generate_handler![
             commands::prompt,
+            commands::abort,
             commands::close,
             commands::wait_for_idle,
             session_activity,
@@ -209,12 +219,23 @@ fn a_separate_ipc_can_read_activity_and_wait_while_the_prompt_holds_managed_sess
     );
     assert!(matches!(idle.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-    release.send(()).unwrap();
+    if abort {
+        invoke("abort", json!({}))
+            .recv_timeout(TIMEOUT)
+            .expect("abort did not reply")
+            .unwrap();
+    } else {
+        release.send(()).unwrap();
+    }
     idle.recv_timeout(TIMEOUT)
         .expect("wait command did not reply when the prompt settled")
         .unwrap();
     let answer = prompt.recv_timeout(TIMEOUT).expect("prompt did not finish");
-    assert_eq!(answer.unwrap().deserialize::<String>().unwrap(), "answer");
+    if abort {
+        assert!(answer.is_err());
+    } else {
+        assert_eq!(answer.unwrap().deserialize::<String>().unwrap(), "answer");
+    }
     assert_eq!(activity(), json!({"streaming": false, "idle": true}));
     invoke("close", json!({}))
         .recv_timeout(TIMEOUT)

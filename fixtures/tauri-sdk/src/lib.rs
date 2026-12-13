@@ -102,11 +102,21 @@ pub mod commands {
 
     #[tauri::command]
     pub async fn wait_for_idle(state: tauri::State<'_, AppState>) -> Result<(), String> {
-        state
-            .control
-            .wait_for_idle()
-            .await
-            .map_err(|error| error.to_string())
+        let closed = || pi_rs_core::Error::Config("session is closed".into()).to_string();
+        let mut closing = state.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => return Err(closed()),
+            result = state.control.wait_for_idle() => result.map_err(|error| error.to_string())?,
+        }
+        // The shutdown request can settle the run before the watch notification.
+        if state
+            .close_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(closed());
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -776,6 +786,102 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    struct IdleWaitGate {
+        polled: std::sync::mpsc::Sender<bool>,
+        resume: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[tauri::command]
+    async fn gated_wait_for_idle(
+        state: tauri::State<'_, AppState>,
+        gate: tauri::State<'_, IdleWaitGate>,
+    ) -> Result<(), String> {
+        let resume = gate.resume.lock().await.take().unwrap();
+        let mut wait = std::pin::pin!(commands::wait_for_idle(state));
+        gate.polled
+            .send(futures_util::poll!(&mut wait).is_pending())
+            .unwrap();
+        resume.await.unwrap();
+        wait.await
+    }
+
+    #[test]
+    fn mock_ipc_idle_wait_rejects_close_before_sdk_teardown() {
+        use std::{sync::mpsc, time::Duration};
+        use tokio::sync::oneshot;
+
+        let timeout = Duration::from_secs(5);
+        let (entered, started) = mpsc::channel();
+        let (polled, wait_polled) = mpsc::channel();
+        let (resume, wait_resume) = oneshot::channel();
+        let model = Arc::new(StalledModel(std::sync::Mutex::new(Some(entered))));
+        let app = tauri::test::mock_builder()
+            .manage(session_state(model, "fixture").unwrap())
+            .manage(IdleWaitGate {
+                polled,
+                resume: Mutex::new(Some(wait_resume)),
+            })
+            .invoke_handler(tauri::generate_handler![
+                commands::prompt,
+                commands::close,
+                gated_wait_for_idle
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |command, body| {
+            let webview = webview.clone();
+            let request = request(command, body);
+            let (reply, response) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = reply.send(tauri::test::get_ipc_response(&webview, request));
+            });
+            response
+        };
+
+        let prompt = invoke("prompt", serde_json::json!({"text":"stall"}));
+        started.recv_timeout(timeout).expect("prompt did not start");
+        let idle = invoke("gated_wait_for_idle", serde_json::json!({}));
+        assert!(
+            wait_polled
+                .recv_timeout(timeout)
+                .expect("wait was not polled")
+        );
+
+        // Queue ahead of the close worker to hold the SDK open after the prompt releases it.
+        let state = app.state::<AppState>();
+        let mut reserve = std::pin::pin!(state.session.lock());
+        tauri::async_runtime::block_on(async {
+            assert!(futures_util::poll!(&mut reserve).is_pending());
+        });
+        let close = invoke("close", serde_json::json!({}));
+        assert!(
+            prompt
+                .recv_timeout(timeout)
+                .expect("prompt did not cancel")
+                .is_err()
+        );
+        let guard = tauri::async_runtime::block_on(reserve);
+        assert!(state.control.is_idle().unwrap());
+
+        resume.send(()).unwrap();
+        let error = idle
+            .recv_timeout(timeout)
+            .expect("idle wait did not respond before SDK teardown")
+            .unwrap_err();
+        assert_eq!(
+            error,
+            serde_json::json!(pi_rs_core::Error::Config("session is closed".into()).to_string())
+        );
+        drop(guard);
+        close
+            .recv_timeout(timeout)
+            .expect("close did not finish")
+            .unwrap();
     }
 
     #[test]

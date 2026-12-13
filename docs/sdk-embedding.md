@@ -778,6 +778,9 @@ Call `invoke('prompt', { text: 'Hello' })` or `invoke('abort')` from the
 frontend using `@tauri-apps/api/core`. Prompt calls are serialized by the async
 mutex. A separate `invoke('wait_for_idle')` can await settlement through the
 cloned control while the prompt owns that mutex. Abort also uses the control.
+In the supervised fixture, aborting a prompt lets a pending idle wait succeed
+once the run settles. Closing the host rejects that wait as soon as shutdown
+begins, even if the prompt still holds the session mutex.
 For streaming, subscribe before starting a prompt with `session.subscribe()`
 and forward only the events the frontend needs; slow receivers can lag, and
 request/record events may contain private context. Call `close().await` when
