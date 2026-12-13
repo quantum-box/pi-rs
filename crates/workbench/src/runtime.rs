@@ -475,7 +475,7 @@ impl Runtime {
     pub async fn manage_mcp(
         &mut self,
         args: &Cli,
-        ui: &dyn ExtensionUi,
+        ui: &super::extension_ui::Broker,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let mut status: Option<(String, &str)> = None;
@@ -495,7 +495,11 @@ impl Runtime {
                 let startups = self.catalog.startups.lock().expect("MCP startups");
                 for entry in &mut inspection {
                     if let Some(status) = startups.status(&entry.name) {
-                        entry.show_startup_status(status);
+                        let diagnostic = startups
+                            .failed
+                            .get(&entry.name)
+                            .and_then(|failure| failure.diagnostic);
+                        entry.show_startup_status(status, diagnostic);
                     }
                 }
             }
@@ -763,6 +767,12 @@ impl Runtime {
             self.mcp_auth_required.remove(name);
         }
         apply
+    }
+
+    pub(super) async fn wait_for_mcp_first_prompt(&self, args: &Cli) {
+        self.catalog
+            .wait_for_first_model(effective_limits(args).model_timeout)
+            .await;
     }
 
     pub async fn refresh_mcp(&mut self, _args: &Cli) -> Result<()> {
@@ -1290,11 +1300,13 @@ struct LiveMcpCatalog {
 struct McpStartups {
     pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
+    waited_for_first_model: bool,
 }
 
 struct FailedMcpStartup {
     exposure: mcp_config::StartupExposure,
     sign_in: Option<mcp_config::PendingSignIn>,
+    diagnostic: Option<&'static str>,
 }
 
 struct McpStartupRow {
@@ -1340,12 +1352,15 @@ impl McpStartups {
             .collect()
     }
 
-    fn wait_for_direct(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
-        let ready = self
-            .pending
-            .values()
-            .filter_map(mcp_config::BackgroundDiscovery::direct_readiness)
-            .collect::<Vec<_>>();
+    fn first_model_readiness(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let ready = if self.waited_for_first_model {
+            Vec::new()
+        } else {
+            self.pending
+                .values()
+                .filter_map(mcp_config::BackgroundDiscovery::direct_readiness)
+                .collect::<Vec<_>>()
+        };
         async move {
             futures_util::future::join_all(ready).await;
         }
@@ -1373,9 +1388,13 @@ impl McpStartups {
                         }
                         _ => None,
                     };
+                    let diagnostic = sign_in
+                        .is_none()
+                        .then(|| mcp_config::startup_diagnostic(&name, &error));
                     self.failed.insert(
                         name,
                         FailedMcpStartup {
+                            diagnostic,
                             exposure: mcp_config::StartupExposure::from_config(&attempt.config),
                             sign_in,
                         },
@@ -1488,6 +1507,19 @@ impl LiveMcpCatalog {
                 }
             }));
         }
+    }
+
+    async fn wait_for_first_model(&self, budget: Duration) {
+        let ready = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .first_model_readiness();
+        let _ = tokio::time::timeout(budget, ready).await;
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .waited_for_first_model = true;
     }
 
     async fn wait_for_startups(&self, current: &Registry, budget: Duration) {
@@ -1607,40 +1639,41 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         &self,
         current: &Registry,
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
-        self.refresh_dispatch(current, false).await
+        self.refresh_dispatch(current).await
     }
 
-    async fn wait_for_calls(&self, current: &Registry, calls: &[&str], budget: Duration) {
-        if self.needs_catalog(current, calls) {
-            self.wait_for_startups(current, budget.min(mcp_config::STARTUP_WAIT_LIMIT))
-                .await;
-        }
+    async fn wait_for_model(&self, budget: Duration) {
+        self.wait_for_first_model(budget).await;
     }
 
-    async fn refresh_for_calls(
+    fn refreshes_before_call(&self, current: &Registry, name: &str) -> bool {
+        let reaches_catalog = match name {
+            "codemode" => current.tool_reaches_tools(name),
+            "tool_search" => self.builtin_tool_search,
+            _ => false,
+        };
+        reaches_catalog
+            && !self
+                .startups
+                .lock()
+                .expect("MCP startups")
+                .pending
+                .is_empty()
+    }
+
+    async fn refresh_before_call(
         &self,
         current: &Registry,
-        calls: &[&str],
+        budget: Duration,
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
-        self.refresh_dispatch(current, self.needs_catalog(current, calls))
-            .await
+        self.wait_for_startups(current, budget.min(mcp_config::STARTUP_WAIT_LIMIT))
+            .await;
+        self.publish_startups(current).await
     }
 }
 
 impl LiveMcpCatalog {
-    fn needs_catalog(&self, current: &Registry, calls: &[&str]) -> bool {
-        calls.iter().any(|name| match *name {
-            "codemode" => current.tool_reaches_tools(name),
-            "tool_search" => self.builtin_tool_search,
-            _ => false,
-        })
-    }
-
-    async fn refresh_dispatch(
-        &self,
-        current: &Registry,
-        needs_catalog: bool,
-    ) -> Result<Option<pi_rs::RegistryUpdate>> {
+    async fn refresh_dispatch(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
         self.retire_changed_servers(&previous, &self.declared_configs(current));
@@ -1662,24 +1695,12 @@ impl LiveMcpCatalog {
         }
         self.retire_changed_servers(&previous, &self.declared_configs(current));
         refreshed.retain(|server| !server.is_retired());
-        let mut ready = if needs_catalog {
-            self.take_ready_startups()
-        } else {
-            PendingMcpConnections {
-                catalog: self,
-                servers: Vec::new(),
-            }
-        };
-        if previous.installed_ids.is_empty() && ready.servers.is_empty() {
+        if previous.installed_ids.is_empty() {
             return Ok(None);
         }
-        // Refresh only transports installed in the request snapshot, plus completed
-        // startups for its discovery tools. Same-name replacements still wait for
-        // the next model request.
-        let refreshed_count = refreshed.len();
-        let prepared = self.prepare_refresh(current, &previous, refreshed, &ready.servers)?;
-        catalog.extend(prepared.servers.iter().skip(refreshed_count).cloned());
-        ready.retain_unadopted(&prepared.servers);
+        // Keep the request's transports for dispatch. Same-name replacements
+        // become callable only at a new model request.
+        let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
         report_mcp_demotions(&previous.servers, &catalog);
         let mut state = self.state.lock().expect("MCP catalog");
         state.servers = catalog;
@@ -1789,19 +1810,13 @@ impl LiveMcpCatalog {
                 catalog: self,
                 servers: added.connected,
             };
-            let existing_direct = self
-                .startups
-                .lock()
-                .expect("MCP startups")
-                .wait_for_direct();
-            let added_direct = added
-                .background
-                .values()
-                .filter_map(mcp_config::BackgroundDiscovery::direct_readiness);
-            tokio::join!(
-                existing_direct,
-                futures_util::future::join_all(added_direct)
-            );
+            futures_util::future::join_all(
+                added
+                    .background
+                    .values()
+                    .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
+            )
+            .await;
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
                 for (name, attempt) in added.background {
@@ -2158,7 +2173,6 @@ async fn configure_after(
             pending: std::mem::take(&mut discovered.background),
             ..McpStartups::default()
         };
-        startups.wait_for_direct().await;
         mcp_connections.extend(startups.take_ready());
         let startup = startups.rows();
 

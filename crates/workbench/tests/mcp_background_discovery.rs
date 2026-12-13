@@ -47,3 +47,24 @@ fn mcp_shutdown_cancels_stalled_initialization_before_startup_timeout() {
 fn mcp_dispatch_deadline_preserves_other_advertised_tool_calls() {
     run_fixture("dispatch-deadline");
 }
+
+#[test]
+fn mcp_tool_search_runs_between_preceding_and_following_tools() {
+    run_fixture("ordered-search");
+}
+
+#[test]
+fn mcp_manager_can_disable_direct_server_during_initialization() {
+    run_fixture("manager-direct");
+}
+
+#[test]
+fn mcp_manager_keeps_submenus_open_during_other_discovery() {
+    run_fixture("manager-tools");
+    run_fixture("manager-exposure");
+}
+
+#[test]
+fn mcp_manager_shows_failure_details_without_transport_secrets() {
+    run_fixture("manager-failure");
+}

@@ -1664,7 +1664,8 @@ async fn run_worker(
                         | Request::McpStatus { inspect: false }
                 )
             {
-                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
+                let first_prompt = !matches!(&request, Request::McpStatus { .. });
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, first_prompt).await?;
             }
             let session = run_session.insert(args.open_session()?);
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
@@ -1698,7 +1699,7 @@ async fn run_worker(
                 session
                     .wait_with_live_model(
                         &mut |event| observe_snapshot(event, args.trace, &snapshot),
-                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel),
+                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, true),
                     )
                     .await?;
                 snapshot.lock().expect("session snapshot").share_base =
@@ -1922,14 +1923,7 @@ async fn run_worker(
                         &arguments,
                         &mut observer,
                     )? {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = async {
-                                runtime.authorize_pending_mcp(&args, ui.as_ref(), &cancel).await?;
-                                runtime.refresh_mcp(&args).await
-                            } => result?,
-                        }
+                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, true).await?;
                         let agent = runtime.agent(&args, session);
                         let answer = Box::pin(agent.run_correlated_with_events(
                             session,
@@ -2051,7 +2045,7 @@ async fn run_worker(
                 }
                 Request::McpStatus { inspect } => {
                     if inspect {
-                        runtime.manage_mcp(&args, ui.as_ref(), &cancel).await?;
+                        runtime.manage_mcp(&args, &ui, &cancel).await?;
                     } else {
                         runtime.mcp_status(&args).await?;
                     }
@@ -2288,11 +2282,15 @@ async fn prepare_worker_mcp(
     args: &Cli,
     ui: &dyn pi_rs::ExtensionUi,
     cancel: &CancellationToken,
+    first_prompt: bool,
 ) -> Result<()> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
         result = async {
+            if first_prompt {
+                runtime.wait_for_mcp_first_prompt(args).await;
+            }
             runtime.authorize_pending_mcp(args, ui, cancel).await?;
             runtime.refresh_mcp(args).await
         } => result,
