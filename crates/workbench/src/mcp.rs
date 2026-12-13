@@ -2492,17 +2492,24 @@ fn mcp_tool_names<'a>(
             (raw, name)
         })
         .collect();
-    // Reserve existing short names before assigning aliases to long names.
+    // Give literal short names priority over generated aliases, independently
+    // of discovery order. Even a hash suffix can be part of another raw name.
+    let literal = |raw: &str, name: &str| {
+        name.len() <= MAX_MCP_TOOL_NAME_LENGTH && counts[&normalize(raw)] == 1
+    };
     let mut used: BTreeSet<_> = names
-        .values()
-        .filter(|name| name.len() <= MAX_MCP_TOOL_NAME_LENGTH)
-        .cloned()
+        .iter()
+        .filter(|(raw, name)| literal(raw, name))
+        .map(|(_, name)| name.clone())
         .collect();
     for (&raw, name) in &mut names {
-        if name.len() > MAX_MCP_TOOL_NAME_LENGTH {
-            *name = shortened_mcp_tool_name(server, raw, |candidate| used.contains(candidate));
-            used.insert(name.clone());
+        if literal(raw, name) {
+            continue;
         }
+        if name.len() > MAX_MCP_TOOL_NAME_LENGTH || used.contains(name) {
+            *name = shortened_mcp_tool_name(server, raw, |candidate| used.contains(candidate));
+        }
+        used.insert(name.clone());
     }
     names
 }
@@ -4100,6 +4107,39 @@ for line in sys.stdin:
         let mut reversed = definitions.clone();
         reversed.reverse();
         assert_eq!(mcp_tool_names(server, prefix, &reversed), names);
+    }
+
+    #[test]
+    fn generated_mcp_aliases_cannot_displace_literal_short_names() {
+        let server = "docs";
+        let prefix = "mcp__docs__";
+        let fallback = shortened_mcp_tool_name(server, "A😀B", |_| false);
+        let second_literal = fallback.strip_prefix(prefix).unwrap();
+        let mut definitions: Vec<rmcp::model::Tool> =
+            ["A😀B", "A__B", "A__B_aacfb663", second_literal]
+                .map(|name| {
+                    serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}}))
+                        .unwrap()
+                })
+                .into();
+        let assigned = |definitions: &[rmcp::model::Tool]| {
+            mcp_tool_names(server, prefix, definitions)
+                .into_iter()
+                .map(|(raw, name)| (raw.to_owned(), name))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let names = assigned(&definitions);
+        assert_eq!(names.len(), 4);
+        assert_eq!(names.values().collect::<BTreeSet<_>>().len(), names.len());
+        assert!(
+            names
+                .values()
+                .all(|name| name.len() <= MAX_MCP_TOOL_NAME_LENGTH)
+        );
+        assert_eq!(names["A__B_aacfb663"], "mcp__docs__A__B_aacfb663");
+        assert_eq!(names[second_literal], fallback);
+        definitions.reverse();
+        assert_eq!(assigned(&definitions), names);
     }
 
     #[test]

@@ -1720,7 +1720,11 @@ line follows, and keeps the first heading if there is no descriptive line.
 
 MCP tool names that exceed 64 characters after sanitization use Pi's
 eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
-the allowed ASCII characters with one underscore.
+the allowed ASCII characters with one underscore. For short names that
+normalize to the same spelling, pi-rs retains its original tool-only hash to
+keep existing scripts working. Literal short names take priority if a generated
+alias collides with one. The alias then uses the server and tool hash, retrying
+with a counter if necessary.
 The registered script namespace keeps the full normalized server name.
 [Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 
