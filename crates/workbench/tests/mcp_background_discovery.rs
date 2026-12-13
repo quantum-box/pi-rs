@@ -23,6 +23,21 @@ fn mcp_stdio_startup_waits_at_model_and_discovery_tool_boundaries() {
 }
 
 #[test]
+fn codemode_calculation_and_unscoped_api_finish_while_mcp_connects() {
+    run_fixture("codemode-unscoped");
+}
+
+#[test]
+fn codemode_api_waits_only_for_the_named_mcp_server() {
+    run_fixture("codemode-named-api");
+}
+
+#[test]
+fn codemode_tool_alias_waits_only_for_its_mcp_server() {
+    run_fixture("codemode-named-call");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_late_publication() {
     run_fixture("foreground-deadline");
 }

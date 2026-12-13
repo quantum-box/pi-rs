@@ -60,7 +60,8 @@ def stdio(root, mode):
                 "inputSchema": {"type": "object"},
             }]}
         elif method == "tools/call":
-            (root / "called").write_text(request["params"]["name"])
+            with (root / "called").open("a") as calls:
+                calls.write(request["params"]["name"] + "\n")
             result = {"content": [{"type": "text", "text": "late MCP greeting"}]}
         else:
             continue
@@ -102,7 +103,7 @@ def tool_calls(calls):
 
 
 @contextmanager
-def model_fixture(root, calls=(), wait_for_stdio=False):
+def model_fixture(root, calls=(), stdio_gates=()):
     requests = []
     first_request = threading.Event()
     first_reply = threading.Event()
@@ -126,8 +127,8 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
             first = len(requests) == 1
             if first:
                 first_request.set()
-                if wait_for_stdio:
-                    wait_for(root / "gated", 6)
+                for gate in stdio_gates:
+                    wait_for(gate, 6)
             else:
                 second_request.set()
             events = tool_calls(calls) if first and calls else [
@@ -159,7 +160,7 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
             thread.join()
 
 
-def configure(root, exposure="codemode", mode="ok", overrides=None, ready=False):
+def configure(root, exposure="codemode", mode="ok", overrides=None, extra_servers=()):
     server = {
         "command": sys.executable,
         "args": [__file__, "--stdio", str(root), mode],
@@ -171,10 +172,10 @@ def configure(root, exposure="codemode", mode="ok", overrides=None, ready=False)
     if overrides:
         server["toolExposure"] = overrides
     servers = {"slow": server}
-    if ready:
-        ready_root = root / "ready"
-        ready_root.mkdir()
-        servers["ready"] = {**server, "args": [__file__, "--stdio", str(ready_root), "ready"]}
+    for name, extra_mode in extra_servers:
+        server_root = root / name
+        server_root.mkdir()
+        servers[name] = {**server, "args": [__file__, "--stdio", str(server_root), extra_mode]}
     (root / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
     (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
 
@@ -204,6 +205,84 @@ def assert_stopped(pid, deadline):
             return
         time.sleep(0.02)
     raise AssertionError(f"MCP fixture process {pid} survived CLI shutdown")
+
+
+def check_codemode_pending(cli, scenario):
+    named = {
+        "codemode-named-api": ('api("mcp__docs")', "result", "mcp__docs__hello"),
+        "codemode-named-call": ('tools.MCP.Docs.Hello({})', "result.content[0].text", "late MCP greeting"),
+    }.get(scenario)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        docs = root / "docs"
+        gates = [root / "gated"]
+        if named:
+            configure(root, extra_servers=[("docs", "list")])
+            gates.append(docs / "gated")
+            operation, returned, expected = named
+            # The script requests the target's operation before opening its tools/list gate.
+            # Both promises can run while the unrelated server stays in initialize.
+            scripts = [f'''
+const pending = {operation};
+const [result] = await Promise.all([
+    pending,
+    tools.write({{ path: "docs/release", content: "requested from QuickJS" }}),
+]);
+return {returned};
+''']
+            expected_results = [expected]
+        else:
+            configure(root)
+            scripts = ['return "calculated " + (38 * 29);', 'return await api({query: "hello"});']
+            expected_results = ["calculated 1102", "// not searched, still connecting: mcp__slow"]
+        calls = [("codemode", {"code": script}) for script in scripts]
+
+        with model_fixture(root, calls, stdio_gates=gates) as model:
+            endpoint, requests, _, _, second_request = model
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    wait_for(root / "gated", 8)
+                    # A continuation after the ten-second initialize deadline would
+                    # also pass the closed-file check if discovery had failed first.
+                    deadline = float((root / "gated").read_text()) + 8
+                    assert second_request.wait(max(0, deadline - time.monotonic())), requests
+                    assert not (root / "release").exists()
+                    assert not (root / "listed").exists()
+                    stdout, stderr = process.communicate(timeout=10)
+                    assert process.returncode == 0 and "fixture answer" in stdout, (stdout, stderr)
+                    assert len(requests) == 2, requests
+                    (_, first), (_, second) = requests
+                    assert "codemode" in offered(first), first
+                    assert not any(name.startswith("mcp__") for name in offered(first)), first
+                    assert "slow: connecting" in json.dumps(first["messages"]), first
+                    results = [message for message in second["messages"] if message["role"] == "tool"]
+                    assert [message["tool_call_id"] for message in results] == [
+                        f"call-{index}" for index in range(len(expected_results))
+                    ], results
+                    for message, expected in zip(results, expected_results):
+                        result = json.loads(message["content"])["data"]
+                        assert result["isError"] is False, result
+                        output = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+                        assert expected in output, output
+                    assert not (root / "called").exists()
+                    if named:
+                        assert "docs: connecting" in json.dumps(first["messages"]), first
+                        assert (docs / "release").read_text() == "requested from QuickJS"
+                        assert (docs / "listed").exists()
+                        if scenario == "codemode-named-call":
+                            assert (docs / "called").read_text().splitlines() == ["hello"]
+                        else:
+                            assert not (docs / "called").exists()
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+                    for gate in gates:
+                        (gate.parent / "release").touch()
 
 
 def check(cli, scenario, exposure="codemode", overrides=None):
@@ -240,7 +319,8 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 ("read", {"path": "independent.txt"}),
             ],
         }.get(scenario, [])
-        with model_fixture(root, calls, wait_for_stdio=scenario == "shutdown") as model:
+        gates = [root / "gated"] if scenario == "shutdown" else []
+        with model_fixture(root, calls, stdio_gates=gates) as model:
             endpoint, requests, first_request, first_reply, second_request = model
             args = command(cli, root, endpoint) + ["--no-session"]
             if scenario == "search" and exposure != "deferred":
@@ -327,7 +407,7 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     else:
                         assert "Fixture server summary." in messages, second
                         if scenario == "codemode":
-                            assert (root / "called").read_text() == "hello"
+                            assert (root / "called").read_text().splitlines() == ["hello"]
                             assert "late MCP greeting" in messages, second
                         else:
                             assert "mcp__slow__hello" in offered(second), second
@@ -478,7 +558,7 @@ def check_manager(cli, scenario):
         root = Path(directory)
         configure(root, exposure="direct" if direct else "deferred" if reconnect else "codemode",
                   mode="reconnect-error" if reconnect else "list-error" if failure else "ok",
-                  ready=bool(submenu))
+                  extra_servers=[("ready", "ready")] if submenu else ())
         with model_fixture(root) as (endpoint, requests, _, _, _), (root / "stderr").open("w+") as log:
             args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
             with subprocess.Popen(
@@ -635,6 +715,8 @@ if __name__ == "__main__":
             check(cli, "search")
             check(cli, "search", "deferred")
             check(cli, "failed")
+        elif scenario in ("codemode-unscoped", "codemode-named-api", "codemode-named-call"):
+            check_codemode_pending(cli, scenario)
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):
