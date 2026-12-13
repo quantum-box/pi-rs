@@ -587,7 +587,7 @@ pub(crate) fn park_cancel_provenance_checks(
         }
         if later.attempt_id() != Some(attempt)
             && later.checkpoint() == task.checkpoint()
-            && later.ended_children().is_some()
+            && (later.ended_children().is_some() || later.registry_wake().is_some())
         {
             return Err("park epoch has a woken execution intent".into());
         }
@@ -3907,6 +3907,112 @@ impl Handler for Executor {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn park_cancel_rejects_persisted_registry_wake_after_abort() {
+        use crate::task::{RegistryWake, TaskOwner};
+        use durable_store::Mutation;
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = durable_store::Store::open(dir.path().join("tasks")).unwrap();
+        let argument = json!({});
+        let id = Uuid::new_v4();
+        let park_attempt = Uuid::new_v4();
+        let mut intent = Task::new(
+            id,
+            TaskOwner::Conversation(Uuid::new_v4()),
+            Checkpoint {
+                phase: "replay-safe-async-prepared".into(),
+                data: json!({"arguments":argument}),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("registry-wait-tool".into(), true);
+        intent.start_attempt(park_attempt).unwrap();
+        let checkpoint = json!({"original_deadline":100});
+        let observed = Uuid::new_v4();
+        let result = DurableToolStep::Park {
+            checkpoint: checkpoint.clone(),
+            wait: DurableWait::RegistryChange {
+                observed,
+                until_millis: 100,
+            },
+        };
+        let mut waiting = intent.clone();
+        waiting
+            .advance(Checkpoint {
+                phase: "replay-safe-async-wait".into(),
+                data: serde_json::to_value(ParkCheckpoint {
+                    version: 2,
+                    arguments: argument,
+                    checkpoint,
+                    park_attempt: Some(park_attempt),
+                })
+                .unwrap(),
+            })
+            .unwrap();
+        waiting
+            .wait(WaitFor::RegistryChange {
+                observed,
+                until_millis: 100,
+            })
+            .unwrap();
+
+        let intent_prefix = format!("durable/replay-safe-async/{id}");
+        store
+            .commit(
+                &[],
+                &[
+                    Mutation::Put {
+                        key: format!("{intent_prefix}/{park_attempt}/intent").into_bytes(),
+                        value: serde_json::to_vec(&intent).unwrap(),
+                    },
+                    Mutation::Put {
+                        key: format!("{intent_prefix}/{park_attempt}/intent/result").into_bytes(),
+                        value: serde_json::to_vec(&result).unwrap(),
+                    },
+                ],
+            )
+            .unwrap();
+        let mut aborted_while_parked = waiting.clone();
+        aborted_while_parked.request_abort().unwrap();
+        assert!(
+            park_cancel_provenance_checks(
+                &store,
+                &aborted_while_parked,
+                store.put_version().unwrap()
+            )
+            .is_ok()
+        );
+
+        waiting.wake().unwrap();
+        waiting.set_registry_wake(RegistryWake::Published);
+        let resumed_attempt = Uuid::new_v4();
+        waiting.start_attempt(resumed_attempt).unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: format!("{intent_prefix}/{resumed_attempt}/intent").into_bytes(),
+                    value: serde_json::to_vec(&waiting).unwrap(),
+                }],
+            )
+            .unwrap();
+        waiting.request_abort().unwrap();
+        assert_eq!(
+            waiting.registry_wake(),
+            None,
+            "abort clears transient wake fields"
+        );
+        assert_eq!(
+            park_cancel_provenance_checks(&store, &waiting, store.put_version().unwrap())
+                .unwrap_err(),
+            "park epoch has a woken execution intent",
+        );
+    }
+
     #[test]
     fn rejects_ambiguous_or_malformed_after_evidence() {
         let checkpoint = |outcome: Outcome, host_error: Option<&str>| {
