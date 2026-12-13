@@ -3646,6 +3646,8 @@ fn markdown_plain_at_depth(
                     )
                 {
                     let mut suffix = Span::themed(target, theme, "mdLinkUrl");
+                    suffix.bold = bold > 0;
+                    suffix.italic = italic > 0;
                     suffix.strikethrough = strikethrough > 0;
                     spans.push(suffix);
                 }
@@ -4134,7 +4136,11 @@ fn markdown_plain_at_depth(
                                     show_link_urls || !hyperlinks || !openable,
                                 )
                             {
-                                spans.push(Span::themed(target, theme, "mdLinkUrl"));
+                                let mut suffix = Span::themed(target, theme, "mdLinkUrl");
+                                suffix.bold = bold > 0;
+                                suffix.italic = italic > 0;
+                                suffix.strikethrough = strikethrough > 0;
+                                spans.push(suffix);
                             }
                             cursor = link_range.end;
                         }
@@ -8423,6 +8429,62 @@ mod tests {
                 && span.color == theme.color("userMessageText") && !span.underline));
             assert!(spans.iter().any(|span| span.text == " (missing.md)"
                 && span.color == theme.color("mdLinkUrl") && span.hyperlink.is_none()));
+        }
+    }
+
+    #[test]
+    fn markdown_link_targets_inherit_surrounding_emphasis() {
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for (markdown, target, expected_style) in [
+                (
+                    "**[Bold](https://example.com)**",
+                    " (https://example.com)",
+                    (true, false, false),
+                ),
+                (
+                    "*[Italic](https://example.com)*",
+                    " (https://example.com)",
+                    (false, true, false),
+                ),
+                (
+                    "~~**[Struck](https://example.com)**~~",
+                    " (https://example.com)",
+                    (true, false, true),
+                ),
+                (
+                    "*www.example.com*",
+                    " (http://www.example.com)",
+                    (false, true, false),
+                ),
+            ] {
+                let rows = Entry::Assistant(markdown.into()).render(
+                    &theme,
+                    100,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        hyperlinks: true,
+                        show_link_urls: true,
+                        ..Default::default()
+                    },
+                );
+                let suffix = rows
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.text == target)
+                    .unwrap_or_else(|| panic!("missing target in {markdown}"));
+                assert_eq!(
+                    (suffix.bold, suffix.italic, suffix.strikethrough),
+                    expected_style,
+                    "{markdown}",
+                );
+                assert_eq!(suffix.color, theme.color("mdLinkUrl"));
+                assert!(!suffix.underline && suffix.hyperlink.is_none());
+            }
         }
     }
 

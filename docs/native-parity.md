@@ -7797,7 +7797,8 @@ In both transcript modes, Markdown accepts `http:`, `https:`, `mailto:` and
 column reference such as `:12:3` or `#L12-L14` is removed from the opened URL.
 Missing paths and unsupported schemes keep the label's surrounding Markdown
 style and display the original target in `mdLinkUrl` when it differs from the
-label. Openable links use the theme's link styling. The
+label. Openable links use the theme's link styling. Displayed targets inherit
+surrounding bold, italic, and strikethrough formatting. The
 `markdown.showLinkUrls` boolean defaults to `false`. Turning on **Show link
 URLs** in `/settings` redraws existing messages and prints the original
 target after clickable labels when the label does not already show it.
@@ -7812,7 +7813,8 @@ URLs. pi-rs gives an existing literal working directory precedence, including
 one whose name starts with a tilde. It resolves parent components in existing
 literal directories through the filesystem, preserving the restored directory
 when a symlink precedes `..`. If the literal directory does not exist, pi-rs
-expands saved `~` and `~/...` before checking the expanded directory.
+expands saved `~` and `~/...` or resolves `..` lexically in other relative and
+absolute paths, then checks the resulting directory.
 On Windows a drive-relative link on the same drive uses the session directory.
 Angle-bracketed and bare email links preserve the visible address and
 percent-encode characters such as a literal `%` in the opened address.

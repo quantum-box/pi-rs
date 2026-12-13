@@ -3241,7 +3241,8 @@ fn markdown_show_link_urls_respects_trusted_project_override() {
     std::fs::create_dir(&project).unwrap();
     let user_settings = home.join("settings.json");
     let project_settings = project.join("settings.json");
-    let user_contents = br#"{"radiusIntroShown":true,"terminal":{"hyperlinks":true}}"#;
+    let user_contents =
+        br#"{"radiusIntroShown":true,"terminal":{"hyperlinks":true},"markdown":{"showLinkUrls":true}}"#;
     let project_contents = br#"{"markdown":{"showLinkUrls":false}}"#;
     std::fs::write(&user_settings, user_contents).unwrap();
     std::fs::write(&project_settings, project_contents).unwrap();
@@ -3298,6 +3299,7 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
     )
     .unwrap();
     let absolute = root.join("absolute");
+    let absolute_with_parent = root.join("missing/../absolute");
     let actual = root.join("actual");
     std::fs::create_dir_all(actual.join("sub")).unwrap();
     std::fs::create_dir(&launch).unwrap();
@@ -3310,7 +3312,9 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
         (".", launch.clone()),
         ("ref/..", actual),
         ("relative", launch.join("relative")),
+        ("missing/../relative", launch.join("relative")),
         (absolute.to_str().unwrap(), absolute.clone()),
+        (absolute_with_parent.to_str().unwrap(), absolute.clone()),
     ];
     std::fs::create_dir_all(home.join("literal")).unwrap();
     for (index, (stored_cwd, expected_cwd)) in cases.into_iter().enumerate() {
@@ -3347,17 +3351,19 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
                 .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"]);
             command
         };
-        if stored_cwd == "~/project" {
-            let inspected = |command: &mut Command| {
-                let output = command.arg("inspect").output().unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(String::from_utf8_lossy(&output.stdout).contains(stored_cwd));
-            };
+        let inspected = |command: &mut Command| {
+            let output = command.arg("inspect").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{stored_cwd}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(stored_cwd));
+        };
+        if stored_cwd == "~/project" || stored_cwd.contains("missing/..") {
             inspected(command().arg("--session").arg(&session));
+        }
+        if stored_cwd == "~/project" {
             inspected(
                 command()
                     .current_dir(&expected_cwd)

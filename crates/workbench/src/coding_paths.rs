@@ -67,26 +67,29 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
 /// Find a saved session's working directory, keeping existing literal paths.
 pub fn resolve_session_workspace(value: &str) -> Result<PathBuf> {
     let literal = Path::new(value);
+    let has_parent = literal
+        .components()
+        .any(|part| part == Component::ParentDir);
     if literal.is_dir() {
         // Resolve parent components through the filesystem before callers
         // join paths lexically. A symlink followed by ".." can change the root.
-        if literal
-            .components()
-            .any(|part| part == Component::ParentDir)
-        {
-            return Ok(literal.canonicalize()?);
-        }
-        return Ok(literal.to_owned());
+        return if has_parent {
+            Ok(literal.canonicalize()?)
+        } else {
+            Ok(literal.to_owned())
+        };
     }
-    if is_home_relative(value) {
-        let expanded = normalize_session_directory(value)?;
-        if expanded.is_dir() {
-            return Ok(expanded);
-        }
-    }
-    Err(Error::Config(
-        "session working directory no longer exists".into(),
-    ))
+    let normalized = if is_home_relative(value) {
+        Some(normalize_session_directory(value)?)
+    } else if has_parent {
+        // Pi resolves dot components even when an intermediate directory is absent.
+        Some(resolve(Path::new(""), &std::path::absolute(literal)?))
+    } else {
+        None
+    };
+    normalized
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| Error::Config("session working directory no longer exists".into()))
 }
 
 fn is_home_relative(value: &str) -> bool {
