@@ -455,6 +455,16 @@ impl Projection {
         })
     }
 
+    /// Recover the provider and model chosen for a recorded request.
+    pub fn requested_model_identity<'a>(
+        &self,
+        records: &'a [Record],
+        id: Uuid,
+    ) -> Option<(&'a str, &'a str)> {
+        self.requested(records, id)
+            .map(|identity| (identity.provider, identity.model))
+    }
+
     fn request_provider<'a>(&self, records: &'a [Record], id: Uuid) -> Option<&'a str> {
         let request = *self.requests.get(&id)?;
         let Event::ModelRequested { model, .. } = &records[request as usize - 1].event else {

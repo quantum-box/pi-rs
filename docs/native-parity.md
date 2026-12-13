@@ -3206,6 +3206,8 @@ is the compaction boundary, the export advances the boundary to the first
 emitted entry in the retained history, or to the compaction itself when none
 precede it. The export retains recorded summary billing and infers legacy
 model summary billing only from a matching completion on the selected branch.
+Extension usage entries on the selected branch carry their recorded provider,
+model, kind, token counts, cost and optional note.
 [Pi branch serializer](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/session-export.ts#L8-L44).
 
 `--export <input> [output]` exports native or imported Pi sessions to HTML and
@@ -3815,7 +3817,12 @@ word highlighting in fullscreen and regular mode.
 
 ### Terminal input and redraw checkpoint
 
-Editor history retains the 100 most recent distinct prompts. Repeating a prompt
+Prompt drafts and single-line editor inputs keep the newest 1,000 undo
+snapshots. After the limit, each new snapshot evicts the oldest. Undo restores
+the saved text and cursor in reverse order, including collapsed paste state
+where applicable. [Pinned Pi undo stack](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/undo-stack.ts#L1-L27).
+
+Submitted-prompt history retains the 100 most recent distinct prompts. Repeating a prompt
 moves it to the most recent position. Reopening a session or navigating the
 session tree re-adds the visible branch's prompts in order. Earlier entries
 remain available until the history reaches its limit, matching
@@ -8794,8 +8801,9 @@ time until the next decision, an in-flight refresh, and the reason a
 refresh stopped. When pricing is available it shows the expected savings,
 refresh cost, cache miss penalty, and any extension override. The command
 can read the journal during model and tool execution and does not become
-a queued prompt. Changing the active journal head invalidates an idle
-status for the previous head.
+a queued prompt. Appending extension usage to the same branch preserves an
+idle refresh and its displayed status. Other changes at the active journal
+head invalidate the previous idle refresh.
 
 ### Compaction and branch summary billing checkpoint
 
@@ -9852,3 +9860,29 @@ trimmed on submission, and a
 label that becomes empty is removed. The native login flow routes provider
 arguments directly and creates a fresh input for each credential or
 authorization prompt.
+
+### Extension usage records
+
+Upstream Pi's [`pi.appendUsage()`](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/docs/extensions.md#piappendusagerecord)
+records externally incurred model usage. The native API exposes the
+same record through [the extension host and command effects](native-extensions.md#recording-external-model-usage).
+A usage entry advances the branch, preserves provider, model, kind, usage and
+an optional note, and contributes to session statistics and the model
+breakdown across branches. It is excluded from model context and message
+counts. Pi-compatible entry streams expose its `usage` type and report the
+new entry through `entry_appended`. RPC dispatches startup hooks when its first
+worker-backed request starts the worker. Workbench input hooks can record usage
+for queued inputs and inputs submitted by extensions. Executable extensions that
+do not advertise support for usage entries receive a source-entry placeholder
+in tree and compaction hooks, with the journal IDs and parent links preserved.
+Lifecycle hooks can record usage during model and thinking
+selection or session shutdown. The native footer and `/session` include totals
+from all branches, including provider attempts recorded during retries.
+Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
+with the same note share a cache warming notice, including native and imported
+entries. Regular terminal mode starts a new notice once an earlier one is part
+of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+file-backed native journal writes the entry immediately, including before the
+first user or assistant message. Pi defers creating the session file until
+one of those messages exists. The terminal retains its native footer and
+session information layout.
