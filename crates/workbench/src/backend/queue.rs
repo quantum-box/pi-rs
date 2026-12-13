@@ -1056,6 +1056,7 @@ mod tests {
             &mut resume_inputs,
             &mut pending_trigger,
             ready,
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -1076,6 +1077,7 @@ mod tests {
                 &processor.active,
                 [fresh, start],
                 &mut resume_inputs,
+                None,
             )
             .unwrap(),
             (true, None)
@@ -1094,6 +1096,171 @@ mod tests {
             .map(|message| message.input.id)
             .collect();
         assert_eq!(queued, [fresh_id, start_id]);
+    }
+
+    fn session_with_follow_up(path: &std::path::Path) -> Session {
+        let mut session = Session::open(path).unwrap();
+        AgentInput::from(QueuedInput {
+            id: Uuid::new_v4(),
+            kind: InputKind::FollowUp,
+            content: "already queued".into(),
+        })
+        .apply(&mut session, &mut |_| {})
+        .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn idle_clear_drains_past_a_rejected_label() {
+        for ready_on_entry in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut args = <super::super::Cli as clap::Parser>::parse_from(["pi"]);
+            args.session = root.path().join("session.jsonl");
+            let session = session_with_follow_up(&args.session);
+            let (processor, mut queued) = probe_processor(&session, ControlState::default());
+            drop(session);
+
+            let (label, mut label_result) = oneshot::channel();
+            let (enqueue, mut enqueue_result) = oneshot::channel();
+            assert!(
+                processor
+                    .inputs
+                    .try_send(AgentInput::SetSessionLabel {
+                        target: u64::MAX,
+                        label: Some("missing record".into()),
+                        reply: label,
+                    })
+                    .is_ok()
+            );
+            assert!(
+                processor
+                    .inputs
+                    .try_send(AgentInput::Enqueue {
+                        message: QueuedInput {
+                            id: Uuid::new_v4(),
+                            kind: InputKind::FollowUp,
+                            content: "after rejected label".into(),
+                        }
+                        .into(),
+                        reply: enqueue,
+                    })
+                    .is_ok()
+            );
+
+            let (reserve, ready) = oneshot::channel();
+            let (applied, mut completion) = oneshot::channel();
+            let stop = CancellationToken::new();
+            let mut resume_inputs = std::collections::HashSet::new();
+            let mut pending_trigger = None;
+            let clear = super::super::clear_idle_queue(
+                &args,
+                &processor.snapshot,
+                &processor.active,
+                &mut queued,
+                &mut resume_inputs,
+                &mut pending_trigger,
+                ready,
+                &stop,
+            );
+            tokio::pin!(clear);
+            let mut assert_replies = || {
+                assert!(
+                    label_result
+                        .try_recv()
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("invalid label target")
+                );
+                enqueue_result.try_recv().unwrap().unwrap();
+            };
+            // Exercise both the drain during the wait and the final drain
+            // after the dispatcher has reached its reservation.
+            if !ready_on_entry {
+                assert!(futures_util::poll!(clear.as_mut()).is_pending());
+                assert_replies();
+            }
+            reserve.send(applied).unwrap();
+            let result = clear.await.unwrap();
+
+            if ready_on_entry {
+                assert_replies();
+            }
+            assert_eq!(
+                result["followUp"],
+                json!(["already queued", "after rejected label"])
+            );
+            completion.try_recv().unwrap();
+            assert!(
+                Session::snapshot(&args.session)
+                    .unwrap()
+                    .queued_inputs()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_clear_releases_its_reservation_on_stop() {
+        for ready_at_stop in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut args = <super::super::Cli as clap::Parser>::parse_from(["pi"]);
+            args.session = root.path().join("session.jsonl");
+            let session = session_with_follow_up(&args.session);
+            let (processor, mut queued) = probe_processor(&session, ControlState::default());
+            drop(session);
+            let before = std::fs::read(&args.session).unwrap();
+
+            let (reserve, ready) = oneshot::channel();
+            let mut reserve = Some(reserve);
+            let (applied, mut completion) = oneshot::channel();
+            let stop = CancellationToken::new();
+            let mut resume_inputs = std::collections::HashSet::new();
+            let mut pending_trigger = None;
+            {
+                let clear = super::super::clear_idle_queue(
+                    &args,
+                    &processor.snapshot,
+                    &processor.active,
+                    &mut queued,
+                    &mut resume_inputs,
+                    &mut pending_trigger,
+                    ready,
+                    &stop,
+                );
+                tokio::pin!(clear);
+                assert!(futures_util::poll!(clear.as_mut()).is_pending());
+
+                assert!(
+                    processor
+                        .inputs
+                        .try_send(AgentInput::from(QueuedInput {
+                            id: Uuid::new_v4(),
+                            kind: InputKind::FollowUp,
+                            content: "pending at stop".into(),
+                        }))
+                        .is_ok()
+                );
+                if ready_at_stop {
+                    reserve.take().unwrap().send(applied).unwrap();
+                }
+                stop.cancel();
+                assert!(matches!(
+                    futures_util::poll!(clear.as_mut()),
+                    std::task::Poll::Ready(Err(Error::Cancelled))
+                ));
+            }
+            if let Some(reserve) = reserve {
+                assert!(reserve.is_closed());
+            } else {
+                assert!(matches!(
+                    completion.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+            }
+            assert_eq!(queued.len(), 1);
+            assert_eq!(std::fs::read(&args.session).unwrap(), before);
+        }
     }
 
     #[tokio::test]

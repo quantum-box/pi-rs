@@ -332,7 +332,7 @@ impl ToolRenderOptions {
 
 struct ReaderControls {
     rpc_commands: Arc<queue::RpcCommands>,
-    stop_notify: Arc<tokio::sync::Notify>,
+    stop: CancellationToken,
     shutdown_prompt: CancellationToken,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     render_transcript: bool,
@@ -1315,7 +1315,7 @@ async fn run_worker(
     let stopping = Arc::new(AtomicBool::new(false));
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
-    let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let stop = CancellationToken::new();
     let rpc_commands = Arc::new(queue::RpcCommands::default());
     let shutdown_prompt = CancellationToken::new();
     let selection_interrupt = CancellationToken::new();
@@ -1344,7 +1344,7 @@ async fn run_worker(
         ui.clone(),
         ReaderControls {
             rpc_commands: rpc_commands.clone(),
-            stop_notify: stop_notify.clone(),
+            stop: stop.clone(),
             shutdown_prompt: shutdown_prompt.clone(),
             snapshot: snapshot.clone(),
             render_transcript: args.terminal_managed_worker,
@@ -1374,15 +1374,15 @@ async fn run_worker(
     );
     let signal_active = active.clone();
     let signal_stopping = stopping.clone();
-    let signal_notify = stop_notify.clone();
+    let signal_stop = stop.clone();
     let signal_rpc_commands = rpc_commands.clone();
     let signal_selection_interrupt = selection_interrupt.clone();
     if !args.terminal_managed_worker {
         super::install_ctrl_c(move || {
             signal_rpc_commands.stop_callbacks();
             signal_stopping.store(true, Ordering::SeqCst);
+            signal_stop.cancel();
             signal_selection_interrupt.cancel();
-            signal_notify.notify_one();
             cancel_active(&signal_active);
         })
         .await;
@@ -1474,7 +1474,7 @@ async fn run_worker(
             (Request::TriggerCustom { run_id }, false)
         } else {
             tokio::select! {
-                _ = stop_notify.notified() => break,
+                _ = stop.cancelled() => break,
                 Some(shell) = shell_results.recv() => {
                     cache.clear(&args.session, "conversation context changed");
                     save_shell(shell, &args, &snapshot, &active);
@@ -1496,7 +1496,7 @@ async fn run_worker(
                         let inputs = std::iter::once(input).chain(pending).inspect(|input| {
                             cache.observe_idle_input(&args.session, input);
                         });
-                        match apply_idle_inputs(&args, &snapshot, &active, inputs, &mut resume_inputs) {
+                        match apply_idle_inputs(&args, &snapshot, &active, inputs, &mut resume_inputs, None) {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
                             Ok((true, None)) if requests.is_empty() => (Request::queued_prompt(), false),
                             Ok((_, None)) => continue,
@@ -1657,7 +1657,7 @@ async fn run_worker(
                                 Some(input) = queued.recv() => {
                                     let capacity = queued.max_capacity();
                                     let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                                    match apply_idle_inputs(&args, &snapshot, &active, std::iter::once(input).chain(pending), &mut resume_inputs) {
+                                    match apply_idle_inputs(&args, &snapshot, &active, std::iter::once(input).chain(pending), &mut resume_inputs, None) {
                                         Ok((_, trigger)) => pending_discovery_trigger = trigger,
                                         Err(error) => output(json!({"type":"error","message":error.to_string()})),
                                     }
@@ -1690,6 +1690,7 @@ async fn run_worker(
                 &mut resume_inputs,
                 &mut pending_discovery_trigger,
                 ready,
+                &stop,
             )
             .await;
             control_response("clear_queue", id, result);
@@ -2759,7 +2760,7 @@ async fn finish_with_usage(
                 // Drop unread command inputs to release their journal waiters.
                 // Selection callbacks still need their usage writes acknowledged.
                 if matches!(input, AgentInput::AppendUsage { .. })
-                    && let Err(error) = apply_idle_queue(args, snapshot, input)
+                    && let Err(error) = apply_idle_queue(args, snapshot, input, None)
                 {
                     output(json!({"type":"error","message":error.to_string()}));
                 }
@@ -2776,8 +2777,12 @@ async fn clear_idle_queue(
     resume_inputs: &mut HashSet<Uuid>,
     pending_trigger: &mut Option<Uuid>,
     mut ready: oneshot::Receiver<oneshot::Sender<()>>,
+    stop: &CancellationToken,
 ) -> Result<serde_json::Value> {
     let mut apply = |first: Option<AgentInput>, queued: &mut mpsc::Receiver<AgentInput>| {
+        if stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let capacity = queued.max_capacity();
         let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
         apply_idle_inputs(
@@ -2786,6 +2791,7 @@ async fn clear_idle_queue(
             active,
             first.into_iter().chain(pending),
             resume_inputs,
+            Some(stop),
         )
         .map(|(_, trigger)| *pending_trigger = trigger)
     };
@@ -2794,6 +2800,8 @@ async fn clear_idle_queue(
     // and keep the processor paused until the clear has been applied.
     let applied = loop {
         tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(Error::Cancelled),
             result = &mut ready => break result.map_err(|_| queue::channel_closed())?,
             Some(input) = queued.recv() => apply(Some(input), queued)?,
         }
@@ -2802,7 +2810,7 @@ async fn clear_idle_queue(
         apply(None, queued)?;
     }
     let (reply, mut receiver) = oneshot::channel();
-    apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply })?;
+    apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply }, Some(stop))?;
     let result = receiver.try_recv().map_err(|_| queue::channel_closed())?;
     let _ = applied.send(());
     result.map(queue::clear_payload)
@@ -2814,6 +2822,7 @@ fn apply_idle_inputs(
     active: &Mutex<ControlState>,
     inputs: impl IntoIterator<Item = AgentInput>,
     resume_inputs: &mut HashSet<Uuid>,
+    before_clear: Option<&CancellationToken>,
 ) -> Result<(bool, Option<Uuid>)> {
     let mut replies = Vec::new();
     let result = args.open_session().and_then(|mut session| {
@@ -2824,6 +2833,9 @@ fn apply_idle_inputs(
         let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
         let mut immediate_inputs = HashSet::new();
         for input in inputs {
+            if before_clear.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
             match input {
                 AgentInput::Enqueue { message, reply } => {
                     let id = message.input.id;
@@ -2841,10 +2853,21 @@ fn apply_idle_inputs(
                     replies.push((reply, result));
                 }
                 input => {
+                    let has_reply =
+                        !matches!(&input, AgentInput::Message(_) | AgentInput::CacheWarm { .. });
                     if let AgentInput::Message(message) = &input {
                         immediate_inputs.insert(message.input.id);
                     }
-                    input.apply(&mut session, &mut observer)?;
+                    if let Err(error) = input.apply(&mut session, &mut observer) {
+                        if before_clear.is_none() {
+                            return Err(error);
+                        }
+                        // Acknowledged controls report their own errors.
+                        // Keep draining earlier inputs before applying the clear.
+                        if !has_reply {
+                            output(json!({"type":"error","message":error.to_string()}));
+                        }
+                    }
                 }
             }
         }
@@ -2991,7 +3014,11 @@ fn apply_idle_queue(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
     input: AgentInput,
+    stop: Option<&CancellationToken>,
 ) -> Result<()> {
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
     let mut session = args.open_session()?;
     if session.host_binding().is_some() {
         return Err(Error::Session(
@@ -2999,6 +3026,9 @@ fn apply_idle_queue(
         ));
     }
     refresh_snapshot(snapshot, &session);
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
     input.apply(&mut session, &mut |event| {
         observe_snapshot(event, args.trace, snapshot)
     })
@@ -3270,7 +3300,7 @@ fn read_requests(
 ) {
     let ReaderControls {
         rpc_commands,
-        stop_notify,
+        stop,
         shutdown_prompt,
         auto_compaction,
         retry,
@@ -3933,9 +3963,9 @@ fn read_requests(
         drop(autocomplete);
         processor.rpc_commands.stop_callbacks();
         selection_task.abort();
-        queue.abort();
         stopping.store(true, Ordering::SeqCst);
-        stop_notify.notify_one();
+        stop.cancel();
+        queue.abort();
         cancel_active(&active);
     });
 }
