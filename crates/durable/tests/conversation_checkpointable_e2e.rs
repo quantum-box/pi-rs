@@ -1607,6 +1607,13 @@ enum ForegroundFixture {
     Checkpointable,
     Ordinary,
     CodeMode,
+    CodeModeDeadline,
+}
+
+impl ForegroundFixture {
+    fn code_mode(self) -> bool {
+        matches!(self, Self::CodeMode | Self::CodeModeDeadline)
+    }
 }
 
 #[tokio::test]
@@ -1669,6 +1676,19 @@ async fn code_mode_foreground_subagent_resumes_same_owned_submission_after_proce
     exercise_foreground_process_loss(ForegroundFixture::CodeMode).await;
 }
 
+#[tokio::test]
+async fn code_mode_foreground_subagent_keeps_the_host_call_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    exercise_foreground_delegation(
+        directory.path(),
+        false,
+        None,
+        ForegroundFixture::CodeModeDeadline,
+        true,
+    )
+    .await;
+}
+
 async fn exercise_foreground_process_loss(mode: ForegroundFixture) {
     let directory = tempfile::tempdir().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1678,6 +1698,7 @@ async fn exercise_foreground_process_loss(mode: ForegroundFixture) {
             ForegroundFixture::Checkpointable => "checkpointable",
             ForegroundFixture::Ordinary => "ordinary",
             ForegroundFixture::CodeMode => "code-mode",
+            ForegroundFixture::CodeModeDeadline => unreachable!("deadline test stays in-process"),
         },
     );
     let mut process = command
@@ -1742,7 +1763,8 @@ async fn exercise_foreground_delegation(
                 fingerprint: "foreground-fixture".into(),
                 started_at_millis: i64::try_from(now).unwrap(),
                 random_seed: 1,
-                timeout_millis: Some(120_000),
+                timeout_millis: (self.mode != ForegroundFixture::CodeModeDeadline)
+                    .then_some(120_000),
                 max_output_tokens: 100,
                 tools: host.tools(),
                 namespaces: Vec::new(),
@@ -1786,11 +1808,20 @@ async fn exercise_foreground_delegation(
                 [3, 1, 2]
             );
             assert!(matches!(delivered[0].1, Outcome::Failed(_)));
+            assert_eq!(delivered[1].1, delivered[2].1);
+            if self.mode == ForegroundFixture::CodeModeDeadline {
+                assert_eq!(
+                    delivered[1].1,
+                    Outcome::Unknown(
+                        "foreground subagent did not settle before its deadline".into(),
+                    )
+                );
+                return Outcome::Succeeded("caught child deadline".into());
+            }
             assert!(matches!(
                 delivered[1].1,
                 Outcome::SucceededWithDetails { .. }
             ));
-            assert_eq!(delivered[1].1, delivered[2].1);
             delivered.remove(1).1
         }
     }
@@ -1822,7 +1853,7 @@ async fn exercise_foreground_delegation(
                     .collect::<Vec<_>>(),
                 ["foreground_subagent"]
             );
-            if self.mode == ForegroundFixture::CodeMode {
+            if self.mode.code_mode() {
                 return self.run_code_mode(host.as_ref()).await;
             }
             let input = json!({"key": "delegate", "prompt": "child input"});
@@ -1942,7 +1973,11 @@ async fn exercise_foreground_delegation(
     let delegate: Arc<dyn DurableAsyncTool> = if mode != ForegroundFixture::Checkpointable {
         checkpointable_tool_with_foreground_subagent(
             delegate,
-            Duration::from_secs(15),
+            Duration::from_secs(if mode == ForegroundFixture::CodeModeDeadline {
+                3
+            } else {
+                15
+            }),
             Config {
                 model: "child".into(),
                 system_prompt: String::new(),
@@ -2027,7 +2062,7 @@ async fn exercise_foreground_delegation(
                 Status::Done { .. }
             ));
             assert!(!directory.join("model-invocations").exists());
-            if mode == ForegroundFixture::CodeMode {
+            if mode.code_mode() {
                 use pi_rs_durable::{
                     task::{TaskOwner, TaskState, WaitFor},
                     task_store::TaskStore,
@@ -2038,7 +2073,8 @@ async fn exercise_foreground_delegation(
                         if TaskStore::new(&store).list().unwrap().iter().any(|stored| {
                             stored.task.owner() == &TaskOwner::Conversation(root)
                                 && matches!(stored.task.state(), TaskState::Waiting(WaitFor::CodeModeWork {
-                                    submissions, children, until_millis: Some(_), ..
+                                    submissions, children,
+                                    submission_until_millis: Some(_), ..
                                 }) if submissions.len() == 1 && children.is_empty())
                         }) {
                             break;
@@ -2051,15 +2087,37 @@ async fn exercise_foreground_delegation(
                     std::future::pending::<()>().await;
                 }
             }
+            if mode == ForegroundFixture::CodeModeDeadline {
+                use pi_rs_durable::{
+                    task::{TaskOwner, TaskState},
+                    task_store::TaskStore,
+                };
+                let store = durable_store::Store::open(directory.join("db")).unwrap();
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if TaskStore::new(&store).list().unwrap().iter().any(|stored| {
+                            stored.task.owner() == &TaskOwner::Conversation(root)
+                                && matches!(stored.task.state(), TaskState::Completing(value)
+                                    if value["detail"] == "caught child deadline")
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the script did not handle the child deadline before the child settled");
+                assert!(!directory.join("model-invocations").exists());
+            }
             gate.add_permits(1);
         }
         root
     };
     tokio::time::timeout(Duration::from_secs(20), scheduler.wait(root))
         .await
-        .unwrap()
+        .expect("foreground scheduler did not settle")
         .unwrap();
-    if mode == ForegroundFixture::CodeMode {
+    if mode.code_mode() {
         let finished = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let state = scheduler.conversation(root).unwrap();
@@ -2089,6 +2147,18 @@ async fn exercise_foreground_delegation(
             .foreground_subagents
             .is_empty()
     );
+    if mode == ForegroundFixture::CodeModeDeadline {
+        assert!(result.messages.iter().any(|message| {
+            matches!(message, Message::Tool { content, .. } if content == "caught child deadline")
+        }), "{:?}", result.messages);
+        assert_eq!(
+            std::fs::read(directory.join("model-invocations")).unwrap(),
+            b"x"
+        );
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+        return;
+    }
     assert!(
         result.messages.iter().any(
             |message| matches!(message, Message::Tool { content, .. } if content == "child answer")

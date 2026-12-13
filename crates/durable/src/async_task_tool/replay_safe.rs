@@ -1252,6 +1252,13 @@ impl DurableTaskHost for Host<'_, '_> {
             .map_err(|error| error.to_string())
     }
 
+    fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
+        match self.task.typed_wake() {
+            Some(crate::task::TypedWake::SubmissionDeadline(at)) => Some(*at),
+            _ => None,
+        }
+    }
+
     async fn code_mode_foreground_result(
         &self,
         child: &crate::owned_subagent::CodeModeForegroundCall,
@@ -1752,6 +1759,7 @@ impl Host<'_, '_> {
     fn code_mode_work_wait(
         &self,
         calls: &[super::CodeModeChild],
+        submission_until_millis: Option<i64>,
         registry: Option<(uuid::Uuid, i64)>,
     ) -> Result<WaitFor, String> {
         use super::CodeModeChild;
@@ -1782,6 +1790,7 @@ impl Host<'_, '_> {
         Ok(WaitFor::CodeModeWork {
             children,
             submissions,
+            submission_until_millis,
             registry,
             until_millis,
         })
@@ -4126,9 +4135,11 @@ impl Handler for Executor {
                         observed,
                         until_millis,
                     } => host.code_mode_wait(calls, Some((*observed, *until_millis)))?,
-                    DurableWait::CodeModeWork { calls, registry } => {
-                        host.code_mode_work_wait(calls, *registry)?
-                    }
+                    DurableWait::CodeModeWork {
+                        calls,
+                        submission_until_millis,
+                        registry,
+                    } => host.code_mode_work_wait(calls, *submission_until_millis, *registry)?,
                     DurableWait::RegistryChange {
                         observed,
                         until_millis,

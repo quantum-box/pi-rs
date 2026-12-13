@@ -24,6 +24,7 @@ pub(crate) struct CodeModeDispatch {
     fingerprints: Vec<String>,
     delivered: HashSet<u32>,
     active: BTreeMap<u32, CodeModeChild>,
+    expired_foreground: HashSet<u32>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
@@ -42,6 +43,13 @@ impl CodeModeDispatch {
         if journal.call_fingerprints().len() != journal.authorized_through() as usize {
             return Err("Code Mode journal is missing call identities".into());
         }
+        // A wake may have committed before the clock moved backward. Apply its
+        // proof only to deadlines already established before this invocation.
+        let expired_foreground = host
+            .code_mode_submission_deadline_reached()
+            .into_iter()
+            .flat_map(|cutoff| journal.foreground_deadlines_reached(cutoff))
+            .collect();
         Ok(Self {
             journal,
             sequence: 0,
@@ -49,6 +57,7 @@ impl CodeModeDispatch {
             fingerprints: Vec::new(),
             delivered: HashSet::new(),
             active: BTreeMap::new(),
+            expired_foreground,
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
             finished: false,
@@ -94,7 +103,7 @@ impl CodeModeDispatch {
     pub(crate) async fn advance(
         &mut self,
         host: &dyn DurableTaskHost,
-        foreground: Option<&ForegroundSubagent>,
+        foreground: Option<(&ForegroundSubagent, std::time::Duration)>,
         round: CodeModeRound,
     ) -> Result<DispatchNext, String> {
         check_deadline(self.deadline)?;
@@ -162,11 +171,35 @@ impl CodeModeDispatch {
         let mut registry_wait = None::<(uuid::Uuid, i64)>;
         for (id, call) in std::mem::take(&mut self.staged) {
             check_deadline(self.deadline)?;
-            if let Some(foreground) = foreground.filter(|_| call.name == FOREGROUND_SUBAGENT) {
-                let admission = match foreground.request(call.arguments) {
-                    Ok(request) => host.start_code_mode_foreground(request).await,
-                    Err(reason) => Err(reason),
+            if let Some((foreground, timeout)) =
+                foreground.filter(|_| call.name == FOREGROUND_SUBAGENT)
+            {
+                let request = match foreground.request(call.arguments) {
+                    Ok(request) => request,
+                    Err(reason) => {
+                        self.rejected
+                            .insert(id, CodeModeDeliveryResult::ForegroundRejected(reason));
+                        continue;
+                    }
                 };
+                let now = crate::runtime::wall_time_millis();
+                if let Some(deadline) = self.journal.foreground_deadline(id) {
+                    if now >= deadline || self.expired_foreground.contains(&id) {
+                        self.rejected
+                            .insert(id, CodeModeDeliveryResult::ForegroundTimedOut);
+                        continue;
+                    }
+                } else {
+                    let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+                    self.journal = host
+                        .commit_code_mode_journal(CodeModeJournalBatch {
+                            expected_revision: self.journal.revision(),
+                            foreground_deadlines: vec![(id, now.saturating_add(millis))],
+                            ..Default::default()
+                        })
+                        .await?;
+                }
+                let admission = host.start_code_mode_foreground(request).await;
                 match admission {
                     Ok(child) => {
                         self.active.insert(id, CodeModeChild::Foreground(child));
@@ -252,6 +285,7 @@ impl CodeModeDispatch {
         } else {
             host.code_mode_work_snapshot(&calls).await?
         };
+        let now = crate::runtime::wall_time_millis();
         let ready = if let Some(index) = ready {
             let (&id, child) = self
                 .active
@@ -266,13 +300,29 @@ impl CodeModeDispatch {
             };
             Some((id, result))
         } else {
-            self.rejected.pop_first()
+            self.active
+                .keys()
+                .filter_map(|&id| {
+                    let at = self.journal.foreground_deadline(id)?;
+                    (now >= at || self.expired_foreground.contains(&id)).then_some((at, id))
+                })
+                .min()
+                .map(|(_, id)| (id, CodeModeDeliveryResult::ForegroundTimedOut))
+                .or_else(|| self.rejected.pop_first())
         };
         if let Some((id, result)) = ready {
             check_deadline(self.deadline)?;
+            let mut at = now.max(self.last_clock);
+            if matches!(result, CodeModeDeliveryResult::ForegroundTimedOut) {
+                let deadline = self
+                    .journal
+                    .foreground_deadline(id)
+                    .ok_or("Code Mode timeout requires a saved deadline")?;
+                at = at.max(deadline);
+            }
             let delivery = CodeModeDelivery {
                 call_id: id,
-                at_millis: crate::runtime::wall_time_millis().max(self.last_clock),
+                at_millis: at,
                 result,
             };
             self.journal = host
@@ -292,7 +342,15 @@ impl CodeModeDispatch {
                     until_millis,
                 },
                 (Some(calls), None) => DurableWait::CodeMode(calls),
-                (None, registry) => DurableWait::CodeModeWork { calls, registry },
+                (None, registry) => DurableWait::CodeModeWork {
+                    calls,
+                    submission_until_millis: self
+                        .active
+                        .keys()
+                        .filter_map(|id| self.journal.foreground_deadline(*id))
+                        .min(),
+                    registry,
+                },
             };
             return Ok(DispatchNext::Park(wait));
         }
@@ -320,6 +378,9 @@ impl CodeModeDispatch {
                 .code_mode_foreground_result(&call)
                 .await?
                 .ok_or("Code Mode delivery references an unsettled foreground submission")?,
+            CodeModeDeliveryResult::ForegroundTimedOut => {
+                Outcome::Unknown("foreground subagent did not settle before its deadline".into())
+            }
             CodeModeDeliveryResult::NamespaceUnavailable(reason)
             | CodeModeDeliveryResult::ForegroundRejected(reason) => Outcome::Failed(reason),
             CodeModeDeliveryResult::Global { .. } => {

@@ -913,6 +913,8 @@ pub enum DurableWait {
     /// Park a Code Mode parent on task and foreground submission results.
     CodeModeWork {
         calls: Vec<CodeModeChild>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_until_millis: Option<i64>,
         registry: Option<(uuid::Uuid, i64)>,
     },
     /// Park a replay-safe tool until a registry publication, a scheduler reopen,
@@ -1042,6 +1044,11 @@ pub trait DurableTaskHost: Send + Sync {
         _child: &crate::owned_subagent::CodeModeForegroundCall,
     ) -> Result<Option<Outcome>, String> {
         Err("Code Mode foreground subagent result is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
+        None
     }
 
     /// Wait for the owned submission's settled answer. A timeout leaves the
@@ -1703,7 +1710,7 @@ impl CheckpointableTool {
                                 host.cancel_code_mode_children_on_completion()?;
                                 dispatch = Some(CodeModeDispatch::load(host, start).await?);
                             }
-                            match dispatch.as_mut().expect("initialized dispatch").advance(host, self.foreground.as_ref(), round).await? {
+                            match dispatch.as_mut().expect("initialized dispatch").advance(host, self.foreground.as_ref().zip(self.child_timeout), round).await? {
                                 DispatchNext::Vm(next) => Ok(next),
                                 DispatchNext::Park(wait) => {
                                     park = Some(wait);

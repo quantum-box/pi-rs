@@ -10412,11 +10412,17 @@ impl WakeReader {
                             })),
                             WaitFor::CodeModeWork {
                                 registry,
+                                submission_until_millis,
                                 until_millis,
                                 ..
-                            } => registry.map_or(*until_millis, |(_, at)| {
-                                Some(until_millis.map_or(at, |until| until.min(at)))
-                            }),
+                            } => [
+                                registry.map(|(_, at)| at),
+                                *submission_until_millis,
+                                *until_millis,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .min(),
                             WaitFor::Sleep { until_millis, .. }
                             | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
                             _ => None,

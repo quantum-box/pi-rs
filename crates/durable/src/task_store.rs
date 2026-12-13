@@ -1575,6 +1575,7 @@ impl<'a> TaskStore<'a> {
         let mut registry_wake = None;
         let mut registry_deadline = None;
         let mut submission_wake = None;
+        let mut submission_timeout = None;
         let child_deadline = match condition {
             WaitFor::TasksAnyUntil { until_millis, .. } => Some(*until_millis),
             WaitFor::TasksAnyOrRegistry { until_millis, .. }
@@ -1834,9 +1835,15 @@ impl<'a> TaskStore<'a> {
                         };
                     }
                 }
-                if let WaitFor::CodeModeWork { submissions, .. } = condition
+                if let WaitFor::CodeModeWork {
+                    submissions,
+                    submission_until_millis,
+                    ..
+                } = condition
                     && !script_timed_out
                 {
+                    submission_timeout =
+                        submission_until_millis.filter(|until| now_millis >= *until);
                     let revision_key = signal_revision_key(snapshot.task.id());
                     let revision = self.store.get(&revision_key)?;
                     checks.push(Check {
@@ -1899,6 +1906,7 @@ impl<'a> TaskStore<'a> {
                             && ended.is_empty()
                             && registry_wake.is_none()
                             && submission_wake.is_none()
+                            && submission_timeout.is_none()
                     }
                     WaitFor::TasksAnyUntil { .. } => !script_timed_out && ended.is_empty(),
                     WaitFor::TasksAny(_) => !ids.is_empty() && ended.is_empty(),
@@ -1924,7 +1932,11 @@ impl<'a> TaskStore<'a> {
         }
         .map_err(Error::Transition)?;
         if let Some((on, ended)) = ended_children {
-            if !script_timed_out && (registry_deadline.is_some() || submission_wake.is_some()) {
+            if !script_timed_out
+                && (registry_deadline.is_some()
+                    || submission_wake.is_some()
+                    || submission_timeout.is_some())
+            {
                 next.set_mixed_child_wake(on, ended);
             } else {
                 next.set_child_wake(on, ended);
@@ -1939,7 +1951,9 @@ impl<'a> TaskStore<'a> {
         if let Some(wake) = registry_wake {
             next.set_registry_wake(wake);
         }
-        if let Some(key) = submission_wake {
+        if let Some(until) = submission_timeout {
+            next.set_typed_wake(crate::task::TypedWake::SubmissionDeadline(until));
+        } else if let Some(key) = submission_wake {
             // The receipt is a durable observation, so waking does not consume
             // it or replace the commit sequence used for Code Mode ordering.
             next.set_typed_wake(crate::task::TypedWake::Submission(key));
@@ -2749,6 +2763,7 @@ mod tests {
                 task.wait(WaitFor::CodeModeWork {
                     children: vec![child.id()],
                     submissions: vec![signal_key.clone()],
+                    submission_until_millis: None,
                     registry: None,
                     until_millis: Some(i64::MAX),
                 })

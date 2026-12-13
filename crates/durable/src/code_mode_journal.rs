@@ -79,6 +79,8 @@ pub struct CodeModeJournal {
     call_fingerprints: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     namespace_deadlines: BTreeMap<u32, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    foreground_deadlines: BTreeMap<u32, i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,6 +105,8 @@ pub enum CodeModeDeliveryResult {
     Tool(AsyncTaskCall),
     /// Keep the owned submission receipt reference for deterministic replay.
     Foreground(crate::owned_subagent::CodeModeForegroundCall),
+    /// Its original call deadline passed before the parent observed an answer.
+    ForegroundTimedOut,
     /// A foreground call failed before an owned submission was admitted.
     ForegroundRejected(String),
     /// No task was admitted for an unavailable namespace member. The script
@@ -132,6 +136,7 @@ pub struct CodeModeJournalBatch {
     /// Identities of newly acknowledged calls, starting after the saved prefix.
     pub call_fingerprints: Vec<String>,
     pub namespace_deadlines: Vec<(u32, i64)>,
+    pub foreground_deadlines: Vec<(u32, i64)>,
 }
 
 impl CodeModeJournal {
@@ -162,6 +167,19 @@ impl CodeModeJournal {
 
     pub(crate) fn namespace_deadline(&self, id: u32) -> Option<i64> {
         self.namespace_deadlines.get(&id).copied()
+    }
+
+    pub(crate) fn foreground_deadline(&self, id: u32) -> Option<i64> {
+        self.foreground_deadlines.get(&id).copied()
+    }
+
+    pub(crate) fn foreground_deadlines_reached(
+        &self,
+        cutoff: i64,
+    ) -> impl Iterator<Item = u32> + '_ {
+        self.foreground_deadlines
+            .iter()
+            .filter_map(move |(&id, &at)| (at <= cutoff).then_some(id))
     }
 
     pub(crate) fn updated(&self, batch: &CodeModeJournalBatch) -> Result<Self, String> {
@@ -208,18 +226,20 @@ impl CodeModeJournal {
             return Err("Code Mode acknowledged calls without matching identities".into());
         }
 
-        for &(id, deadline) in &batch.namespace_deadlines {
-            if id == 0
-                || id > issued
-                || deadline < 0
-                || next
-                    .namespace_deadlines
-                    .get(&id)
-                    .is_some_and(|old| *old != deadline)
-            {
-                return Err("invalid or changed Code Mode namespace deadline".into());
+        for (saved, deadlines) in [
+            (&mut next.namespace_deadlines, &batch.namespace_deadlines),
+            (&mut next.foreground_deadlines, &batch.foreground_deadlines),
+        ] {
+            for &(id, deadline) in deadlines {
+                if id == 0
+                    || id > issued
+                    || deadline < 0
+                    || saved.get(&id).is_some_and(|old| *old != deadline)
+                {
+                    return Err("invalid or changed Code Mode call deadline".into());
+                }
+                saved.insert(id, deadline);
             }
-            next.namespace_deadlines.insert(id, deadline);
         }
 
         let mut seen = HashSet::new();
@@ -238,6 +258,13 @@ impl CodeModeJournal {
                 return Err("invalid or duplicate Code Mode delivery".into());
             }
             match &delivery.result {
+                CodeModeDeliveryResult::ForegroundTimedOut
+                    if next
+                        .foreground_deadline(delivery.call_id)
+                        .is_none_or(|at| delivery.at_millis < at) =>
+                {
+                    return Err("Code Mode foreground delivery precedes its deadline".into());
+                }
                 CodeModeDeliveryResult::Tool(call) if !children.insert(call.task_id()) => {
                     return Err("Code Mode delivery reused a child".into());
                 }

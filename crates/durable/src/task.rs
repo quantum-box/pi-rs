@@ -232,7 +232,10 @@ impl Task {
     }
 
     pub(crate) fn code_mode_submission_woke(&self) -> bool {
-        matches!(self.typed_wake(), Some(TypedWake::Submission(_)))
+        matches!(
+            self.typed_wake(),
+            Some(TypedWake::Submission(_) | TypedWake::SubmissionDeadline(_))
+        )
     }
 
     /// Why the registry wait woke, retained if the resumed attempt is recovered.
@@ -441,6 +444,7 @@ impl Task {
         if let WaitFor::CodeModeWork {
             children,
             submissions,
+            submission_until_millis,
             registry,
             until_millis,
         } = &condition
@@ -448,6 +452,7 @@ impl Task {
                 || children.len().saturating_add(submissions.len()) > 256
                 || until_millis.is_some_and(|at| at < 0)
                 || registry.is_some_and(|(epoch, at)| epoch.is_nil() || at < 0)
+                || submission_until_millis.is_some_and(|at| at < 0)
                 || !crate::task_store::valid_submission_wait_keys(submissions))
         {
             return Err(TransitionError::InvalidWait);

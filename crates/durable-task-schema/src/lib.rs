@@ -83,6 +83,8 @@ macro_rules! declare_task_schema {
             CodeModeWork {
                 children: Vec<Uuid>,
                 submissions: Vec<$signal_key>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                submission_until_millis: Option<i64>,
                 registry: Option<(Uuid, i64)>,
                 until_millis: Option<i64>,
             },
@@ -96,6 +98,8 @@ macro_rules! declare_task_schema {
             Signal($signal_key),
             /// A Code Mode submission receipt stays unconsumed for replay.
             Submission($signal_key),
+            /// The earliest foreground call reached its own deadline.
+            SubmissionDeadline(i64),
             Expired,
             Time,
         }

@@ -573,8 +573,10 @@ and prompt share one owned conversation and submission. The parent releases
 its worker while it waits for the submission, and can also wait on direct task
 tools and namespace publication. The submission settles with a durable receipt.
 Task completions and submission receipts share commit ordering, with call order
-breaking ties within a commit. The original script deadline applies to a mixed
-wait. A restarted parent restores its calls and uses the recorded receipts.
+breaking ties within a commit. Each call keeps the host's foreground timeout
+across a restart. A call timeout reaches the script while the child stays
+attached to its parent. The original script deadline still bounds the whole
+script. A restarted parent restores its calls and uses the recorded receipts.
 Foreground scripts started through the earlier live-call host retain that
 execution path on resume. Readers of databases with an active combined wait
 or recorded foreground delivery need a version that supports those records.
