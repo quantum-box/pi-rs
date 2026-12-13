@@ -5,8 +5,12 @@ use std::sync::LazyLock;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::editor_layout::Layout;
+use super::{
+    cell_width::{grapheme_width, text_width},
+    editor_layout::Layout,
+};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) struct ExtensionEditor {
@@ -688,7 +692,7 @@ impl Editor {
                 .rfind('\n')
                 .map_or(0, |index| index + 1)
         };
-        let column = UnicodeWidthStr::width(&self.text[start..self.cursor]);
+        let column = text_width(&self.text[start..self.cursor]);
         let target_end = target
             + self.text[target..]
                 .find('\n')
@@ -696,7 +700,7 @@ impl Editor {
         let mut used = 0;
         self.cursor = target;
         for grapheme in self.text[target..target_end].graphemes(true) {
-            used += UnicodeWidthStr::width(grapheme);
+            used += grapheme_width(grapheme);
             if used > column {
                 break;
             }

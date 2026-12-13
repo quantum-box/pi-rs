@@ -2399,8 +2399,13 @@ impl Agent<'_> {
         } else {
             None
         };
+        let mut advertised = scope.advertised.clone();
+        if scope.depth == 0 {
+            // The current registry may have demoted a tool since the model saw it.
+            advertised.retain(|name| self.registry.tool_is_model_declarable(name));
+        }
         if let Some(decision) = turn_decision.as_deref() {
-            turn_preflight_decision_calls(self.registry, scope.advertised, invocations, decision)?;
+            turn_preflight_decision_calls(self.registry, &advertised, invocations, decision)?;
         }
         let observe_tools = self.registry.extensions.iter().any(|extension| {
             extension.handles_lifecycle() && extension.handles_tool_execution_lifecycle()
@@ -2431,6 +2436,7 @@ impl Agent<'_> {
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
         let all_tools: HashSet<String> = self.registry.tools.keys().cloned().collect();
         let specs = Arc::new(self.registry.tool_specs());
+        let script_output_schemas = Arc::new(self.registry.script_output_schemas());
         let mut first_error = None;
         let mut error_origin = None;
         for invocation in invocations {
@@ -2591,7 +2597,7 @@ impl Agent<'_> {
                     let registry = self.registry.clone();
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
-                        scope.advertised.clone()
+                        advertised.clone()
                     } else {
                         all_tools.clone()
                     };
@@ -2981,8 +2987,8 @@ impl Agent<'_> {
                                             message = progress_input.recv() => match message { Some(message) => message, None => break },
                                         };
                                         match message {
-                                            TurnProgress::Event(event) => {
-                                                let _ = progress_output.send(TurnProgress::Event(event.clone())).await;
+                                            TurnProgress::Event(operation_id, event) => {
+                                                let _ = progress_output.send(TurnProgress::Event(operation_id, event.clone())).await;
                                                 if observe_progress && !hook_cancel.is_cancelled() && hook_budget.is_none_or(|remaining| !remaining.is_zero()) {
                                                     let began = platform_time::Instant::now();
                                                     let mut collect = |notification: Notification<'_>| {
@@ -3020,6 +3026,7 @@ impl Agent<'_> {
                                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                                 let progress_worker = async move { progress_worker.await.unwrap_or_else(|error| vec![("tool-progress".into(), "tool_execution_update", error.to_string())]) };
                                 let reporter = ProgressReporter {
+                                    operation_id: calls[index].invocation.operation_id,
                                     sender: ProgressSink::Turn(updates.clone()),
                                     tool_call_id: calls[index].invocation.call.id.clone(),
                                     tool_name: calls[index].invocation.call.name.clone(),
@@ -3027,7 +3034,7 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;
@@ -3162,7 +3169,7 @@ impl Agent<'_> {
                         }
                     },
                 },
-                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Custom(input, reply) => { let result = queue_custom_message(session, input, observer).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
+                Some(message) = progress.recv() => match message { TurnProgress::Event(id, event) => notify_tool_update(observer, id, &event), TurnProgress::Custom(input, reply) => { let result = queue_custom_message(session, input, observer).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
                 Some((message, reply)) = lifecycle_messages.recv() => {
                     let result = queue_custom_message(session, message, observer).map_err(|error| error.to_string());
                     let _ = reply.send(result);
@@ -3177,7 +3184,7 @@ impl Agent<'_> {
         drop(progress_output);
         while let Some(message) = progress.recv().await {
             match message {
-                TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)),
+                TurnProgress::Event(id, event) => notify_tool_update(observer, id, &event),
                 TurnProgress::Custom(input, reply) => {
                     let result = queue_custom_message(session, input, observer)
                         .map_err(|error| error.to_string());
@@ -3203,6 +3210,7 @@ mod start_tests {
 
     fn progress_reporter(sender: mpsc::Sender<TurnProgress>) -> ProgressReporter {
         ProgressReporter {
+            operation_id: Uuid::new_v4(),
             sender: ProgressSink::Turn(sender),
             tool_call_id: "parent".into(),
             tool_name: "codemode".into(),
@@ -3255,9 +3263,10 @@ mod start_tests {
         assert!(reporter.report(snapshot(1), None, true, &token).is_err());
         assert!(reporter.report(snapshot(12), None, true, &token).is_err());
         let omitted = |event| {
-            let TurnProgress::Event(event) = event else {
+            let TurnProgress::Event(id, event) = event else {
                 panic!("expected progress")
             };
+            assert_eq!(id, reporter.operation_id);
             let crate::LifecycleEvent::ToolExecutionUpdate { partial_result, .. } = *event else {
                 panic!("expected progress update")
             };
@@ -3397,6 +3406,12 @@ mod start_tests {
                         crate::LifecycleEvent::ToolExecutionUpdate { partial_result, .. },
                     ) = event
                     {
+                        assert!(tool_attempt_operation_id().is_none());
+                        assert!(
+                            TOOL_PROGRESS_OPERATION_ID
+                                .try_with(|id| !id.is_nil())
+                                .unwrap()
+                        );
                         updates.push(partial_result["details"].as_u64().unwrap());
                     }
                 })
@@ -3404,6 +3419,7 @@ mod start_tests {
                 .unwrap();
             assert_eq!(answer, "answer");
             assert_eq!(updates, [0, 1, 2, 3, 4]);
+            assert!(TOOL_PROGRESS_OPERATION_ID.try_with(|_| ()).is_err());
             if !bounded_hooks {
                 assert_eq!(probe.starts.load(Ordering::SeqCst), 5);
                 assert_eq!(probe.completions.load(Ordering::SeqCst), 5);

@@ -3649,6 +3649,37 @@ mod tests {
     }
 
     #[test]
+    fn reopens_old_imports_with_legacy_cost_components() {
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"usage","id":"old","parentId":null,"usage":{"input":10,
+                "cost":{"input":0.25,"output":0.125,"cacheRead":0.0625,"cacheWrite":0.0625}}}),
+            json!({"type":"usage","id":"free","parentId":"old","usage":{"output":1,
+                "cost":{"input":1,"total":0}}}),
+        ]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("imported.jsonl");
+        session.export_jsonl(&path).unwrap();
+        let reopened = Session::open(&path).unwrap();
+        reopened.validated_pi_conversion_counts().unwrap();
+        assert!(reopened.records().iter().any(|record| matches!(&record.event,
+            Event::ModelFinished { metadata, usage: pi_rs::UsageReport::Measured { usage }, .. }
+                if usage.input_tokens == 10 && metadata.cost_usd.is_none())));
+        assert_eq!(reopened.statistics().cost, Some(0.5));
+        assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: $0.500"));
+        drop(reopened);
+
+        let source = std::fs::read_to_string(&path).unwrap();
+        let mut rows: Vec<Value> = source.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let old = rows.iter_mut().find(|row| row["event"]["entry"]["id"] == "old").unwrap();
+        old["event"]["entry"]["usage"]["cost"]["input"] = json!(0.5);
+        std::fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let reopened = Session::open(&path).unwrap();
+        assert!(reopened.validated_pi_conversion_counts().is_err());
+        assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: Unknown"));
+    }
+
+    #[test]
     fn statistics_include_all_branches_and_imported_cached_and_summary_usage() {
         let entries = vec![
             json!({"type":"session","version":3,"cwd":"/tmp/import"}),

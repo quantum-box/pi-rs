@@ -1,7 +1,7 @@
 //! Browser Fetch transport prototype. This is not a browser SDK or agent.
 #[cfg(target_arch = "wasm32")]
 pub mod browser {
-    use js_sys::{Object, Reflect, Uint8Array};
+    use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::{JsCast, prelude::*};
     use wasm_bindgen_futures::JsFuture;
@@ -38,6 +38,7 @@ pub mod browser {
         reading: bool,
         total: usize,
         pending: Option<(Uint8Array, u32)>,
+        content_type: Option<String>,
     }
 
     /// One POST with bounded streaming. The host owns endpoint and headers.
@@ -84,12 +85,31 @@ pub mod browser {
                     reading: false,
                     total: 0,
                     pending: None,
+                    content_type: None,
                 })),
             })
         }
 
         /// Resolves after response headers; errors never include response bodies or credentials.
         pub async fn open(&self) -> Result<u16, JsValue> {
+            self.open_inner(fetch).await
+        }
+    }
+
+    impl BrowserFetch {
+        /// Open one request with a host-supplied fetch implementation.
+        pub async fn open_with_fetch(&self, fetch: &Function) -> Result<u16, JsValue> {
+            self.open_inner(|request| {
+                let response = fetch.call1(&JsValue::UNDEFINED, request)?;
+                Ok(Promise::resolve(&response))
+            })
+            .await
+        }
+
+        async fn open_inner(
+            &self,
+            fetch: impl FnOnce(&Request) -> Result<Promise, JsValue>,
+        ) -> Result<u16, JsValue> {
             {
                 let mut state = self.state.borrow_mut();
                 if state.phase != Phase::Ready {
@@ -108,6 +128,7 @@ pub mod browser {
                 if !response.ok() {
                     return Err(error(&format!("HTTP status {status}")));
                 }
+                let content_type = response.headers().get("content-type").ok().flatten();
                 let body = response
                     .body()
                     .ok_or_else(|| error("response has no stream"))?;
@@ -115,7 +136,7 @@ pub mod browser {
                     .get_reader()
                     .dyn_into::<ReadableStreamDefaultReader>()
                     .map_err(|_| error("response stream unavailable"))?;
-                Ok((status, reader))
+                Ok((status, content_type, reader))
             }
             .await;
             let mut state = self.state.borrow_mut();
@@ -123,8 +144,9 @@ pub mod browser {
                 return Err(error("request cancelled"));
             }
             match result {
-                Ok((status, reader)) => {
+                Ok((status, content_type, reader)) => {
                     state.reader = Some(reader);
+                    state.content_type = content_type;
                     state.phase = Phase::Streaming;
                     Ok(status)
                 }
@@ -135,7 +157,10 @@ pub mod browser {
                 }
             }
         }
+    }
 
+    #[wasm_bindgen]
+    impl BrowserFetch {
         /// Returns one byte chunk, or undefined at EOF. Only one read may be pending.
         pub async fn read(&self) -> Result<JsValue, JsValue> {
             let reader = {
@@ -209,6 +234,13 @@ pub mod browser {
             }
         }
     }
+    impl BrowserFetch {
+        /// Response media type, including parameters, after a successful open.
+        pub fn response_content_type(&self) -> Option<String> {
+            self.state.borrow().content_type.clone()
+        }
+    }
+
     impl Drop for BrowserFetch {
         fn drop(&mut self) {
             self.abort.abort();
