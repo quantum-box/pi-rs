@@ -2994,7 +2994,7 @@ impl Agent<'_> {
                 Ok(None)
             } else {
                 session
-                    .wait_with_live_model(observer, async {
+                    .wait_for_tool_catalog(observer, async {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Err(Error::Cancelled),

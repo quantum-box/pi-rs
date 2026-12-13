@@ -1764,7 +1764,8 @@ overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
 a prompt will run the model, after command dispatch and input hooks. Catalog
 rechecks before the first model request share that deadline. When it expires,
-the model uses the last available catalog.
+model requests and tool dispatch use the last available catalog while
+unfinished rechecks continue in the background.
 The MCP manager is available during startup. Late tools appear on subsequent
 requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
@@ -3478,9 +3479,10 @@ string `entryId` format.
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
 a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
-asynchronously. An in-flight model request and its response metadata keep the
-original level. The next model
-request, including a follow-up within the same run, uses the new selection.
+asynchronously. The session records usage from this hook during MCP refreshes,
+including a refresh before tool execution. An in-flight model request and its
+response metadata keep the original level. The next model request, including
+a follow-up within the same run, uses the new selection.
 For a live llama.cpp router selection, the response reports the worker's
 effective level in `data.level`. The change event and state use that same
 level, even if the router's capabilities changed during selection.

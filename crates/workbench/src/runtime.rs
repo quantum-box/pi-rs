@@ -5,7 +5,7 @@ use pi_rs::{
     Session, UiRequest, UiResponse,
 };
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
-use pi_rs_workbench::mcp::McpToolNameOwners;
+use pi_rs_workbench::mcp::{McpExtension, McpToolNameOwners};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
 use std::sync::Arc;
@@ -655,6 +655,12 @@ impl Runtime {
             }
         }
         if let Some((registry, system_prompt)) = staged {
+            catalog
+                .startups
+                .lock()
+                .expect("MCP startups")
+                .deferred_polls
+                .remove(&request.name);
             catalog.set_tool_name_owners(tool_name_owners);
             self.registry = registry;
             self.system_prompt = system_prompt;
@@ -1372,7 +1378,29 @@ struct McpStartups {
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
     first_model_deadline: Option<tokio::time::Instant>,
     first_model_refreshed: bool,
+    deferred_polls: std::collections::BTreeMap<String, McpCatalogPoll>,
     published_tool_names: McpToolNameOwners,
+}
+
+struct McpCatalogPoll {
+    server: Arc<McpExtension>,
+    task: tokio::task::JoinHandle<Result<Option<McpExtension>>>,
+}
+
+impl McpCatalogPoll {
+    fn start(server: &Arc<McpExtension>) -> Self {
+        let polling = server.clone();
+        Self {
+            server: server.clone(),
+            task: tokio::spawn(async move { polling.refresh_if_changed().await }),
+        }
+    }
+}
+
+impl Drop for McpCatalogPoll {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct FailedMcpStartup {
@@ -1635,6 +1663,7 @@ impl LiveMcpCatalog {
     fn stop_startup(&self, name: &str) {
         let mut startups = self.startups.lock().expect("MCP startups");
         startups.failed.remove(name);
+        startups.deferred_polls.remove(name);
         if let Some(mut attempt) = startups.pending.remove(name) {
             let task = attempt.abort();
             let mut closing = self.closing.lock().expect("MCP shutdown tasks");
@@ -1768,6 +1797,11 @@ impl LiveMcpCatalog {
 
     async fn close(&self) {
         let _refresh = self.refresh.lock().await;
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .deferred_polls
+            .clear();
         for row in self.startup_rows() {
             self.stop_startup(&row.name);
         }
@@ -1869,6 +1903,55 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
 }
 
 impl LiveMcpCatalog {
+    // Called with the refresh lock so dispatch and model refreshes can share one poll.
+    async fn poll_server(
+        &self,
+        server: &Arc<McpExtension>,
+        first_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Arc<McpExtension>> {
+        let deferred = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .deferred_polls
+            .remove(&server.server_name)
+            .filter(|poll| poll.server.shares_connection(server));
+
+        let poll = if let Some(mut poll) = deferred {
+            if poll.task.is_finished() {
+                if let Ok(Ok(refreshed)) = (&mut poll.task).await {
+                    return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
+                }
+                McpCatalogPoll::start(server)
+            } else {
+                poll
+            }
+        } else if let Some(deadline) = first_deadline {
+            let mut poll = McpCatalogPoll::start(server);
+            if deadline > tokio::time::Instant::now()
+                && let Ok(result) = tokio::time::timeout_at(deadline, &mut poll.task).await
+            {
+                let refreshed = result.map_err(|_| {
+                    pi_rs::Error::Config("MCP tool catalog refresh task failed".into())
+                })??;
+                return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
+            }
+            poll
+        } else {
+            let refreshed = server.refresh_if_changed().await?;
+            return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
+        };
+
+        // Once the first deadline expires, publish the last available definitions
+        // while the same poll continues. Later boundaries can adopt its result.
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .deferred_polls
+            .insert(server.server_name.clone(), poll);
+        Ok(server.clone())
+    }
+
     async fn refresh_dispatch(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
@@ -1878,11 +1961,7 @@ impl LiveMcpCatalog {
         for server in &previous.servers {
             let registered: Arc<dyn pi_rs::Extension> = server.clone();
             if !server.is_retired() && current.contains_extension_instance(&registered) {
-                let refreshed_server = server
-                    .refresh_if_changed()
-                    .await?
-                    .map(Arc::new)
-                    .unwrap_or_else(|| server.clone());
+                let refreshed_server = self.poll_server(server, None).await?;
                 refreshed.push(refreshed_server.clone());
                 catalog.push(refreshed_server);
             } else {
@@ -1980,17 +2059,7 @@ impl LiveMcpCatalog {
                 .iter()
                 .filter(|server| !server.is_retired())
             {
-                // Before the first model request, polling shares the discovery deadline.
-                // A server that already connected can still supply its published catalog.
-                let refresh = server.refresh_if_changed();
-                let refreshed = match first_refresh_deadline {
-                    Some(deadline) if deadline <= tokio::time::Instant::now() => None,
-                    Some(deadline) => tokio::time::timeout_at(deadline, refresh)
-                        .await
-                        .unwrap_or(Ok(None))?,
-                    None => refresh.await?,
-                };
-                servers.push(refreshed.map(Arc::new).unwrap_or_else(|| server.clone()));
+                servers.push(self.poll_server(server, first_refresh_deadline).await?);
             }
 
             let connecting = {
