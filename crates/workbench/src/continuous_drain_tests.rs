@@ -196,34 +196,172 @@ async fn recheck_cached_exit_and_terminate_before_closing_pipes_on_timeout() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn in_fixture_subreaper(test: &str) -> bool {
+    // Keep adoption of orphaned children local to this one test.
+    if std::env::var_os("PI_RS_DRAIN_SUBREAPER").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("coding::continuous_drain_tests::{test}"))
+            .arg("--nocapture")
+            .env("PI_RS_DRAIN_SUBREAPER", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return false;
+    }
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0,
+        "failed to enable the fixture subreaper"
+    );
+    true
+}
+
+// Mirror output before passing it to the real tool. The normal host progress
+// stream is coalesced on a 100 ms timer, as long as the idle deadline itself.
+struct ObservedBash(tokio::sync::mpsc::Sender<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl BashOperations for ObservedBash {
+    fn is_local(&self) -> bool {
+        true
+    }
+
+    fn owns_timeout(&self) -> bool {
+        true
+    }
+
+    async fn exec(
+        &self,
+        context: ShellSpawnContext,
+        timeout: Option<Duration>,
+        cancellation: CancellationToken,
+        output: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<Option<i32>> {
+        let operations = create_local_bash_operations(None);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let observe = async {
+            while let Some(chunk) = receiver.recv().await {
+                self.0.send(chunk.clone()).await.unwrap();
+                output.send(chunk).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(
+            operations.exec(context, timeout, cancellation, sender),
+            observe
+        );
+        result
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shell_keeps_draining_active_descendants_after_exit() {
+    #[cfg(target_os = "linux")]
+    if !in_fixture_subreaper("shell_keeps_draining_active_descendants_after_exit") {
+        return;
+    }
+
+    for backend in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_owned();
+        let mut cleanup = FixtureCleanup(Some(cwd.join("shell-pid")));
+        let cancellation = CancellationToken::new();
+        let _cancel_on_failure = cancellation.clone().drop_guard();
+        let (progress, mut receiver) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(async move {
+            let args = json!({"command": r#"
+printf '%s\n' "$$" > shell-pid
+(
+    for n in 0 1 2 3 4 5 6 7 8 9 10 11; do
+        while [ ! -f "emit-$n" ]; do sleep .01; done
+        printf 'out%s\n' "$n"
+        printf 'err%s\n' "$n" >&2
+    done
+) &
+exit 0
+"#});
+            if backend {
+                let tool = create_bash_tool(
+                    &cwd,
+                    ShellConfig::default(),
+                    Arc::new(ObservedBash(progress)),
+                )
+                .unwrap();
+                let result = tool
+                    .invoke(
+                        args,
+                        ToolContext {
+                            operation_id: uuid::Uuid::new_v4(),
+                            cancellation,
+                        },
+                    )
+                    .await;
+                assert!(!result.is_error(), "{}", result.tool_content());
+                result.tool_content()
+            } else {
+                let local = CodingTool {
+                    root: cwd,
+                    unrestricted: true,
+                    shell: ShellConfig::default(),
+                    kind: Kind::Bash,
+                };
+                let mut record = |chunk: &str| {
+                    progress.try_send(chunk.as_bytes().to_vec()).unwrap();
+                };
+                let result = local
+                    .shell_stream(&args, &cancellation, &mut record, false, None)
+                    .await
+                    .unwrap();
+                assert!(result.status.success());
+                assert_eq!(result.drain_reason, "pipes closed");
+                result.output.script
+            }
+        });
+        let pid =
+            wait_for_fixture("shell PID", || fixture_pid(&root.path().join("shell-pid"))).await;
+        wait_for_fixture("the shell to be reaped", || {
+            process_is_gone(pid).then_some(())
+        })
+        .await;
+
+        // Cross three idle windows, allowing time to advance only when the
+        // preceding stdout and stderr have both reached the respective reader.
+        for n in 0..12 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            std::fs::write(root.path().join(format!("emit-{n}")), "").unwrap();
+            receive_lines(&mut receiver, [&format!("out{n}"), &format!("err{n}")]).await;
+        }
+        wait_for_fixture("the tool to observe EOF", || {
+            task.is_finished().then_some(())
+        })
+        .await;
+        let output = task.await.unwrap();
+        for n in 0..12 {
+            assert!(
+                output.contains(&format!("out{n}\n")),
+                "missing stdout: {output:?}"
+            );
+            assert!(
+                output.contains(&format!("err{n}\n")),
+                "missing stderr: {output:?}"
+            );
+        }
+        wait_for_fixture("writer to exit", || reap_fixture_group(pid).then_some(())).await;
+        cleanup.0 = None;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn real_descendant_output_survives_shell_exit_and_timeout_reaps_group() {
     #[cfg(target_os = "linux")]
-    {
-        // Isolate the Linux subreaper from the other libtest cases.
-        if std::env::var_os("PI_RS_DRAIN_SUBREAPER").is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "coding::continuous_drain_tests::real_descendant_output_survives_shell_exit_and_timeout_reaps_group",
-                    "--nocapture",
-                ])
-                .env("PI_RS_DRAIN_SUBREAPER", "1")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
-            return;
-        }
-        assert_eq!(
-            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
-            0,
-            "failed to enable the fixture subreaper"
-        );
+    if !in_fixture_subreaper("real_descendant_output_survives_shell_exit_and_timeout_reaps_group") {
+        return;
     }
 
     let root = tempfile::tempdir().unwrap();
