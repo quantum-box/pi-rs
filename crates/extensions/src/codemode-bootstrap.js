@@ -79,6 +79,7 @@
                 if (prefix !== undefined && key.includes("___")) {
                     throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
+                if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 // A mixed spelling such as tools.mcp.docs_v2__Search
                 // must select the server before looking up the leaf.
                 const split = prefix === undefined ? -1 : key.lastIndexOf("__");
@@ -87,9 +88,11 @@
                     if (parent) return parent[key.slice(split + 2)];
                 }
                 const wanted = comparable(key);
+                if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
+                    throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
                 const matches = split === -1 ? candidates.filter(item => item.key === wanted) : [];
-                if (matches.length === 1 && (prefix === undefined ||
-                    (!exactOnly.has(comparable(prefix + key)) && aliases.get(prefix + matches[0].name) !== null))) {
+                if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     return object[matches[0].name];
                 }
                 if (prefix !== undefined) {
@@ -111,21 +114,28 @@
         });
     };
     // A run of three underscores can end the server name or start the
-    // tool name. Only the original flat key tells us which host to call.
-    // Reserve every affected prefix so fuzzy lookups cannot fall through
-    // to a different server, even if that server has an exact member.
+    // tool name. Keep that flat key callable, but avoid guessing a split.
+    // Reserve aliases relative to each real parent. Flattening the entire
+    // path could shadow an unrelated server such as docs__v2 vs docsv2.
     const exactOnly = new Set();
     const identifiers = [];
+    const namespaces = new Set();
     for (const name of aliases.keys()) {
         const boundary = name.indexOf("___");
         if (boundary === -1) {
             identifiers.push(name);
+            for (let i = name.indexOf("__"); i !== -1; i = name.indexOf("__", i + 2)) {
+                namespaces.add(name.slice(0, i));
+            }
             continue;
         }
-        for (let i = boundary; i !== -1; i = name.indexOf("__", i + 2)) {
-            exactOnly.add(comparable(name.slice(0, i)));
+        let parent = "";
+        for (const part of name.slice(0, boundary).split("__")) {
+            exactOnly.add(parent + comparable(name.slice(parent.length)));
+            if (parent.length + part.length === boundary) exactOnly.add(parent + comparable(part));
+            parent += part + "__";
         }
-        exactOnly.add(comparable(name));
+        exactOnly.add(parent + comparable(name.slice(boundary + 2)));
     }
     const paths = identifiers.map(name => name.split("__"));
     const groups = new Map();
@@ -137,9 +147,11 @@
         const parts = requested.split("__");
         for (const [i, part] of parts.entries()) {
             const nested = candidates.filter(path => path.length > i + 1);
+            if (!nested.length) return undefined;
             candidates = nested.filter(path => path[i] === part);
             if (candidates.length) continue;
-            if (exactOnly.has(comparable(parts.slice(0, i + 1).join("__")))) {
+            const parent = i ? nested[0].slice(0, i).join("__") + "__" : "";
+            if (exactOnly.has(parent + comparable(part))) {
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
             }
             const wanted = comparable(part);

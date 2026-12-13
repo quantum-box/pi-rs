@@ -2820,7 +2820,10 @@ underscore alias even when Pi would use the first registration. Three or
 more adjacent underscores can hide the boundary between server and tool.
 Use the exact flat key from `ALL_TOOLS` for such names. For example,
 `tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
-does not guess whether `wiki_` or `wiki` owns it.
+does not guess whether `wiki_` or `wiki` owns it. An exact namespace also
+takes precedence over a loosely matching tool here. For example,
+`tools.mcp.changes.update.preview()` stays under `update` even when
+`up_date` is callable in the same group.
 [Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
 
 Exact tool and namespace names take precedence over normalized names. Selectors

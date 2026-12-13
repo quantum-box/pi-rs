@@ -4611,6 +4611,9 @@ mod tests {
                     "e-cho",
                     "mcp__docs__list_users",
                     "mcp__docs__deep__count",
+                    "mcp__docs__v2___search",
+                    "mcp__changes__up_date",
+                    "mcp__changes__update__preview",
                     "mcp__docs_v2__search",
                     "mcp__docsv2__search",
                     "mcp__docsv2__unique",
@@ -4663,6 +4666,11 @@ mod tests {
                 ]) {
                     if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
                 }
+                if (tools.mcp.changes.update.preview !== tools.mcp__changes__update__preview ||
+                    tools.mcp.changes.up_date !== tools.mcp__changes__up_date ||
+                    await tools.mcp.docsv2.Search() !== "mcp__docsv2__search") {
+                    throw new Error("namespace resolved to a sibling or shadowed an unrelated member");
+                }
                 if (await tools.mcp__wiki___search() !== "mcp__wiki___search" ||
                     tools.mcp.wiki.list !== tools.mcp__wiki__list) {
                     throw new Error("exact name lost next to an ambiguous separator");
@@ -4676,6 +4684,7 @@ mod tests {
                 }
                 for (const [read, hint] of [
                     [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.changes.update(), "is a namespace"],
                     [() => tools.mcp.wiki__Search, "Ambiguous namespace"],
                     [() => tools.mcp__wiki__Search, "Ambiguous namespace"],
                     [() => tools.mcp.wiki.search, "Ambiguous namespace"],
