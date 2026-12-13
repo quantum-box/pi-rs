@@ -4676,11 +4676,11 @@ mod tests {
                 }
                 for (const [read, hint] of [
                     [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
-                    [() => tools.mcp.wiki__Search, "does not exist"],
-                    [() => tools.mcp__wiki__Search, "does not exist"],
-                    [() => tools.mcp.wiki.search, "does not exist"],
+                    [() => tools.mcp.wiki__Search, "Ambiguous namespace"],
+                    [() => tools.mcp__wiki__Search, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki.search, "Ambiguous namespace"],
                     [() => tools.mcp.wiki_.list, "Ambiguous namespace"],
-                    [() => tools.mcp.wiki__Edit, "does not exist"],
+                    [() => tools.mcp.wiki__Edit, "Ambiguous namespace"],
                     [() => tools.mcp.docs_v2__Unique, "does not exist"],
                     [() => tools.mcp__docs_v2__Unique, "does not exist"],
                     [() => tools.mcp.DocsV2__Unique, "Ambiguous namespace"],
