@@ -1135,6 +1135,8 @@ An aborted manual request returns cancellation. Aborting an optional threshold
 summary lets the active prompt proceed within its remaining limits, including
 after an interrupted extension continuation is reopened. The continuation
 retains its prepared virtual-model route when the selection is still current.
+Resume requires a recorded optional skip. A cancelled summary without that
+record, including an older journal or a required compaction, stays cancelled.
 Aborting overflow recovery ends that recovery attempt. A subsequent activity
 requested by an extension can proceed in the same run. If the provider already
 produced a successful answer, the answer stays available. If compaction cancellation

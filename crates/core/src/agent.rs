@@ -7974,53 +7974,14 @@ pub(crate) fn threshold_abort_checkpoint<'a>(
                 if format == crate::extension_boundary::ACTIVITY_FORMAT)
     });
     let activity = &branch[activity.map_or(0, |index| index + 1)..];
-    let records = activity
-        .iter()
-        .rev()
-        .copied()
-        .filter(|record| record.run_id == Some(run_id));
-    if let Some(checkpoint) = records.clone().find(|record| {
-        matches!(&record.event, Event::SourceEntry { format, .. }
-            if format == OPTIONAL_THRESHOLD_ABORTED_FORMAT)
-    }) {
-        return Some(checkpoint);
-    }
-
-    // Older journals can identify a cancelled summary through its abandoned
-    // callback. The callback was closed only after settling the summary.
-    let mut abandoned = None;
-    let mut cancelled = false;
-    for record in records {
-        match &record.event {
-            Event::RequestCallbackAbandoned { id } if !cancelled => {
-                abandoned = Some((*id, record));
-            }
-            Event::ModelFinished {
-                failure: Some(ModelFailure::Cancelled),
-                reply: None,
-                ..
-            } if !cancelled && abandoned.is_some() => {
-                cancelled = true;
-            }
-            Event::ModelRequested { .. }
-            | Event::ModelFinished {
-                failure: Some(ModelFailure::Retryable),
-                ..
-            } if cancelled => {}
-            Event::RequestCallbackStarted { id, purpose } if cancelled => {
-                return abandoned
-                    .filter(|(callback, _)| callback == id && purpose == "summary")
-                    .map(|(_, checkpoint)| checkpoint);
-            }
-            Event::ModelFinished { .. }
-            | Event::ModelRequested { .. }
-            | Event::Assistant { .. } => {
-                break;
-            }
-            _ => {}
-        }
-    }
-    None
+    // A cancelled summary and an abandoned callback alone are ambiguous:
+    // a required compaction has the same sequence. Only an acknowledged
+    // optional skip permits another request.
+    activity.iter().rev().copied().find(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == OPTIONAL_THRESHOLD_ABORTED_FORMAT)
+    })
 }
 
 fn recovered_threshold_abort(
@@ -13071,14 +13032,21 @@ mod tree_tests {
         let routed_again = std::mem::take(&mut *router.0.lock().unwrap());
         if let Some(mut legacy) = legacy {
             assert!(routed_again.is_empty());
-            assert_eq!(
+            // A required threshold cancellation (or an older recording)
+            // has no optional skip marker. Never send a new request for it.
+            let boundary = legacy.records().len();
+            assert!(matches!(
                 agent
-                    .run_correlated(&mut legacy, run_id, None, &mut inputs, &cancel, &mut |_| {},)
-                    .await
-                    .unwrap(),
-                "continuation"
+                    .run_correlated(&mut legacy, run_id, None, &mut inputs, &cancel, &mut |_| {})
+                    .await,
+                Err(Error::Cancelled)
+            ));
+            assert!(router.0.lock().unwrap().is_empty());
+            assert!(
+                !legacy.records()[boundary..]
+                    .iter()
+                    .any(|r| matches!(r.event, Event::ModelRequested { .. }))
             );
-            assert_eq!(*router.0.lock().unwrap(), ["continuation"]);
         } else {
             assert_eq!(routed_again, ["continuation"]);
         }
