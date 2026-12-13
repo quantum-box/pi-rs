@@ -352,6 +352,11 @@ impl Processor {
         } = pending;
         let admission = admission?;
         let cancellation = admission.cancellation();
+        let input_scope = {
+            let state = self.active.lock().expect("worker control");
+            check_command_dispatch(&state, &run, &admission)?;
+            state.agent_input_scope.clone().ok_or_else(settled)?
+        };
         let snapshot = self.snapshot.clone();
         let registry = self.registry.clone();
         let control = self.active.clone();
@@ -359,7 +364,8 @@ impl Processor {
         let callback_admission = admission.clone();
         let callback = tokio::task::spawn_blocking(move || {
             let records = snapshot.lock().expect("session snapshot").records.clone();
-            let states = Session::from_records(records)?.extension_states();
+            let session = Session::from_records(records)?;
+            let states = session.extension_states();
             check_command_dispatch(
                 &control.lock().expect("worker control"),
                 &callback_run,
@@ -376,11 +382,17 @@ impl Processor {
                 .ok_or_else(|| {
                     Error::Config("extension command does not accept active user input".into())
                 })?;
-            Ok::<_, CommandDispatchError>((events, states))
+            Ok::<_, CommandDispatchError>((
+                events,
+                session.session_id(),
+                session.host_binding().is_some(),
+                states,
+            ))
         });
-        let (events, states) = tokio::select! {
+        let (events, session_id, managed, states) = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(Error::Cancelled.into()),
+            _ = input_scope.cancelled() => return Err(settled().into()),
             result = tokio::time::timeout(self.lifecycle_timeout, callback) => result
                 .map_err(|_| Error::Config("active input command timed out".into()))?
                 .map_err(|error| Error::Config(format!("active input command failed: {error}")))??,
@@ -397,10 +409,26 @@ impl Processor {
                 return Err(settled().into());
             }
             let kind = event.streaming_behavior.expect("active command delivery");
+            let prepare = async {
+                if managed {
+                    self.registry.prepare_input(event, &states).await
+                } else {
+                    self.registry
+                        .prepare_queued_input(
+                            event,
+                            &states,
+                            self.inputs.clone(),
+                            session_id,
+                            input_scope.clone(),
+                        )
+                        .await
+                }
+            };
             let prepared = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(Error::Cancelled.into()),
-                result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
+                _ = input_scope.cancelled() => return Err(settled().into()),
+                result = tokio::time::timeout(self.lifecycle_timeout, prepare) => result
                     .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
             };
             if let Some(input) = prepared {
@@ -474,14 +502,28 @@ impl Processor {
                 .expect("session snapshot")
                 .records
                 .clone();
-            let states = Session::from_records(records)?.extension_states();
+            let (session_id, managed, states) = {
+                let session = Session::from_records(records)?;
+                (session.session_id(), session.host_binding().is_some(), session.extension_states())
+            };
             let event = InputEvent {
                 text: message.input.content,
                 images: message.images,
                 source,
                 streaming_behavior: streaming.then_some(message.input.kind),
             };
-            let Some(prepared) = self.registry.prepare_input(event, &states).await? else {
+            let prepared = if !managed {
+                self.registry.prepare_queued_input(
+                    event,
+                    &states,
+                    self.inputs.clone(),
+                    session_id,
+                    pi_rs::CancellationToken::new(),
+                ).await?
+            } else {
+                self.registry.prepare_input(event, &states).await?
+            };
+            let Some(prepared) = prepared else {
                 return Ok(None);
             };
             message.input.content = prepared.text;
@@ -605,6 +647,7 @@ impl Processor {
         }
         let registry = self.registry.clone();
         let snapshot = self.snapshot.clone();
+        let inputs = self.inputs.clone();
         let timeout = self.lifecycle_timeout;
         let trace = self.trace;
         tokio::spawn(async move {
@@ -618,12 +661,18 @@ impl Processor {
                 let records = snapshot.lock().expect("session snapshot").records.clone();
                 match Session::from_records(records) {
                     Ok(session) if session.host_binding().is_none() => {
-                        pi_rs::notify_extension_lifecycle(
+                        let session_id = session.session_id();
+                        let inputs = &inputs;
+                        pi_rs::notify_extension_lifecycle_with_usage(
                             &registry,
                             pi_rs::LifecycleEvent::SessionInfoChanged { name: Some(name) },
                             &session.extension_states(),
                             timeout,
                             &mut |event| crate::observe(event, trace),
+                            false,
+                            |usage, scope| async move {
+                                AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                            },
                         )
                         .await;
                     }
@@ -953,9 +1002,11 @@ mod tests {
             let phase = RpcPhase::create().unwrap();
             let cancel = CancellationToken::new();
             let mut control = ControlState {
+                token: Some(cancel.clone()),
                 rpc_operation: Some(phase.begin()),
                 ..Default::default()
             };
+            control.set_agent_input_active(true);
             control.begin_model_run(
                 Some(&phase),
                 Uuid::new_v4(),

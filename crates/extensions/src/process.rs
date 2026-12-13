@@ -51,6 +51,7 @@ struct Endpoint {
     flags: Option<Arc<str>>,
     pi_lifecycle_fields: bool,
     compaction_overflow_reason_v1: bool,
+    usage_records_v1: bool,
     text_result_v2: bool,
     structured_text_result: bool,
     dynamic_tool_registration_v1: bool,
@@ -573,6 +574,8 @@ struct Description {
     #[serde(default)]
     compaction_overflow_reason_v1: bool,
     #[serde(default)]
+    usage_records_v1: bool,
+    #[serde(default)]
     compaction_lifecycle_v1: bool,
     #[serde(default)]
     resources_hook_host_calls: bool,
@@ -951,6 +954,7 @@ impl ExecutableExtension {
             flags: None,
             pi_lifecycle_fields: false,
             compaction_overflow_reason_v1: false,
+            usage_records_v1: false,
             text_result_v2: false,
             structured_text_result: false,
             dynamic_tool_registration_v1: false,
@@ -984,6 +988,7 @@ impl ExecutableExtension {
         extension.endpoint.pi_lifecycle_fields = extension.description.pi_lifecycle_fields;
         extension.endpoint.compaction_overflow_reason_v1 =
             extension.description.compaction_overflow_reason_v1;
+        extension.endpoint.usage_records_v1 = extension.description.usage_records_v1;
         extension.endpoint.text_result_v2 = extension.description.text_result_v2;
         extension.endpoint.structured_text_result = extension.description.structured_text_result;
         extension.endpoint.dynamic_tool_registration_v1 =
@@ -3153,6 +3158,8 @@ struct DuplexRequest {
     has_user_messages: bool,
     #[serde(default)]
     has_custom_entries: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_usage_records: bool,
     #[serde(default)]
     has_custom_entry_read: bool,
     #[serde(default)]
@@ -3183,6 +3190,9 @@ enum DuplexFrame {
     },
     AppendEntry {
         entry: pi_rs_core::CustomEntry,
+    },
+    AppendUsage {
+        record: pi_rs_core::UsageRecord,
     },
     SendUserMessage {
         message: pi_rs_core::ExtensionUserMessage,
@@ -3631,6 +3641,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
     mcp: Option<Arc<dyn pi_rs_core::McpRegistryHost>>,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
+    project_usage_records(&mut request, endpoint.usage_records_v1);
     if let ProtocolRequest::Lifecycle {
         event: LifecycleEvent::ToolExecutionEnd { result, .. },
         ..
@@ -3691,6 +3702,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                     | DuplexFrame::SendMessage { .. }
                     | DuplexFrame::SendUserMessage { .. }
                     | DuplexFrame::AppendEntry { .. }
+                    | DuplexFrame::AppendUsage { .. }
                     | DuplexFrame::ListCustomEntries { .. }
                     | DuplexFrame::Ui { .. }
                     | DuplexFrame::Progress { .. })
@@ -3715,6 +3727,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             has_custom_messages: host.supports_custom_messages(),
             has_user_messages: host.supports_user_messages(),
             has_custom_entries: host.supports_custom_entries(),
+            has_usage_records: host.supports_usage_records(),
             has_custom_entry_read: host.supports_custom_entry_read(),
             has_keyed_messages: host.supports_keyed_messages(),
             has_prevalidated_calls: host.supports_prevalidated_call_accounting(),
@@ -3784,6 +3797,16 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                         biased;
                         _ = cancellation.cancelled() => Err("native extension cancelled during entry persistence".to_owned()),
                         result = host.append_entry(entry) => result,
+                    }
+                });
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
+            Ok(Ok(DuplexFrame::AppendUsage { record })) => {
+                let response = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Err("native extension cancelled during usage recording".to_owned()),
+                        result = host.append_usage(record) => result,
                     }
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
@@ -3925,6 +3948,7 @@ struct RemoteHost {
     has_custom_messages: bool,
     has_user_messages: bool,
     has_custom_entries: bool,
+    has_usage_records: bool,
     has_custom_entry_read: bool,
     entry_lifetime: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -3970,6 +3994,31 @@ fn wire_prevalidated_calls(
         .collect();
     (calls, rejected)
 }
+impl RemoteHost {
+    async fn append_record(&self, frame: DuplexFrame) -> ExtensionResult<()> {
+        let io = self.io.clone();
+        let lifetime = self.entry_lifetime.clone();
+        #[cfg(test)]
+        let waiting = self.entry_waiting.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(());
+            }
+            let mut io = io
+                .lock()
+                .map_err(|_| "native extension connection lock failed")?;
+            if !lifetime.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("extension callback has finished".into());
+            }
+            duplex_write_line(&mut io.1, &frame)?;
+            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for RemoteHost {
     fn supports_custom_entry_read(&self) -> bool {
@@ -4015,26 +4064,20 @@ impl ToolHost for RemoteHost {
         if !self.supports_custom_entries() {
             return Err("custom entry persistence is unavailable".into());
         }
-        let io = self.io.clone();
-        let lifetime = self.entry_lifetime.clone();
-        #[cfg(test)]
-        let waiting = self.entry_waiting.clone();
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(waiting) = waiting {
-                let _ = waiting.send(());
-            }
-            let mut io = io
-                .lock()
-                .map_err(|_| "native extension connection lock failed")?;
-            if !lifetime.load(std::sync::atomic::Ordering::Acquire) {
-                return Err("extension callback has finished".into());
-            }
-            duplex_write_line(&mut io.1, &DuplexFrame::AppendEntry { entry })?;
-            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        self.append_record(DuplexFrame::AppendEntry { entry }).await
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.has_usage_records
+            && self
+                .entry_lifetime
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+    async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("usage recording is unavailable".into());
+        }
+        self.append_record(DuplexFrame::AppendUsage { record })
+            .await
     }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         self.has_prevalidated_calls
@@ -4302,6 +4345,7 @@ fn serve_duplex(extension: Arc<dyn Extension>) -> Result<()> {
         has_custom_messages: request.has_custom_messages,
         has_user_messages: request.has_user_messages,
         has_custom_entries: request.has_custom_entries,
+        has_usage_records: request.has_usage_records,
         has_custom_entry_read: request.has_custom_entry_read,
         entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         #[cfg(test)]
@@ -4370,6 +4414,29 @@ fn project_overflow_reason(request: &mut ProtocolRequest, supported: bool) {
     };
     if matches!(*reason, pi_rs_core::CompactionTrigger::Overflow) {
         *reason = pi_rs_core::CompactionTrigger::Threshold;
+    }
+}
+
+// Older clients deserialize a closed Event enum. Keep the journal links intact
+// when giving them a placeholder for an accounting entry.
+fn project_usage_records(request: &mut ProtocolRequest, supported: bool) {
+    if supported {
+        return;
+    }
+    let records = match request {
+        ProtocolRequest::BeforeTree { preparation, .. } => &mut preparation.entries_to_summarize,
+        ProtocolRequest::BeforeSummaryCompaction { preparation, .. } => {
+            &mut preparation.branch_entries
+        }
+        _ => return,
+    };
+    for record in records {
+        if matches!(&record.event, pi_rs_core::Event::UsageRecorded { .. }) {
+            record.event = pi_rs_core::Event::SourceEntry {
+                format: "pi-rs:usage-record".into(),
+                entry: Value::Null,
+            };
+        }
     }
 }
 
@@ -4453,6 +4520,7 @@ fn call<T: serde::de::DeserializeOwned>(
     cancel: Option<&CancellationToken>,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
+    project_usage_records(&mut request, endpoint.usage_records_v1);
     let presence_response = matches!(
         &request,
         ProtocolRequest::ToolResult {
@@ -4819,6 +4887,7 @@ async fn dispatch_inner(
             compaction_hook_host_calls: true,
             before_summary_compaction_v1: extension.handles_before_summary_compaction(),
             compaction_overflow_reason_v1: true,
+            usage_records_v1: true,
             compaction_lifecycle_v1: true,
             resources_hook_host_calls: true,
             user_bash_hook_host_calls: true,
@@ -4910,7 +4979,7 @@ async fn dispatch_inner(
             }
         }
         ProtocolRequest::Input { event, state } => {
-            if host.supports_custom_messages() {
+            if host.supports_custom_messages() || host.supports_usage_records() {
                 encode(
                     extension
                         .input_with_host(&event, state.as_ref(), host)
@@ -4994,6 +5063,7 @@ async fn dispatch_inner(
                 || host.supports_custom_messages()
                 || host.supports_custom_entries()
                 || host.supports_custom_entry_read()
+                || host.supports_usage_records()
                 || host.supports_tool_registration()
             {
                 let result = extension
@@ -5628,6 +5698,7 @@ mod tests {
             flags: None,
             pi_lifecycle_fields: false,
             compaction_overflow_reason_v1: false,
+            usage_records_v1: false,
             text_result_v2: false,
             structured_text_result: false,
             dynamic_tool_registration_v1: false,
@@ -5730,6 +5801,7 @@ mod tests {
         assert!(!description.pi_lifecycle_fields);
         assert!(!description.before_summary_compaction_v1);
         assert!(!description.compaction_overflow_reason_v1);
+        assert!(!description.usage_records_v1);
         assert!(!description.compaction_lifecycle_v1);
     }
 
@@ -6118,6 +6190,7 @@ mod tests {
         .unwrap();
         assert!(descriptor.before_summary_compaction_v1);
         assert!(descriptor.compaction_overflow_reason_v1);
+        assert!(descriptor.usage_records_v1);
         let result = dispatch_with_host(
             fixture,
             ProtocolRequest::BeforeSummaryCompaction {
@@ -6156,6 +6229,7 @@ mod tests {
                 flags: None,
                 pi_lifecycle_fields: false,
                 compaction_overflow_reason_v1: false,
+                usage_records_v1: false,
                 text_result_v2: false,
                 structured_text_result: false,
                 dynamic_tool_registration_v1: false,
@@ -7571,6 +7645,137 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
         assert_eq!(response["continue"], false);
     }
 
+    #[derive(Default)]
+    struct UsageOnlyHost(std::sync::Mutex<Vec<pi_rs_core::UsageRecord>>);
+
+    #[async_trait::async_trait]
+    impl ToolHost for UsageOnlyHost {
+        fn tools(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn supports_usage_records(&self) -> bool {
+            true
+        }
+
+        async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+            self.0.lock().unwrap().push(record);
+            Ok(())
+        }
+
+        async fn call(&self, _: &str, _: Value) -> Outcome {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_dispatch_accepts_a_usage_only_host() {
+        struct Hook;
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "usage-only-startup"
+            }
+
+            async fn lifecycle(
+                &self,
+                _: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                Err("startup discarded its usage host".into())
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                _: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> ExtensionResult<()> {
+                assert!(host.supports_usage_records());
+                Ok(())
+            }
+        }
+
+        dispatch_with_host(
+            Arc::new(Hook),
+            ProtocolRequest::Lifecycle {
+                event: LifecycleEvent::SessionStart {
+                    reason: pi_rs_core::SessionStartReason::Startup,
+                    previous_session_file: None,
+                },
+                state: None,
+            },
+            Arc::new(UsageOnlyHost::default()),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_input_dispatch_accepts_a_usage_only_host() {
+        struct Hook;
+
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "usage-only-input"
+            }
+
+            fn handles_input(&self) -> bool {
+                true
+            }
+
+            async fn input_with_host(
+                &self,
+                event: &InputEvent,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> ExtensionResult<InputAction> {
+                assert_eq!(event.streaming_behavior, Some(pi_rs_core::InputKind::Steer));
+                assert!(!host.supports_custom_messages());
+                assert!(host.supports_usage_records());
+                let record = serde_json::from_value(serde_json::json!({
+                    "kind":"classifier", "provider":"fixture", "model":"input-check",
+                    "note":event.text,
+                    "usage":{"input":2,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+                }))
+                .unwrap();
+                host.append_usage(record).await?;
+                Ok(InputAction::Handled)
+            }
+        }
+
+        let hook: Arc<dyn Extension> = Arc::new(Hook);
+        let description = dispatch(hook.clone(), ProtocolRequest::Describe)
+            .await
+            .unwrap();
+        assert_eq!(description["input_hook_host_calls"], true);
+        let request = || ProtocolRequest::Input {
+            event: InputEvent {
+                text: "queued steering input".into(),
+                images: Vec::new(),
+                source: pi_rs_core::InputSource::Interactive,
+                streaming_behavior: Some(pi_rs_core::InputKind::Steer),
+            },
+            state: None,
+        };
+        assert_eq!(
+            dispatch(hook.clone(), request()).await.unwrap()["action"],
+            "continue"
+        );
+
+        let host = Arc::new(UsageOnlyHost::default());
+        let response = dispatch_with_host(hook, request(), host.clone())
+            .await
+            .unwrap();
+        assert_eq!(response["action"], "handled");
+        let usage = host.0.lock().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].note.as_deref(), Some("queued steering input"));
+        assert_eq!(usage[0].usage.input, 2);
+    }
+
     #[tokio::test]
     async fn tool_execution_lifecycle_capability_and_events_round_trip() {
         struct Hook;
@@ -7783,6 +7988,7 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
             has_custom_messages: false,
             has_user_messages: false,
             has_custom_entries: false,
+            has_usage_records: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: None,
@@ -9052,7 +9258,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn executable_discovery_persists_custom_entry_in_session() {
+    async fn executable_discovery_persists_custom_entry_and_records_usage() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("entry-hook");
@@ -9071,6 +9277,12 @@ else:
     assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'list_custom_entries','custom_type':'fixture'}),flush=True)
     assert [r['entry']['data']['count'] for r in json.loads(sys.stdin.readline())['Ok']]==[1,7]
+    assert frame['has_usage_records']
+    usage={'input':10,'output':20,'cacheRead':30,'cacheWrite':40,'totalTokens':100,
+           'cost':{'input':0.1,'output':0.2,'cacheRead':0.3,'cacheWrite':0.4,'total':1}}
+    record={'kind':'subagent','provider':'fixture','model':'delegated','usage':usage,'note':'child session'}
+    print(json.dumps({'type':'append_usage','record':record}),flush=True)
+    assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'complete','response':{'Ok':{'skillPaths':[],'promptPaths':[],'themePaths':[]}}}),flush=True)
 "##).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -9099,6 +9311,21 @@ else:
             .await
             .unwrap();
         let restored = pi_rs_core::Session::from_records(session.records().to_vec()).unwrap();
+        let stats = restored.statistics();
+        assert_eq!(
+            (
+                stats.tokens.input,
+                stats.tokens.output,
+                stats.tokens.cache_read,
+                stats.tokens.cache_write
+            ),
+            (10, 20, 30, 40)
+        );
+        assert_eq!(stats.cost, Some(1.0));
+        assert!(restored.current_messages().is_empty());
+        assert!(restored.branch().iter().any(|record| matches!(&record.event,
+            pi_rs_core::Event::UsageRecorded { record } if record.kind == "subagent" && record.note.as_deref() == Some("child session")
+        )));
         assert!(restored.branch().iter().any(|record| matches!(&record.event,
             pi_rs_core::Event::CustomEntry { entry } if entry.custom_type == "fixture" && entry.data == Some(serde_json::json!({"count":7}))
         )));
@@ -10161,6 +10388,7 @@ else:
             has_custom_messages: false,
             has_user_messages: false,
             has_custom_entries: false,
+            has_usage_records: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: None,
@@ -10211,6 +10439,7 @@ else:
             has_custom_messages: false,
             has_user_messages: false,
             has_custom_entries: true,
+            has_usage_records: false,
             has_custom_entry_read: true,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: Some(waiting),
