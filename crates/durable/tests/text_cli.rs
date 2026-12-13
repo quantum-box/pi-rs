@@ -1125,7 +1125,11 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     let reopened = frames(rpc(
         dir.path(),
         &["--conversation", id],
-        &[json!({"type":"get_messages"})],
+        &[
+            json!({"type":"get_messages"}),
+            json!({"type":"get_entries"}),
+            json!({"type":"get_tree"}),
+        ],
     ));
     assert!(
         reopened[0]["data"]["messages"]
@@ -1151,6 +1155,27 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
         failed_result["durableOutcome"],
         events[failed]["durableOutcome"]
     );
+    let entries = reopened[1]["data"]["entries"].as_array().unwrap();
+    let roots = reopened[2]["data"]["tree"].as_array().unwrap();
+    let mut pending: Vec<_> = roots.iter().rev().collect();
+    let mut tree_entries = Vec::new();
+    while let Some(node) = pending.pop() {
+        tree_entries.push(&node["entry"]);
+        pending.extend(node["children"].as_array().unwrap().iter().rev());
+    }
+    for collection in [entries.iter().collect::<Vec<_>>(), tree_entries] {
+        for (id, expected) in [("fixture-call", false), ("missing-call", true)] {
+            let message = collection
+                .iter()
+                .map(|entry| &entry["message"])
+                .find(|message| message["toolCallId"] == id)
+                .unwrap_or_else(|| panic!("tool {id} missing from RPC history"));
+            assert_eq!(
+                message["isError"], expected,
+                "history status for {id}: {message}"
+            );
+        }
+    }
     let wrong_workspace = rpc(other.path(), &["--conversation", id], &[]);
     assert!(!wrong_workspace.status.success());
     assert!(String::from_utf8_lossy(&wrong_workspace.stderr).contains("coding tools workspace"));
@@ -1322,6 +1347,34 @@ fn exercise_tool_events_across_compaction(reused: bool) {
         }
         events.push(event);
     };
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_entries","id":"all-history"})
+    )
+    .unwrap();
+    let all_history = loop {
+        let event = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("session entries after compaction");
+        if event["type"] == "response" && event["id"] == "all-history" {
+            break event;
+        }
+        events.push(event);
+    };
+    let history_errors: Vec<_> = all_history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["message"])
+        .filter(|message| message["role"] == "toolResult")
+        .map(|message| message["isError"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        history_errors,
+        [false, true],
+        "tool history after compaction when IDs repeat={reused}"
+    );
     drop(stdin);
     let status = child.wait().unwrap();
     reader.join().unwrap();
