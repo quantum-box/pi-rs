@@ -2551,7 +2551,9 @@ between a validated response retry marker and the skip. This covers a
 cancelled completion or a retryable completion with partial text and no
 turn-partial marker. With an empty retryable completion, additional
 dispatches, or a new run start in that interval, resume leaves the retry
-unrestored.
+unrestored. A retry marker without an attempt number also needs enough history
+to recover the count. An earlier retryable completion with no text and no
+validated retry marker can make that count ambiguous.
 A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and

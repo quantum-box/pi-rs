@@ -10898,26 +10898,52 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
         .as_u64()
         .and_then(|attempt| u32::try_from(attempt).ok())
         .filter(|attempt| *attempt > 0)
-        .unwrap_or_else(|| {
-            // Older journals stored only the request ID. Count distinct
-            // scheduled failures since the previous turn reply.
-            let earlier = branch[..index]
-                .iter()
-                .enumerate()
-                .rev()
-                .take_while(|(_, record)| match record.event {
-                    Event::Run { state, .. } => {
-                        record.run_id == Some(run_id) && state == RunState::Running
-                    }
-                    Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => false,
-                    _ => true,
-                })
+        .or_else(|| {
+            let mut preceding =
+                branch[..index]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, record)| match record.event {
+                        Event::Run { state, .. } => {
+                            record.run_id == Some(run_id) && state == RunState::Running
+                        }
+                        Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => {
+                            false
+                        }
+                        _ => true,
+                    });
+            let earlier: HashSet<_> = preceding
+                .clone()
                 .filter_map(|(index, _)| scheduled_retry_request(&branch, index, run_id))
                 .filter(|id| *id != request_id)
-                .collect::<HashSet<_>>()
-                .len();
-            u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1)
-        });
+                .collect();
+            // The old writer could schedule a response retry without a marker
+            // when the provider failed before emitting text. Without a marker or
+            // a known summary, this completion leaves the retry count ambiguous.
+            if preceding.any(|(_, record)| {
+                record.run_id == Some(run_id)
+                    && !summary_records.contains(&record.id)
+                    && matches!(&record.event, Event::ModelFinished {
+                        request_id: id,
+                        failure: Some(ModelFailure::Retryable),
+                        usage: UsageReport::Unconfirmed,
+                        reply: None,
+                        metadata,
+                        partial,
+                    } if partial.is_empty()
+                        && metadata.finish_reason.as_deref() != Some("pi-rs:context-overflow")
+                        && *id != request_id
+                        && !earlier.contains(id))
+            }) {
+                return None;
+            }
+            Some(
+                u32::try_from(earlier.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1),
+            )
+        })?;
     Some(ScheduledRetry {
         run_id,
         request_id,
@@ -12392,6 +12418,109 @@ mod tree_tests {
         assert!(
             matches!(messages.as_slice(), [(_, Message::User { content })] if content == "question")
         );
+    }
+
+    #[test]
+    fn legacy_retry_after_threshold_skip_requires_countable_prior_failures() {
+        let fail_request = |session: &mut Session, partial: &str, summary: bool| {
+            let request_id = Uuid::new_v4();
+            session
+                .append(Event::ModelRequested {
+                    model: "fixture".into(),
+                    messages: 1,
+                    tools: 0,
+                    max_output_tokens: if summary { 32 } else { 64 },
+                    request_id: Some(request_id),
+                    context_head: Some(session.head()),
+                    context_sha256: None,
+                    context_transformed: None,
+                    context_configuration_sha256: None,
+                    tool_decision: None,
+                })
+                .unwrap();
+            if !summary && !partial.is_empty() {
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::journal::turn_partial_marker(ModelFailure::Retryable).into(),
+                        entry: serde_json::json!({"requestId": request_id}),
+                    })
+                    .unwrap();
+            }
+            session
+                .append(Event::ModelFinished {
+                    request_id,
+                    metadata: ModelMetadata::default(),
+                    usage: UsageReport::Unconfirmed,
+                    failure: Some(ModelFailure::Retryable),
+                    partial: partial.into(),
+                    reply: None,
+                })
+                .unwrap();
+            request_id
+        };
+        let schedule = |session: &mut Session, request_id: Uuid, attempt: Option<u32>| {
+            let mut entry = serde_json::json!({"requestId": request_id});
+            if let Some(attempt) = attempt {
+                entry["attempt"] = attempt.into();
+            }
+            session
+                .append(Event::SourceEntry {
+                    format: crate::journal::RETRY_SCHEDULED.into(),
+                    entry,
+                })
+                .unwrap();
+        };
+
+        for (legacy, first_partial, expected) in [
+            (true, "", None),
+            (true, "first partial response", Some(2)),
+            (false, "", Some(2)),
+        ] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let run_id = Uuid::new_v4();
+            session.set_run_id(Some(run_id));
+            session
+                .append(Event::Run {
+                    state: RunState::Running,
+                    initial: Some("question".into()),
+                })
+                .unwrap();
+            session
+                .append(Event::User {
+                    content: "question".into(),
+                    input_id: Some(run_id),
+                })
+                .unwrap();
+
+            let first = fail_request(&mut session, first_partial, false);
+            if !legacy || !first_partial.is_empty() {
+                schedule(&mut session, first, (!legacy).then_some(1));
+            }
+            let second = fail_request(&mut session, "partial response", false);
+            schedule(&mut session, second, (!legacy).then_some(2));
+            let summary = fail_request(&mut session, "partial summary", true);
+            let mut entry = serde_json::json!({"route": null});
+            if !legacy {
+                entry["summaryRequestIds"] = serde_json::json!([summary]);
+            }
+            session
+                .append(Event::SourceEntry {
+                    format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
+                    entry,
+                })
+                .unwrap();
+
+            let journal = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(
+                pending_scheduled_retry(&journal).map(|retry| (
+                    retry.run_id,
+                    retry.request_id,
+                    retry.attempt
+                )),
+                expected.map(|attempt| (run_id, second, attempt)),
+                "legacy={legacy}, first partial={first_partial:?}"
+            );
+        }
     }
 
     #[tokio::test]
