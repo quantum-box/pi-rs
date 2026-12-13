@@ -22,8 +22,9 @@ use super::theme::{Theme, ThemeWatcher};
 use crate::config::Settings;
 use crate::packages::package_config::{Item, Override, Scope};
 
-const CHROME_ROWS: usize = 10;
-const SEARCH_ROW: u16 = 6;
+// Full layout includes the scroll indicator and a row for save errors.
+const FULL_CHROME_ROWS: usize = 12;
+const FULL_SEARCH_ROW: u16 = 6;
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -150,9 +151,89 @@ impl Picker {
     fn render(
         &self,
         width: usize,
-        height: usize,
+        layout: Layout,
         appearance: &Appearance<'_>,
-    ) -> (Vec<Line>, Option<usize>) {
+    ) -> (Vec<Line>, Option<(u16, usize)>) {
+        let theme = &appearance.theme;
+        if !layout.can_show_resource(width) {
+            return (
+                vec![Line::themed("Terminal too small", theme, "muted")],
+                None,
+            );
+        }
+        let scope = if self.scope == Scope::Project {
+            "Project"
+        } else {
+            "Global"
+        };
+        let prefix = match (layout.compact, self.scope) {
+            (true, Scope::Project) => "Project > ",
+            (true, Scope::User) => "Global > ",
+            (false, _) => "> ",
+        };
+        let (query, cursor) = InputText::new(&self.search).window(prefix, width);
+        let mut search = Line::themed(&query, theme, "text");
+        if !appearance.settings.show_hardware_cursor()
+            && let Some(column) = cursor
+        {
+            search.mark_cursor(column);
+        }
+        let mut feedback = self.feedback.as_ref().map(|feedback| {
+            let message = clean(feedback).replace('\n', " ");
+            let message = if layout.compact && layout.height == 2 {
+                format!("{scope} · {message}")
+            } else {
+                message
+            };
+            Line::themed(&message, theme, "error")
+        });
+        let mut cursor = cursor.map(|column| (layout.search_row(), column));
+        let mut lines = if layout.compact {
+            if layout.height == 2
+                && let Some(error) = feedback.take()
+            {
+                cursor = None;
+                vec![error]
+            } else {
+                vec![search]
+            }
+        } else {
+            self.header(width, appearance, search)
+        };
+
+        let visible = layout.page_size();
+        let start = self
+            .selected
+            .saturating_sub(visible / 2)
+            .min(self.rows.len().saturating_sub(visible));
+        if self.rows.is_empty() {
+            lines.push(Line::themed("  No resources found", theme, "muted"));
+        }
+        for (offset, row) in self.rows[start..].iter().take(visible).enumerate() {
+            lines.push(self.render_row(*row, start + offset == self.selected, theme));
+        }
+        if !layout.compact && (start > 0 || start + visible < self.rows.len()) {
+            let index = self.rows[..self.selected]
+                .iter()
+                .filter(|row| is_resource(row))
+                .count()
+                + 1;
+            let total = self.rows.iter().filter(|row| is_resource(row)).count();
+            lines.push(Line::themed(&format!("  ({index}/{total})"), theme, "dim"));
+        }
+        if let Some(feedback) = feedback
+            && layout.height > 2
+        {
+            lines.push(feedback);
+        }
+        if !layout.compact {
+            lines.push(Line::default());
+            lines.push(Line::themed(&"─".repeat(width), theme, "border"));
+        }
+        (lines, cursor)
+    }
+
+    fn header(&self, width: usize, appearance: &Appearance<'_>, search: Line) -> Vec<Line> {
         let theme = &appearance.theme;
         let project = self.scope == Scope::Project;
         let border = Line::themed(&"─".repeat(width), theme, "border");
@@ -203,54 +284,16 @@ impl Picker {
                 .display()
                 .to_string()
         };
-        let (query, cursor) = InputText::new(&self.search).window("> ", width);
-        let mut search = Line::themed(&query, theme, "text");
-        if !appearance.settings.show_hardware_cursor()
-            && let Some(column) = cursor
-        {
-            search.mark_cursor(column);
-        }
-        let mut lines = vec![
+        vec![
             Line::default(),
-            border.clone(),
+            border,
             Line::default(),
             title,
             Line::themed(&clean(&settings).replace('\n', " "), theme, "muted"),
             Line::default(),
             search,
             Line::default(),
-        ];
-
-        let visible = page_size(height);
-        let start = self
-            .selected
-            .saturating_sub(visible / 2)
-            .min(self.rows.len().saturating_sub(visible));
-        if self.rows.is_empty() {
-            lines.push(Line::themed("  No resources found", theme, "muted"));
-        }
-        for (offset, row) in self.rows[start..].iter().take(visible).enumerate() {
-            lines.push(self.render_row(*row, start + offset == self.selected, theme));
-        }
-        if start > 0 || start + visible < self.rows.len() {
-            let index = self.rows[..self.selected]
-                .iter()
-                .filter(|row| is_resource(row))
-                .count()
-                + 1;
-            let total = self.rows.iter().filter(|row| is_resource(row)).count();
-            lines.push(Line::themed(&format!("  ({index}/{total})"), theme, "dim"));
-        }
-        if let Some(feedback) = &self.feedback {
-            lines.push(Line::themed(
-                &clean(feedback).replace('\n', " "),
-                theme,
-                "error",
-            ));
-        }
-        lines.push(Line::default());
-        lines.push(border);
-        (lines, cursor)
+        ]
     }
 
     fn render_row(&self, row: Row, selected: bool, theme: &Theme) -> Line {
@@ -325,8 +368,33 @@ fn is_resource(row: &Row) -> bool {
     matches!(row, Row::Resource(_))
 }
 
-fn page_size(height: usize) -> usize {
-    height.saturating_sub(CHROME_ROWS).max(1)
+struct Layout {
+    height: usize,
+    compact: bool,
+}
+
+impl Layout {
+    fn new(height: usize) -> Self {
+        Self {
+            height,
+            compact: height <= FULL_CHROME_ROWS,
+        }
+    }
+
+    fn page_size(&self) -> usize {
+        let chrome = if self.compact { 2 } else { FULL_CHROME_ROWS };
+        self.height.saturating_sub(chrome).max(1)
+    }
+
+    fn search_row(&self) -> u16 {
+        if self.compact { 0 } else { FULL_SEARCH_ROW }
+    }
+
+    fn can_show_resource(&self, width: usize) -> bool {
+        // Six columns of indent, three for the checkbox, one separator and
+        // room for the first character of the name, including wide characters.
+        self.height >= 2 && width >= 12
+    }
 }
 
 struct Terminal;
@@ -370,6 +438,7 @@ pub(crate) fn run(
     let mut picker = Picker::new(items, scope);
     let mut dirty = true;
     let mut visible = 1;
+    let mut rendered_size = None;
     loop {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -381,19 +450,21 @@ pub(crate) fn run(
         }
         if dirty {
             let (width, height) = terminal::size().unwrap_or((80, 24));
-            visible = page_size(usize::from(height));
-            let (lines, cursor) =
-                picker.render(usize::from(width), usize::from(height), &appearance);
+            let layout = Layout::new(usize::from(height));
+            visible = layout.page_size();
+            rendered_size = layout
+                .can_show_resource(usize::from(width))
+                .then_some((width, height));
+            let (lines, cursor) = picker.render(usize::from(width), layout, &appearance);
             queue!(output, Hide, MoveTo(0, 0), Clear(ClearType::All))?;
             for (index, line) in lines.iter().take(usize::from(height)).enumerate() {
                 queue!(output, MoveTo(0, index as u16))?;
                 line.draw(&mut output, usize::from(width), color_mode)?;
             }
             if appearance.settings.show_hardware_cursor()
-                && SEARCH_ROW < height
-                && let Some(column) = cursor
+                && let Some((row, column)) = cursor
             {
-                queue!(output, MoveTo(column as u16, SEARCH_ROW), Show)?;
+                queue!(output, MoveTo(column as u16, row), Show)?;
             }
             output.flush()?;
             dirty = false;
@@ -435,7 +506,9 @@ pub(crate) fn run(
                 } else if keys.matches("tui.select.confirm", key)
                     || (key.code == KeyCode::Char(' ') && key.modifiers.is_empty())
                 {
-                    if let Some(item) = picker.selected_item() {
+                    if rendered_size == Some(terminal::size().unwrap_or((80, 24)))
+                        && let Some(item) = picker.selected_item()
+                    {
                         let result = update(scope, Some(item));
                         picker.apply(scope, result);
                     }

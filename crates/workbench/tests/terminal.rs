@@ -1214,36 +1214,7 @@ fn package_config_picker_saves_only_the_selected_scope() {
         ansi.replace_all(frame, "")
             .contains(&format!(">     {row}"))
     };
-    let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
-        command
-            .current_dir(&workspace)
-            .env("PI_RS_HOME", &agent)
-            .env_remove("NO_COLOR");
-        command.arg("config");
-        // The picker and the raw-mode implementation must use this PTY even
-        // if the test runner itself has a controlling terminal.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        command
-    };
-    let exit = |mut process: Process, success: bool| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = process.0.try_wait().unwrap() {
-                assert_eq!(status.success(), success, "{status}");
-                break;
-            }
-            assert!(Instant::now() < deadline, "pi config did not exit");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
+    let command = || package_config_command(&workspace, &agent);
     let read = |path: &std::path::Path| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
@@ -1270,7 +1241,7 @@ fn package_config_picker_saves_only_the_selected_scope() {
     output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
     master.write_all(b"\x1b").unwrap();
     output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
-    exit(process, true);
+    wait_package_config_exit(process, true);
     let mut user_expected = user_original;
     user_expected["packages"][0]["themes"] = serde_json::json!([
         "themes/*.json",
@@ -1285,7 +1256,18 @@ fn package_config_picker_saves_only_the_selected_scope() {
     output_until(&mut master, |frame| {
         frame.contains("Project is not trusted")
     });
-    exit(process, false);
+    wait_package_config_exit(process, false);
+
+    let mut project_seeded = project_original.clone();
+    project_seeded["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "source": user_themes.parent().unwrap(),
+            "autoload": false,
+            "themes": ["!themes/theme-b.json"]
+        }));
+    std::fs::write(&project_path, serde_json::to_vec(&project_seeded).unwrap()).unwrap();
 
     let (mut master, _slave, process) =
         spawn_child_pty_with_initial_settings(command().args(["-l", "-a"]));
@@ -1293,7 +1275,17 @@ fn package_config_picker_saves_only_the_selected_scope() {
         frame.contains("Project Local Resources") && frame.contains("private.json")
     });
     master.write_all(b"theme-b").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[-] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[+] theme-b.json"));
+    let project_loaded = read(&project_path);
+    assert_eq!(
+        project_loaded["packages"][1]["themes"],
+        serde_json::json!(["+themes/theme-b.json"])
+    );
+    master.write_all(b" ").unwrap();
     output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    assert_eq!(read(&project_path), project_original);
     master.write_all(b" ").unwrap();
     output_until(&mut master, |frame| selected_row(frame, "[-] theme-b.json"));
     let project_unloaded = read(&project_path);
@@ -1311,13 +1303,86 @@ fn package_config_picker_saves_only_the_selected_scope() {
     });
     master.write_all(b"\x03").unwrap();
     output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
-    exit(process, true);
+    wait_package_config_exit(process, true);
     assert_eq!(read(&user_path), user_expected);
     assert_eq!(read(&project_path), project_original);
     assert_eq!(std::fs::read(trust_path).unwrap(), trust_original);
     assert!(!agent.join("sessions").exists());
     assert!(!agent.join("packages/index.json").exists());
     assert!(!agent.join("auth.json").exists());
+}
+
+fn package_config_picker_saves_only_with_a_visible_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(root.path().join("package/themes")).unwrap();
+    std::fs::write(root.path().join("package/themes/a.json"), "{}").unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let settings = agent.join("settings.json");
+    let original = r#"{"packages":["../package"]}"#;
+    std::fs::write(&settings, original).unwrap();
+
+    let command = || package_config_command(&workspace, &agent);
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command(), 1, 110);
+    output_until(&mut master, |frame| frame.contains("Terminal too small"));
+    master.write_all(b" \x03").unwrap();
+    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    wait_package_config_exit(process, true);
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let selected_row = |frame: &str, row: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {row}"))
+    };
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command(), 8, 110);
+    output_until(&mut master, |frame| {
+        selected_row(frame, "[x] a.json") && ansi.replace_all(frame, "").contains("Global > ")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[ ] a.json"));
+    master.write_all(b"\x03").unwrap();
+    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    wait_package_config_exit(process, true);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+    assert_eq!(
+        saved["packages"][0]["themes"],
+        serde_json::json!(["-themes/a.json"])
+    );
+}
+
+fn package_config_command(workspace: &std::path::Path, agent: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(workspace)
+        .env("PI_RS_HOME", agent)
+        .env_remove("NO_COLOR")
+        .arg("config");
+    // The picker must use this PTY even when the test runner has a controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+fn wait_package_config_exit(mut process: Process, success: bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            assert_eq!(status.success(), success, "{status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "pi config did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
@@ -11996,6 +12061,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         package_config_picker_saves_only_the_selected_scope,
+        package_config_picker_saves_only_with_a_visible_selection,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,

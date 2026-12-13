@@ -1,17 +1,25 @@
 //! Scoped discovery and persistence for the standalone package resource picker.
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use pi_rs_workbench::package_pattern::{has_extglob, has_path_glob};
 use serde_json::{Map, Value, json};
 
 use super::{
-    BTreeSet, Cli, Declaration, Error, Installed, ResourceFilter, Result,
-    collect_package_resources, collect_package_themes, config, configured_resource_declarations,
-    display_source, filter_home_dir, has_resource_fields, index, key, local_startup_manifest,
-    manifest_pi, matches_source, package_filter, remote, revalidate_cached_package, source_field,
+    BTreeSet, CARGO_BINARY_PATTERN, Cli, Declaration, Error, Installed, ResourceFilter, Result,
+    cargo_binary_name, collect_package_resources, collect_package_themes, config,
+    configured_resource_declarations, display_source, has_resource_fields, index, key,
+    local_startup_manifest, manifest_pi, matches_source, remote, revalidate_cached_package,
+    source_field,
 };
 use crate::resource_paths;
 use crate::ui::{config_picker, keys::Keys, theme::Theme};
+
+// Like an empty allowlist, this ordinary pattern matches no resource. Keeping
+// a positive entry allows exact force-includes without enabling any siblings.
+const EMPTY_ALLOWLIST: &str = "# pi-rs: no default resources";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -57,7 +65,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Override {
     Inherit,
     Load,
@@ -76,6 +84,7 @@ pub(crate) struct Item {
     source: String,
     settings_source: Option<String>,
     root: PathBuf,
+    paths: Arc<[PathBuf]>,
 }
 
 impl Item {
@@ -165,6 +174,18 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
     let installed = index()?;
     let excluded = BTreeSet::new();
     let plan = configured_resource_declarations(args, scope == Scope::Project, &excluded)?;
+    let global_states: BTreeMap<_, _> = if scope == Scope::Project
+        && plan
+            .iter()
+            .any(|entry| entry.scope_order == 0 && entry.value["autoload"] != false)
+    {
+        discover(args, Scope::User)?
+            .into_iter()
+            .map(|item| ((item.kind, item.path), item.enabled))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let mut items = Vec::new();
     for entry in &plan {
         let inherited = scope == Scope::Project && entry.scope_order == 1;
@@ -233,31 +254,13 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
             } else {
                 None
             };
-            let overrides = override_filter
-                .as_ref()
-                .map(|filter| exact_overrides(&paths, &package.root, filter))
-                .transpose()?;
-            let base_states = if scope == Scope::Project && !inherited {
-                let mut baseline = filter;
-                if let Some(patterns) = &mut baseline.patterns
-                    && !patterns.is_empty()
-                {
-                    patterns.retain(|pattern| !pattern.starts_with(['+', '-']));
-                    if patterns.is_empty() {
-                        baseline.patterns = None;
-                    }
-                }
-                resource_states(&paths, &package.root, &baseline)?
-            } else {
-                states.clone()
-            };
-            for (index, path) in paths.into_iter().enumerate() {
+            let paths: Arc<[PathBuf]> = paths.into();
+            for (index, path) in paths.iter().enumerate() {
                 if !path.is_file() {
                     continue;
                 }
-                let project_override = match overrides.as_ref().and_then(|states| states[index]) {
-                    Some(true) => Override::Load,
-                    Some(false) => Override::Unload,
+                let project_override = match &override_filter {
+                    Some(filter) => project_override(path, &package.root, &paths, filter)?,
                     None => Override::Inherit,
                 };
                 let enabled = delta_states
@@ -265,20 +268,29 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                     .and_then(|states| states[index])
                     .or(states[index])
                     .unwrap_or(false);
+                let base_enabled = if inherited {
+                    states[index].unwrap_or(false)
+                } else {
+                    global_states
+                        .get(&(kind, path.clone()))
+                        .copied()
+                        .unwrap_or(true)
+                };
                 items.push(Item {
                     group: group.clone(),
                     kind,
-                    name: display_name(kind, &path),
-                    path,
+                    name: display_name(kind, path),
+                    path: path.clone(),
                     enabled,
                     inherited,
                     project_override,
-                    base_enabled: base_states[index].unwrap_or(false),
+                    base_enabled,
                     source: entry.source.clone(),
                     settings_source: target
                         .and_then(|entry| source_field(&entry.value))
                         .map(str::to_owned),
                     root: package.root.clone(),
+                    paths: paths.clone(),
                 });
             }
         }
@@ -340,26 +352,80 @@ fn resource_states(
     Ok(states)
 }
 
-fn exact_overrides(
-    paths: &[PathBuf],
+fn project_override(
+    path: &Path,
     root: &Path,
+    paths: &[PathBuf],
     filter: &ResourceFilter,
-) -> Result<Vec<Option<bool>>> {
-    let mut patterns = filter.patterns.clone().unwrap_or_default();
-    patterns.retain(|entry| entry.starts_with(['+', '-']));
-    if filter.autoload {
-        // The normal autoload filter applies exact exclusions after exact
-        // inclusions. Deltas instead use the declaration's last vote.
-        patterns.sort_by_key(|entry| entry.starts_with('-'));
+) -> Result<Override> {
+    let Some(patterns) = &filter.patterns else {
+        return Ok(Override::Inherit);
+    };
+    if filter.autoload && patterns.is_empty() {
+        return Ok(Override::Unload);
     }
-    resource_states(
-        paths,
-        root,
-        &ResourceFilter {
-            patterns: Some(patterns),
-            autoload: false,
-        },
-    )
+    let mut state = Override::Inherit;
+    let mut priority = 0;
+    for pattern in patterns {
+        // Keep the autoload resolver's precedence even when the settings file
+        // lists conflicting votes. Deltas instead keep the last matching vote.
+        let rank = if filter.autoload {
+            match pattern.as_bytes().first() {
+                Some(b'-') => 4,
+                Some(b'+') => 3,
+                Some(b'!') => 2,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        if rank >= priority
+            && let Some(vote) =
+                override_pattern(path, root, paths, filter, pattern, Scope::Project)?
+        {
+            state = vote;
+            priority = rank;
+        }
+    }
+    Ok(state)
+}
+
+fn override_pattern(
+    path: &Path,
+    root: &Path,
+    paths: &[PathBuf],
+    filter: &ResourceFilter,
+    pattern: &str,
+    scope: Scope,
+) -> Result<Option<Override>> {
+    let (target, vote) = match pattern.as_bytes().first() {
+        Some(b'+') => (&pattern[1..], Override::Load),
+        Some(b'-') => (&pattern[1..], Override::Unload),
+        Some(b'!') => (&pattern[1..], Override::Unload),
+        _ => (pattern, Override::Load),
+    };
+    let signed = pattern.starts_with(['+', '-']);
+    if !signed
+        && (scope == Scope::User
+            || target.starts_with(['!', '#'])
+            || has_path_glob(target)
+            || has_extglob(target))
+    {
+        return Ok(None);
+    }
+    if !filter.matches(path, root, target, true)? {
+        return Ok(None);
+    }
+    // An ordinary basename pattern can affect more than one row. Keep it as
+    // a package filter even if it also exactly names a file at the root.
+    if !signed {
+        for other in paths {
+            if other != path && filter.matches(other, root, target, false)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(vote))
 }
 
 fn display_name(kind: Kind, path: &Path) -> String {
@@ -405,9 +471,36 @@ fn save(args: &Cli, scope: Scope, item: &Item) -> Result<()> {
         Scope::User if item.enabled => Override::Unload,
         Scope::User => Override::Load,
     };
-    config::update_object(&path, |document| {
+    save_settings(&path, base, scope, item, state)
+}
+
+fn save_settings(
+    path: &Path,
+    base: &Path,
+    scope: Scope,
+    item: &Item,
+    state: Override,
+) -> Result<()> {
+    reject_linked_settings(path)?;
+    reject_linked_settings(&path.with_extension("lock"))?;
+    config::update_object(path, |document| {
+        // Recheck after taking the settings lock, in case the file changed
+        // while another settings writer held it.
+        reject_linked_settings(path)?;
         edit_settings(document, base, scope, item, state)
     })
+}
+
+fn reject_linked_settings(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_symlink() => Err(Error::Config(format!(
+            "pi config cannot save through a symbolic link: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn edit_settings(
@@ -453,39 +546,30 @@ fn edit_settings(
     }
     let kind = item.kind.key();
     let filter = ResourceFilter::new(entry, kind)?;
-    let explicit_empty = filter.autoload && filter.patterns.as_ref().is_some_and(Vec::is_empty);
+    let original = filter.patterns.as_deref();
+    let had_allowlist = original.is_some_and(|patterns| {
+        patterns.is_empty()
+            || patterns
+                .iter()
+                .any(|pattern| !pattern.starts_with(['!', '+', '-']))
+    });
     let mut patterns = Vec::new();
-    for pattern in filter.patterns.unwrap_or_default() {
-        if let Some(target) = pattern.strip_prefix(['+', '-'])
-            && package_filter::matches_setting(
-                &item.path,
-                &item.root,
-                target,
-                true,
-                filter_home_dir,
-            )?
+    for pattern in original.unwrap_or_default() {
+        if override_pattern(&item.path, &item.root, &item.paths, &filter, pattern, scope)?.is_none()
         {
-            continue;
+            patterns.push(pattern.clone());
         }
-        patterns.push(pattern);
+    }
+    if filter.autoload && had_allowlist && patterns.iter().all(|p| p.starts_with(['!', '+', '-'])) {
+        patterns.insert(0, EMPTY_ALLOWLIST.into());
     }
     if state != Override::Inherit {
-        if explicit_empty {
-            // An empty autoload filter disables all paths, including future
-            // ones. Adding a signed entry alone would enable its siblings.
-            patterns.push("!**".into());
-        }
-        let path = item.path.strip_prefix(&item.root).unwrap_or(&item.path);
-        let path = path
-            .to_str()
-            .ok_or_else(|| Error::Config("Resource path is not valid UTF-8".into()))?;
-        #[cfg(windows)]
-        let path = path.replace('\\', "/");
+        let path = resource_pattern(item)?;
         let prefix = if state == Override::Load { '+' } else { '-' };
         patterns.push(format!("{prefix}{path}"));
     }
     let object = entry.as_object_mut().expect("package object");
-    if patterns.is_empty() && !explicit_empty {
+    if patterns.is_empty() {
         object.remove(kind);
         if object.len() == 1 {
             *entry = object["source"].clone();
@@ -493,38 +577,75 @@ fn edit_settings(
             packages.remove(index);
         }
     } else {
+        if patterns == [EMPTY_ALLOWLIST] {
+            patterns.clear();
+        }
         object.insert(kind.to_owned(), json!(patterns));
     }
     Ok(())
+}
+
+fn resource_pattern(item: &Item) -> Result<String> {
+    let value = |path: &std::ffi::OsStr| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Config("Resource path is not valid UTF-8".into()))
+    };
+    if item.kind == Kind::Extensions
+        && let Some(name) = cargo_binary_name(&item.path, &item.root)
+    {
+        return Ok(format!("{CARGO_BINARY_PATTERN}{}", value(name)?));
+    }
+    let path = item.path.strip_prefix(&item.root).unwrap_or(&item.path);
+    let pattern = value(path.as_os_str())?;
+    #[cfg(windows)]
+    let pattern = pattern.replace('\\', "/");
+    if item.kind == Kind::Extensions && pattern.starts_with(CARGO_BINARY_PATTERN) {
+        return Ok(format!("./{pattern}"));
+    }
+    Ok(pattern)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn package_config_retains_empty_filter_for_siblings_and_new_themes() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root
-            .path()
-            .canonicalize()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let root = PathBuf::from(&source);
-        let item = Item {
-            group: source.clone(),
-            path: root.join("themes/selected.json"),
-            kind: Kind::Themes,
-            name: "selected.json".into(),
+    fn fixture_item(root: &Path, source: &str, kind: Kind, path: PathBuf) -> Item {
+        Item {
+            group: source.into(),
+            path,
+            kind,
+            name: "fixture".into(),
             enabled: false,
             inherited: false,
             project_override: Override::Inherit,
             base_enabled: false,
-            source: source.clone(),
-            settings_source: Some(source.clone()),
-            root: root.clone(),
-        };
+            source: source.into(),
+            settings_source: Some(source.into()),
+            root: root.to_path_buf(),
+            paths: Arc::new([]),
+        }
+    }
+
+    #[test]
+    fn package_config_retains_empty_filter_for_hidden_and_new_themes() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let source = root.to_str().unwrap();
+        std::fs::create_dir(root.join("themes")).unwrap();
+        let paths = ["selected.json", "peer.json", ".private.json", ".new.json"]
+            .map(|file| root.join("themes").join(file));
+        let item = fixture_item(&root, source, Kind::Themes, paths[0].clone());
+        for path in &paths[..3] {
+            std::fs::write(path, "{}").unwrap();
+        }
+        let manifest = json!({"themes": [
+            "themes/selected.json", "themes/peer.json", "themes/.private.json", "themes/.new.json"
+        ]});
+        assert_eq!(
+            collect_package_themes(&root, &manifest).unwrap(),
+            paths[..3]
+        );
         let mut document = json!({
             "packages": [{"source": source, "themes": [], "skills": ["!old-*"]}],
             "defaultModel": "unchanged"
@@ -537,18 +658,189 @@ mod tests {
             Override::Load,
         )
         .unwrap();
-        let paths = [
-            item.path,
-            root.join("themes/peer.json"),
-            root.join("new.json"),
-        ];
+        std::fs::write(&paths[3], "{}").unwrap();
         let package = &document["packages"][0];
         let filter = ResourceFilter::new(package, "themes").unwrap();
+        let paths = collect_package_themes(&root, &manifest).unwrap();
         assert_eq!(
             resource_states(&paths, &root, &filter).unwrap(),
-            [Some(true), Some(false), Some(false)]
+            [Some(true), Some(false), Some(false), Some(false)]
         );
         assert_eq!(package["skills"], json!(["!old-*"]));
         assert_eq!(document["defaultModel"], "unchanged");
+    }
+
+    #[test]
+    fn package_config_cargo_binary_filter_survives_cache_generation_changes() {
+        let cache = tempfile::tempdir().unwrap();
+        let package = cache.path().canonicalize().unwrap();
+        let root = package.join("sources/version-one");
+        let source = "cargo:fixture-config";
+        let item = fixture_item(
+            &root,
+            source,
+            Kind::Extensions,
+            package.join("install-one/cargo/bin/fixture"),
+        );
+        let mut document = json!({"packages": [source]});
+        edit_settings(
+            document.as_object_mut().unwrap(),
+            &package,
+            Scope::User,
+            &item,
+            Override::Unload,
+        )
+        .unwrap();
+        assert_eq!(
+            document["packages"][0]["extensions"],
+            json!(["-cargo-bin:fixture"])
+        );
+        let filter = ResourceFilter::new(&document["packages"][0], "extensions").unwrap();
+        let updated_root = package.join("sources/version-two");
+        let candidates = [
+            package.join("install-two/cargo/bin/fixture"),
+            package.join("install-two/cargo/bin/fixture-helper"),
+            updated_root.join("extensions/fixture"),
+            package.join("unmanaged/bin/fixture"),
+        ];
+        assert_eq!(
+            resource_states(&candidates, &updated_root, &filter).unwrap(),
+            [Some(false), Some(true), Some(true), Some(true)]
+        );
+        let item = fixture_item(
+            &updated_root,
+            source,
+            Kind::Extensions,
+            candidates[0].clone(),
+        );
+        edit_settings(
+            document.as_object_mut().unwrap(),
+            &package,
+            Scope::User,
+            &item,
+            Override::Load,
+        )
+        .unwrap();
+        assert_eq!(
+            document["packages"][0]["extensions"],
+            json!(["+cargo-bin:fixture"])
+        );
+    }
+
+    #[test]
+    fn package_config_cycles_legacy_project_overrides_and_keeps_globs() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let source = root.to_str().unwrap();
+        for (inherited, initial, expected) in [
+            (
+                true,
+                "!themes/selected.json",
+                [Override::Load, Override::Inherit, Override::Unload],
+            ),
+            (
+                false,
+                "themes/selected.json",
+                [Override::Unload, Override::Inherit, Override::Load],
+            ),
+        ] {
+            let paths = [
+                root.join("themes/selected.json"),
+                root.join("themes/private-a.json"),
+            ];
+            let mut item = fixture_item(&root, source, Kind::Themes, paths[0].clone());
+            item.inherited = true;
+            item.base_enabled = inherited;
+            item.paths = Arc::from(paths);
+            let mut document = json!({ "packages": [{
+                "source": source, "autoload": false, "themes": ["!themes/private-*.json", initial],
+                "extra": "keep"
+            }]});
+            for next in expected {
+                let filter = ResourceFilter::new(&document["packages"][0], "themes").unwrap();
+                item.project_override =
+                    project_override(&item.path, &root, &item.paths, &filter).unwrap();
+                assert_eq!(item.next_override(), next);
+                edit_settings(
+                    document.as_object_mut().unwrap(),
+                    &root,
+                    Scope::Project,
+                    &item,
+                    next,
+                )
+                .unwrap();
+                let expected_patterns = match next {
+                    Override::Inherit => json!(["!themes/private-*.json"]),
+                    Override::Load => json!(["!themes/private-*.json", "+themes/selected.json"]),
+                    Override::Unload => json!(["!themes/private-*.json", "-themes/selected.json"]),
+                };
+                let package = &document["packages"][0];
+                assert_eq!(package["themes"], expected_patterns);
+                assert_eq!(package["extra"], "keep");
+                let filter = ResourceFilter::new(package, "themes").unwrap();
+                assert_eq!(
+                    resource_states(&item.paths, &root, &filter).unwrap(),
+                    [
+                        match next {
+                            Override::Inherit => None,
+                            Override::Load => Some(true),
+                            Override::Unload => Some(false),
+                        },
+                        Some(false)
+                    ]
+                );
+            }
+        }
+
+        let path = root.join("themes/selected.json");
+        let paths = [path.clone()];
+        let filter = ResourceFilter::new(
+            &json!({"themes": ["-themes/selected.json", "+themes/selected.json"]}),
+            "themes",
+        )
+        .unwrap();
+        assert_eq!(
+            resource_states(&paths, &root, &filter).unwrap(),
+            [Some(false)]
+        );
+        assert_eq!(
+            project_override(&path, &root, &paths, &filter).unwrap(),
+            Override::Unload
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_config_refuses_existing_and_dangling_settings_links() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let source = root.to_str().unwrap();
+        let original =
+            serde_json::to_string(&json!({"theme": "dark", "packages": [source]})).unwrap();
+        let path = root.join("settings.json");
+        let existing = root.join("dotfiles-settings.json");
+        let missing = root.join("missing-settings.json");
+        std::fs::write(&existing, &original).unwrap();
+        let item = fixture_item(
+            &root,
+            source,
+            Kind::Themes,
+            root.join("themes/selected.json"),
+        );
+        for target in [&existing, &missing] {
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            let error =
+                save_settings(&path, &root, Scope::User, &item, Override::Load).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot save through a symbolic link")
+            );
+            assert_eq!(std::fs::read_link(&path).unwrap(), *target);
+            assert!(!path.with_extension("lock").exists());
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), original);
+        assert!(!missing.exists());
     }
 }

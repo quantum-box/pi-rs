@@ -702,6 +702,7 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
 struct ResourceFilter {
     patterns: Option<Vec<String>>,
     autoload: bool,
+    extension: bool,
 }
 impl ResourceFilter {
     fn new(value: &Value, resource: &str) -> Result<Self> {
@@ -715,6 +716,7 @@ impl ResourceFilter {
         Ok(Self {
             patterns,
             autoload: value["autoload"] != false,
+            extension: resource == "extensions",
         })
     }
 
@@ -731,10 +733,39 @@ impl ResourceFilter {
             paths,
             self.patterns.as_deref(),
             self.autoload,
-            |path, pattern, exact| {
-                package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
-            },
+            |path, pattern, exact| self.matches(path, root, pattern, exact),
         )
+    }
+
+    fn matches(&self, path: &Path, root: &Path, pattern: &str, exact: bool) -> Result<bool> {
+        if self.extension
+            && exact
+            && let Some(name) = pattern.strip_prefix(CARGO_BINARY_PATTERN)
+        {
+            return Ok(cargo_binary_name(path, root)
+                .is_some_and(|file| file == std::ffi::OsStr::new(name)));
+        }
+        package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
+    }
+}
+
+const CARGO_BINARY_PATTERN: &str = "cargo-bin:";
+
+fn cargo_binary_name<'a>(path: &'a Path, root: &Path) -> Option<&'a std::ffi::OsStr> {
+    if path.starts_with(root) {
+        return None;
+    }
+    let bin = path.parent()?;
+    let mut generation = bin.parent()?;
+    if generation.file_name()? == "cargo" {
+        generation = generation.parent()?;
+    }
+    // Cargo registry installs use install-*/cargo/bin; local and Git builds
+    // use install-*/bin. Only candidates supplied by package discovery reach here.
+    if bin.file_name()? == "bin" && generation.file_name()?.to_str()?.starts_with("install-") {
+        path.file_name()
+    } else {
+        None
     }
 }
 

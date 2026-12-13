@@ -5775,7 +5775,11 @@ native package manifest and executable rules, including theme-only discovery
 from explicit Pi `package.json` resource lists. Single-file native extensions
 bypass package filters. Global mode writes the active profile's `packages`
 array. Project mode writes the approved workspace's `.pi/settings.json`
-package filters.
+package filters. The picker refuses to save through a symbolic link at
+`settings.json` or its lock path and displays an error. Upstream writes
+through a linked settings file. Filters for Cargo-built extensions use the
+native exact selectors `+cargo-bin:<filename>` and `-cargo-bin:<filename>`,
+which remain valid across installation generations.
 [Pi config entry point](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/package-manager-cli.ts#L971-L1053)
 · [Pi resource selector](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/components/config-selector.ts)
 
