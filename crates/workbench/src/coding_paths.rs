@@ -71,13 +71,26 @@ pub fn resolve_session_workspace(value: &str) -> Result<PathBuf> {
         .components()
         .any(|part| part == Component::ParentDir);
     if literal.is_dir() {
-        // Resolve parent components through the filesystem before callers
-        // join paths lexically. A symlink followed by ".." can change the root.
-        return if has_parent {
-            Ok(literal.canonicalize()?)
-        } else {
-            Ok(literal.to_owned())
-        };
+        if !has_parent {
+            return Ok(literal.to_owned());
+        }
+        // Follow a symlink only when ".." climbs out of it. Canonicalizing
+        // the entire path would also dereference a later alias and change
+        // the base of relative links such as "../notes.md".
+        let mut cwd = PathBuf::new();
+        for part in std::path::absolute(literal)?.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cwd.is_symlink() {
+                        cwd = cwd.canonicalize()?;
+                    }
+                    cwd.pop();
+                }
+                _ => cwd.push(part.as_os_str()),
+            }
+        }
+        return Ok(cwd);
     }
     let normalized = if is_home_relative(value) {
         Some(normalize_session_directory(value)?)
@@ -262,6 +275,23 @@ pub fn windows_shell_path(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_workspace_preserves_aliases_not_crossed_by_a_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("real/project");
+        std::fs::create_dir_all(project.join("child")).unwrap();
+        std::os::unix::fs::symlink("real/project", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("project", root.join("real/other")).unwrap();
+        let workspace =
+            |cwd: &str| resolve_session_workspace(root.join(cwd).to_str().unwrap()).unwrap();
+        assert_eq!(workspace("real/../alias"), root.join("alias"));
+        assert_eq!(workspace("alias/child/.."), root.join("alias"));
+        assert_eq!(workspace("alias/.."), root.join("real"));
+        assert_eq!(workspace("alias/../other"), root.join("real/other"));
+    }
 
     #[test]
     fn file_url_validation_matches_node_separator_and_utf8_rules() {

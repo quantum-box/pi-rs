@@ -3304,7 +3304,10 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
     std::fs::create_dir_all(actual.join("sub")).unwrap();
     std::fs::create_dir(&launch).unwrap();
     std::os::unix::fs::symlink("../actual/sub", launch.join("ref")).unwrap();
+    std::os::unix::fs::symlink("actual/sub", root.join("alias")).unwrap();
+    std::fs::write(actual.join("notes.md"), "wrong target").unwrap();
     let cases = [
+        ("../alias", root.join("alias")),
         ("~/project", home.join("project")),
         ("~/missing/../project", home.join("project")),
         ("~/literal", launch.join("~/literal")),
@@ -3319,14 +3322,18 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
     std::fs::create_dir_all(home.join("literal")).unwrap();
     for (index, (stored_cwd, expected_cwd)) in cases.into_iter().enumerate() {
         std::fs::create_dir_all(&expected_cwd).unwrap();
-        let file = expected_cwd.join("source.md");
+        let (file, href) = if stored_cwd == "../alias" {
+            (root.join("notes.md"), "../notes.md")
+        } else {
+            (expected_cwd.join("source.md"), "source.md:23")
+        };
         std::fs::write(&file, "").unwrap();
         let url = reqwest::Url::from_file_path(file).unwrap();
         let osc_link = format!("\x1b]8;;{url}\x1b\\");
         let header = json!({"type":"session","version":3,"cwd":stored_cwd});
         let message = json!({
             "type":"message", "id":"user", "parentId":null,
-            "message":{"role":"user","content":"[Restored source](source.md:23)"},
+            "message":{"role":"user","content":format!("[Restored source]({href})")},
         });
         let source = root.join(format!("upstream-{index}.jsonl"));
         let directory = root.join(format!("sessions-{index}"));
@@ -3381,7 +3388,10 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
             let ready = text.contains("Enter to send") && text.contains("Restored source");
             if ready {
                 assert!(text.contains(&osc_link), "{stored_cwd}: {text}");
-                assert!(!text.contains(" (source.md:23)"), "{stored_cwd}: {text}");
+                assert!(
+                    !text.contains(&format!(" ({href})")),
+                    "{stored_cwd}: {text}"
+                );
             }
             ready
         });

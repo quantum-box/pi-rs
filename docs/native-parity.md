@@ -7812,7 +7812,9 @@ against the host's current directory before converting paths to absolute file
 URLs. pi-rs gives an existing literal working directory precedence, including
 one whose name starts with a tilde. It resolves parent components in existing
 literal directories through the filesystem, preserving the restored directory
-when a symlink precedes `..`. If the literal directory does not exist, pi-rs
+when a symlink precedes `..`. A later symlink remains literal, so a session
+restored from `../alias` resolves a link to `../notes.md` beside the alias.
+If the literal directory does not exist, pi-rs
 expands saved `~` and `~/...` or resolves `..` lexically in other relative and
 absolute paths, then checks the resulting directory.
 On Windows a drive-relative link on the same drive uses the session directory.
