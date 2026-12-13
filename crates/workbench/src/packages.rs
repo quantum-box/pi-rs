@@ -431,7 +431,8 @@ fn resolve_package_resources(
             {
                 continue;
             }
-            let filter = match ResourceFilter::new(&declaration.value, name) {
+            let filter = match ResourceFilter::for_package(&declaration.value, name, &declaration.source)
+            {
                 Ok(filter) => filter,
                 Err(_) if local && pi_package => break,
                 Err(error) => return Err(error),
@@ -702,7 +703,7 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
 struct ResourceFilter {
     patterns: Option<Vec<String>>,
     autoload: bool,
-    extension: bool,
+    cargo_directory: Option<PathBuf>,
 }
 impl ResourceFilter {
     fn new(value: &Value, resource: &str) -> Result<Self> {
@@ -716,8 +717,16 @@ impl ResourceFilter {
         Ok(Self {
             patterns,
             autoload: value["autoload"] != false,
-            extension: resource == "extensions",
+            cargo_directory: None,
         })
+    }
+
+    fn for_package(value: &Value, resource: &str, source: &str) -> Result<Self> {
+        let mut filter = Self::new(value, resource)?;
+        if resource == "extensions" {
+            filter.cargo_directory = Some(package_cache_directory(source));
+        }
+        Ok(filter)
     }
 
     #[cfg(test)]
@@ -729,20 +738,26 @@ impl ResourceFilter {
     }
 
     fn states(&self, paths: &[PathBuf], root: &Path) -> Result<Vec<(usize, bool)>> {
-        package_filter::states(
-            paths,
-            self.patterns.as_deref(),
-            self.autoload,
-            |path, pattern, exact| self.matches(path, root, pattern, exact),
-        )
+        self.states_with_patterns(paths, root, self.patterns.as_deref())
+    }
+
+    fn states_with_patterns(
+        &self,
+        paths: &[PathBuf],
+        root: &Path,
+        patterns: Option<&[String]>,
+    ) -> Result<Vec<(usize, bool)>> {
+        package_filter::states(paths, patterns, self.autoload, |path, pattern, exact| {
+            self.matches(path, root, pattern, exact)
+        })
     }
 
     fn matches(&self, path: &Path, root: &Path, pattern: &str, exact: bool) -> Result<bool> {
-        if self.extension
-            && exact
+        if exact
+            && let Some(directory) = &self.cargo_directory
             && let Some(name) = pattern.strip_prefix(CARGO_BINARY_PATTERN)
         {
-            return Ok(cargo_binary_name(path, root)
+            return Ok(cargo_binary_name(path, directory)
                 .is_some_and(|file| file == std::ffi::OsStr::new(name)));
         }
         package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
@@ -751,22 +766,24 @@ impl ResourceFilter {
 
 const CARGO_BINARY_PATTERN: &str = "cargo-bin:";
 
-fn cargo_binary_name<'a>(path: &'a Path, root: &Path) -> Option<&'a std::ffi::OsStr> {
-    if path.starts_with(root) {
-        return None;
-    }
+fn cargo_binary_name<'a>(path: &'a Path, directory: &Path) -> Option<&'a std::ffi::OsStr> {
     let bin = path.parent()?;
     let mut generation = bin.parent()?;
     if generation.file_name()? == "cargo" {
         generation = generation.parent()?;
     }
     // Cargo registry installs use install-*/cargo/bin; local and Git builds
-    // use install-*/bin. Only candidates supplied by package discovery reach here.
-    if bin.file_name()? == "bin" && generation.file_name()?.to_str()?.starts_with("install-") {
-        path.file_name()
-    } else {
-        None
+    // use install-*/bin. A local package can contain its own package cache.
+    if bin.file_name()? != "bin" || !generation.file_name()?.to_str()?.starts_with("install-") {
+        return None;
     }
+    let parent = generation.parent()?;
+    // A profile can also be opened through another spelling of its directory.
+    let managed = dunce::simplified(parent) == dunce::simplified(directory)
+        || (parent.file_name() == directory.file_name()
+            && parent.canonicalize().ok().zip(directory.canonicalize().ok())
+                .is_some_and(|(parent, directory)| parent == directory));
+    managed.then(|| path.file_name()).flatten()
 }
 
 pub(crate) fn selected(path: &Path, root: &Path, filters: &[String]) -> bool {
@@ -1349,6 +1366,10 @@ fn remote(source: &str) -> bool {
     source.starts_with("cargo:") || source.starts_with("git:")
 }
 
+fn package_cache_directory(source: &str) -> PathBuf {
+    config::agent_dir().join("packages").join(key(source))
+}
+
 async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Result<Installed> {
     if offline && remote(source) {
         return Err(Error::Config(format!(
@@ -1361,7 +1382,7 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
             "local package source does not exist: {source}"
         )));
     }
-    let directory = config::agent_dir().join("packages").join(key(source));
+    let directory = package_cache_directory(source);
     let _lock = package_install::lock_source(&directory).await?;
     if !remote(source) && Path::new(source).is_file() {
         let executable = PathBuf::from(source);

@@ -16,7 +16,7 @@ use super::color::ColorMode;
 use super::editor::Editor;
 use super::input::{InputEvent, Reader};
 use super::keys::Keys;
-use super::picker::{InputText, edit_input};
+use super::picker::{InputText, clip_completion, edit_input};
 use super::render::{Line, Span, clean};
 use super::theme::{Theme, ThemeWatcher};
 use crate::config::Settings;
@@ -25,6 +25,8 @@ use crate::packages::package_config::{Item, Override, Scope};
 // Full layout includes the scroll indicator and a row for save errors.
 const FULL_CHROME_ROWS: usize = 12;
 const FULL_SEARCH_ROW: u16 = 6;
+const COMPACT_WIDTH: usize = 48;
+const RESOURCE_LABEL_COLUMN: usize = 10;
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -57,12 +59,14 @@ impl Picker {
     }
 
     fn filter(&mut self) {
+        self.feedback = None;
         self.rows.clear();
         let query = self.search.text.to_lowercase();
         let mut previous: Option<&Item> = None;
         for (index, item) in self.items.iter().enumerate() {
             if !query.trim().is_empty()
                 && !item.name.to_lowercase().contains(&query)
+                && !item.group.to_lowercase().contains(&query)
                 && !item.kind.label().to_lowercase().contains(&query)
                 && !item.path.to_string_lossy().to_lowercase().contains(&query)
             {
@@ -91,30 +95,52 @@ impl Picker {
         if self.rows.is_empty() {
             return;
         }
+        let after = self.selected + 1;
+        let next_resource = || {
+            self.rows[after..]
+                .iter()
+                .position(is_resource)
+                .map(|index| after + index)
+        };
+        let previous_resource = || self.rows[..self.selected].iter().rposition(is_resource);
         let next = match (down, page) {
-            (true, None) => {
-                let start = self.selected + 1;
-                self.rows[start..]
-                    .iter()
-                    .position(is_resource)
-                    .map(|index| start + index)
-            }
-            (false, None) => self.rows[..self.selected].iter().rposition(is_resource),
+            (true, None) => next_resource(),
+            (false, None) => previous_resource(),
             (true, Some(step)) => {
-                let end = (self.selected + step).min(self.rows.len() - 1);
-                self.rows[..=end].iter().rposition(is_resource)
+                let end = self.selected.saturating_add(step).saturating_add(1).min(self.rows.len());
+                self.rows[after..end]
+                    .iter()
+                    .rposition(is_resource)
+                    .map(|index| after + index)
+                    .or_else(next_resource)
             }
             (false, Some(step)) => {
                 let start = self.selected.saturating_sub(step);
-                self.rows[start..]
+                self.rows[start..self.selected]
                     .iter()
                     .position(is_resource)
                     .map(|index| start + index)
+                    .or_else(previous_resource)
             }
         };
         if let Some(next) = next {
             self.selected = next;
+            self.feedback = None;
         }
+    }
+
+    fn compact_selection_is_distinct(&self, item: &Item, width: usize) -> bool {
+        let label_width = width.saturating_sub(RESOURCE_LABEL_COLUMN);
+        let label = clip_completion(&resource_label(item, true), label_width);
+        !label.trim().is_empty() && self.rows.iter().enumerate().all(|(row_index, row)| {
+            match row {
+                Row::Resource(index) if row_index != self.selected => {
+                    clip_completion(&resource_label(&self.items[*index], true), label_width).trim_end()
+                            != label.trim_end()
+                }
+                _ => true,
+            }
+        })
     }
 
     fn apply(&mut self, scope: Scope, result: Result<Vec<Item>>) {
@@ -133,7 +159,6 @@ impl Picker {
                 };
                 self.scope = scope;
                 self.items = items;
-                self.feedback = None;
                 self.filter();
                 if let Some(selected) = selected
                     && let Some(row) = self
@@ -210,7 +235,7 @@ impl Picker {
             lines.push(Line::themed("  No resources found", theme, "muted"));
         }
         for (offset, row) in self.rows[start..].iter().take(visible).enumerate() {
-            lines.push(self.render_row(*row, start + offset == self.selected, theme));
+            lines.push(self.render_row(*row, start + offset == self.selected, layout.compact, theme));
         }
         if !layout.compact && (start > 0 || start + visible < self.rows.len()) {
             let index = self.rows[..self.selected]
@@ -296,7 +321,7 @@ impl Picker {
         ]
     }
 
-    fn render_row(&self, row: Row, selected: bool, theme: &Theme) -> Line {
+    fn render_row(&self, row: Row, selected: bool, compact: bool, theme: &Theme) -> Line {
         match row {
             Row::Package(index) => {
                 let item = &self.items[index];
@@ -345,7 +370,7 @@ impl Picker {
                 };
                 let dimmed = item.inherited && item.project_override == Override::Inherit;
                 let mut name = Span::themed(
-                    format!(" {}", clean(&item.name).replace('\n', " ")),
+                    format!(" {}", resource_label(item, compact)),
                     theme,
                     if dimmed { "dim" } else { "text" },
                 );
@@ -364,6 +389,20 @@ impl Picker {
     }
 }
 
+fn resource_label(item: &Item, compact: bool) -> String {
+    if compact {
+        clean(&format!(
+            "{} · {} · {} · {}",
+            item.name,
+            item.group,
+            item.kind.label(),
+            item.path.display(),
+        )).replace('\n', " ")
+    } else {
+        clean(&item.name).replace('\n', " ")
+    }
+}
+
 fn is_resource(row: &Row) -> bool {
     matches!(row, Row::Resource(_))
 }
@@ -374,10 +413,10 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(height: usize) -> Self {
+    fn new(width: u16, height: u16) -> Self {
         Self {
-            height,
-            compact: height <= FULL_CHROME_ROWS,
+            height: usize::from(height),
+            compact: usize::from(height) <= FULL_CHROME_ROWS || usize::from(width) < COMPACT_WIDTH,
         }
     }
 
@@ -393,7 +432,7 @@ impl Layout {
     fn can_show_resource(&self, width: usize) -> bool {
         // Six columns of indent, three for the checkbox, one separator and
         // room for the first character of the name, including wide characters.
-        self.height >= 2 && width >= 12
+        self.height >= 2 && width >= RESOURCE_LABEL_COLUMN + 2
     }
 }
 
@@ -450,7 +489,7 @@ pub(crate) fn run(
         }
         if dirty {
             let (width, height) = terminal::size().unwrap_or((80, 24));
-            let layout = Layout::new(usize::from(height));
+            let layout = Layout::new(width, height);
             visible = layout.page_size();
             rendered_size = layout
                 .can_show_resource(usize::from(width))
@@ -506,11 +545,18 @@ pub(crate) fn run(
                 } else if keys.matches("tui.select.confirm", key)
                     || (key.code == KeyCode::Char(' ') && key.modifiers.is_empty())
                 {
-                    if rendered_size == Some(terminal::size().unwrap_or((80, 24)))
+                    let (width, height) = terminal::size().unwrap_or((80, 24));
+                    if rendered_size == Some((width, height))
                         && let Some(item) = picker.selected_item()
                     {
-                        let result = update(scope, Some(item));
-                        picker.apply(scope, result);
+                        if Layout::new(width, height).compact
+                            && !picker.compact_selection_is_distinct(item, usize::from(width))
+                        {
+                            picker.feedback = Some("Resize or filter to identify the resource".into());
+                        } else {
+                            let result = update(scope, Some(item));
+                            picker.apply(scope, result);
+                        }
                     }
                 } else {
                     let old = picker.search.text.clone();

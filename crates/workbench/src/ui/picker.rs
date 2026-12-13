@@ -2840,7 +2840,7 @@ fn trim_input_whitespace(text: &str) -> &str {
     text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
 }
 
-fn clip_completion(text: &str, width: usize) -> String {
+pub(super) fn clip_completion(text: &str, width: usize) -> String {
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {

@@ -5757,15 +5757,23 @@ fixture verified folding, label editing, checkout and terminal restoration.
 
 `pi config` opens the terminal picker for configured package resources in the
 active agent profile. It groups resources by package and kind, including
-disabled resources. Typing filters the list by name, kind, or path. The
-picker uses the configured theme and selection keys. Space or Enter writes
-an individual package filter immediately. Escape or Ctrl+C closes the picker.
+disabled resources. Typing filters the list by name, package, kind, or path.
+When packages share a resource path, the picker shows the declaration that wins
+at startup. The picker uses the configured theme and selection keys. Space or
+Enter writes an individual package filter immediately. Escape or Ctrl+C closes
+the picker. Upstream uses a fixed minimum list height. The native compact view
+puts the package on each resource row and asks for a resize or a narrower
+search when clipped labels would make an edit ambiguous.
 
 With project trust, Tab switches scope and `pi config --local` starts in
 project scope. Project overrides cycle through inherited, load, and unload.
 Returning to inherited removes the individual override and any empty
-override-only project entry. `--approve` and `--no-approve` apply to this
-invocation and leave the saved trust decision alone.
+override-only project entry. An empty allowlist is the inherited baseline for
+individual resources in that project declaration. Returning to it leaves all
+siblings and future resources disabled, including when removing the last exact
+override. Upstream can remove the filter property in that case, which enables
+the other resources. `--approve` and `--no-approve` apply to this invocation
+and leave the saved trust decision alone.
 
 The native picker inspects local directories and installed package caches.
 Package installation and updates remain explicit operations. The picker opens
@@ -5779,7 +5787,8 @@ package filters. The picker refuses to save through a symbolic link at
 `settings.json` or its lock path and displays an error. Upstream writes
 through a linked settings file. Filters for Cargo-built extensions use the
 native exact selectors `+cargo-bin:<filename>` and `-cargo-bin:<filename>`,
-which remain valid across installation generations.
+which remain valid across installation generations, including when a local
+package contains the active profile's cache.
 [Pi config entry point](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/package-manager-cli.ts#L971-L1053)
 · [Pi resource selector](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/components/config-selector.ts)
 
