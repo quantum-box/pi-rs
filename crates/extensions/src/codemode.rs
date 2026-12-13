@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 
 use crate::tool_search::{SearchDocument, rank};
 
+mod discovery;
+
 const ID: &str = "codemode";
 const SOURCE_GRAMMAR: &str = r#"
 start: options_source | plain_source
@@ -451,6 +453,9 @@ struct ScriptTool {
 }
 #[async_trait::async_trait]
 impl Tool for ScriptTool {
+    fn resolves_pending_tool_namespaces(&self) -> bool {
+        true
+    }
     fn reaches_tools(&self) -> bool {
         true
     }
@@ -987,7 +992,7 @@ async fn evaluate(
 }
 fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
-    documents: Arc<Vec<SearchDocument>>,
+    mut documents: Arc<Vec<SearchDocument>>,
     host: Arc<dyn ToolHost>,
     store: Value,
     sink: Arc<Mutex<Output>>,
@@ -997,6 +1002,19 @@ fn install_globals(
     let output_schemas = Arc::new(host.script_output_schemas());
     let globals = ctx.globals();
     let namespaces = host.script_tool_namespaces();
+    if !namespaces.is_empty() {
+        for doc in Arc::make_mut(&mut documents) {
+            if let Some(owner) = namespaces.get(&doc.tool.name) {
+                doc.namespace.clone_from(owner);
+            }
+        }
+    }
+    let pending = host.pending_tool_namespaces();
+    let pending_names: Vec<_> = pending.iter().map(|ns| &ns.name).collect();
+    globals.set(
+        "__pending_namespaces",
+        ctx.json_parse(serde_json::to_string(&pending_names).unwrap())?,
+    )?;
     let catalogue: Vec<_> = documents
         .iter()
         .map(|document| {
@@ -1128,107 +1146,97 @@ fn install_globals(
             }
         })),
     )?;
+    let discovery = Arc::new(discovery::Discovery {
+        documents,
+        schemas: output_schemas,
+        pending,
+        host: host.clone(),
+        cancellation: cancellation.clone(),
+    });
+    let catalog = discovery.clone();
     globals.set(
         "__call_tool",
-        Func::from(Async(move |name: String, arguments: String| {
-            let host = host.clone();
-            let output = tool_output.clone();
-            let cancellation = cancellation.clone();
-            let progress = progress.clone();
-            async move {
-                if output.lock().expect("codemode output").limit_exceeded {
-                    return Ok::<_, rquickjs::Error>(
-                        json!({"ok":false,"error":"Script output limit exceeded"}).to_string(),
-                    );
-                }
-                let result = match serde_json::from_str(&arguments) {
-                    Ok(_)
-                        if matches!(
-                            name.as_str(),
-                            "codemode" | "tool_search" | MODEL_OPERATION
-                        ) =>
-                    {
-                        json!({"ok":false,"error":"This tool is not callable from a script"})
+        Func::from(Async(
+            move |name: String, arguments: String, owner: Option<String>| {
+                let host = host.clone();
+                let catalog = catalog.clone();
+                let output = tool_output.clone();
+                let cancellation = cancellation.clone();
+                let progress = progress.clone();
+                async move {
+                    if output.lock().expect("codemode output").limit_exceeded {
+                        return Ok::<_, rquickjs::Error>(
+                            json!({"ok":false,"error":"Script output limit exceeded"}).to_string(),
+                        );
                     }
-                    Ok(parsed) => {
-                        let index = if let Some(progress) = &progress {
-                            progress
-                                .lock()
-                                .await
-                                .start(host.as_ref(), &name, &arguments)
-                                .await
-                        } else {
-                            None
-                        };
-                        let started = Instant::now();
-                        let outcome = host
-                            .call_with_cancellation(&name, parsed, cancellation.clone())
-                            .await;
-                        if let Some((progress, index)) = progress.as_ref().zip(index) {
-                            progress
-                                .lock()
-                                .await
-                                .complete(
-                                    host.as_ref(),
-                                    index,
-                                    started,
-                                    &outcome,
-                                    cancellation.is_cancelled(),
-                                )
-                                .await;
+                    let result = match serde_json::from_str(&arguments) {
+                        Ok(_)
+                            if matches!(
+                                name.as_str(),
+                                "codemode" | "tool_search" | MODEL_OPERATION
+                            ) =>
+                        {
+                            json!({"ok":false,"error":"This tool is not callable from a script"})
                         }
-                        nested_tool_value(&name, outcome)
-                    }
+                        Ok(parsed) => {
+                            let index = if let Some(progress) = &progress {
+                                progress
+                                    .lock()
+                                    .await
+                                    .start(host.as_ref(), &name, &arguments)
+                                    .await
+                            } else {
+                                None
+                            };
+                            let started = Instant::now();
+                            let outcome = match owner {
+                                Some(owner) => {
+                                    catalog
+                                        .call_pending(&name, &owner, parsed, cancellation.clone())
+                                        .await
+                                }
+                                None => {
+                                    host.call_with_cancellation(&name, parsed, cancellation.clone())
+                                        .await
+                                }
+                            };
+                            if let Some((progress, index)) = progress.as_ref().zip(index) {
+                                progress
+                                    .lock()
+                                    .await
+                                    .complete(
+                                        host.as_ref(),
+                                        index,
+                                        started,
+                                        &outcome,
+                                        cancellation.is_cancelled(),
+                                    )
+                                    .await;
+                            }
+                            nested_tool_value(&name, outcome)
+                        }
+                        Err(error) => json!({"ok":false,"error":error.to_string()}),
+                    };
+                    Ok::<_, rquickjs::Error>(result.to_string())
+                }
+            },
+        )),
+    )?;
+    globals.set(
+        "__discover",
+        Func::from(Async(move |op: String, arguments: String| {
+            let discovery = discovery.clone();
+            async move {
+                let reply = match serde_json::from_str::<Vec<Value>>(&arguments) {
+                    Ok(args) => match discovery.lookup(&op, &args).await {
+                        Ok(value) => json!({"ok":true,"value":value}),
+                        Err(error) => json!({"ok":false,"error":error}),
+                    },
                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                 };
-                Ok::<_, rquickjs::Error>(result.to_string())
+                Ok::<_, rquickjs::Error>(reply.to_string())
             }
         })),
-    )?;
-    let searchable = documents.clone();
-    globals.set("__search_tools", Func::from(move |query: String, limit: f64, namespace: Option<String>| {
-        // The cast saturates for values larger than usize; ranking takes at most the catalogue size.
-        let limit = limit as usize;
-        let wanted = namespace.as_deref().map(normalize_namespace);
-        let documents: Vec<_> = searchable.iter().filter(|document| wanted.as_ref().is_none_or(|wanted| tool_namespace(&document.tool.name) == *wanted)).cloned().collect();
-        let matches: Vec<_> = rank(&query, &documents, limit).into_iter().map(|(index, _)| json!({"name":documents[index].tool.name,"description":documents[index].tool.description})).collect();
-        serde_json::to_string(&matches).unwrap()
-    }))?;
-    let api_documents = documents.clone();
-    let api_schemas = output_schemas.clone();
-    globals.set(
-        "__api",
-        Func::from(move |arguments: String| {
-            let selectors = serde_json::from_str::<Vec<Value>>(&arguments).unwrap_or_default();
-            render_api(&api_documents, &api_schemas, &selectors)
-        }),
-    )?;
-    let described = documents.clone();
-    let tool_schemas = output_schemas.clone();
-    globals.set(
-        "__describe_tool",
-        Func::from(move |name: String| {
-            script_tool_by_name(&described, &name)
-                .map(|tool| describe_tool(tool, &tool_schemas))
-                .unwrap_or(Value::Null)
-                .to_string()
-        }),
-    )?;
-    globals.set(
-        "__describe_namespace",
-        Func::from(move |name: String| {
-            let name = normalize_namespace(&name);
-            let tools: Vec<_> = documents
-                .iter()
-                .filter(|document| document.namespace == name)
-                .map(|document| describe_tool(&document.tool, &output_schemas))
-                .collect();
-            if tools.is_empty() {
-                "null".into()
-            } else {
-                json!({"name":name,"tools":tools}).to_string()
-            }
-        }),
     )?;
     ctx.eval::<(), _>(include_str!("codemode-bootstrap.js"))?;
     Ok(())

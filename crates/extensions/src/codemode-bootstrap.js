@@ -52,13 +52,33 @@
     const tools = Object.create(null);
     const aliases = new Map();
     const registered = new Map();
+    // Only namespace names reach JavaScript. The Rust host retains the
+    // original connection attempt across awaits, replacement and cancellation.
+    const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
+    const pending = new Set(pendingNames);
+    const pendingByLength = [...pending].sort((a, b) => b.length - a.length);
+    const invoke = async (name, args, owner = null) => {
+        const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner));
+        if (!result.ok) throw new Error(result.error);
+        return result.value;
+    };
+    const pendingTool = (owner, member) => {
+        // Reading a member must not start discovery, make a call, or create
+        // a thenable. The member may itself have more path segments.
+        const call = (args = {}) => invoke(owner + "__" + member, args, owner);
+        delete call.name;
+        delete call.length;
+        return new Proxy(Object.freeze(call), {
+            get(object, key, receiver) {
+                if (typeof key !== "string" || key in Object.prototype || key === "then" || key === "toJSON") {
+                    return Reflect.get(object, key, receiver);
+                }
+                return pendingTool(owner, member + "__" + key);
+            },
+        });
+    };
     for (const tool of __catalog) {
-        const call = async (args = {}) => {
-            const result = JSON.parse(await __call_tool(tool.name, JSON.stringify(args)));
-            if (!result.ok) throw new Error(result.error);
-            return result.value;
-        };
-        tools[tool.name] = call;
+        tools[tool.name] = (args = {}) => invoke(tool.name, args);
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
         if (tool.namespace) registered.set(alias, tool.namespace);
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
@@ -77,6 +97,12 @@
                 if (typeof key !== "string" || Object.hasOwn(object, key) || key in Object.prototype ||
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
+                }
+                if (prefix === "" && pending.size) {
+                    const owner = pendingByLength.find(name => key.startsWith(name + "__"));
+                    if (owner && key.length > owner.length + 2) {
+                        return pendingTool(owner, key.slice(owner.length + 2));
+                    }
                 }
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
@@ -117,6 +143,9 @@
                 if (prefix !== undefined) {
                     const group = namespace(prefix + key);
                     if (group) return group;
+                }
+                if (prefix && pending.has(prefix.slice(0, -2))) {
+                    return pendingTool(prefix.slice(0, -2), key);
                 }
                 if (key in object) return Reflect.get(object, key, receiver);
                 const suggestions = matches.length ? matches : candidates.filter(item =>
@@ -185,6 +214,19 @@
         }
     }
     const paths = identifiers.map(name => name.split("__"));
+    for (const name of pending) {
+        const server = name.startsWith("mcp__") ? name.slice(5) : name;
+        if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
+            // As for ready tools, require the full flat name when the
+            // registered server cannot safely be split into segments.
+            if (server.includes("__")) embeddedServers.add(name);
+            if (name.startsWith("mcp__")) exactOnly.add("mcp__" + comparable(server));
+            continue;
+        }
+        const segments = name.split("__");
+        for (let i = 1; i <= segments.length; i++) namespaces.add(segments.slice(0, i).join("__"));
+        paths.push([...segments, null]);
+    }
     const groups = new Map();
     const namespace = requested => {
         if (groups.has(requested)) return groups.get(requested);
@@ -220,8 +262,12 @@
         const prefix = resolved.join("__");
         if (groups.has(prefix)) return groups.get(prefix);
         const label = "tools." + prefix;
-        const keys = candidates.map(path => path.slice(parts.length).join("__"));
+        const keys = candidates.filter(path => path.at(-1) !== null)
+            .map(path => path.slice(parts.length).join("__"));
         const group = () => {
+            if (!keys.length) {
+                throw new TypeError(label + " is a connecting namespace. Call a tool by name or await api(" + JSON.stringify(prefix) + ").");
+            }
             throw new TypeError(label + " is a namespace, not a tool: call one of its tools, " +
                 label + "." + keys[0] + "(args). await api(" + JSON.stringify(prefix) + ") shows them.");
         };
@@ -237,6 +283,11 @@
     };
     globalThis.tools = members(tools, identifiers, "tools", "");
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
+    const discover = async (operation, args) => {
+        const reply = JSON.parse(await __discover(operation, JSON.stringify(args)));
+        if (!reply.ok) throw new Error(reply.error);
+        return reply.value;
+    };
     globalThis.searchTools = async (...args) => {
         // Normalize public arguments through the same JSON boundary as Pi.
         const [query, options] = JSON.parse(JSON.stringify(args));
@@ -246,18 +297,18 @@
         const namespace = options?.namespace;
         if (namespace != null && typeof namespace !== "string")
             throw new Error("searchTools() namespace must be a string");
-        return JSON.parse(__search_tools(query, limit, namespace || undefined));
+        return discover("search", [query, limit, namespace || null]);
     };
-    globalThis.api = async (...args) => __api(JSON.stringify(args.flat()));
+    globalThis.api = async (...args) => discover("api", args.flat());
     globalThis.describeTool = async (...args) => {
         const [name] = JSON.parse(JSON.stringify(args));
         if (typeof name !== "string") throw new Error("describeTool() expects a tool name");
-        return JSON.parse(__describe_tool(name)) ?? undefined;
+        return (await discover("tool", [name])) ?? undefined;
     };
     globalThis.describeNamespace = async (...args) => {
         const [name] = JSON.parse(JSON.stringify(args));
         if (typeof name !== "string") throw new Error("describeNamespace() expects a namespace name");
-        return JSON.parse(__describe_namespace(name)) ?? undefined;
+        return (await discover("namespace", [name])) ?? undefined;
     };
     const callModel = __call_model_operation;
     const modelType = type => {

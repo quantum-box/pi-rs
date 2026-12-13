@@ -1757,9 +1757,18 @@ model's catalog. Native gives the outstanding catalog up to ten seconds
 `tool_search` or a script host that needs a complete catalog. Blank search
 queries skip this wait, using the query after extension changes. Earlier calls
 settle before this wait, and following calls run after the discovery call.
-A Codemode host that resolves pending namespaces can wait for one server
-inside a script. Each wait is bound to the connection attempt captured at
-script startup. Reconnect, reload, and shutdown discard superseded attempts.
+Native Codemode starts while MCP servers connect. Reading a member or
+performing a calculation does not start a wait. As in
+[Pi's discovery helpers](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/src/discovery.ts),
+`api`, `searchTools`, `describeTool` and `describeNamespace` can wait for
+the named servers. A search across servers uses the tools already available.
+`api({query: "..."})` also lists servers it could not search yet. `ALL_TOOLS`
+remains a snapshot of the tools visible at script startup.
+Calling a member of a pending namespace waits only for that server, then uses
+normal nested tool authorization and dispatch. Missing members and failed
+connections reject the call. Each wait is bound to the connection attempt
+captured at script startup. Cancellation stops a wait. Reconnect, reload, and
+shutdown discard superseded attempts.
 After the initial connection attempts settle, the terminal reports servers
 that need sign-in once and points to `/mcp`. The manager and the worker's
 next sign-in check can use the challenge.
