@@ -7026,9 +7026,11 @@ destination's startup `entry_appended` events in order after resource
 discovery releases its journal writer and the worker verifies the journal ID
 captured during preparation. The events precede the command response and the
 next session read.
-If asynchronous replacement preparation or worker startup fails, RPC keeps
-or restores the previous selection, suppresses destination events and rejects
-destination requests accepted through the failure boundary.
+If a replacement command returns an error or the destination worker fails
+to start, RPC keeps or restores the previous selection, suppresses destination
+events and rejects destination requests accepted through the failure boundary.
+Cancellation requests still reach running shell or model operations on a
+surviving source worker.
 As in Pi, shutdown of the source precedes activation of the destination.
 If the source worker has already shut down, the next request that needs
 a worker starts a fresh one on the restored session. Its startup hooks

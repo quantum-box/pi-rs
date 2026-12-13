@@ -5133,8 +5133,19 @@ else:
     .unwrap();
     input.flush().unwrap();
     until(&|event| event["type"] == "bash_execution_update");
-    writeln!(input, "{}", json!({"type":"abort_bash", "id":"abort"})).unwrap();
-    input.flush().unwrap();
+    let switch = json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"});
+    let abort = json!({"type":"abort_bash","id":"abort"});
+    input
+        .write_all(format!("{switch}\n{abort}\n").as_bytes())
+        .unwrap();
+    let rejected = until(&|event| event["type"] == "response" && event["id"] == "switch");
+    assert_eq!(rejected["success"], false, "{rejected}");
+    assert_eq!(
+        rejected["error"], "wait for the current operation before switching sessions",
+        "{rejected}"
+    );
+    let acknowledged = until(&|event| event["type"] == "response" && event["id"] == "abort");
+    assert_eq!(acknowledged["success"], true, "{acknowledged}");
     let response = until(&|event| event["type"] == "response" && event["id"] == "cancelled");
     assert_eq!(response["data"]["cancelled"], true);
     assert_eq!(response["data"]["output"], "日本");

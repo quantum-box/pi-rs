@@ -746,6 +746,13 @@ pub(super) fn run(
         }
         if request["type"] == "set_auto_retry" || request["type"] == "abort_retry" {
             let result = (|| {
+                if request["type"] == "abort_retry" && draining.is_some_and(|drain| drain.failed) {
+                    // Cancellation at the failure boundary can only reach a surviving worker.
+                    return worker
+                        .as_mut()
+                        .ok_or_else(|| Error::Config("session startup failed".into()))?
+                        .send(request.clone());
+                }
                 let mut control = request.clone();
                 if request["type"] == "set_auto_retry" {
                     let enabled = request["enabled"]
@@ -1064,6 +1071,14 @@ impl StartupDrain {
         mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
     ) -> Result<Option<Value>> {
         if self.failed {
+            // The destination's queued operations are rejected. Cancellation
+            // can still reach an operation already running in the source.
+            if matches!(
+                request["type"].as_str(),
+                Some("abort" | "abort_bash" | "abort_retry")
+            ) {
+                return Ok(Some(request));
+            }
             reject_failed_startup_request(request, pending_shutdown, respond)?;
             return Ok(None);
         }
@@ -3804,6 +3819,57 @@ mod tests {
                 response_value(&shell, Err(Error::Cancelled)),
             ],
         );
+    }
+
+    #[test]
+    fn failed_transition_routes_unread_cancellation_to_source() {
+        let commands = [
+            ("bash", false),
+            ("abort_bash", true),
+            ("prompt", false),
+            ("abort", true),
+            ("set_auto_retry", false),
+            ("abort_retry", true),
+        ];
+        // The reader has already accepted the whole batch when the switch fails.
+        let drain = StartupDrain {
+            boundary: commands.len(),
+            failed: true,
+        };
+        let mut deferred = VecDeque::new();
+        let mut pending_shutdown = None;
+        let mut shutdown_waiting = false;
+        for (received, (command, cancel)) in commands.into_iter().enumerate() {
+            let request = json!({"type":command,"id":received});
+            let mut responses = Vec::new();
+            assert!(drain.contains(received));
+            let routed = drain
+                .route(
+                    request.clone(),
+                    &mut deferred,
+                    &mut pending_shutdown,
+                    &mut shutdown_waiting,
+                    |request, result| {
+                        responses.push(response_value(request, result));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            if cancel {
+                assert_eq!(routed, Some(request));
+                assert!(responses.is_empty());
+            } else {
+                assert!(routed.is_none());
+                assert_eq!(
+                    responses,
+                    [response_value(
+                        &request,
+                        Err(Error::Config("session startup failed".into())),
+                    )],
+                );
+            }
+        }
+        assert!(deferred.is_empty());
     }
 
     #[test]
