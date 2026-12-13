@@ -231,7 +231,8 @@ impl RpcPhase {
         if self.word(3).load(std::sync::atomic::Ordering::Acquire) == 0 {
             return Ok(None);
         }
-        let mut file = self._file.as_ref().expect("owned phase file").reopen()?;
+        // The temporary path may disappear while the worker is still running.
+        let mut file = self._file.as_ref().expect("owned phase file").as_file();
         file.seek(SeekFrom::Start(Self::LENGTH as u64))?;
         Ok(Some(serde_json::from_reader(BufReader::new(file))?))
     }
@@ -1417,6 +1418,21 @@ mod tests {
         let commands = controller.extension_commands().unwrap().unwrap();
         assert!(commands.contains("send"));
         assert!(!commands.contains("unregistered"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_command_catalog_survives_unlink_after_worker_open() {
+        let controller = super::RpcPhase::create().unwrap();
+        let path = controller._file.as_ref().unwrap().path();
+        let worker = super::RpcPhase::open_with_commands(path, &["send".into()]).unwrap();
+
+        std::fs::remove_file(path).unwrap();
+        let generation = worker.begin_model_run();
+
+        assert_eq!(controller.model_run().generation, generation);
+        let commands = controller.extension_commands().unwrap().unwrap();
+        assert_eq!(commands, std::collections::BTreeSet::from(["send".to_owned()]));
     }
 
     #[test]

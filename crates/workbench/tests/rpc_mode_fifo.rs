@@ -1690,7 +1690,8 @@ elif r["type"] == "lifecycle" and r["event"]["type"] == "agent_end":
     wait_for_release()
 elif r["type"] == "command_effects":
     name = r["name"]
-    (root / (name + "-called")).touch()
+    with (root / (name + "-called")).open("a") as calls:
+        calls.write("called\n")
     if name == "send":
         result = {"actions":[{"type":"send_user_message",
                               "message":{"content":r["arguments"],"deliverAs":"steer"}}]}
@@ -1811,6 +1812,25 @@ fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
     assert_eq!(rpc.response("shutdown")["success"], true);
     assert!(rpc.child.wait().unwrap().success());
     server.join().unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("send-called")).unwrap(),
+        "called\n"
+    );
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert_eq!(
+        session
+            .records()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    &record.event,
+                    Event::InputQueued { input } if input.content == "startup steering"
+                )
+            })
+            .count(),
+        1
+    );
 }
 
 #[cfg(unix)]
