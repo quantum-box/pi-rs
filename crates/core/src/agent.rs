@@ -1137,7 +1137,9 @@ impl Agent<'_> {
             let selected_provider = session.model_provider().map(str::to_owned);
             let selected_cycle = session.cycled_model_at(session.head())?;
             let handoff = if scoped.is_some() {
-                session.begin_tree_trigger_handoff_to(trigger_id, handoff_head)
+                // The previous RunEnded observer can queue input on the restored branch.
+                queue_inputs(session, followups, observer)
+                    .and_then(|()| session.begin_tree_trigger_handoff_to(trigger_id, handoff_head))
             } else {
                 session.begin_tree_trigger_handoff(trigger_id, |session| {
                     queue_inputs(session, followups, observer)

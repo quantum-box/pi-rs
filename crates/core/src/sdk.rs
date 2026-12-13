@@ -19311,6 +19311,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steering_stays_on_its_side_of_a_settled_hook_handoff() {
+        use futures_util::FutureExt;
+
+        let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+        let (parent, selected) = seed_settled_handoff(&mut journal, None);
+        let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+            .branch_model("model-A", Arc::new(NamedBranchModel("model-A")))
+            .unwrap()
+            .extension(Arc::new(TriggerFromLifecycle {
+                settled: true,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }))
+            .unwrap()
+            .build(journal)
+            .unwrap();
+        let control = session.controls();
+        let mut checkout = selected;
+        let mut selected_input = None;
+        let mut child_steering_seen = false;
+        // Run the pending parent with an observer instead of draining it during startup.
+        session
+            .run_input(None, None, parent, None, true, &mut |event| match event {
+                Notification::Committed(record) => {
+                    if let crate::Event::Checkout { target } = record.event {
+                        checkout = target;
+                    }
+                }
+                Notification::RunEnded { run_id, .. } if run_id == parent => {
+                    assert_eq!(checkout, selected);
+                    selected_input = Some(
+                        tokio::task::unconstrained(control.steer("selected steering"))
+                            .now_or_never()
+                            .expect("steering fits in the input channel")
+                            .unwrap(),
+                    );
+                }
+                Notification::RunStarted { run_id } if run_id != parent => {
+                    assert_ne!(checkout, selected);
+                    tokio::task::unconstrained(control.steer("child steering"))
+                        .now_or_never()
+                        .expect("steering fits in the input channel")
+                        .unwrap();
+                }
+                Notification::Request(request) => {
+                    for message in &request.messages {
+                        if let Message::User { content } = message {
+                            assert_ne!(content, "selected steering");
+                            if content == "child steering" {
+                                assert_eq!(request.model, "model-A");
+                                child_steering_seen = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            })
+            .await
+            .unwrap();
+
+        assert!(child_steering_seen);
+        let journal = session.journal().unwrap();
+        assert!(journal.branch().iter().any(|record| record.id == selected));
+        let queued = journal.queued_inputs();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].input.id, selected_input.unwrap());
+        assert_eq!(queued[0].input.content, "selected steering");
+    }
+
+    #[tokio::test]
     async fn undelivered_settled_hook_trigger_resumes_on_its_temporary_branch() {
         struct BlockChildPreflight(tokio::sync::Notify);
 
@@ -19533,15 +19602,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_hook_handoff_write_failure_reaches_start_and_reopen_restores_selection() {
-        struct FailingCheckoutStore {
-            persisted: Arc<Mutex<MemoryStore>>,
-            handoffs: usize,
-            return_to: Option<u64>,
-            fail_on_return: bool,
+    async fn nested_hook_handoff_write_failure_reaches_start_and_recovers_on_reopen() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FailWrite {
+            EntryCheckout,
+            FirstRunning,
+            ReturnCheckout,
         }
 
-        impl crate::SessionStore for FailingCheckoutStore {
+        struct FailingHandoffStore {
+            persisted: Arc<Mutex<MemoryStore>>,
+            handoffs: usize,
+            child: Option<(Uuid, u64)>,
+            fail_on: FailWrite,
+        }
+
+        impl crate::SessionStore for FailingHandoffStore {
             fn load(&mut self) -> Result<Vec<crate::Record>> {
                 self.persisted.lock().unwrap().load()
             }
@@ -19560,19 +19636,34 @@ mod tests {
                 metadata: Option<&serde_json::Value>,
             ) -> Result<()> {
                 match record.event {
-                    crate::Event::TreeTriggerHandoff { return_to, .. } => {
+                    crate::Event::TreeTriggerHandoff { run_id, return_to } => {
                         self.handoffs += 1;
                         if self.handoffs == 2 {
-                            self.return_to = Some(return_to);
+                            self.child = Some((run_id, return_to));
                         }
                     }
                     crate::Event::Checkout { target }
-                        if self.return_to.is_some_and(|return_to| {
-                            (target == return_to) == self.fail_on_return
+                        if self.child.is_some_and(|(_, return_to)| {
+                            let checkout = if target == return_to {
+                                FailWrite::ReturnCheckout
+                            } else {
+                                FailWrite::EntryCheckout
+                            };
+                            self.fail_on == checkout
                         }) =>
                     {
                         return Err(Error::Session(
                             "fixture nested checkout write failed".into(),
+                        ));
+                    }
+                    crate::Event::Run {
+                        state: crate::RunState::Running,
+                        ..
+                    } if self.fail_on == FailWrite::FirstRunning
+                        && self.child.is_some_and(|(id, _)| record.run_id == Some(id)) =>
+                    {
+                        return Err(Error::Session(
+                            "fixture first child run write failed".into(),
                         ));
                     }
                     _ => {}
@@ -19584,16 +19675,21 @@ mod tests {
             }
         }
 
-        for fail_on_return in [false, true] {
+        for fail_on in [
+            FailWrite::EntryCheckout,
+            FailWrite::FirstRunning,
+            FailWrite::ReturnCheckout,
+        ] {
             let persisted = Arc::new(Mutex::new(MemoryStore::default()));
-            let mut journal = Session::with_store(FailingCheckoutStore {
+            let mut journal = Session::with_store(FailingHandoffStore {
                 persisted: persisted.clone(),
                 handoffs: 0,
-                return_to: None,
-                fail_on_return,
+                child: None,
+                fail_on,
             })
             .unwrap();
-            let (_, selected) = seed_settled_handoff(&mut journal, Some(Uuid::new_v4()));
+            let unrelated = Uuid::new_v4();
+            let (parent, selected) = seed_settled_handoff(&mut journal, Some(unrelated));
             let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
                 .branch_model("model-A", Arc::new(NamedBranchModel("model-A")))
                 .unwrap()
@@ -19609,21 +19705,44 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_err();
-            assert!(
-                matches!(error, Error::Session(message) if message == "fixture nested checkout write failed")
-            );
+            let expected_error = if fail_on == FailWrite::FirstRunning {
+                "journal write failed; reopen before continuing"
+            } else {
+                "fixture nested checkout write failed"
+            };
+            assert!(matches!(error, Error::Session(message) if message == expected_error));
             let journal = session.journal().unwrap();
             assert!(journal.ensure_writable().is_err());
-            assert_eq!(
-                journal
-                    .pending_tree_trigger_handoff()
-                    .map(|(_, target)| target),
-                Some(selected)
-            );
+            let (marker, return_to) = journal.pending_tree_trigger_handoff().unwrap();
+            assert_eq!(return_to, selected);
+            let crate::Event::TreeTriggerHandoff { run_id: child, .. } =
+                journal.records()[(marker - 1) as usize].event
+            else {
+                panic!("expected the child handoff marker");
+            };
             assert_eq!(
                 journal.model_selection().unwrap().0,
-                if fail_on_return { "model-A" } else { "model-B" }
+                if fail_on == FailWrite::EntryCheckout {
+                    "model-B"
+                } else {
+                    "model-A"
+                }
             );
+            let temporary = journal.head();
+            if fail_on == FailWrite::FirstRunning {
+                let [entry] = &journal.records()[marker as usize..] else {
+                    panic!("expected only the entry checkout after the child handoff marker");
+                };
+                assert!(
+                    matches!(entry.event, crate::Event::Checkout { target } if target == temporary)
+                );
+                assert!(
+                    journal
+                        .records()
+                        .iter()
+                        .all(|record| record.run_id != Some(child))
+                );
+            }
             drop(journal);
             drop(session);
 
@@ -19646,7 +19765,60 @@ mod tests {
             assert_eq!(restored.head(), selected);
             assert_eq!(restored.model_selection().unwrap().0, "model-B");
             assert!(restored.pending_tree_trigger_handoff().is_none());
-            assert!(restored.pending_custom_trigger().is_none());
+            if fail_on != FailWrite::FirstRunning {
+                assert!(restored.pending_custom_trigger().is_none());
+                continue;
+            }
+
+            assert_eq!(restored.pending_custom_trigger(), Some(child));
+            assert_eq!(restored.tree_trigger_handoff_target(child), Some(temporary));
+            let recovery_start = restored.records().len();
+            let mut restarted =
+                SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+                    .branch_model("model-A", Arc::new(NamedBranchModel("model-A")))
+                    .unwrap()
+                    .build(restored)
+                    .unwrap();
+            let mut settlements = restarted.subscribe_run_settlement();
+            restarted.start().await.unwrap();
+            restarted.start().await.unwrap();
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: child,
+                    aborted: false,
+                }
+            );
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+
+            let journal = restarted.journal().unwrap();
+            assert_eq!(journal.head(), selected);
+            assert!(journal.pending_custom_trigger().is_none());
+            let recovery = &journal.records()[recovery_start..];
+            assert!(recovery.iter().all(|record| {
+                record.run_id != Some(parent) && record.run_id != Some(unrelated)
+            }));
+            let deliveries: Vec<_> = recovery
+                .iter()
+                .filter_map(|record| match record.event {
+                    crate::Event::CustomMessageDelivered { id, .. } => Some((id, record.run_id)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(deliveries, [(child, Some(child))]);
+            let requests: Vec<_> = recovery
+                .iter()
+                .filter_map(|record| match &record.event {
+                    crate::Event::ModelRequested { model, .. } => {
+                        Some((record.run_id, model.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(requests, [(Some(child), "model-A")]);
         }
     }
 

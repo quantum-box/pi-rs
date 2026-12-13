@@ -2720,13 +2720,14 @@ impl Session {
             let [marker, checkout] = records else {
                 return None;
             };
-            let Event::TreeTriggerHandoff { run_id, .. } = marker.event else {
+            let Event::TreeTriggerHandoff { run_id, return_to } = marker.event else {
                 return None;
             };
             let Event::Checkout { target } = checkout.event else {
                 return None;
             };
-            if only_id.is_some_and(|id| id != run_id) {
+            // Recovery may restore the selection immediately after a failed entry checkout.
+            if target == return_to || only_id.is_some_and(|id| id != run_id) {
                 return None;
             }
 
@@ -2742,13 +2743,14 @@ impl Session {
                     state = Some(recorded);
                 }
             }
-            let head = head?;
-            let state = state?;
-            if matches!(state, RunState::Completed | RunState::Failed)
-                || self.tree_trigger_run_head(run_id) != Some(head)
+            if matches!(state, Some(RunState::Completed | RunState::Failed))
+                || (head.is_some() && state.is_none())
+                || self.tree_trigger_run_head(run_id) != head
             {
                 return None;
             }
+            // With no child records, the entry checkout is the resume point.
+            let head = head.unwrap_or(target);
             let branch = self.path(head);
             if !branch.iter().any(|record| record.id == target)
                 || !branch.iter().any(|record| {
@@ -2763,7 +2765,7 @@ impl Session {
             {
                 return None;
             }
-            if state == RunState::Cancelled
+            if matches!(state, None | Some(RunState::Cancelled))
                 && branch.iter().any(|record| {
                     matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == run_id)
                 })

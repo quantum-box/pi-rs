@@ -6993,9 +6993,10 @@ a journaled temporary handoff to resume there, then restores the selected branch
 on success, failure, or cancellation. Reopening repairs an interrupted handoff.
 A trigger accepted by an `agent_settled` hook during a handoff starts a
 separate run on the same temporary branch after the hook finishes and any
-parent settlement is published. A resumed replay of a saved reply still
-drains the hook's triggers. The SDK publishes settlement for those new runs
-and suppresses the replay's duplicate.
+parent settlement is published. Input buffered on the restored branch is queued
+there before the next hook-triggered handoff. A resumed replay of a saved reply
+still drains the hook's triggers. The SDK publishes settlement for those new
+runs and suppresses the replay's duplicate.
 The native drain carries only the triggers queued by the settled hook and
 runs them in journal order. If a hook queues A and B and A's settled hook
 queues C, native runs A, B, C. Pi awaits each deferred action through its own
@@ -7003,7 +7004,8 @@ settlement before advancing, so Pi runs A, C, B. If A was delivered and
 settles after an ordinary provider reply failure, the native drain still
 runs B and C without restarting A. Abort, pre-delivery errors, and unresolved
 work retain their usual stop behavior. Startup resumes an undelivered trigger
-cancelled during its own handoff on that temporary branch with the same ID.
+on its temporary branch with the same ID after cancellation or an interruption
+between its entry checkout and first run record.
 Pending ordinary triggers remain local to their journal branch. Journal failures
 entering or restoring a handoff reach the caller, and reopen repairs the
 interrupted handoff.
