@@ -631,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn recompaction_tracks_nested_files_from_a_retained_tool_result() {
-        for omit_result in [false, true] {
+        for omit_target in [None, Some("script"), Some("kept-result")] {
             let mut entries = vec![
                 json!({"type":"session","version":3,"id":"fixture"}),
                 json!({"type":"message","id":"script","parentId":null,"message":{"role":"assistant","content":[
@@ -653,11 +653,11 @@ mod tests {
                 json!({"type":"compaction","id":"previous","parentId":"kept-result",
                     "firstKeptEntryId":"kept-result","summary":"earlier summary"}),
             ];
-            if omit_result {
+            if let Some(target) = omit_target {
                 entries.push(json!({"type":"context_edit","id":"omit","parentId":"previous",
-                    "targetId":"kept-result","replacement":null}));
+                    "targetId":target,"replacement":null}));
             }
-            let parent = if omit_result { "omit" } else { "previous" };
+            let parent = if omit_target.is_some() { "omit" } else { "previous" };
             entries.extend([
                 json!({"type":"message","id":"summarized","parentId":parent,
                     "message":{"role":"user","content":"summarized turn"}}),
@@ -672,6 +672,7 @@ mod tests {
                 .rev()
                 .find(|record| matches!(record.event, Event::Compacted { .. }))
                 .unwrap();
+            let omit_result = omit_target == Some("kept-result");
             let expected_summary = if omit_result {
                 "summary"
             } else {
@@ -4278,6 +4279,39 @@ mod tests {
         let reopened = Session::open(&path).unwrap();
         assert!(reopened.validated_pi_conversion_counts().is_err());
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: Unknown"));
+    }
+
+    #[test]
+    fn equal_usage_from_distinct_pi_sources_is_counted_on_each_branch() {
+        let usage = json!({"input":2,"output":1,"cost":{"total":0.25}});
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"a","parentId":null,"message":{
+                "role":"assistant","provider":"fixture","model":"model",
+                "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}],
+                "usage":{"input":1,"output":1,"cost":{"total":0}}
+            }}),
+            json!({"type":"message","id":"left","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"left",
+                "usage":usage
+            }}),
+            json!({"type":"message","id":"right","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"right",
+                "usage":usage
+            }}),
+            json!({"type":"usage","id":"reported","parentId":"right","usage":usage}),
+            json!({"type":"usage","id":"components","parentId":"reported",
+                "usage":{"input":4,"cost":{"input":0.5}}
+            }),
+        ])
+        .unwrap();
+
+        let all = session.statistics();
+        assert_eq!(all.tokens.total, 15);
+        assert_eq!(all.cost, Some(1.25));
+        let selected = session.branch_statistics();
+        assert_eq!(selected.tokens.total, 12);
+        assert_eq!(selected.cost, Some(1.0));
     }
 
     #[test]

@@ -366,7 +366,8 @@ Model-generated compaction summaries include Pi-style `read-files` and
 `modified-files` sections for projected `read`, `write`, and `edit` calls in
 the summarized prefix, including native nested calls and Pi JSONL
 `toolResult.nestedCalls` from verified imports of visible tool results,
-including results kept by a prior compaction that discarded their assistant.
+including results kept by a prior compaction, even when a later edit omits
+the compacted-away assistant.
 Only nested calls with a recorded, nonempty string `arguments.path` contribute,
 regardless of the completeness flag or call status. Modified files are
 excluded from the read-only list. Paths are deduplicated and sorted using
