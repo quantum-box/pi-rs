@@ -904,6 +904,9 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+When resuming multiple queued image prompts, RPC emits each message's start
+and end in queue order after `agent_start`, with one `turn_start` for the group.
+
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
 waiting responses follow `agent_settled` in arrival order when the prompt

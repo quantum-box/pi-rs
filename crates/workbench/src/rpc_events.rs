@@ -22,7 +22,7 @@ use super::Cli;
 pub(super) struct Stream {
     compact_message_updates: bool,
     rpc_agent_active: bool,
-    rpc_initial_image: Option<Value>,
+    rpc_initial_images: Vec<Value>,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -86,10 +86,13 @@ impl Stream {
     }
 
     pub fn start_rpc_agent(&mut self, args: &Cli) -> Vec<Value> {
-        let image = self.rpc_initial_image.take();
+        let images = std::mem::take(&mut self.rpc_initial_images);
         self.reset();
         self.rpc_agent_active = true;
-        image.map_or_else(Vec::new, |event| self.observe(&event, args))
+        images
+            .into_iter()
+            .flat_map(|event| self.observe(&event, args))
+            .collect()
     }
 
     pub fn set_request_thinking(&mut self, thinking: Option<String>) {
@@ -97,14 +100,14 @@ impl Stream {
     }
 
     pub fn defer_rpc_initial_image(&mut self, event: &Value) -> bool {
-        // The worker journals image prompts before preparing the run. Keep
+        // Resuming all follow-ups can journal multiple image prompts. Keep
         // their message events after agent_start, while forwarding the journal
         // record immediately.
         if !self.rpc_agent_active
             && event["type"] == "record"
             && event["record"]["event"]["type"] == "user_with_images"
         {
-            self.rpc_initial_image = Some(event.clone());
+            self.rpc_initial_images.push(event.clone());
             return true;
         }
         false
@@ -1324,14 +1327,34 @@ mod streaming_tool_tests {
         let mut stream = Stream::default();
         let event = json!({"type":"record","record":record});
         assert!(stream.defer_rpc_initial_image(&event));
+        let mut next = event.clone();
+        next["record"]["id"] = json!(3);
+        next["record"]["parent"] = json!(2);
+        next["record"]["event"]["content"] = json!("second prompt");
+        next["record"]["event"]["images"][0]["data"] = json!("YW5vdGhlcg==");
+        assert!(stream.defer_rpc_initial_image(&next));
         assert!(stream.messages.is_empty());
         let events = stream.start_rpc_agent(&Cli::parse_from(["pi"]));
-        let start = events
+        let kinds: Vec<_> = events
             .iter()
-            .find(|event| event["type"] == "message_start")
-            .unwrap();
-        assert_eq!(start["message"]["content"][1]["data"], "aW1hZ2U=");
-        assert_eq!(stream.messages.len(), 1);
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "turn_start",
+                "message_start",
+                "message_end",
+                "message_start",
+                "message_end"
+            ]
+        );
+        assert_eq!(stream.messages.len(), 2);
+        for (i, data) in ["aW1hZ2U=", "YW5vdGhlcg=="].iter().enumerate() {
+            assert_eq!(events[1 + 2 * i]["message"], stream.messages[i]);
+            assert_eq!(events[2 + 2 * i]["message"], stream.messages[i]);
+            assert_eq!(stream.messages[i]["content"][1]["data"], *data);
+        }
         assert!(!stream.defer_rpc_initial_image(&event));
         stream.reset();
         assert!(stream.start_rpc_agent(&Cli::parse_from(["pi"])).is_empty());

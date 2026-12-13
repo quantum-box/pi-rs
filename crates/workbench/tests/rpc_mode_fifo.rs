@@ -1635,6 +1635,10 @@ fn write_loopback_response(mut socket: std::net::TcpStream, status: &str, mime: 
 }
 
 fn loopback_model(root: &std::path::Path) -> std::net::TcpListener {
+    loopback_model_with_input(root, &["text"])
+}
+
+fn loopback_model_with_input(root: &std::path::Path, input: &[&str]) -> std::net::TcpListener {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
@@ -1644,7 +1648,7 @@ fn loopback_model(root: &std::path::Path) -> std::net::TcpListener {
         root.join("models.json"),
         json!({"providers":{"fixture":{
             "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
-            "models":[{"id":"fixture-model"}]
+            "models":[{"id":"fixture-model","input":input}]
         }}})
         .to_string(),
     )
@@ -3014,7 +3018,7 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let model = loopback_model(root);
+    let model = loopback_model_with_input(root, &["text", "image"]);
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let accepted = hook == "message_end";
