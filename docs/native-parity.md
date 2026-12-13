@@ -781,6 +781,9 @@ has ended or was cancelled, or when the command overlaps session compaction.
 Aborting the run cancels an executable command's process and causes its RPC
 prompt to fail even if the command returned no effects. Synchronous Rust
 callbacks may finish after abort, and their results are discarded.
+Once the session owner starts applying accepted effects, it finishes that
+batch and returns its actual result. An abort arriving during that write
+does not report a completed command as cancelled.
 State writes require settled tools and an unchanged extension state.
 Commands submitted during other busy operations retain the native admission
 rules. While manual compaction is pending, ordinary RPC prompts are rejected

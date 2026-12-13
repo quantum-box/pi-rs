@@ -196,8 +196,7 @@ impl Processor {
         let invocation = command.invocation_name.clone();
         runtime.spawn(async move {
             let _slot = slot;
-            let cancellation = admission.cancellation().clone();
-            let _cancel_on_drop = cancellation.clone().drop_guard();
+            let _cancel_on_drop = admission.cancellation().clone().drop_guard();
             let result = if active_input {
                 processor.submit_active_input(PendingActiveInput {
                     run,
@@ -208,8 +207,10 @@ impl Processor {
             } else {
                 processor.apply_rpc_command(run, admission, command, arguments).await
             };
+            // The callback and the session owner check cancellation before
+            // committing. A later abort must not turn a completed write into
+            // a failure that invites the client to repeat it.
             let result = match result {
-                _ if cancellation.is_cancelled() => Err(Error::Cancelled),
                 Err(CommandDispatchError::Callback { id, message }) => {
                     output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{invocation}"),"event":"command","message":message}));
                     Ok(())

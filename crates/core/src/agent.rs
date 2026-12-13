@@ -14705,6 +14705,62 @@ mod tree_tests {
     }
 
     #[test]
+    fn rpc_active_extension_command_preserves_commit_reply_on_late_abort() {
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        session.set_run_id(Some(run_id));
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        let mut command = registry
+            .active_extension_command(
+                &registered,
+                arguments,
+                scope.admit(run_id).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        command.effects.state = None;
+        for name in ["first", "second"] {
+            command
+                .effects
+                .actions
+                .push(crate::ExtensionCommandAction::Entry {
+                    entry: crate::CustomEntry {
+                        custom_type: name.into(),
+                        data: None,
+                    },
+                });
+        }
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut reply = buffer_extension_command(&sender, command);
+        queue_inputs(&mut session, &mut inputs, &mut |event| {
+            if let Notification::Committed(record) = event
+                && matches!(&record.event, Event::CustomEntry { entry } if entry.custom_type == "first")
+            {
+                cancel.cancel();
+            }
+        }).unwrap();
+        assert!(cancel.is_cancelled());
+        reply.try_recv().unwrap().unwrap();
+        let entries: Vec<_> = session
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::CustomEntry { entry } => Some(entry.custom_type.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries, ["first", "second"]);
+    }
+
+    #[test]
     fn active_extension_user_input_cannot_commit_across_run_boundaries() {
         for boundary in ["abort", "next run", "compaction", "session switch"] {
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
