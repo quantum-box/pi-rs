@@ -5572,11 +5572,13 @@ render_call_id: None,
         keys: &Keys,
     ) -> Result<BTreeSet<uuid::Uuid>> {
         let _strike_budget = crate::ui::strike::frame_budget();
-        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.expand_key = keys.first_binding("app.tools.expand");
         if args.tui_mode == Some(TuiMode::Regular) {
-            return self.draw_regular(args, theme, busy, keys, color_mode);
+            return self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
+                std::io::stdout().lock()
+            });
         }
+        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
         if let Some(intro) = &self.radius_intro {
@@ -6251,15 +6253,16 @@ render_call_id: None,
         }
     }
 
-    fn draw_regular(
+    fn draw_regular<W: Write>(
         &mut self,
         args: &Cli,
         theme: &Theme,
         busy: bool,
         keys: &Keys,
-        color_mode: ColorMode,
+        (width, height): (u16, u16),
+        open_output: impl FnOnce() -> W,
     ) -> Result<BTreeSet<uuid::Uuid>> {
-        let (width, height) = terminal::size()?;
+        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let width = usize::from(width.max(1));
         let screen_rows = usize::from(height.max(1));
         let height = screen_rows.max(7);
@@ -6360,7 +6363,10 @@ render_call_id: None,
         }
         if !committing {
             active.extend(self.render_live_markdown(args, theme, width, true));
-            active.extend(self.render_live_markdown(args, theme, width, false));
+            // An assistant record can clear the live text before the turn settles.
+            if !self.streaming.is_empty() {
+                active.extend(self.render_live_markdown(args, theme, width, false));
+            }
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
@@ -6409,9 +6415,8 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
-        let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
-            stdout.lock(),
+            open_output(),
             !cfg!(windows),
             synchronized_updates_supported(),
         )?;
@@ -16256,6 +16261,79 @@ mod tests {
         assert_eq!(view.thinking, "summaryother");
         view.settle();
         assert!(view.thinking_items.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_scrollback_keeps_prefix_between_assistant_record_and_settle() {
+        use super::*;
+        use clap::Parser;
+
+        const HEAD: &str = "Scrolled answer head";
+        const TAIL: &str = "Visible answer tail";
+        const PURGE: &str = "\x1b[3J";
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"quietStartup":true,"terminal":{"clearOnShrink":true,"hyperlinks":false,"images":false}}"#,
+        )
+        .unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.workspace = directory.path().to_owned();
+        args.settings =
+            crate::config::Settings::load_from_paths(&args.workspace, false, &settings_path)
+                .unwrap();
+        assert!(args.settings.clear_terminal_on_shrink());
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let keys = Keys::default();
+        let size = (96, 18);
+        let draw = |view: &mut View, busy, size| {
+            let mut output = Vec::new();
+            view.draw_regular(&args, &theme, busy, &keys, size, || &mut output)
+                .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let mut view = View::default();
+        let paragraphs: String = (0..20)
+            .map(|index| format!("Terminal paragraph {index}\n\n"))
+            .collect();
+        let answer = format!("{HEAD}\n\n{paragraphs}{TAIL}");
+        view.receive(&json!({"type":"text_delta","delta":answer}));
+        let streamed = draw(&mut view, true, size);
+        assert!(streamed.contains(HEAD) && streamed.contains(TAIL));
+        assert!(!view.regular.live_prefix.is_empty());
+        let streamed_rows = view.regular.max_rows;
+
+        view.receive(&json!({"type":"record","record":{"event":{
+            "type":"assistant","content":answer,"invocations":[]
+        }}}));
+        assert!(view.streaming.is_empty());
+        // Force a frame after the assistant record and before agent_settled.
+        let recorded = draw(&mut view, true, size);
+        let recorded_rows = view.regular.max_rows;
+        view.settle();
+        let settled = draw(&mut view, false, size);
+
+        for (stage, frame) in [("recorded", recorded), ("settled", settled)] {
+            assert!(frame.contains(TAIL), "{stage}: {frame:?}");
+            assert!(!frame.contains(PURGE), "{stage}: {frame:?}");
+            assert!(!frame.contains(HEAD), "{stage}: {frame:?}");
+        }
+        assert_eq!(recorded_rows, streamed_rows);
+        assert_eq!(view.regular.max_rows, streamed_rows);
+        assert!(view.regular.live_prefix.is_empty());
+        assert_eq!(view.regular.committed, 1);
+
+        // Real shrink and subsequent resize still rebuild the retained transcript.
+        view.editor.insert("Draft line one\nDraft line two");
+        draw(&mut view, false, size);
+        view.editor = Editor::default();
+        let shrunk = draw(&mut view, false, size);
+        assert!(shrunk.split_once(PURGE).unwrap().1.contains(HEAD));
+        let resized = draw(&mut view, false, (78, 12));
+        assert!(resized.split_once(PURGE).unwrap().1.contains(HEAD));
     }
 
     #[test]

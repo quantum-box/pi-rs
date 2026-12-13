@@ -26,6 +26,7 @@ use crate::backend::TranscriptMarkdownKind;
 use super::{
     cell_width::{grapheme_width, text_width},
     color::ColorMode,
+    markdown_spaces::{include_line_indent, paragraph_gap_blank_rows, strip_html_comments},
     theme::Theme,
 };
 
@@ -2855,6 +2856,7 @@ fn markdown_at_depth_with_refs(
             width,
             depth,
             markdown,
+            None,
         );
     }
     let mut lines = Vec::new();
@@ -2867,6 +2869,7 @@ fn markdown_at_depth_with_refs(
             width,
             depth,
             markdown,
+            Some(block.source.start),
         );
         append_math_section(&mut lines, before);
         let raw = &text[block.source.clone()];
@@ -2889,6 +2892,7 @@ fn markdown_at_depth_with_refs(
         width,
         depth,
         markdown,
+        None,
     );
     append_math_section(&mut lines, after);
     lines
@@ -3007,6 +3011,7 @@ fn markdown_with_block_spacing(
                         width,
                         depth,
                         markdown,
+                        None,
                     )
                 };
                 let mut block_lines = if flavor == BlockFlavor::Paragraph
@@ -3089,24 +3094,6 @@ fn append_math_section(output: &mut Vec<Line>, mut next: Vec<Line>) {
         output.push(Line::default());
     }
     output.append(&mut next);
-}
-
-fn strip_html_comments(html: &str) -> std::borrow::Cow<'_, str> {
-    let Some(first) = html.find("<!--") else {
-        return html.into();
-    };
-    let mut result = html[..first].to_owned();
-    let mut rest = &html[first + 4..];
-    while let Some(end) = rest.find("-->") {
-        rest = &rest[end + 3..];
-        let Some(start) = rest.find("<!--") else {
-            result.push_str(rest);
-            break;
-        };
-        result.push_str(&rest[..start]);
-        rest = &rest[start + 4..];
-    }
-    result.into()
 }
 
 // Replace only complete inline events within list math ranges. Containers stay
@@ -3548,6 +3535,7 @@ fn markdown_plain_at_depth(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    following_math_start: Option<usize>,
 ) -> Vec<Line> {
     let MarkdownOptions {
         mermaid,
@@ -3587,6 +3575,10 @@ fn markdown_plain_at_depth(
     let mut table_cell_start = None;
     let mut links = Vec::new();
     let mut previous_paragraph_end = None;
+    let mut paragraph_gap_comments = Vec::new();
+    let paragraph_spacing = |end, start, comments: &[Range<usize>], next_is_list| {
+        paragraph_gap_blank_rows(parsed, end..start, &definition_ranges, comments, next_is_list)
+    };
     let mut last_heading_separator = None;
     let mut last_code_separator = None;
     let mut last_rule_separator = None;
@@ -3646,6 +3638,9 @@ fn markdown_plain_at_depth(
             let html = strip_html_comments(&html);
             let html = html.trim();
             if html.is_empty() {
+                if lists.is_empty() && previous_paragraph_end.is_some() {
+                    paragraph_gap_comments.push(include_line_indent(parsed, range.start)..range.end);
+                }
                 continue;
             }
             Some(html.to_owned())
@@ -3707,6 +3702,37 @@ fn markdown_plain_at_depth(
         if starts_item_block && let Some(after_math) = item_after_math.last_mut() {
             *after_math = false;
         }
+        // Handle the paragraph gap before dispatching the next visible block.
+        // A comment-only HTML block has already been skipped above.
+        let starts_block = matches!(
+            &event,
+            Event::Start(
+                Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::BlockQuote(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::List(_)
+                    | Tag::Table(_)
+                    | Tag::HtmlBlock
+            ) | Event::Rule
+        );
+        let paragraph_gap_rows = if lists.is_empty() && starts_block {
+            let rows = previous_paragraph_end.take().and_then(|end| {
+                paragraph_spacing(
+                    end,
+                    include_line_indent(parsed, range.start),
+                    &paragraph_gap_comments,
+                    matches!(&event, Event::Start(Tag::List(_))),
+                )
+            });
+            paragraph_gap_comments.clear();
+            rows
+        } else {
+            None
+        };
+        if let Some(rows) = paragraph_gap_rows {
+            lines.resize_with(lines.len() + rows, Line::default);
+        }
         if let Some(html) = html {
             // Preserve a leading item marker, but finish any preceding text
             // before drawing the visible remainder of this HTML block.
@@ -3722,26 +3748,9 @@ fn markdown_plain_at_depth(
             continue;
         }
         let is_text = matches!(&event, Event::Text(_));
-        if lists.is_empty()
-            && matches!(
-                &event,
-                Event::Start(Tag::Heading { .. } | Tag::BlockQuote(_))
-            )
-            && let Some(end) = previous_paragraph_end.take()
-            && end <= range.start
-            && text[end..range.start].trim().is_empty()
-        {
-            lines.push(Line::default());
-        }
         match event {
             Event::Start(Tag::Paragraph) if lists.is_empty() => {
-                if let Some(end) = previous_paragraph_end.take()
-                    && end <= range.start
-                    && text[end..range.start].trim().is_empty()
-                {
-                    lines.push(Line::default());
-                }
-                let start = super::markdown_spaces::include_line_indent(text, range.start);
+                let start = include_line_indent(text, range.start);
                 if start != range.start {
                     spans.push(Span::themed(&text[start..range.start], theme, "text"));
                 }
@@ -3749,6 +3758,7 @@ fn markdown_plain_at_depth(
             Event::Start(Tag::Table(alignments)) => {
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
                 if lists.is_empty()
+                    && paragraph_gap_rows.is_none()
                     && lines
                         .last()
                         .is_some_and(|line| line.spans.iter().any(|span| !span.text.is_empty()))
@@ -3833,7 +3843,6 @@ fn markdown_plain_at_depth(
                 {
                     flush(&mut spans, &mut lines, width, item_prefixes.last());
                 }
-                previous_paragraph_end = None;
                 heading = level as usize;
                 if heading >= 3 {
                     let mut prefix =
@@ -3865,13 +3874,6 @@ fn markdown_plain_at_depth(
                     list_code_start = Some((lines.len(), marker, unclosed));
                 }
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
-                if lists.is_empty()
-                    && let Some(end) = previous_paragraph_end.take()
-                    && end <= range.start
-                    && text[end..range.start].trim().is_empty()
-                {
-                    lines.push(Line::default());
-                }
                 tilde_indent = (matches!(&kind, CodeBlockKind::Fenced(_))
                     && text[range.clone()].starts_with("~~~"))
                 .then(|| {
@@ -4523,12 +4525,6 @@ fn markdown_plain_at_depth(
                     }
                 } else {
                     flush(&mut spans, &mut lines, width, None);
-                    if let Some(end) = previous_paragraph_end.take()
-                        && end <= range.start
-                        && text[end..range.start].trim().is_empty()
-                    {
-                        lines.push(Line::default());
-                    }
                     lines.push(Line::themed(&"─".repeat(width.min(80)), theme, "mdHr"));
                     last_rule_separator = Some(lines.len());
                     lines.push(Line::default());
@@ -4558,6 +4554,12 @@ fn markdown_plain_at_depth(
     }
     if last_rule_separator == lines.len().checked_sub(1) && last_rule_separator.is_some() {
         lines.pop();
+    }
+    // Display math is rendered outside the Markdown event stream.
+    if let (Some(end), Some(start)) = (previous_paragraph_end, following_math_start)
+        && let Some(rows) = paragraph_spacing(end, start, &paragraph_gap_comments, false)
+    {
+        lines.resize_with(lines.len() + rows, Line::default);
     }
     lines
 }
@@ -4636,6 +4638,399 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_reference_spacing_survives_expired_frame_budget() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n\nafter\n\nfinal",
+                &["head", "", "before", "", "", "after", "", "final", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/  \n",
+                    "  [unused]:\n  https://unused.invalid/  \nafter",
+                ),
+                &["head", "", "before", "", "after", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n",
+                    "  [REF]: https://ignored.invalid/  \n",
+                    "\n \n\n[unused]: https://unused.invalid/\n \n\nafter",
+                ),
+                &["head", "", "before", "", "", "", "after", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\n[ref]: https://example.invalid/\n\nbefore",
+                    "\n\n[REF]: https://ignored.invalid/\n\n\n \nafter",
+                ),
+                &["head", "", "", "before", "", "", "after", ""],
+            ),
+        ];
+        for (source, expected) in cases {
+            let entry = Entry::Assistant(source.into());
+            let live = entry.render_streaming(
+                &theme,
+                96,
+                true,
+                options,
+                &mut StreamingMarkdownCache::default(),
+            );
+            let settled = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                entry.render(&theme, 96, false, true, options)
+            };
+            let text = live
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(text, expected, "{source:?}");
+            assert_eq!(
+                live[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/"),
+                "{source:?}"
+            );
+            assert_eq!(
+                settled.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                live.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_reference_and_comment_spacing_survives_expired_frame_budget() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                "[before][r]\n\n[r]: https://example.invalid/\n\n<!-- note -->\n\nafter",
+                2,
+            ),
+            (
+                "[before][r]\n\n[r]: https://example.invalid/\n\n   <!-- indented -->\n\nafter",
+                2,
+            ),
+            (
+                "[before][r]\n\n<!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+                2,
+            ),
+            (
+                concat!(
+                    "[before][r]\n\n[r]: https://example.invalid/\n\n",
+                    "  <!-- first\n\ncomment -->\n\n<!-- second -->\n\n",
+                    "[R]: https://ignored.invalid/\n\nafter",
+                ),
+                3,
+            ),
+        ];
+        for (source, blanks) in cases {
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, options);
+            let normal = render();
+            let expired = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+            assert_eq!(normal.len(), blanks + 3, "{source:?}");
+            assert_eq!(
+                normal[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/"),
+                "{source:?}"
+            );
+            assert!(normal[1..=blanks].iter().all(|line| line.spans.is_empty()));
+            assert_eq!(normal[blanks + 1].spans[0].text, "after", "{source:?}");
+            assert_eq!(
+                expired.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                normal.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_adjacent_indented_comment_preserves_reference_spacing_after_deadline() {
+        let theme = Theme::system();
+        for source in [
+            "before\n  <!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+            "before\n   <!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+        ] {
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+            let normal = render();
+            let expired = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+
+            let text = normal
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                text.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
+                ["before", "", "", "", "after", ""],
+                "{source:?}"
+            );
+            assert_eq!(
+                expired.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                normal.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_reference_and_comment_spacing_before_nonparagraph_blocks() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let prefixes = [
+            (
+                "[Guide][r]\n  <!-- adjacent note -->\n\n[r]: https://example.invalid/\n\n",
+                3,
+            ),
+            (
+                "[Guide][r]\n\n[r]: https://example.invalid/\n\n<!-- note -->\n\n",
+                2,
+            ),
+        ];
+        let blocks = [
+            ("## Next", "Next"),
+            ("~~~text\nNext\n~~~", "```text"),
+            ("| Next |\n| --- |\n| item |", "┌"),
+            ("- Next", "- Next"),
+            ("> Next", "│ Next"),
+            ("---", "─"),
+            ("<div>Next</div>", "<div>Next</div>"),
+            ("$$x^2$$", "x²"),
+        ];
+        for (prefix, blanks) in prefixes {
+            for (block, marker) in blocks {
+                let source = format!("{prefix}{block}");
+                let entry = Entry::Assistant(source.clone().into());
+                let render = || entry.render(&theme, 96, false, true, options);
+                let normal = render();
+                let fallback = {
+                    let _budget = crate::ui::strike::expired_frame_budget();
+                    render()
+                };
+                assert_eq!(
+                    normal[0].spans[0].hyperlink.as_deref(),
+                    Some("https://example.invalid/"),
+                    "{source:?}"
+                );
+                assert!(
+                    normal[1..=blanks].iter().all(|row| row
+                        .spans
+                        .iter()
+                        .all(|span| span.text.trim().is_empty())),
+                    "{source:?}"
+                );
+                let first_block_row: String = normal[blanks + 1]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert!(
+                    first_block_row.starts_with(marker),
+                    "{source:?}: {first_block_row:?}"
+                );
+                let mut expected = normal;
+                if block == "$$x^2$$" {
+                    assert_eq!(
+                        expected[blanks + 1].spans,
+                        [Span::themed(marker, &theme, "text")],
+                        "{source:?}"
+                    );
+                    expected[blanks + 1].spans = vec![Span::themed(block, &theme, "text")];
+                }
+                assert_eq!(
+                    fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                    expected.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_large_comment_gap_keeps_blank_rows_before_heading_and_paragraph() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let comment = "x".repeat(65_536);
+        for block in ["## Next", "Next"] {
+            let source = format!(
+                "[Guide][r]\n\n[r]: https://example.invalid/\n\n<!-- {comment} -->\n\n{block}"
+            );
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, options);
+            let normal = render();
+            let fallback = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+            assert_eq!(
+                fallback
+                    .iter()
+                    .map(|row| display_text(&row.spans))
+                    .collect::<Vec<_>>(),
+                ["Guide", "", "", "Next", ""],
+                "{block}"
+            );
+            assert_eq!(
+                fallback[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/")
+            );
+            assert_eq!(
+                fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                normal.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_large_comment_gaps_keep_blank_rows_across_math_segments() {
+        let comment = "x".repeat(36 * 1024);
+        let source = format!(
+            "First\n\n[a]: /first\n\n<!-- {comment} -->\n\n$$x^2$$\n\n\
+             Second\n\n[b]: /second\n\n<!-- {comment} -->\n\n## Next"
+        );
+        let theme = Theme::system();
+        let entry = Entry::Assistant(source.into());
+        let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+        let mut expected = render();
+        let fallback = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            render()
+        };
+        assert_eq!(
+            expected
+                .iter()
+                .map(|row| display_text(&row.spans))
+                .collect::<Vec<_>>(),
+            ["First", "", "", "x²", "", "Second", "", "", "Next", ""]
+        );
+        assert_eq!(expected[3].spans, [Span::themed("x²", &theme, "text")]);
+        expected[3].spans = vec![Span::themed("$$x^2$$", &theme, "text")];
+        assert_eq!(
+            fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+            expected.iter().map(|row| &row.spans).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn assistant_duplicate_definition_and_adjacent_comment_keep_list_tight() {
+        let source = concat!(
+            "[r]: https://example.invalid/\n[Guide][r]\n",
+            "<!-- note -->\n[R]: https://ignored.invalid/\n- Next",
+        );
+        let theme = Theme::system();
+        let entry = Entry::Assistant(source.into());
+        let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+        let normal = render();
+        let fallback = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            render()
+        };
+        assert_eq!(normal.len(), 3);
+        assert_eq!(display_text(&normal[1].spans), "- Next");
+        assert_eq!(
+            fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+            normal.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn long_assistant_reference_rows_match_live_and_settled_across_frame_budget() {
+        use crate::ui::mermaid::Mermaid;
+
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let paragraphs: String = (0..20)
+            .map(|index| format!("Terminal paragraph {index}\n\n"))
+            .collect();
+        let entry = Entry::Assistant(
+            format!(
+                "[Head][fixture]\n\n{paragraphs}Visible\n\n\
+                 [fixture]: https://example.invalid/\n\nResolved\n\nComplete"
+            )
+            .into(),
+        );
+        let live_options = TranscriptOptions {
+            padding: 1,
+            hyperlinks: false,
+            mermaid: Mermaid::Streaming,
+            ..Default::default()
+        };
+        let settled_options = TranscriptOptions {
+            mermaid: Mermaid::Final,
+            ..live_options
+        };
+        let live = || {
+            entry.render_streaming(
+                &theme,
+                96,
+                true,
+                live_options,
+                &mut StreamingMarkdownCache::default(),
+            )
+        };
+        let settled = || entry.render(&theme, 96, false, true, settled_options);
+        let expected = live();
+        let settled_rows = settled();
+        let (expired_live, expired_settled) = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            (live(), settled())
+        };
+
+        assert_eq!(expected.len(), 49);
+        assert_eq!(
+            expected[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            " Head (https://example.invalid/)"
+        );
+        for (path, rows) in [
+            ("settled", settled_rows),
+            ("expired live", expired_live),
+            ("expired settled", expired_settled),
+        ] {
+            assert_eq!(rows.len(), expected.len(), "{path}");
+            for (index, (row, expected)) in rows.iter().zip(&expected).enumerate() {
+                assert_eq!(row.spans, expected.spans, "{path} row {index}");
+                assert_eq!(row.background, expected.background, "{path} row {index}");
+                assert_eq!(row.image, expected.image, "{path} row {index}");
+            }
+        }
+    }
 
     #[test]
     fn markdown_preserves_indentation_around_html_comments() {

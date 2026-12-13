@@ -486,6 +486,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
     const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
     const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
     const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+    const RESIZED_COLUMNS: u16 = 96;
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -572,6 +573,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         );
         gate.recv_timeout(Duration::from_secs(15)).unwrap();
         send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
         socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
     });
 
@@ -598,82 +600,112 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         ]);
     set_fixture_intro_seen(&command).unwrap();
     let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("scroll-model"))
-    });
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "scrollback fixture startup",
+        |frame| frame.contains("scroll-model"),
+    );
     master.write_all(b"Render isolated scrollback.\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    let mut streamed_heads = 0;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the first streamed paragraphs",
+        |frame| {
+            streamed_heads += frame.matches(HEAD).count();
             if !frame.contains(FIRST_TAIL) {
                 return false;
             }
             assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
-            assert_eq!(text.matches(HEAD).count(), 1);
-            true
-        })
-    });
-
-    master.write_all(b"/settings\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("Auto-compact"))
-    });
-    resize_widget_terminal(&master, &process, 18, 96);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if !frame.contains("\x1b[3J") || !frame.contains("Auto-compact") {
-                return false;
-            }
             assert_eq!(
-                frame.matches(HEAD).count(),
-                1,
-                "resize lost the live transcript"
+                streamed_heads, 1,
+                "streaming repeated the prefix: {frame:?}"
             );
             true
-        })
+        },
+    );
+
+    let assert_prefix_absent = |frame: &str| {
+        assert!(
+            !frame.contains(HEAD),
+            "frame repeated the scrolled prefix: {frame:?}"
+        );
+    };
+    master.write_all(b"/settings\r").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to open", |frame| {
+        assert_prefix_absent(frame);
+        frame.contains("Auto-compact")
     });
-    master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if frame.contains("Auto-compact") || !frame.contains(FIRST_TAIL) {
+    resize_widget_terminal(&master, &process, 18, RESIZED_COLUMNS);
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the transcript rebuild on resize",
+        |frame| {
+            let Some((before_clear, replay)) = frame.split_once("\x1b[3J") else {
+                assert_prefix_absent(frame);
                 return false;
-            }
-            assert!(
-                !frame.contains(HEAD),
-                "closing the modal repeated the live prefix"
-            );
+            };
+            assert!(frame.contains("Auto-compact"), "{frame:?}");
+            assert_prefix_absent(before_clear);
+            assert_eq!(replay.matches(HEAD).count(), 1, "{frame:?}");
             true
-        })
+        },
+    );
+    master.write_all(b"\x1b").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to close", |frame| {
+        assert_prefix_absent(frame);
+        !frame.contains("Auto-compact") && frame.contains(FIRST_TAIL)
     });
 
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the reference link repair",
+        |frame| {
             if !frame.contains(SECOND_TAIL) {
                 return false;
             }
-            assert!(
-                frame.contains("\x1b[3J"),
-                "reclassified row was not rewritten"
-            );
-            assert!(frame.contains(HEAD));
+            let (_, replay) = frame
+                .split_once("\x1b[3J")
+                .unwrap_or_else(|| panic!("reclassified row was not rewritten: {frame:?}"));
+            assert_eq!(frame.matches(HEAD).count(), 1, "{frame:?}");
+            assert!(replay.contains(HEAD), "{frame:?}");
             assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
             true
-        })
-    });
+        },
+    );
 
+    let assert_prefix_reused = |frame: &str| {
+        assert_prefix_absent(frame);
+        assert!(
+            !frame.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix: {frame:?}"
+        );
+    };
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        assert!(
-            !text.contains(HEAD),
-            "final commit duplicated the streamed prefix"
-        );
-        assert!(
-            !text.contains("\x1b[3J"),
-            "final commit rebuilt an unchanged prefix"
-        );
-        completed_frame(text, |frame| {
-            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
-        })
+    wait_for_synchronized_frame(&mut master, &mut output, "the final live delta", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+    });
+    advance.send(()).unwrap();
+    let idle_border = "─".repeat(usize::from(RESIZED_COLUMNS));
+    wait_for_synchronized_frame(&mut master, &mut output, "the idle commit", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+            && frame.contains("36 tokens")
+            // Both editor borders are full-width rules once the working label is gone.
+            && completion_terminal_text(frame)
+                .lines()
+                .filter(|line| *line == idle_border.as_str())
+                .count() >= 2
+    });
+    consume_synchronized_frames(&mut output, |frame| {
+        assert_prefix_reused(frame);
+        false
     });
     server.join().unwrap();
 }
@@ -888,8 +920,27 @@ fn read_terminal_until(
     predicate: impl Fn(&str) -> bool,
     diagnostic: impl FnOnce() -> String,
 ) {
-    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
+    read_terminal_output_until(
+        master,
+        timeout,
+        expected,
+        &mut output,
+        |output| predicate(&String::from_utf8_lossy(output)),
+        diagnostic,
+    );
+}
+
+#[track_caller]
+fn read_terminal_output_until(
+    master: &mut File,
+    timeout: Duration,
+    expected: &str,
+    output: &mut Vec<u8>,
+    mut predicate: impl FnMut(&mut Vec<u8>) -> bool,
+    diagnostic: impl FnOnce() -> String,
+) {
+    let deadline = Instant::now() + timeout;
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
         let drained = match master.read(&mut buffer) {
@@ -901,7 +952,7 @@ fn read_terminal_until(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => panic!("terminal read failed: {error}"),
         };
-        if predicate(&String::from_utf8_lossy(&output)) {
+        if predicate(output) {
             return;
         }
         if drained {
@@ -4670,6 +4721,87 @@ fn completed_frame(text: &str, check: impl Fn(&str) -> bool) -> bool {
         .skip(1)
         .filter_map(|frame| frame.split_once("\x1b[?2026l"))
         .any(|(frame, _)| check(frame))
+}
+
+#[track_caller]
+fn wait_for_synchronized_frame(
+    master: &mut File,
+    output: &mut Vec<u8>,
+    expected: &str,
+    mut check: impl FnMut(&str) -> bool,
+) {
+    // A previous read may already have received this frame.
+    if consume_synchronized_frames(output, &mut check) {
+        return;
+    }
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        expected,
+        output,
+        |output| consume_synchronized_frames(output, &mut check),
+        String::new,
+    );
+}
+
+fn consume_synchronized_frames(output: &mut Vec<u8>, mut check: impl FnMut(&str) -> bool) -> bool {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut consumed = 0;
+    let mut matched = false;
+    while let Some(begin) = output[consumed..]
+        .windows(BEGIN.len())
+        .position(|bytes| bytes == BEGIN)
+    {
+        let start = consumed + begin + BEGIN.len();
+        let Some(end) = output[start..]
+            .windows(END.len())
+            .position(|bytes| bytes == END)
+        else {
+            break;
+        };
+        let end = start + end;
+        consumed = end + END.len();
+        if check(&String::from_utf8_lossy(&output[start..end])) {
+            matched = true;
+            break;
+        }
+    }
+    output.drain(..consumed);
+    matched
+}
+
+fn synchronized_terminal_frames_preserve_unread_bytes() {
+    let wire = concat!(
+        "noise\x1b[?2026hwaiting\x1b[?2026l",
+        "\x1b[?2026h前\x1b[?2026l",
+        "\x1b[?2026hbefore settings\x1b[?2026l",
+        "\x1b[?2026h後\x1b[?2026l\x1b[?20",
+    )
+    .as_bytes();
+    for split in 0..=wire.len() {
+        let mut output = wire[..split].to_vec();
+        let mut seen = Vec::new();
+        let mut first = |frame: &str| {
+            seen.push(frame.to_owned());
+            frame == "前"
+        };
+        let already_read = consume_synchronized_frames(&mut output, &mut first);
+        output.extend_from_slice(&wire[split..]);
+        if !already_read {
+            assert!(consume_synchronized_frames(&mut output, first));
+        }
+        assert!(consume_synchronized_frames(&mut output, |frame| {
+            seen.push(frame.to_owned());
+            frame == "後"
+        }));
+        assert_eq!(
+            seen,
+            ["waiting", "前", "before settings", "後"],
+            "split at {split}"
+        );
+        assert_eq!(output, b"\x1b[?20", "split at {split}");
+    }
 }
 
 #[track_caller]
@@ -12822,6 +12954,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_runner_rechecks_exits_observed_during_poll,
         terminal_runner_preserves_interrupt_during_fail_fast,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
+        synchronized_terminal_frames_preserve_unread_bytes,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
