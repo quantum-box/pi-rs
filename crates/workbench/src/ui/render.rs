@@ -451,6 +451,7 @@ pub enum Entry {
         text: String,
     },
     Changelog(crate::changelog::Notice),
+    PackageUpdates(Vec<String>),
     Status(String),
     Warning(String),
     User(TranscriptMarkdown),
@@ -633,6 +634,34 @@ impl Entry {
                     "warning"
                 };
                 return wrap(&[Span::themed(text, theme, role)], width);
+            }
+            Self::PackageUpdates(packages) => {
+                let pad = usize::from(width >= 3);
+                let inner = width.saturating_sub(pad * 2).max(1);
+                let border = Line::themed(&"─".repeat(width.max(1)), theme, "warning");
+                let mut title = Span::themed("Package Updates Available", theme, "warning");
+                title.bold = true;
+                let mut lines = vec![Line::default(), border.clone()];
+                let mut body = wrap(&[title], inner);
+                body.extend(wrap(
+                    &[
+                        Span::themed("Package updates are available. Run ", theme, "muted"),
+                        Span::themed("pi update --extensions", theme, "accent"),
+                    ],
+                    inner,
+                ));
+                body.extend(wrap(&[Span::themed("Packages:", theme, "muted")], inner));
+                for name in packages {
+                    body.extend(wrap(&[Span::themed(format!("- {name}"), theme, "text")], inner));
+                }
+                if pad != 0 {
+                    for line in &mut body {
+                        line.spans.insert(0, Span::new(" ", Color::Reset));
+                    }
+                }
+                lines.extend(body);
+                lines.push(border);
+                return lines;
             }
             Self::Changelog(notice) => {
                 let border = Line::themed(&"─".repeat(inner), theme, "border");
@@ -8485,6 +8514,31 @@ mod tests {
                 assert_eq!(suffix.color, theme.color("mdLinkUrl"));
                 assert!(!suffix.underline && suffix.hyperlink.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn package_update_notice_uses_upstream_theme_roles() {
+        let entry = Entry::PackageUpdates(vec!["example.invalid/team/repo".into()]);
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            let lines = entry.render(&theme, 80, false, true, TranscriptOptions::default());
+            assert_eq!(lines[1].spans[0].text, "─".repeat(80));
+            assert_eq!(lines[1].spans[0].color, theme.color("warning"));
+            assert_eq!(lines.last().unwrap().spans, lines[1].spans);
+            let title = &lines[2].spans[1];
+            assert_eq!(title.text, "Package Updates Available");
+            assert_eq!(title.color, theme.color("warning"));
+            assert!(title.bold);
+            assert_eq!(lines[3].spans[1].color, theme.color("muted"));
+            assert_eq!(lines[3].spans[2].text, "pi update --extensions");
+            assert_eq!(lines[3].spans[2].color, theme.color("accent"));
+            assert_eq!(lines[4].spans[1].color, theme.color("muted"));
+            assert_eq!(lines[5].spans[1].text, "- example.invalid/team/repo");
+            assert_eq!(lines[5].spans[1].color, theme.color("text"));
         }
     }
 

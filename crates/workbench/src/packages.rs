@@ -42,6 +42,9 @@ use super::{Cli, config, output};
 #[path = "package_diagnostic.rs"]
 mod package_diagnostic;
 
+#[path = "package_update_notice.rs"]
+pub(crate) mod package_update_notice;
+
 #[derive(Clone, Subcommand)]
 pub enum PackageCommand {
     Install {

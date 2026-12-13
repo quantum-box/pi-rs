@@ -4341,8 +4341,24 @@ the project shadows a different revision of the same source. A project
 filters to the user install, so `pi update` updates the user source and skips
 the project declaration. Project declarations without a matching user package
 remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
-pi-rs has no separate package update availability check. Exact duplicate sources
-share a cache and update once. Startup refreshes transient command-line packages.
+Exact duplicate sources share a cache and update once. Startup refreshes
+transient command-line packages.
+
+The native TUI checks configured, installed, unpinned Git packages once at
+startup and displays the upstream warning and `pi update --extensions` hint.
+[Upstream's non-interactive SSH fix](https://github.com/earendil-works/pi/commit/f083a529f37e3db148c1a38d1a7b6bcf97ceedad)
+applies to its package availability check. The native check compares the
+cached commit with the declared remote's `HEAD`, matching native installs.
+It uses the user and trusted project settings after the startup trust decision,
+honors package precedence and offline mode, and skips transient, local, Cargo,
+pinned and invalid cache entries. Git probes use a ten-second
+overall deadline, at most four concurrent checks, and non-interactive Git and
+SSH. They require a matching cached origin and use the declared transport
+without Git configuration rewrites or HTTP redirects. Private remotes that
+require Git credential helpers or custom SSH configuration may be skipped.
+The notification shows repository names. Probe failures are silent. Session
+switches, trust changes, reload and exit cancel pending checks. The explicit
+update command, SDK and RPC retain their existing behavior.
 
 ### MCP reconnect checkpoint
 
