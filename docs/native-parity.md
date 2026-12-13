@@ -9812,7 +9812,8 @@ for queued inputs and inputs submitted by extensions. Executable extensions that
 do not advertise support for usage entries receive a source-entry placeholder
 in tree and compaction hooks, with the journal IDs and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
-selection or session shutdown. The native footer and `/session` include totals
+selection or session shutdown. RPC selection hooks can commit usage while MCP
+catalog discovery holds the prompt. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
 Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
 with the same note share a cache warming notice, including native and imported

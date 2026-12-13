@@ -1622,6 +1622,43 @@ fn write_loopback_response(mut socket: std::net::TcpStream, status: &str, mime: 
     );
 }
 
+#[cfg(unix)]
+fn mcp_selection_usage_hook(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let extension = root.join("mcp-selection-usage.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+if "--pi-rs-extension-v1" in sys.argv:
+    request = json.load(sys.stdin)
+    result = None
+    if request["type"] == "describe":
+        result = {"id":"mcp-selection-usage","dependencies":[],"commands":[],"tools":[],
+                  "lifecycle_hook":True,"model_selection_hook":True,"lifecycle_host_calls":True}
+    print(json.dumps({"version":1,"response":{"Ok":result}}))
+else:
+    frame = json.loads(sys.stdin.readline())
+    event = frame["request"]["event"]
+    if event["type"] == "thinking_level_select":
+        assert event == {"type":"thinking_level_select","previousLevel":"low","level":"high"}, event
+        assert frame["has_usage_records"]
+        usage = {"input":2,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":5,
+                 "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        record = {"kind":"fixture","provider":"fixture","model":"child",
+                  "note":"thinking during MCP discovery","usage":usage}
+        print(json.dumps({"type":"append_usage","record":record}), flush=True)
+        assert json.loads(sys.stdin.readline()) == {"Ok":None}
+        (pathlib.Path(os.environ["PI_RS_HOME"]) / "usage-acknowledged").touch()
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
 #[test]
 fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
     use std::net::TcpListener;
@@ -1711,25 +1748,33 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             }
         });
         let session = dir.path().join("session.jsonl");
-        let mut rpc = Rpc::start_configured(
-            dir.path(),
-            false,
-            true,
-            &[
-                "--offline",
-                "--no-skills",
-                "--endpoint",
-                &endpoint,
-                "--provider",
-                "fixture",
-                "--model",
-                "fixture-thinking",
-                "--thinking",
-                "low",
-                "--session",
-                session.to_str().unwrap(),
-            ],
-        );
+        #[cfg(unix)]
+        let extension = (gate == 2).then(|| mcp_selection_usage_hook(dir.path()));
+        #[cfg(not(unix))]
+        let extension: Option<std::path::PathBuf> = None;
+        let mut args = vec![
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-thinking",
+            "--thinking",
+            "low",
+            "--session",
+            session.to_str().unwrap(),
+        ];
+        if let Some(extension) = &extension {
+            args.extend([
+                "--tool-timeout-secs",
+                "1",
+                "--extension",
+                extension.to_str().unwrap(),
+            ]);
+        }
+        let mut rpc = Rpc::start_configured(dir.path(), false, true, &args);
         rpc.send(json!({"type":"prompt","id":"prompt","message":"run a tool"}));
         let count = waiting
             .recv_timeout(Duration::from_secs(7))
@@ -1747,6 +1792,10 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             usize::from(gate == 4),
             "unexpected model dispatch count for listing {gate}"
         );
+        if extension.is_some() {
+            // An unrelated write is already queued when the selection hook asks to record usage.
+            rpc.send(json!({"type":"set_session_name","id":"rename","name":"wait for MCP"}));
+        }
         rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
         if pipelined_shutdown {
             rpc.send(json!({"type":"shutdown","id":"shutdown"}));
@@ -1754,6 +1803,8 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut thinking = false;
         let mut saved = false;
+        let mut usage_appended = false;
+        let mut check_usage = extension.is_some();
         let result = loop {
             let event = match rpc
                 .events
@@ -1774,7 +1825,37 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
                 thinking = true;
                 if resume {
                     release.send(()).unwrap();
-                } else if !pipelined_shutdown {
+                } else if !pipelined_shutdown && extension.is_none() {
+                    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                }
+            }
+            if check_usage {
+                assert_ne!(event["type"], "extension_error", "{event}");
+                assert_ne!(
+                    event["id"], "rename",
+                    "rename overtook MCP discovery: {event}"
+                );
+                assert_ne!(event["id"], "prompt", "prompt left MCP discovery: {event}");
+                usage_appended |= event["type"] == "entry_appended"
+                    && event["entry"]["type"] == "usage"
+                    && event["entry"]["note"] == "thinking during MCP discovery";
+                if thinking && usage_appended {
+                    let acknowledged = dir.path().join("usage-acknowledged");
+                    while !acknowledged.exists() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "append_usage was not acknowledged"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let journal = pi_rs::Session::snapshot(&session).unwrap();
+                    assert_eq!(
+                        journal.name(),
+                        None,
+                        "rename was persisted before MCP finished"
+                    );
+                    assert_eq!(thinking_mcp_usage_count(&journal), 1);
+                    check_usage = false;
                     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
                 }
             }
@@ -1785,6 +1866,7 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             }
             if event["type"] == "response" && event["id"] == "shutdown" {
                 assert!(thinking, "shutdown overtook selection");
+                assert!(!check_usage, "shutdown overtook the usage acknowledgement");
                 assert_eq!(event["success"], true, "{event}");
                 break Ok(());
             }
@@ -1799,16 +1881,26 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             model_thread.join().unwrap();
         }
         assert!(rpc.child.wait().unwrap().success());
+        let journal = pi_rs::Session::snapshot(&session).unwrap();
         assert_eq!(
-            pi_rs::Session::snapshot(&session)
-                .unwrap()
-                .model_selection()
-                .unwrap()
-                .1
-                .as_deref(),
+            journal.model_selection().unwrap().1.as_deref(),
             Some("high")
         );
+        if extension.is_some() {
+            assert_eq!(thinking_mcp_usage_count(&journal), 1);
+        }
     }
+}
+
+fn thinking_mcp_usage_count(journal: &pi_rs::Session) -> usize {
+    journal
+        .records()
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.event, pi_rs::Event::UsageRecorded { record }
+                if record.note.as_deref() == Some("thinking during MCP discovery"))
+        })
+        .count()
 }
 
 #[cfg(unix)]

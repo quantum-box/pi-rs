@@ -9749,6 +9749,27 @@ impl AgentInput {
         run: &CancellationToken,
         callback: Option<&CancellationToken>,
     ) -> crate::ExtensionResult<()> {
+        Self::request_usage_with(record, session_id, run, callback, |input| async move {
+            inputs
+                .send(input)
+                .await
+                .map_err(|_| "session is closed".to_owned())
+        })
+        .await
+    }
+
+    /// Submit a usage request through a host-provided route to the journal owner.
+    #[doc(hidden)]
+    pub async fn request_usage_with<Fut>(
+        record: crate::UsageRecord,
+        session_id: Option<Uuid>,
+        run: &CancellationToken,
+        callback: Option<&CancellationToken>,
+        send: impl FnOnce(Self) -> Fut,
+    ) -> crate::ExtensionResult<()>
+    where
+        Fut: std::future::Future<Output = crate::ExtensionResult<()>>,
+    {
         let ended = async {
             tokio::select! {
                 _ = run.cancelled() => {}
@@ -9773,7 +9794,7 @@ impl AgentInput {
         tokio::select! {
             biased;
             _ = &mut ended => return Err("extension callback has ended".into()),
-            sent = inputs.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+            sent = send(input) => sent?,
         }
         tokio::select! {
             biased;
