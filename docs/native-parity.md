@@ -1087,10 +1087,22 @@ changes rerender the active presentation with the host theme. Live tool
 calls render progressively parsed arguments and execution updates render
 partial content before the committed result.
 
+Like Pi's [handler lookup](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L4630-L4632),
+`AgentSession::has_extension_handlers` and `Registry::has_extension_handlers`
+query declared subscriptions by exact event name without invoking handlers.
+Pi stores per-event callbacks. Rust uses the extension's opt-in flags,
+including grouped lifecycle events. The query excludes implicit legacy
+methods without flags and SDK broadcast receivers. Tool progress requires
+all three opt-ins on one extension, matching lifecycle dispatch.
+
 Rust SDK hosts can opt in to live `tool_execution_update` payloads with
 `AgentSession::subscribe_tool_progress()`. Direct and control-triggered runs
 forward the scheduler's partial results, including parent call IDs for nested
-tools. The bounded stream reports lag and closes with the session. Final tool
+tools. The Rust update also carries the journal operation ID so a delayed
+receiver can distinguish repeated provider call IDs. This extra identity is
+local to the SDK. Pi's [extension event fields](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L1453-L1461)
+and the native JSON and RPC projections stay unchanged.
+The bounded stream reports lag and closes with the session. Final tool
 results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
@@ -3316,8 +3328,16 @@ has no separate default timeout, while the caller's configured tool deadline
 continues to apply. A shell that exits while descendants hold its output pipes
 returns after both pipes close or 100 ms without further output. Output from
 an active descendant resets that idle period. Unlike Pi, pi-rs also caps the
-post-exit drain at two seconds to bound continuously writing descendants. Unit and CLI fixtures cover line/byte
-limits, file recovery, Unicode boundaries, timeout output and inherited pipes.
+post-exit drain at two seconds to bound continuously writing descendants.
+Paused-clock tests exercise that cap with ready readers and with output
+backpressure. Gated real-process fixtures check both shell paths across
+three idle windows, including stdout and stderr after exit, explicit
+timeout and process-group cleanup. A separate paused-clock fixture verifies
+the cancellation and timeout results after reaping the shell while a writer
+in another process group keeps supplying stdout and stderr. The test
+synchronizes each write and reaps the detached writer during cleanup.
+Unit and CLI fixtures also cover line and byte limits, file recovery and
+Unicode boundaries.
 
 If a local model shell exits before its timeout while background processes
 hold the output pipes open, the diagnostic includes the shell's exit code
@@ -5633,10 +5653,15 @@ selection and uses `off` when the branch has no explicit level.
 The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
-binding and emits only the thinking selection hook. Native journals preserve a
-binding ID so hosts can restore distinct clients for repeated selections at the
-same level. The SDK leaves global defaults to the host. Native RPC retains its
-host-managed capability and provider resolution.
+binding and emits the thinking selection hook. Like Pi's
+`thinking_level_changed`, the dedicated Rust SDK subscription publishes the
+committed effective level before selection hooks, including on model switches
+that change the level. Native journals preserve a binding ID so hosts can
+restore distinct clients for repeated selections at the same level. The SDK
+leaves global defaults to the host. Native RPC retains its host-managed
+capability and provider resolution.
+[Pi thinking-level change notification](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L2858-L2879)
+
 Native RPC acknowledges a thinking change after queueing its extension
 notification, including during streaming. Native selection callbacks run in
 mutation order, so a subsequent model callback waits for earlier thinking
@@ -6627,6 +6652,17 @@ cancellation remains independent of input preparation.
 The SDK tests cover handled and transformed queued input, image
 attachments, fork and checkout state, delivery mode during a run and
 clearing the resulting queue.
+
+The Rust SDK accepts an explicit input source through
+`AgentSession::prompt_with_source`, `SessionControl::steer_with_source` and
+`SessionControl::follow_up_with_source`. As in Pi, input hooks see that
+source before they handle or transform the input. The source is transient
+hook metadata. Committed input, attachments, queue modes and notifications
+follow the existing SDK paths. Pi defaults host input to interactive. The
+existing Rust SDK methods and submissions in a session's callback scope use
+`InputSource::Extension`.
+[Pi prompt input](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2281-L2298) ·
+[Pi steering and follow-ups](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2412-L2471)
 
 ### Active-run native custom messages
 
