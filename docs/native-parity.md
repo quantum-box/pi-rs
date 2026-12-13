@@ -3411,8 +3411,9 @@ In CLI arguments, the first `@` still marks a file attachment. Use
 As in Pi, a bare `@` is an attachment with an empty path, even after
 the prompt. The native reader rejects the resulting workspace directory
 because attachments must be regular files.
-[Pi attachment argument parsing](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/cli/args.ts#L289-L292)
-[Pi literal tool paths](https://github.com/earendil-works/pi/commit/7d0211f53adea9ec1e186267b157f946f497ea5a)
+[Pi attachment argument parsing](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/cli/args.ts#L289-L292),
+[Pi attachment file processing](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/cli/file-processor.ts#L24-L32)
+and [Pi tool path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/path-utils.ts#L40-L54).
 
 ### Streaming search checkpoint
 
@@ -7763,9 +7764,13 @@ Selecting a built-in `@` file completion removes the search trigger from
 the draft and keeps any `@` that belongs to the name, such as `@types`.
 The menu shows file names with their paths. Windows paths use forward slashes.
 Unix backslashes retain their filename meaning. A query such as `@ty` can match
-`@types` in the current search directory. Directory completions continue in the
-same token, including names such as `cfg=value/` and paths inside double
-quotes. Quoted Unix paths escape literal double quotes and backslashes.
+`@types` in the current search directory. Like Pi, file completion scans the
+current line up to the cursor, so an unmatched quote on another line has no
+effect. A closing double quote ends the quoted file token. An equals sign can
+introduce a token such as `mode=@file`. Pi-rs also supports literal equals
+signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
+the same token. Directory completions continue inside double quotes.
+Quoted Unix paths escape literal double quotes and backslashes.
 A directory symlink keeps its link name and gains a trailing slash, so
 completion continues through it. File symlinks and links whose target cannot
 be resolved use file completion. A file adds a separating space. A path such as
@@ -7777,9 +7782,11 @@ provider sees the trigger while completion
 continues. Leaving the token, submitting, replacing or recalling the draft,
 undoing, or changing providers clears that state. Extension-owned completion
 values continue to use the existing API, including a literal `@` in items
-returned directly by an extension. A wrapper can change `force` and still
-retain native file behavior by delegating for the same text and cursor and
-keeping the native value and token prefix. For a tracked built-in file
+returned directly by an extension. A wrapper can change `force` and retain
+native file behavior by delegating for the same text and cursor and keeping
+the native value and token prefix. The editor tracks the candidates actually
+returned by that fallback, including files that appear during the request.
+For a tracked built-in file
 selection, the editor uses the native edit range when the reply produces the
 same text and caret. This works when `AfterDelegate` returns the edit or
 returns `null` to pass it through. A quoted file consumes the search marker
@@ -7791,6 +7798,8 @@ collapsed pastes as boundaries for built-in and delegated fallback
 completion on the current draft. A removed `@` stops following the cursor
 across a paste marker, and a quote inside a collapsed paste stays in the
 payload. A visible closing quote still participates in completion.
+[Pi current-line completion](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L332-L353),
+[Pi file-token extraction](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L520-L535),
 [Pi paste storage](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L1249-L1266),
 [Pi completion view](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L2314-L2344),
 [Pi quote handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L433-L447).

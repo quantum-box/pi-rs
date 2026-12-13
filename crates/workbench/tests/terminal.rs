@@ -5351,6 +5351,56 @@ fn force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_mo
     }
 }
 
+fn delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='late-file', extension='theme-extension') is True
+    notify('Delegated file completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '猫 "unfinished\nmode=@"annual n':
+        assert not call['force']
+        # The initial fallback was computed before this file existed.
+        Path('annual notes.md').touch()
+        return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+    if call['method'] == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '@"annual n'
+        assert result['items'][0]['value'] == '@"annual notes.md"'
+        result['items'][0]['label'] = 'Late native candidate'
+        return result
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Delegated file completion ready",
+        );
+        write!(
+            master,
+            "\x1b[200~猫 \"unfinished\nmode=@\"annual \x1b[201~n"
+        )
+        .unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Late native candidate");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            r#"mode="annual notes.md" X"#,
+        );
+    }
+}
+
 fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -11979,6 +12029,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         accepted_absolute_file_bypasses_a_matching_extension_command_in_both_modes,
         matching_extension_literal_and_wrapped_native_file_keep_their_own_triggers_in_both_modes,
         force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_modes,
+        delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes,
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,

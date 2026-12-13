@@ -268,10 +268,11 @@ struct Chain<'a, F> {
     callback_timeout: std::time::Duration,
 }
 
-impl<F, Fut> Chain<'_, F>
+impl<F, Fut, P> Chain<'_, F>
 where
     F: Fn(AutocompleteCall) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
+    P: Send,
 {
     async fn invoke(
         &mut self,
@@ -295,14 +296,17 @@ where
         mut providers: &'a [AutocompleteCallback],
         call: &'a AutocompleteCall,
         use_fallback: bool,
-    ) -> futures_util::future::BoxFuture<'a, Option<(AutocompleteResolution, bool)>> {
+    ) -> futures_util::future::BoxFuture<'a, Option<(AutocompleteResolution, Option<P>)>>
+    where
+        P: 'a,
+    {
         Box::pin(async move {
             while let Some((provider, lower)) = providers.split_last() {
                 let Some(mut reply) = self.invoke(provider, call).await else {
                     providers = lower;
                     continue;
                 };
-                let mut reached_original_fallback = false;
+                let mut provenance = None;
                 loop {
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => (call.clone(), None),
@@ -313,7 +317,7 @@ where
                                     reply,
                                     used_original_fallback: false,
                                 },
-                                reached_original_fallback,
+                                provenance,
                             ));
                         }
                     };
@@ -327,11 +331,14 @@ where
                         ) => forwarded == draft,
                         _ => forwarded == *call,
                     };
-                    reached_original_fallback =
-                        same_origin && downstream.as_ref().is_some_and(|(_, reached)| *reached);
+                    let (downstream, source) = match downstream {
+                        Some((resolution, source)) => (Some(resolution), source),
+                        None => (None, None),
+                    };
+                    provenance = if same_origin { source } else { None };
                     let forwarded_result = downstream
                         .as_ref()
-                        .map(|(resolution, _)| &resolution.reply)
+                        .map(|resolution| &resolution.reply)
                         .filter(|result| !matches!(result, AutocompleteReply::Empty))
                         .cloned()
                         .map(Box::new);
@@ -356,9 +363,9 @@ where
                                 let used_original_fallback = forwarded == *call
                                     && downstream
                                         .as_ref()
-                                        .is_some_and(|(result, _)| result.used_original_fallback);
+                                        .is_some_and(|result| result.used_original_fallback);
                                 project_reply(
-                                    downstream.map(|(resolution, _)| resolution.reply),
+                                    downstream.map(|resolution| resolution.reply),
                                     &forwarded,
                                     call,
                                 )
@@ -369,11 +376,11 @@ where
                                             reply,
                                             used_original_fallback,
                                         },
-                                        reached_original_fallback,
+                                        provenance,
                                     )
                                 })
                             } else {
-                                downstream
+                                downstream.map(|resolution| (resolution, provenance))
                             };
                         }
                     }
@@ -382,14 +389,14 @@ where
             if use_fallback {
                 (self.fallback)(call.clone())
                     .await
-                    .filter(|reply| final_reply(reply, call))
-                    .map(|reply| {
+                    .filter(|(reply, _)| final_reply(reply, call))
+                    .map(|(reply, provenance)| {
                         (
                             AutocompleteResolution {
                                 reply,
                                 used_original_fallback: true,
                             },
-                            true,
+                            Some(provenance),
                         )
                     })
             } else {
@@ -491,24 +498,33 @@ impl Registry {
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
     {
-        self.autocomplete_resolution_with_provenance(providers, call, fallback, callback_timeout)
-            .await
-            .map(|(resolution, _)| resolution)
+        self.autocomplete_resolution_with_provenance(
+            providers,
+            call,
+            |call| {
+                let reply = fallback(call);
+                async move { reply.await.map(|reply| (reply, ())) }
+            },
+            callback_timeout,
+        )
+        .await
+        .map(|(resolution, _)| resolution)
     }
 
-    /// The terminal also needs to know whether the final delegation reached
-    /// the fallback for the original call, even if a wrapper decorated its reply.
+    /// Preserve host metadata from the fallback that produced the response,
+    /// even if a wrapper decorated it. Changing the draft drops that metadata.
     #[doc(hidden)]
-    pub async fn autocomplete_resolution_with_provenance<F, Fut>(
+    pub async fn autocomplete_resolution_with_provenance<F, Fut, P>(
         &self,
         providers: &[AutocompleteCallback],
         call: &AutocompleteCall,
         fallback: F,
         callback_timeout: std::time::Duration,
-    ) -> Option<(AutocompleteResolution, bool)>
+    ) -> Option<(AutocompleteResolution, Option<P>)>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
-        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+        Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
+        P: Send,
     {
         if !call.valid_input() || providers.len() > 32 {
             return None;
@@ -918,18 +934,28 @@ mod tests {
                     triggers: vec![],
                 })
                 .collect();
-            let (result, reached) = registry
+            let (result, source) = registry
                 .autocomplete_resolution_with_provenance(
                     &providers,
                     &call,
-                    |_| std::future::ready(Some(suggestions())),
+                    |call| std::future::ready(Some((suggestions(), call))),
                     std::time::Duration::from_millis(300),
                 )
                 .await
                 .unwrap();
             assert_eq!(result.reply, suggestions(), "{keys:?}");
             assert_eq!(result.used_original_fallback, legacy, "{keys:?}");
-            assert_eq!(reached, reached_original, "{keys:?}");
+            let mut expected_source = call.clone();
+            if keys.contains(&"force")
+                && let AutocompleteCall::GetSuggestions { force, .. } = &mut expected_source
+            {
+                *force = true;
+            }
+            assert_eq!(
+                source,
+                reached_original.then_some(expected_source),
+                "{keys:?}"
+            );
         }
     }
 }

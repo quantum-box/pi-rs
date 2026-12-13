@@ -438,11 +438,13 @@ impl Editor {
     }
 
     pub fn completion_prefix(&self) -> Option<(usize, &str)> {
-        let boundary = self.completion_boundary();
-        if boundary > 0 && boundary == self.cursor {
+        let paste_end = self.completion_boundary();
+        if paste_end > 0 && paste_end == self.cursor {
             return None;
         }
-        Some((boundary, &self.text[boundary..self.cursor]))
+        let visible = &self.text[paste_end..self.cursor];
+        let line_start = paste_end + visible.rfind('\n').map_or(0, |index| index + 1);
+        Some((line_start, &self.text[line_start..self.cursor]))
     }
 
     fn file_completion_token(&self) -> Option<(&FileCompletionTrigger, &str)> {

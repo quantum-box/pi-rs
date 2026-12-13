@@ -13110,7 +13110,7 @@ fn catalog_candidates(
     let token_offset = autocomplete::symbol_token_start(&prefix);
     let token = &prefix[token_offset..];
     let trigger = token.chars().next()?;
-    if trigger == '/' && !explicit && !autocomplete::slash_name(&prefix) {
+    if trigger == '/' && !explicit && (boundary != 0 || !autocomplete::slash_name(&prefix)) {
         return None;
     }
     let range = boundary + token_offset..boundary + prefix.len();

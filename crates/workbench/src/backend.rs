@@ -104,11 +104,15 @@ enum Request {
         providers: Vec<pi_rs::AutocompleteCallback>,
         call: pi_rs::AutocompleteCall,
         fallback: Option<pi_rs::AutocompleteReply>,
+        #[serde(default)]
+        fallback_is_native_files: bool,
     },
     AutocompleteFallback {
         id: Uuid,
         query: Uuid,
         reply: Option<pi_rs::AutocompleteReply>,
+        #[serde(default)]
+        native_files: bool,
     },
     CancelAutocomplete {
         id: Uuid,
@@ -2545,7 +2549,10 @@ impl TranscriptRenderRecord {
     }
 }
 
-type AutocompleteFallback = (Uuid, oneshot::Sender<Option<pi_rs::AutocompleteReply>>);
+type AutocompleteFallback = (
+    Uuid,
+    oneshot::Sender<Option<(pi_rs::AutocompleteReply, bool)>>,
+);
 
 struct AutocompleteTask {
     id: Uuid,
@@ -2561,15 +2568,16 @@ impl AutocompleteTask {
     }
 }
 
-async fn resolve_terminal_autocomplete<F, Fut>(
+async fn resolve_terminal_autocomplete<F, Fut, P>(
     registry: &pi_rs::Registry,
     providers: &[pi_rs::AutocompleteCallback],
     call: &pi_rs::AutocompleteCall,
     fallback: F,
-) -> Option<(pi_rs::AutocompleteResolution, bool)>
+) -> Option<(pi_rs::AutocompleteResolution, Option<P>)>
 where
     F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Option<pi_rs::AutocompleteReply>> + Send,
+    Fut: std::future::Future<Output = Option<(pi_rs::AutocompleteReply, P)>> + Send,
+    P: Send,
 {
     use std::time::Duration;
 
@@ -2898,6 +2906,7 @@ fn read_requests(
                     providers,
                     call,
                     fallback,
+                    fallback_is_native_files,
                 } => {
                     drop(autocomplete.take());
                     if !terminal_managed || providers.len() > 32 || !call.valid_input() {
@@ -2910,17 +2919,24 @@ fn read_requests(
                     let task = runtime.spawn(async move {
                         let fallback_for = |delegated: pi_rs::AutocompleteCall| {
                             let same = delegated == call;
-                            let fallback = same.then(|| fallback.clone()).flatten();
+                            let fallback = same
+                                .then(|| fallback.clone().map(|reply| (reply, fallback_is_native_files)))
+                                .flatten();
                             let replies = &replies;
                             async move {
-                                if same {
-                                    return fallback;
-                                }
-                                let query = Uuid::new_v4();
-                                let (send, receive) = oneshot::channel();
-                                *replies.lock().expect("autocomplete fallback") = Some((query, send));
-                                output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
-                                receive.await.ok().flatten()
+                                let response = if same {
+                                    fallback
+                                } else {
+                                    let query = Uuid::new_v4();
+                                    let (send, receive) = oneshot::channel();
+                                    *replies.lock().expect("autocomplete fallback") = Some((query, send));
+                                    output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
+                                    receive.await.ok().flatten()
+                                };
+                                response.map(|(reply, native_files)| {
+                                    let source = native_files.then(|| reply.clone());
+                                    (reply, source)
+                                })
                             }
                         };
                         let reply = resolve_terminal_autocomplete(
@@ -2930,12 +2946,17 @@ fn read_requests(
                             "type":"autocomplete_result", "id":id,
                             "reply":reply.as_ref().map(|(result, _)| &result.reply),
                             "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
-                            "original_fallback_reached":reply.as_ref().is_some_and(|(_, reached)| *reached),
+                            "native_file_suggestions":reply.as_ref().and_then(|(_, source)| source.as_ref()?.as_ref()),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });
                 }
-                Request::AutocompleteFallback { id, query, reply } => {
+                Request::AutocompleteFallback {
+                    id,
+                    query,
+                    reply,
+                    native_files,
+                } => {
                     if let Some(task) = &autocomplete
                         && task.id == id
                     {
@@ -2945,7 +2966,7 @@ fn read_requests(
                             .is_some_and(|(current, _)| *current == query)
                             && let Some((_, send)) = pending.take()
                         {
-                            let _ = send.send(reply);
+                            let _ = send.send(reply.map(|reply| (reply, native_files)));
                         }
                     }
                 }
