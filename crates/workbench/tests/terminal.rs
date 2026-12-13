@@ -627,8 +627,15 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         },
     );
 
+    let assert_prefix_absent = |frame: &str| {
+        assert!(
+            !frame.contains(HEAD),
+            "frame repeated the scrolled prefix: {frame:?}"
+        );
+    };
     master.write_all(b"/settings\r").unwrap();
     wait_for_synchronized_frame(&mut master, &mut output, "settings to open", |frame| {
+        assert_prefix_absent(frame);
         frame.contains("Auto-compact")
     });
     resize_widget_terminal(&master, &process, 18, RESIZED_COLUMNS);
@@ -637,27 +644,20 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         &mut output,
         "the transcript rebuild on resize",
         |frame| {
-            if !frame.contains("\x1b[3J") || !frame.contains("Auto-compact") {
+            let Some((before_clear, replay)) = frame.split_once("\x1b[3J") else {
+                assert_prefix_absent(frame);
                 return false;
-            }
-            assert_eq!(
-                frame.matches(HEAD).count(),
-                1,
-                "resize lost the live transcript"
-            );
+            };
+            assert!(frame.contains("Auto-compact"), "{frame:?}");
+            assert_prefix_absent(before_clear);
+            assert_eq!(replay.matches(HEAD).count(), 1, "{frame:?}");
             true
         },
     );
     master.write_all(b"\x1b").unwrap();
     wait_for_synchronized_frame(&mut master, &mut output, "settings to close", |frame| {
-        if frame.contains("Auto-compact") || !frame.contains(FIRST_TAIL) {
-            return false;
-        }
-        assert!(
-            !frame.contains(HEAD),
-            "closing the modal repeated the live prefix"
-        );
-        true
+        assert_prefix_absent(frame);
+        !frame.contains("Auto-compact") && frame.contains(FIRST_TAIL)
     });
 
     advance.send(()).unwrap();
@@ -680,10 +680,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
     );
 
     let assert_prefix_reused = |frame: &str| {
-        assert!(
-            !frame.contains(HEAD),
-            "final commit duplicated the streamed prefix: {frame:?}"
-        );
+        assert_prefix_absent(frame);
         assert!(
             !frame.contains("\x1b[3J"),
             "final commit rebuilt an unchanged prefix: {frame:?}"
@@ -705,6 +702,10 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
                 .lines()
                 .filter(|line| *line == idle_border.as_str())
                 .count() >= 2
+    });
+    consume_synchronized_frames(&mut output, |frame| {
+        assert_prefix_reused(frame);
+        false
     });
     server.join().unwrap();
 }
@@ -3742,7 +3743,9 @@ fn consume_synchronized_frames(output: &mut Vec<u8>, mut check: impl FnMut(&str)
 fn synchronized_terminal_frames_preserve_unread_bytes() {
     let wire = concat!(
         "noise\x1b[?2026hwaiting\x1b[?2026l",
-        "\x1b[?2026h前\x1b[?2026l\x1b[?2026h後\x1b[?2026l\x1b[?20",
+        "\x1b[?2026h前\x1b[?2026l",
+        "\x1b[?2026hbefore settings\x1b[?2026l",
+        "\x1b[?2026h後\x1b[?2026l\x1b[?20",
     )
     .as_bytes();
     for split in 0..=wire.len() {
@@ -3761,7 +3764,11 @@ fn synchronized_terminal_frames_preserve_unread_bytes() {
             seen.push(frame.to_owned());
             frame == "後"
         }));
-        assert_eq!(seen, ["waiting", "前", "後"], "split at {split}");
+        assert_eq!(
+            seen,
+            ["waiting", "前", "before settings", "後"],
+            "split at {split}"
+        );
         assert_eq!(output, b"\x1b[?20", "split at {split}");
     }
 }

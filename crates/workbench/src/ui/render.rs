@@ -4355,41 +4355,68 @@ mod tests {
             hyperlinks: true,
             ..Default::default()
         };
-        let entry = Entry::Assistant(
-            "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n\nafter\n\nfinal".into(),
-        );
-        let live = entry.render_streaming(
-            &theme,
-            96,
-            true,
-            options,
-            &mut StreamingMarkdownCache::default(),
-        );
-        let settled = {
-            let _budget = crate::ui::strike::expired_frame_budget();
-            entry.render(&theme, 96, false, true, options)
-        };
-        let text = live
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.text.as_str())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            text,
-            ["head", "", "before", "", "", "after", "", "final", ""]
-        );
-        assert_eq!(
-            live[0].spans[0].hyperlink.as_deref(),
-            Some("https://example.invalid/")
-        );
-        assert_eq!(
-            settled.iter().map(|line| &line.spans).collect::<Vec<_>>(),
-            live.iter().map(|line| &line.spans).collect::<Vec<_>>()
-        );
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n\nafter\n\nfinal",
+                &["head", "", "before", "", "", "after", "", "final", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/  \n",
+                    "  [unused]:\n  https://unused.invalid/  \nafter",
+                ),
+                &["head", "", "before", "", "after", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n",
+                    "  [REF]: https://ignored.invalid/  \n",
+                    "\n \n\n[unused]: https://unused.invalid/\n \n\nafter",
+                ),
+                &["head", "", "before", "", "", "", "after", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\n[ref]: https://example.invalid/\n\nbefore",
+                    "\n\n[REF]: https://ignored.invalid/\n\n\n \nafter",
+                ),
+                &["head", "", "", "before", "", "", "after", ""],
+            ),
+        ];
+        for (source, expected) in cases {
+            let entry = Entry::Assistant(source.into());
+            let live = entry.render_streaming(
+                &theme,
+                96,
+                true,
+                options,
+                &mut StreamingMarkdownCache::default(),
+            );
+            let settled = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                entry.render(&theme, 96, false, true, options)
+            };
+            let text = live
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(text, expected, "{source:?}");
+            assert_eq!(
+                live[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/"),
+                "{source:?}"
+            );
+            assert_eq!(
+                settled.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                live.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]

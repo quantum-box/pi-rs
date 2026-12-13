@@ -76,36 +76,71 @@ fn classify_gap(
     Some(output)
 }
 
-// Recover spacing between top-level paragraphs from the definitions already
-// collected by the fallback renderer, without retrying the block inventory.
+// Pulldown's definition span excludes the indentation and trailing spaces that
+// Marked consumes with the definition. Leave the line endings for classify_gap.
+fn reference_definition_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let start = include_line_indent(source, range.start);
+    let end = range.start + source[range.start..range.end].trim_end_matches('\n').len();
+    let trailing = source.as_bytes()[end..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    start..end + trailing
+}
+
+// Recover spacing between top-level paragraphs without retrying the block inventory.
 pub(super) fn reference_gap_blank_rows(
     source: &str,
     gap: Range<usize>,
     definitions: &[Range<usize>],
 ) -> Option<usize> {
     let source_gap = source.get(gap.clone())?;
+    if !source_gap.trim_start_matches([' ', '\t', '\n']).starts_with('[') {
+        return None;
+    }
     let first = definitions.partition_point(|definition| definition.start < gap.start);
     let mut definitions = definitions[first..]
         .iter()
         .take_while(|definition| definition.end <= gap.end)
         .map(|definition| {
-            let start = definition.start - gap.start;
-            let len = source[definition.clone()].trim_end_matches('\n').len();
-            start..start + len
+            reference_definition_range(
+                source_gap,
+                definition.start - gap.start..definition.end - gap.start,
+            )
         })
         .peekable();
-    definitions.peek()?;
-    let tokens = classify_gap(source_gap, definitions, true)?;
-    let spaces = tokens
-        .iter()
-        .filter(|token| token.kind == GapKind::Space)
+    if definitions.peek().is_some()
+        && let Some(tokens) = classify_gap(source_gap, definitions, true)
+    {
+        let spaces = tokens
+            .iter()
+            .filter(|token| token.kind == GapKind::Space)
+            .count();
+        let margin = tokens
+            .first()
+            .is_some_and(|token| token.kind == GapKind::Definition);
+        return Some(spaces + usize::from(margin));
+    }
+
+    // The reference map holds only the first occurrence of each label. Parse
+    // just this gap once to verify that the omitted text is all definitions.
+    // Paragraph gaps are disjoint. Duplicates separate blank runs even though
+    // they emit no token.
+    let mut parser = Parser::new_ext(source_gap, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS);
+    if parser.reference_definitions().iter().next().is_none() || parser.next().is_some() {
+        return None;
+    }
+    let mut blank = false;
+    let rows = source_gap
+        .split_inclusive('\n')
+        .filter(|line| {
+            let space = line.ends_with('\n') && line.trim_matches([' ', '\t', '\n']).is_empty();
+            let starts_run = space && !blank;
+            blank = space;
+            starts_run
+        })
         .count();
-    // The block renderer also adds a paragraph margin before a definition
-    // when there is no explicit space token there.
-    let margin = tokens
-        .first()
-        .is_some_and(|token| token.kind == GapKind::Definition);
-    Some(spaces + usize::from(margin))
+    Some(rows.max(1))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,18 +480,15 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
                 });
             let duplicate =
                 earlier_in_document || !seen_definitions.insert(unicase::UniCase::new(label));
-            let mut finish = from + span.end;
-            while finish > start && gap.as_bytes()[finish - 1] == b'\n' {
-                finish -= 1;
-            }
-            if finish <= start {
+            let range = reference_definition_range(gap, start..from + span.end);
+            if range.end <= start {
                 return None;
             }
-            definitions.push(start..finish);
+            from = range.end;
             if duplicate {
-                duplicate_definitions.push(start..finish);
+                duplicate_definitions.push(range.clone());
             }
-            from = finish;
+            definitions.push(range);
         }
         for token in classify_gap(gap, definitions, !result.is_empty())? {
             // Marked consumes duplicate definitions without emitting a def
