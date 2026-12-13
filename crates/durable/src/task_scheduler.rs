@@ -9771,6 +9771,12 @@ impl DetachedInvocation {
 struct WakeDefinitions {
     registry: Registry,
     failed_migrations: HashMap<Uuid, (Arc<()>, String)>,
+    foreground_dispatch_parent: Option<Uuid>,
+}
+
+fn foreground_dispatch_allowed(task: &Task, parent: Option<Uuid>) -> bool {
+    task.kind() != Some(crate::foreground_subagent::KIND)
+        || parent.is_none_or(|parent| task.owner() == &TaskOwner::Conversation(parent))
 }
 
 /// Task wake reader independent of the mutex held across handler execution.
@@ -9926,6 +9932,10 @@ impl WakeReader {
                 }
                 TaskState::Ready
                     if reason.is_none()
+                        && foreground_dispatch_allowed(
+                            task,
+                            definitions.foreground_dispatch_parent,
+                        )
                         && definitions.ancestors_available(
                             self.owner.store(),
                             task,
@@ -10214,6 +10224,9 @@ pub struct Scheduler {
     failure_fence: Arc<Mutex<()>>,
     wake_reader: WakeReader,
     registry: Registry,
+    // Only normal dispatch of this foreground kind is limited. Abort and
+    // settlement remain available across the whole store.
+    foreground_dispatch_parent: Option<Uuid>,
     validator: Option<crate::runtime::Harness>,
     cleanup_jobs: tokio::task::JoinSet<(Uuid, Result<bool, crate::runtime::Error>)>,
     cleanup_running: HashSet<Uuid>,
@@ -10270,6 +10283,19 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    pub(crate) fn restrict_foreground_dispatch(&mut self, parent: Uuid) -> Result<(), Error> {
+        self.wake_reader
+            .definitions
+            .write()
+            .map_err(|_| Error::Poisoned)?
+            .foreground_dispatch_parent = Some(parent);
+        self.foreground_dispatch_parent = Some(parent);
+        Ok(())
+    }
+
+    fn foreground_dispatch_allowed(&self, task: &Task) -> bool {
+        foreground_dispatch_allowed(task, self.foreground_dispatch_parent)
+    }
     pub(crate) fn cleanup_registry(&self) -> &Registry {
         &self.registry
     }
@@ -13095,6 +13121,7 @@ impl Scheduler {
         let tasks = self.ts().list()?;
         'candidate: for snapshot in &tasks {
             if snapshot.task.state() != &TaskState::Ready
+                || !self.foreground_dispatch_allowed(&snapshot.task)
                 || snapshot.task.abort_requested()
                 || self.blocked_reason(&snapshot.task).is_some()
                 || !self.sealed_identity_not_busy(&snapshot.task)
@@ -13474,6 +13501,7 @@ impl Scheduler {
             definitions: Arc::new(std::sync::RwLock::new(WakeDefinitions {
                 registry: registry.clone(),
                 failed_migrations: HashMap::new(),
+                foreground_dispatch_parent: None,
             })),
         };
         let mut scheduler = Self {
@@ -13482,6 +13510,7 @@ impl Scheduler {
             failure_fence: Arc::new(Mutex::new(())),
             wake_reader,
             registry,
+            foreground_dispatch_parent: None,
             validator: None,
             cleanup_jobs: tokio::task::JoinSet::new(),
             cleanup_running: HashSet::new(),
@@ -17822,6 +17851,7 @@ impl Scheduler {
             .iter()
             .find(|s| {
                 eligible(&s.task)
+                    && self.foreground_dispatch_allowed(&s.task)
                     && s.task.state() == &TaskState::Ready
                     && !s.task.abort_requested()
                     && self.blocked_reason(&s.task).is_none()

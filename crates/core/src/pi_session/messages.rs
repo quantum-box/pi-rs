@@ -1,0 +1,1022 @@
+//! Project the native session transcript into the Pi RPC message format.
+mod anthropic;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::{
+    Event, Invocation, Message, ModelMetadata, ModelRequest, Record, Session, Usage, UsageReport,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::wire;
+
+#[derive(Clone, Copy)]
+pub enum MetadataSource<'a> {
+    Session(&'a Session),
+    Snapshot(&'a BTreeMap<u64, Value>),
+}
+
+impl<'a> MetadataSource<'a> {
+    pub fn get(self, id: u64) -> Option<&'a Value> {
+        match self {
+            Self::Session(session) => session.record_metadata(id),
+            Self::Snapshot(metadata) => metadata.get(&id),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ModelIdentity<'a> {
+    provider: &'a str,
+    model: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct Finished<'a> {
+    metadata: &'a ModelMetadata,
+    usage: Option<Usage>,
+    failure: Option<crate::ModelFailure>,
+    record_id: u64,
+}
+
+pub fn pending_request(session: &Session) -> Option<Uuid> {
+    for record in session.branch().into_iter().rev() {
+        match &record.event {
+            Event::ModelRequested { request_id, .. } => return *request_id,
+            Event::Assistant { .. }
+            | Event::ModelFinished {
+                failure: Some(_), ..
+            } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn latest_compaction<'a>(branch: &[&'a Record]) -> Option<&'a Record> {
+    branch
+        .iter()
+        .rev()
+        .copied()
+        .find(|record| matches!(record.event, Event::Compacted { .. }))
+}
+
+fn display_only(record: &Record, compaction: Option<&Record>) -> bool {
+    match &record.event {
+        Event::SystemCheckpoint { .. } => compaction.is_none_or(|entry| record.id > entry.id),
+        Event::BashExecution { execution } if execution.exclude_from_context => {
+            let retain_from = compaction.and_then(|entry| match entry.event {
+                Event::Compacted { retain_from, .. } => Some(retain_from.unwrap_or(entry.id)),
+                _ => None,
+            });
+            retain_from.is_none_or(|retain| record.id >= retain)
+        }
+        _ => false,
+    }
+}
+
+fn additional_assistants<'a>(
+    session: &'a Session,
+    entries: &[(u64, Message)],
+) -> impl Iterator<Item = crate::AssistantTranscriptEntry<'a>> {
+    let projected: HashSet<_> = entries.iter().map(|(id, _)| *id).collect();
+    session
+        .assistant_transcript()
+        .into_iter()
+        .filter(move |entry| {
+            !projected.contains(&entry.record_id)
+                && (entry.stop_reason == Some("stop")
+                    || entry.is_edited()
+                    || matches!(
+                        session.records()[entry.record_id as usize - 1].event,
+                        Event::ModelFinished { .. }
+                    ))
+        })
+}
+
+pub fn count(session: &Session) -> usize {
+    let branch = session.branch();
+    let compaction = latest_compaction(&branch);
+    let entries = session.current_message_entries();
+    entries.len()
+        + additional_assistants(session, &entries).count()
+        + branch
+            .iter()
+            .filter(|record| display_only(record, compaction))
+            .count()
+        + usize::from(compaction.is_some_and(|record| {
+            matches!(
+                record.event,
+                Event::Compacted {
+                    system_prompt: Some(_),
+                    ..
+                }
+            )
+        }))
+}
+
+pub fn snapshot(session: &Session) -> (Vec<Value>, Vec<Message>) {
+    let branch = session.branch();
+    let entries = session.current_message_entries();
+    let mut projection = Projection::new(branch.iter().copied());
+    let mut imported_entries = HashMap::new();
+    let mut import = None;
+    let mut edits = HashMap::new();
+    let compaction = latest_compaction(&branch);
+    let additional: HashMap<_, _> = additional_assistants(session, &entries)
+        .map(|entry| (entry.record_id, entry))
+        .collect();
+    let mut has_imported_shell_error = false;
+    for record in &branch {
+        if let Event::SourceEntry { format, entry } = &record.event {
+            import = (format == "pi").then_some(entry);
+            has_imported_shell_error |= import.is_some_and(|entry| {
+                let message = &entry["message"];
+                message["role"] == "bashExecution" && message["fullOutputError"].is_string()
+            });
+        } else if let Some(source) = import
+            && !matches!(record.event, Event::ModelFinished { .. })
+        {
+            if matches_imported_message(source, &record.event) {
+                imported_entries.insert(record.id, source);
+            }
+            import = None;
+        }
+        if let Event::ContextEdited {
+            target,
+            replacement,
+        } = &record.event
+        {
+            edits.insert(*target, replacement);
+        }
+    }
+    if has_imported_shell_error {
+        projection.verified_pi_conversions =
+            session.validated_pi_conversion_counts().unwrap_or_default();
+    }
+    let mut extra_messages = branch
+        .into_iter()
+        .filter(|record| display_only(record, compaction) || additional.contains_key(&record.id))
+        .filter_map(|record| {
+            let value = match &record.event {
+                Event::ModelFinished { .. } if additional.contains_key(&record.id) => {
+                    let mut value = projection.turn_partial(session.records(), record)?;
+                    if let Some(replacement) = edits.get(&record.id) {
+                        match replacement {
+                            None => return None,
+                            Some(crate::ContextContent::Text(text)) => {
+                                value["content"] = json!([{"type":"text", "text":text}])
+                            }
+                            Some(crate::ContextContent::Blocks(blocks)) => {
+                                value["content"] = json!(blocks)
+                            }
+                        }
+                    }
+                    value
+                }
+                Event::Assistant { .. } => {
+                    // Tool-pair repair can elide an empty reply from model
+                    // context. Its original stop still matters in the transcript.
+                    let edited = edits.contains_key(&record.id);
+                    let message = Message::Assistant {
+                        content: additional.get(&record.id)?.text().into_owned(),
+                        calls: vec![],
+                        replay: None,
+                    };
+                    let value = projection.message(
+                        session.records(),
+                        record,
+                        &message,
+                        edited,
+                        Some(MetadataSource::Session(session)),
+                    );
+                    imported_entries
+                        .get(&record.id)
+                        .and_then(|source| {
+                            let mut imported = imported_message(
+                                source,
+                                &value,
+                                record.timestamp_millis().unwrap_or_default(),
+                                edited,
+                            )?;
+                            // An elided reply has no retained calls. Preserve
+                            // untouched text and thinking blocks verbatim.
+                            if !edited && let Some(blocks) = imported["content"].as_array_mut() {
+                                blocks.retain(|block| block["type"] != "toolCall");
+                            }
+                            Some(imported)
+                        })
+                        .unwrap_or(value)
+                }
+                Event::SystemCheckpoint {
+                    content,
+                    sections,
+                    tools_added,
+                    tools_removed,
+                } => imported_entries
+                    .get(&record.id)
+                    .and_then(|source| source.get("message"))
+                    .map(|message| normalize_system_message(message, record))
+                    .unwrap_or_else(|| {
+                        system_value(record, content, sections, tools_added, tools_removed)
+                    }),
+                _ => shell_message(
+                    session.records(),
+                    record,
+                    Some(MetadataSource::Session(session)),
+                    &projection.verified_pi_conversions,
+                )?,
+            };
+            Some((record.id, value))
+        })
+        .peekable();
+    let mut visible = Vec::with_capacity(entries.len());
+    let mut native = Vec::with_capacity(entries.len());
+    for (id, message) in entries {
+        let Some(record) = session.records().get(id.saturating_sub(1) as usize) else {
+            continue;
+        };
+        // Keep display-only messages out of an assistant/tool batch.
+        if !matches!(message, Message::Tool { .. })
+            && !matches!(record.event, Event::Compacted { .. })
+        {
+            while extra_messages
+                .peek()
+                .is_some_and(|(source, _)| *source < id)
+            {
+                visible.extend(extra_messages.next().map(|(_, value)| value));
+            }
+        }
+        let timestamp = record.timestamp_millis().unwrap_or_default();
+        let value = if let Event::Compacted {
+            summary,
+            system_prompt,
+            ..
+        } = &record.event
+        {
+            if let Some(system) = system_prompt {
+                let value = imported_entries
+                    .get(&id)
+                    .and_then(|source| source.get("systemMessage"))
+                    .map(|message| normalize_system_message(message, record))
+                    .unwrap_or_else(|| {
+                        system_value(
+                            record,
+                            &system.content,
+                            &system.sections,
+                            &system.tools,
+                            &[],
+                        )
+                    });
+                visible.push(value);
+            }
+            json!({"role":"compactionSummary","summary":summary,"tokensBefore":compaction_tokens(session, record),"timestamp":timestamp})
+        } else {
+            projection.message(
+                session.records(),
+                record,
+                &message,
+                edits.contains_key(&id),
+                Some(MetadataSource::Session(session)),
+            )
+        };
+        let value = imported_entries
+            .get(&id)
+            .filter(|source| source["type"] != "compaction")
+            .and_then(|source| imported_message(source, &value, timestamp, edits.contains_key(&id)))
+            .unwrap_or(value);
+        let mut value = value;
+        if matches!(record.event, Event::ImportedUnattributedToolResult { .. }) {
+            value["nativeUnattributed"] = json!(true);
+        }
+        visible.push(value);
+        native.push(message);
+    }
+    visible.extend(extra_messages.map(|(_, value)| value));
+    (visible, native)
+}
+
+fn normalize_system_message(message: &Value, record: &Record) -> Value {
+    let mut value = message.clone();
+    value["role"] = json!("system");
+    if value["content"].is_null() {
+        value["content"] = json!("");
+    }
+    if value["timestamp"].is_null() {
+        value["timestamp"] = json!(record.timestamp_millis().unwrap_or_default());
+    }
+    value
+}
+
+pub fn system_value(
+    record: &Record,
+    content: &str,
+    sections: &[(String, Option<String>)],
+    added: &[crate::ToolSpec],
+    removed: &[String],
+) -> Value {
+    let mut value = json!({"role":"system","content":content,"timestamp":record.timestamp_millis().unwrap_or_default()});
+    if !sections.is_empty() {
+        value["sections"] = Value::Object(
+            sections
+                .iter()
+                .map(|(name, text)| (name.clone(), json!(text)))
+                .collect(),
+        );
+    }
+    if !added.is_empty() {
+        value["toolsAdded"] = json!(added);
+    }
+    if !removed.is_empty() {
+        value["toolsRemoved"] =
+            Value::Array(removed.iter().map(|name| json!({"name":name})).collect());
+    }
+    value
+}
+
+#[derive(Default)]
+pub struct Projection {
+    requests: HashMap<Uuid, u64>,
+    finished: HashMap<Uuid, u64>,
+    models: HashMap<u64, u64>,
+    request_identities: HashMap<u64, u64>,
+    tools: HashMap<Uuid, (u64, usize)>,
+    verified_pi_conversions: BTreeMap<u64, u64>,
+}
+
+impl Projection {
+    pub fn new<'a>(records: impl IntoIterator<Item = &'a Record>) -> Self {
+        let mut projection = Self::default();
+        for record in records {
+            projection.record(record);
+        }
+        projection
+    }
+
+    pub fn record(&mut self, record: &Record) {
+        let identity = match &record.event {
+            Event::SourceEntry { format, .. } if format == "pi-rs:request-identity" => {
+                Some(record.id)
+            }
+            _ => record
+                .parent
+                .and_then(|parent| self.request_identities.get(&parent).copied()),
+        };
+        if let Some(identity) = identity {
+            self.request_identities.insert(record.id, identity);
+        }
+        let selected = if matches!(
+            record.event,
+            Event::ModelSelected { .. }
+                | Event::BranchModelSelected { .. }
+                | Event::BranchSummary {
+                    fallback_model: Some(_),
+                    ..
+                }
+        ) {
+            Some(record.id)
+        } else {
+            record
+                .parent
+                .and_then(|parent| self.models.get(&parent).copied())
+        };
+        if let Some(selected) = selected {
+            self.models.insert(record.id, selected);
+        }
+        match &record.event {
+            Event::ModelRequested {
+                request_id: Some(id),
+                ..
+            } => {
+                self.requests.insert(*id, record.id);
+            }
+            Event::ModelFinished { request_id, .. } => {
+                self.finished.insert(*request_id, record.id);
+            }
+            Event::Assistant { invocations, .. } => {
+                self.tools.extend(
+                    invocations
+                        .iter()
+                        .enumerate()
+                        .map(|(index, invocation)| (invocation.operation_id, (record.id, index))),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn selected<'a>(&self, records: &'a [Record], id: u64) -> Option<ModelIdentity<'a>> {
+        let model = self.models.get(&id)?;
+        match &records[*model as usize - 1].event {
+            Event::ModelSelected {
+                model, provider, ..
+            } => Some(ModelIdentity {
+                model,
+                provider: provider.as_deref().unwrap_or("ollama"),
+            }),
+            Event::BranchModelSelected {
+                model, provider, ..
+            } => Some(ModelIdentity { model, provider }),
+            Event::BranchSummary {
+                fallback_model: Some(selection),
+                ..
+            } => Some(ModelIdentity {
+                model: &selection.model,
+                provider: &selection.provider,
+            }),
+            _ => None,
+        }
+    }
+
+    fn requested<'a>(&self, records: &'a [Record], id: Uuid) -> Option<ModelIdentity<'a>> {
+        let request = *self.requests.get(&id)?;
+        let Event::ModelRequested { model, .. } = &records[request as usize - 1].event else {
+            return None;
+        };
+        let recorded_provider = self.request_provider(records, id);
+        Some(ModelIdentity {
+            model,
+            provider: recorded_provider
+                .or_else(|| {
+                    self.selected(records, request)
+                        .filter(|selected| {
+                            selected.model == model
+                                && legacy_provider_api(selected.provider).is_none()
+                        })
+                        .map(|selected| selected.provider)
+                })
+                .or_else(|| {
+                    self.finished(records, id)
+                        .and_then(|finished| finished.metadata.resolved_model.as_ref())
+                        .map(|identity| identity.provider.as_str())
+                })
+                .or_else(|| self.selected(records, request).map(|model| model.provider))
+                .unwrap_or("ollama"),
+        })
+    }
+
+    fn request_provider<'a>(&self, records: &'a [Record], id: Uuid) -> Option<&'a str> {
+        let request = *self.requests.get(&id)?;
+        let Event::ModelRequested { model, .. } = &records[request as usize - 1].event else {
+            return None;
+        };
+        self.request_identities
+            .get(&request)
+            .and_then(|id| records.get(*id as usize - 1))
+            .and_then(|record| match &record.event {
+                Event::SourceEntry { entry, .. } if entry["model"].as_str() == Some(model) => {
+                    entry["provider"].as_str()
+                }
+                _ => None,
+            })
+    }
+
+    fn finished<'a>(&self, records: &'a [Record], id: Uuid) -> Option<Finished<'a>> {
+        let request = self.finished.get(&id)?;
+        let Event::ModelFinished {
+            metadata,
+            usage,
+            failure,
+            ..
+        } = &records[*request as usize - 1].event
+        else {
+            return None;
+        };
+        let usage = match usage {
+            UsageReport::Measured { usage } => Some(*usage),
+            _ => None,
+        };
+        Some(Finished {
+            metadata,
+            usage,
+            failure: *failure,
+            record_id: *request,
+        })
+    }
+
+    fn invocation<'a>(&self, records: &'a [Record], id: &Uuid) -> Option<&'a Invocation> {
+        let (record, index) = self.tools.get(id)?;
+        let Event::Assistant { invocations, .. } = &records[*record as usize - 1].event else {
+            return None;
+        };
+        invocations.get(*index)
+    }
+
+    pub fn turn_partial(&self, records: &[Record], record: &Record) -> Option<Value> {
+        let failure = crate::turn_partial_failure(records, record)?;
+        let Event::ModelFinished {
+            request_id,
+            partial,
+            ..
+        } = &record.event
+        else {
+            return None;
+        };
+        let mut assistant_record = record.clone();
+        assistant_record.event = Event::Assistant {
+            content: partial.clone(),
+            invocations: Vec::new(),
+            usage: None,
+            request_id: Some(*request_id),
+        };
+        let message = Message::Assistant {
+            content: partial.clone(),
+            calls: Vec::new(),
+            replay: None,
+        };
+        let mut value = self.message(records, &assistant_record, &message, false, None);
+        value["stopReason"] = json!(crate::native_assistant_stop_reason(
+            None,
+            Some(failure),
+            false
+        ));
+        Some(value)
+    }
+
+    pub fn raw_message(
+        &self,
+        records: &[Record],
+        record: &Record,
+        metadata: Option<MetadataSource<'_>>,
+    ) -> Option<Value> {
+        let message = match &record.event {
+            Event::User { content, .. } => Message::User {
+                content: content.clone(),
+            },
+            Event::UserWithImages {
+                content, images, ..
+            } => Message::UserWithImages {
+                content: content.clone(),
+                images: images.clone(),
+            },
+            Event::CompactionSummaryMessage { summary, .. } => Message::User {
+                content: summary.clone(),
+            },
+            Event::Assistant {
+                content,
+                invocations,
+                ..
+            } => Message::Assistant {
+                content: content.clone(),
+                calls: invocations
+                    .iter()
+                    .map(|invocation| invocation.call.clone())
+                    .collect(),
+                replay: None,
+            },
+            Event::ToolFinished {
+                operation_id,
+                outcome,
+                ..
+            }
+            | Event::ToolReconciled {
+                operation_id,
+                outcome,
+            } => Message::Tool {
+                call_id: self.invocation(records, operation_id)?.call.id.clone(),
+                content: outcome.tool_content(),
+                is_error: outcome.is_error(),
+                is_structured: Some(outcome.is_structured()),
+            },
+            Event::BashExecution { .. } => {
+                return shell_message(records, record, metadata, &self.verified_pi_conversions);
+            }
+            Event::SystemCheckpoint { content, .. } => Message::System {
+                content: content.clone(),
+            },
+            _ => return None,
+        };
+        Some(self.message(records, record, &message, false, metadata))
+    }
+
+    pub fn message(
+        &self,
+        records: &[Record],
+        record: &Record,
+        message: &Message,
+        edited: bool,
+        metadata: Option<MetadataSource<'_>>,
+    ) -> Value {
+        let timestamp = record.timestamp_millis().unwrap_or_default();
+        if let Event::CustomMessage { message: custom }
+        | Event::CustomMessageDelivered {
+            message: custom, ..
+        } = &record.event
+        {
+            let content = if edited {
+                match message {
+                    Message::User { content } => json!(content),
+                    Message::UserWithImages { content, images } => {
+                        let mut blocks = Vec::new();
+                        if !content.is_empty() {
+                            blocks.push(json!({"type":"text", "text":content}));
+                        }
+                        blocks.extend(images.iter().map(|image| json!({"type":"image", "mimeType":image.mime_type, "data":image.data})));
+                        json!(blocks)
+                    }
+                    _ => json!(custom.content),
+                }
+            } else {
+                json!(custom.content)
+            };
+            let mut value = json!({"role":"custom", "customType":custom.custom_type, "content":content, "display":custom.display, "timestamp":timestamp});
+            if let Some(details) = &custom.details {
+                value["details"] = details.clone();
+            }
+            return value;
+        }
+        match message {
+            Message::System { content } => {
+                json!({"role":"system","content":content,"timestamp":timestamp})
+            }
+            Message::User { content } => match &record.event {
+                Event::BashExecution { .. } => {
+                    shell_message(records, record, metadata, &self.verified_pi_conversions)
+                        .expect("shell record")
+                }
+                Event::BranchSummary { summary, from, .. } => {
+                    json!({"role":"branchSummary","summary":summary,"fromId":from.map(|id| id.to_string()),"timestamp":timestamp})
+                }
+                Event::CompactionSummaryMessage {
+                    summary,
+                    tokens_before,
+                } => {
+                    json!({"role":"compactionSummary","summary":summary,"tokensBefore":tokens_before,"timestamp":timestamp})
+                }
+                _ => {
+                    json!({"role":"user","content":wire::user_content(content, &[]),"timestamp":timestamp})
+                }
+            },
+            Message::UserWithImages { content, images } => {
+                json!({"role":"user","content":wire::user_content(content, images),"timestamp":timestamp})
+            }
+            Message::Assistant {
+                content,
+                calls,
+                replay,
+            } => {
+                let (request, usage, has_calls) = match &record.event {
+                    Event::Assistant {
+                        request_id,
+                        usage,
+                        invocations,
+                        ..
+                    } => (*request_id, *usage, !invocations.is_empty()),
+                    _ => (None, None, !calls.is_empty()),
+                };
+                let finalized = request.and_then(|request| self.finished(records, request));
+                let model = request
+                    .and_then(|request| self.requested(records, request))
+                    .or_else(|| self.selected(records, record.id));
+                let replay_route = replay.as_ref().and_then(|replay| {
+                    let (api, rest) = replay.identity.provider.split_once(':')?;
+                    let (provider, _) = rest.split_once(':')?;
+                    matches!(api, "anthropic-messages" | "google-generative-ai")
+                        .then_some((api, provider))
+                });
+                let provider = replay_route
+                    .map(|(_, provider)| provider)
+                    .or_else(|| {
+                        replay
+                            .as_ref()
+                            .map(|replay| replay.identity.provider.as_str())
+                    })
+                    .or_else(|| {
+                        finalized.and_then(|entry| {
+                            entry
+                                .metadata
+                                .resolved_model
+                                .as_ref()
+                                .map(|identity| identity.provider.as_str())
+                        })
+                    })
+                    .or_else(|| model.map(|model| model.provider))
+                    .unwrap_or("ollama");
+                let provider = model
+                    .filter(|selected| legacy_provider_api(selected.provider).is_none())
+                    .map_or(provider, |selected| selected.provider);
+                let provider = request
+                    .and_then(|id| self.request_provider(records, id))
+                    .unwrap_or(provider);
+                let api = finalized
+                    .and_then(|entry| entry.metadata.provider_api.map(crate::ModelApi::as_str))
+                    .or_else(|| replay_route.map(|(api, _)| api))
+                    .unwrap_or_else(|| {
+                        legacy_provider_api(provider)
+                            .or_else(|| {
+                                replay.as_ref().and_then(|replay| {
+                                    legacy_provider_api(&replay.identity.provider)
+                                })
+                            })
+                            .or_else(|| {
+                                finalized
+                                    .and_then(|entry| entry.metadata.resolved_model.as_ref())
+                                    .and_then(|identity| legacy_provider_api(&identity.provider))
+                            })
+                            .unwrap_or_else(|| {
+                                if replay.as_deref().is_some_and(wire::is_pi_messages_replay) {
+                                    "pi-messages"
+                                } else {
+                                    "openai-completions"
+                                }
+                            })
+                    });
+                let model_id = model
+                    .filter(|model| !model.model.is_empty())
+                    .map(|model| model.model)
+                    .or_else(|| replay.as_ref().map(|replay| replay.identity.model.as_str()))
+                    .unwrap_or("");
+                let mut blocks = Vec::new();
+                if let Some(reasoning) =
+                    finalized.and_then(|entry| entry.metadata.reasoning.as_ref())
+                    && !edited
+                {
+                    blocks.push(json!({"type":"thinking","thinking":reasoning}));
+                }
+                if !content.is_empty() {
+                    blocks.push(json!({"type":"text","text":content}));
+                }
+                blocks.extend(calls.iter().map(wire::tool_call_value));
+                if !edited
+                    && api == "anthropic-messages"
+                    && let Some(projected) = replay.as_deref().and_then(|replay| {
+                        anthropic::blocks(
+                            replay,
+                            content,
+                            finalized.and_then(|entry| entry.metadata.reasoning.as_deref()),
+                            calls,
+                        )
+                    })
+                {
+                    blocks = projected;
+                }
+                if !edited
+                    && api == "anthropic-messages"
+                    && let Some(projected) = finalized
+                        .filter(|entry| entry.failure.is_none())
+                        .and_then(|entry| {
+                            metadata.and_then(|metadata| metadata.get(entry.record_id))
+                        })
+                        .and_then(|metadata| anthropic::display_blocks(metadata, content, calls))
+                {
+                    blocks = projected;
+                }
+                let stop = crate::native_assistant_stop_reason(
+                    finalized.and_then(|entry| entry.metadata.finish_reason.as_deref()),
+                    finalized.and_then(|entry| entry.failure),
+                    has_calls,
+                );
+                let empty = ModelMetadata::default();
+                let metadata = finalized.map_or(&empty, |entry| entry.metadata);
+                let usage = finalized
+                    .and_then(|entry| entry.usage)
+                    .or(usage)
+                    .unwrap_or_default();
+                let mut value = json!({
+                    "role":"assistant","content":blocks,"provider":provider,
+                    "api":api,
+                    "model":model_id,"timestamp":timestamp,"stopReason":stop,
+                    "usage":wire::usage_value(usage, metadata)
+                });
+                if !edited
+                    && let Some(effort) = replay.as_deref().and_then(|replay| match api {
+                        "openai-responses" => replay.openai_effort(),
+                        "anthropic-messages" => replay.anthropic_effort(),
+                        _ => None,
+                    })
+                {
+                    value["providerThinkingLevel"] = json!(effort);
+                }
+                if let Some(id) = &metadata.provider_request_id {
+                    value["responseId"] = json!(id);
+                }
+                if let Some(identity) = &metadata.resolved_model {
+                    value["responseModel"] = json!(identity.model);
+                }
+                if !metadata.diagnostics.is_empty() {
+                    value["diagnostics"] = json!(metadata.diagnostics);
+                }
+                value
+            }
+            Message::Tool {
+                call_id,
+                content,
+                is_error,
+                is_structured,
+            } => {
+                let operation = match &record.event {
+                    Event::ToolFinished {
+                        operation_id,
+                        outcome,
+                        ..
+                    }
+                    | Event::ToolReconciled {
+                        operation_id,
+                        outcome,
+                    } => Some((operation_id, outcome)),
+                    _ => None,
+                };
+                let name = operation
+                    .and_then(|(id, _)| self.invocation(records, id))
+                    .map_or("", |invocation| invocation.call.name.as_str());
+                let outcome = operation.map(|(_, outcome)| outcome);
+                let mut value = wire::tool_event_result_value(content, outcome, *is_structured);
+                if matches!(
+                    outcome,
+                    Some(crate::Outcome::TextResultWithStructuredContent { .. })
+                ) {
+                    value
+                        .as_object_mut()
+                        .expect("result object")
+                        .remove("structuredContent");
+                }
+                wire::add_codemode_usage(&mut value, name, outcome);
+                value["role"] = json!("toolResult");
+                value["toolCallId"] = json!(call_id);
+                value["toolName"] = json!(name);
+                value["timestamp"] = json!(timestamp);
+                value["isError"] = json!(outcome.map_or(*is_error, wire::tool_failed));
+                if let Some(duration_ms) =
+                    wire::tool_duration_ms(metadata.and_then(|source| source.get(record.id)))
+                {
+                    value["durationMs"] = json!(duration_ms);
+                }
+                value
+            }
+        }
+    }
+}
+
+fn matches_imported_message(source: &Value, event: &Event) -> bool {
+    let role = source["message"]["role"].as_str();
+    match event {
+        Event::User { .. } | Event::UserWithImages { .. } => {
+            source["type"] == "custom_message"
+                || matches!(
+                    role,
+                    Some("user" | "custom" | "hookMessage" | "branchSummary" | "compactionSummary")
+                )
+        }
+        Event::SystemCheckpoint { .. } => role == Some("system"),
+        Event::CustomMessage { .. } | Event::CustomMessageDelivered { .. } => {
+            matches!(role, Some("custom" | "hookMessage")) || source["type"] == "custom_message"
+        }
+        Event::Compacted { .. } => source["type"] == "compaction",
+        Event::BranchSummary { .. } => role == Some("branchSummary"),
+        Event::CompactionSummaryMessage { .. } => role == Some("compactionSummary"),
+        Event::Assistant { .. } => role == Some("assistant"),
+        Event::ToolFinished { .. } | Event::ToolReconciled { .. } => role == Some("toolResult"),
+        _ => false,
+    }
+}
+
+fn imported_message(
+    source: &Value,
+    projected: &Value,
+    timestamp: i64,
+    use_projected_content: bool,
+) -> Option<Value> {
+    let mut message = if source["type"] == "custom_message" {
+        let mut custom = json!({
+            "role":"custom","customType":source["customType"],
+            "content":source.get("content").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!([])),
+            "display":source["display"],"timestamp":timestamp
+        });
+        if let Some(details) = source.get("details") {
+            custom["details"] = details.clone();
+        }
+        custom
+    } else {
+        source.get("message")?.clone()
+    };
+    if use_projected_content || (message["role"] == "assistant" && message["content"].is_null()) {
+        message["content"] = projected["content"].clone();
+    }
+    Some(message)
+}
+
+fn shell_message(
+    records: &[Record],
+    record: &Record,
+    metadata: Option<MetadataSource<'_>>,
+    verified_pi_conversions: &BTreeMap<u64, u64>,
+) -> Option<Value> {
+    let Event::BashExecution { execution } = &record.event else {
+        return None;
+    };
+    let mut value = serde_json::to_value(execution).ok()?;
+    value["role"] = json!("bashExecution");
+    value["timestamp"] = json!(record.timestamp_millis().unwrap_or_default());
+    let error = metadata
+        .and_then(|source| source.get(record.id))
+        .and_then(|value| value["fullOutputError"].as_str())
+        .or_else(|| {
+            let parent = records.get(record.parent?.checked_sub(1)? as usize)?;
+            // A Pi shell entry converts into exactly one adjacent record.
+            // Later native children can share the same parent.
+            if parent.id.checked_add(1) != Some(record.id)
+                || verified_pi_conversions.get(&parent.id) != Some(&1)
+            {
+                return None;
+            }
+            match &parent.event {
+                Event::SourceEntry { format, entry }
+                    if format == "pi" && entry["message"]["role"] == "bashExecution" =>
+                {
+                    entry["message"]["fullOutputError"].as_str()
+                }
+                _ => None,
+            }
+        });
+    if let Some(error) = execution.output_save_error(error) {
+        value["fullOutputError"] = json!(error);
+    }
+    Some(value)
+}
+
+pub fn compaction_tokens(session: &Session, record: &Record) -> u64 {
+    if let Event::Compacted {
+        tokens_before: Some(tokens),
+        ..
+    } = &record.event
+    {
+        return *tokens;
+    }
+    let Some(parent) = record.parent else {
+        return 0;
+    };
+    let source = |id: u64| session.records().get(id.checked_sub(1)? as usize);
+    let previous = source(parent);
+    let imported = match previous {
+        Some(Record {
+            event: Event::ModelFinished { .. },
+            parent: Some(source_id),
+            ..
+        }) => source(*source_id),
+        record => record,
+    };
+    if let Some(Record {
+        event: Event::SourceEntry { entry, .. },
+        ..
+    }) = imported
+        && entry["type"] == "compaction"
+        && let Some(tokens) = entry["tokensBefore"].as_u64()
+    {
+        return tokens;
+    }
+    session.conversation_at(parent).map_or(0, |messages| {
+        crate::estimate_request_tokens(&ModelRequest {
+            model: String::new(),
+            messages,
+            tools: Vec::new(),
+            max_output_tokens: 0,
+        })
+    })
+}
+
+// Older records can lack a recorded API. Keep the historical wire projection
+// for the native built-in provider IDs. Explicit journal metadata takes precedence.
+pub fn legacy_provider_api(provider: &str) -> Option<&'static str> {
+    let provider = provider.to_ascii_lowercase();
+    Some(match provider.as_str() {
+        "anthropic" | "minimax" | "minimax-cn" | "vercel-ai-gateway" => "anthropic-messages",
+        "google" => "google-generative-ai",
+        "amazon-bedrock" => "bedrock-converse-stream",
+        "radius" => "pi-messages",
+        "openai" | "openai-chatgpt" | "xai" | "meta" => "openai-responses",
+        "google-vertex" => "google-vertex",
+        "mistral" => "mistral-conversations",
+        "azure" => "azure-openai-responses",
+        "openai-codex" => "openai-codex-responses",
+        "ollama"
+        | "ant-ling"
+        | "baseten"
+        | "cerebras"
+        | "cloudflare-ai-gateway"
+        | "cloudflare-workers-ai"
+        | "deepseek"
+        | "fireworks"
+        | "github-copilot"
+        | "groq"
+        | "huggingface"
+        | "kimi-coding"
+        | "moonshotai"
+        | "moonshotai-cn"
+        | "nvidia"
+        | "opencode"
+        | "opencode-go"
+        | "openrouter"
+        | "qwen-token-plan"
+        | "qwen-token-plan-cn"
+        | "qwen-token-plan-individual"
+        | "qwen-token-plan-individual-cn"
+        | "together"
+        | "xiaomi"
+        | "xiaomi-token-plan-cn"
+        | "xiaomi-token-plan-ams"
+        | "xiaomi-token-plan-sgp"
+        | "zai"
+        | "zai-coding-cn" => "openai-completions",
+        _ => return None,
+    })
+}
