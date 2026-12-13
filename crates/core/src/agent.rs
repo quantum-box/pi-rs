@@ -7137,15 +7137,26 @@ impl Agent<'_> {
             content.push_str("\n\nAdditional focus: ");
             content.push_str(instructions);
         }
-        let prepared = session.wait_with_live_model(observer, async {
-            tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) =>
-                result.map_err(|_| Error::Config("model preparation timed out".into()))?,
-        }
-        }).await
-        .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
+        let prepared = session
+            .wait_with_live_model(observer, async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::Cancelled),
+                    result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) => {
+                        result.unwrap_or_else(|_| Err(Error::Config("model preparation timed out".into())))
+                            .map_err(|error| {
+                                // The model can cancel and fail in the same poll.
+                                if cancel.is_cancelled() && !matches!(error, Error::Budget) {
+                                    Error::Cancelled
+                                } else {
+                                    error
+                                }
+                            })
+                    }
+                }
+            })
+            .await
+            .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
         let active = Agent {
             model: prepared.as_deref().unwrap_or(self.model),
             limits: self.limits.clone(),
@@ -12203,6 +12214,174 @@ mod tree_tests {
                     if format == "pi-rs:silent-overflow-skipped-v1"
                         && entry["summaryRequestId"] == serde_json::json!(failed_request)
             )));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_silent_summary_preparation() {
+        #[derive(Clone, Copy)]
+        enum PreparationFailure {
+            Model,
+            CompactionAbort,
+            RunAbort,
+            BudgetWithCompactionAbort,
+        }
+
+        struct FailingPreparation {
+            turn: SilentOverflowModel,
+            status: CompactionStatus,
+            cancel: CancellationToken,
+            failure: PreparationFailure,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for FailingPreparation {
+            async fn prepare_context<'a>(
+                &'a self,
+                request: &ModelRequest,
+            ) -> Result<Option<Arc<dyn Model + 'a>>> {
+                if !matches!(request.messages.last(), Some(Message::User { content })
+                    if content.starts_with("Summarize only this older conversation."))
+                {
+                    return Ok(None);
+                }
+                match self.failure {
+                    PreparationFailure::Model => {}
+                    PreparationFailure::CompactionAbort => self.status.abort_compaction(),
+                    PreparationFailure::RunAbort => self.cancel.cancel(),
+                    PreparationFailure::BudgetWithCompactionAbort => {
+                        self.status.abort_compaction();
+                        return Err(Error::Budget);
+                    }
+                }
+                Err(Error::Model("summary preparation failed".into()))
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                self.turn.stream(request).await
+            }
+        }
+
+        for failure in [
+            PreparationFailure::Model,
+            PreparationFailure::CompactionAbort,
+            PreparationFailure::RunAbort,
+            PreparationFailure::BudgetWithCompactionAbort,
+        ] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            seed_compaction_history(&mut session);
+            let cancel = CancellationToken::new();
+            let model = FailingPreparation {
+                turn: SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None),
+                status: session.compaction_status.clone(),
+                cancel: cancel.clone(),
+                failure,
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &Registry::default(),
+                system_prompt: "",
+                limits: Limits {
+                    context_window: Some(1000),
+                    model_requests: 2,
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                },
+            };
+            let (_sender, mut inputs) = mpsc::channel(1);
+            let mut failures = Vec::new();
+            let answer = agent
+                .run_with_events(
+                    &mut session,
+                    Some("new".into()),
+                    &mut inputs,
+                    &cancel,
+                    &mut |event| {
+                        if let AgentEvent::AutoCompaction {
+                            reason: crate::CompactionTrigger::Overflow,
+                            update:
+                                AutoCompactionUpdate::Failed {
+                                    aborted,
+                                    error_message,
+                                },
+                        } = event
+                        {
+                            failures.push((*aborted, error_message.clone()));
+                        }
+                    },
+                )
+                .await;
+            let (aborted, message, pending) = match failure {
+                PreparationFailure::Model => {
+                    // The ordinary silent-overflow fallback still returns the saved answer.
+                    assert_eq!(answer.unwrap(), "answer");
+                    (
+                        false,
+                        Some("Context overflow recovery failed: model: summary preparation failed"),
+                        false,
+                    )
+                }
+                PreparationFailure::CompactionAbort => {
+                    assert_eq!(answer.unwrap(), "answer");
+                    (true, None, false)
+                }
+                PreparationFailure::RunAbort => {
+                    assert!(matches!(answer, Err(Error::Cancelled)), "{answer:?}");
+                    (true, None, true)
+                }
+                PreparationFailure::BudgetWithCompactionAbort => {
+                    assert!(matches!(answer, Err(Error::Budget)), "{answer:?}");
+                    (
+                        false,
+                        Some("Context overflow recovery failed: execution budget exhausted"),
+                        true,
+                    )
+                }
+            };
+            assert_eq!(failures, [(aborted, message.map(str::to_owned))]);
+            assert_eq!(model.turn.0.load(Ordering::SeqCst), 1);
+            assert!(!model.status.is_compacting());
+
+            let mut reopened = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(reopened.last_assistant_text().as_deref(), Some("answer"));
+            assert_eq!(resumable_compaction_run(&reopened).is_some(), pending);
+            assert_eq!(
+                reopened.records().iter().any(|record| matches!(
+                    &record.event,
+                    Event::SourceEntry { format, entry }
+                        if format == "pi-rs:silent-overflow-skipped-v1"
+                            && entry["summaryRequestId"].is_null()
+                )),
+                !pending
+            );
+
+            let next_model = TurnModel(std::sync::atomic::AtomicUsize::new(0));
+            let next_agent = Agent {
+                model: &next_model,
+                limits: Limits::default(),
+                ..agent
+            };
+            let next = next_agent
+                .run(
+                    &mut reopened,
+                    Some("next".into()),
+                    &mut inputs,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await;
+            if pending {
+                assert!(
+                    matches!(next, Err(Error::Session(message)) if message.contains("must be resumed"))
+                );
+            } else {
+                assert_eq!(next.unwrap(), "answer");
+            }
         }
     }
 
