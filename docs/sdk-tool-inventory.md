@@ -7,6 +7,25 @@ selected for model advertisement. Request hooks can alter a particular request.
 Results are ordered by tool name and include inactive tools. Inactive tools remain registered for nested calls, which are still
 subject to host policy; the `active` flag is not an authorization decision.
 
+For a tool picker, use `AgentSession::active_tool_names()` for model
+advertisement and `AgentSession::callable_tool_names()` for the configured
+nested-call inventory. The latter follows `ToolHost::tools()` in tool-name
+order and avoids cloning the input schemas. This covers Pi's
+[`getCallableToolNames()`][pi-callable] use case. [Pi's exposure
+rules][pi-exposure] include active direct tools and every Codemode or deferred
+tool. Native keeps registered tools callable when the host changes the active
+selection, including tools that opt out of model declarations. The existing
+host policy and argument checks still run on every call.
+
+`script_output_schemas()` returns the declared JSON output schemas for
+programmatic calls, keyed by tool name. The map omits tools with no declared
+schema. Both queries are also available on `Registry`. The schema query invokes
+each tool's `Tool::script_output_schema()` just as the turn scheduler does.
+A Tauri host can convert each shared value with `Arc::unwrap_or_clone` before
+serializing its response. The fixture's test-only `tool_inventory` command
+demonstrates this for an inactive tool. A host chooses which metadata it
+exposes to its WebView.
+
 Use `Registry::registered_tool(name)` or `AgentSession::registered_tool(name)`
 to inspect a single entry. These methods match the exact registered name,
 include inactive tools, and return `None` for unknown names. This is the Rust
@@ -29,4 +48,6 @@ transient, have the usual broadcast lag behavior, and can contain private source
 paths. They are not an idle or current-state query. Existing `tools()` callers
 continue to receive bare schemas.
 
+[pi-callable]: https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/core/agent-session.ts#L1617-L1631
+[pi-exposure]: https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/core/agent-session.ts#L1694-L1703
 [pi-tool-definition]: https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L1597-L1599
