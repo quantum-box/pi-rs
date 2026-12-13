@@ -624,13 +624,71 @@ struct SessionEvents {
 pub(crate) struct RunEventSinks {
     pub(crate) model_tool_calls: ModelToolCallSink,
     settlements: broadcast::WeakSender<RunSettlement>,
+    input_branch: Arc<Mutex<CancellationToken>>,
 }
 
 impl RunEventSinks {
+    pub(crate) fn pause_branch_input(&self) -> BranchInputPause<'_> {
+        self.input_branch.lock().expect("input branch").cancel();
+        BranchInputPause(&self.input_branch)
+    }
+
     pub(crate) fn publish_settlement(&self, settlement: RunSettlement) {
         if let Some(sender) = self.settlements.upgrade() {
             let _ = sender.send(settlement);
         }
+    }
+}
+
+pub(crate) struct BranchInputPause<'a>(&'a Mutex<CancellationToken>);
+
+impl Drop for BranchInputPause<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().expect("input branch") = CancellationToken::new();
+    }
+}
+
+// Channel admission is synchronous once there is capacity. A checkout closes
+// this admission before draining, and reopens it after publishing the new state.
+#[derive(Clone)]
+pub(crate) struct BranchInput {
+    gate: Arc<Mutex<CancellationToken>>,
+    token: CancellationToken,
+}
+
+impl BranchInput {
+    fn capture(gate: &Arc<Mutex<CancellationToken>>) -> Self {
+        Self {
+            gate: gate.clone(),
+            token: gate.lock().expect("input branch").clone(),
+        }
+    }
+
+    fn changed() -> Error {
+        Error::Session("tree handoff interrupted input before it was queued".into())
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.token.is_cancelled() {
+            return Err(Self::changed());
+        }
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        sender: &mpsc::Sender<crate::AgentInput>,
+        input: crate::AgentInput,
+    ) -> Result<()> {
+        let permit = tokio::select! {
+            biased;
+            _ = self.token.cancelled() => return Err(Self::changed()),
+            permit = sender.reserve() => permit.map_err(|_| Error::Config("session is closed".into()))?,
+        };
+        let _gate = self.gate.lock().expect("input branch");
+        self.check()?;
+        permit.send(input);
+        Ok(())
     }
 }
 
@@ -1713,6 +1771,7 @@ pub(crate) struct InputMessageHost {
     pub(crate) input: mpsc::Sender<crate::AgentInput>,
     pub(crate) session_id: Option<Uuid>,
     pub(crate) custom_messages: bool,
+    pub(crate) branch_input: Option<BranchInput>,
     pub(crate) run: CancellationToken,
     pub(crate) callback: Option<CancellationToken>,
 }
@@ -1743,6 +1802,7 @@ impl crate::ToolHost for InputMessageHost {
             input: self.input.clone(),
             session_id: self.session_id,
             custom_messages: self.custom_messages,
+            branch_input: self.branch_input.clone(),
             run: self.run.clone(),
             callback: Some(lifetime),
         }))
@@ -1791,17 +1851,25 @@ impl crate::ToolHost for InputMessageHost {
             delivery
         };
         let (reply, receive) = tokio::sync::oneshot::channel();
-        self.input
-            .send(crate::AgentInput::EnqueueCustom {
-                message: crate::QueuedCustomMessage {
-                    id: Uuid::new_v4(),
-                    message,
-                    delivery,
-                },
-                reply,
-            })
-            .await
-            .map_err(|_| "session is closed".to_owned())?;
+        let input = crate::AgentInput::EnqueueCustom {
+            message: crate::QueuedCustomMessage {
+                id: Uuid::new_v4(),
+                message,
+                delivery,
+            },
+            reply,
+        };
+        if let Some(branch) = &self.branch_input {
+            branch
+                .send(&self.input, input)
+                .await
+                .map_err(|error| error.to_string())?;
+        } else {
+            self.input
+                .send(input)
+                .await
+                .map_err(|_| "session is closed".to_owned())?;
+        }
         receive
             .await
             .map_err(|_| "custom message response lost".to_owned())?
@@ -2151,55 +2219,62 @@ impl SessionControl {
         if let Some(scope) = child {
             return self.enqueue_child(message, scope).await;
         }
-        let order = self.input_order.acquire().await?;
+        let branch = BranchInput::capture(
+            &self
+                .events
+                .upgrade()
+                .ok_or_else(|| Error::Config("session is closed".into()))?
+                .runs
+                .input_branch,
+        );
+        let order = tokio::select! {
+            biased;
+            _ = branch.token.cancelled() => return Err(BranchInput::changed()),
+            order = self.input_order.acquire() => order?,
+        };
         if self.owner.closed.is_cancelled() || self.input.is_closed() {
             return Err(Error::Config("session is closed".into()));
         }
+        branch.check()?;
         let hooks = self.input_hooks.lock().expect("SDK input hooks").clone();
         if !hooks.extensions.is_empty() {
-            let active_token = self.active.lock().expect("session control").clone();
-            let streaming = active_token
-                .as_ref()
-                .is_some_and(|token| !token.is_cancelled());
-            if !streaming {
+            let active = self.active.lock().expect("session control").clone();
+            let Some(active) = active.filter(|token| !token.is_cancelled()) else {
                 return self.enqueue_idle(message, source, hooks, order).await;
-            }
+            };
             let event = crate::InputEvent {
                 text: message.input.content,
                 images: message.images,
                 source,
-                streaming_behavior: streaming.then_some(kind),
+                streaming_behavior: Some(kind),
             };
+            let host = Arc::new(InputMessageHost {
+                input: self.input.clone(),
+                classifier: hooks.classifier.clone(),
+                session_id: None,
+                custom_messages: true,
+                branch_input: Some(branch.clone()),
+                run: active.as_ref().clone(),
+                callback: None,
+            });
             let prepared = tokio::select! {
                 biased;
                 _ = self.input.closed() => return Err(Error::Config("session is closed".into())),
-                _ = active_token.as_ref().expect("active operation").cancelled() => return Err(Error::Cancelled),
-                result = async {
-                    if streaming {
-                        crate::extension::prepare_input_with_host(&hooks.extensions, event, &hooks.states, Arc::new(InputMessageHost {
-                            input: self.input.clone(),
-                            classifier: hooks.classifier.clone(),
-                            session_id: None,
-                            custom_messages: true,
-                            run: active_token.as_deref().expect("active operation").clone(),
-                            callback: None,
-                        })).await
-                    } else {
-                        crate::extension::prepare_input(&hooks.extensions, event, &hooks.states).await
-                    }
-                } => result?,
+                _ = branch.token.cancelled() => return Err(BranchInput::changed()),
+                _ = active.cancelled() => return Err(Error::Cancelled),
+                result = crate::extension::prepare_input_with_host_scoped(
+                    &hooks.extensions, event, &hooks.states, host, &branch.token
+                ) => result?,
             };
             let Some(prepared) = prepared else {
+                branch.check()?;
                 return Ok(id);
             };
             message.input.content = prepared.text;
             message.images = prepared.images;
             message.validate()?;
         }
-        self.input
-            .send(message.into())
-            .await
-            .map_err(|_| Error::Config("session is closed".into()))?;
+        branch.send(&self.input, message.into()).await?;
         Ok(id)
     }
     async fn enqueue_child(
@@ -2704,6 +2779,7 @@ impl SessionControl {
                         classifier: registry.classifier.clone(),
                         session_id: None,
                         custom_messages: true,
+                        branch_input: None,
                         run: run.expect("active operation acknowledged rename"),
                         callback: None,
                     })
@@ -3259,6 +3335,7 @@ impl SessionBuilder {
             runs: RunEventSinks {
                 model_tool_calls: model_tool_calls.downgrade(),
                 settlements: run_settlements.downgrade(),
+                input_branch: Arc::new(Mutex::new(CancellationToken::new())),
             },
         });
         let weak_events = Arc::downgrade(&events);
@@ -7610,6 +7687,7 @@ mod tests {
             input,
             session_id: None,
             custom_messages: true,
+            branch_input: None,
             run: active.clone(),
             callback: None,
         };
@@ -9205,7 +9283,7 @@ mod tests {
             journal.select_cycled_model(&selected, true).unwrap();
             let return_to = journal.head();
             journal
-                .begin_tree_trigger_handoff(id, |_| Ok(()))
+                .begin_tree_trigger_handoff(id, None, |_| Ok(()))
                 .unwrap()
                 .unwrap();
             let session_id = journal.session_id();
@@ -14173,7 +14251,7 @@ mod tests {
         let branch_b = journal.head();
         assert!(
             journal
-                .begin_tree_trigger_handoff(run_id, |_| Ok(()))
+                .begin_tree_trigger_handoff(run_id, None, |_| Ok(()))
                 .unwrap()
                 .is_some()
         );
@@ -14259,7 +14337,7 @@ mod tests {
             let branch_b = journal.head();
             assert!(
                 journal
-                    .begin_tree_trigger_handoff(run_id, |_| Ok(()))
+                    .begin_tree_trigger_handoff(run_id, None, |_| Ok(()))
                     .unwrap()
                     .is_some()
             );
@@ -19311,9 +19389,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tree_handoff_rejects_input_waiting_for_channel_capacity() {
+        use futures_util::FutureExt;
+
+        let session = SessionBuilder::new(Arc::new(NamedBranchModel("fixture")), "fixture")
+            .in_memory()
+            .unwrap();
+        let events = &session.events.as_ref().unwrap().runs;
+        let branch = BranchInput::capture(&events.input_branch);
+        let (sender, mut receiver) = mpsc::channel(1);
+        assert!(
+            sender
+                .try_send(QueuedInput::from("accepted".to_owned()).into())
+                .is_ok()
+        );
+        let mut waiting = Box::pin(branch.send(
+            &sender,
+            QueuedInput::from("still waiting".to_owned()).into(),
+        ));
+        assert!(
+            tokio::task::unconstrained(waiting.as_mut())
+                .now_or_never()
+                .is_none()
+        );
+
+        let pause = events.pause_branch_input();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::AgentInput::Message(message)) if message.input.content == "accepted"
+        ));
+        drop(pause);
+
+        assert!(matches!(
+            waiting.await,
+            Err(Error::Session(message)) if message == "tree handoff interrupted input before it was queued"
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
     async fn steering_stays_on_its_side_of_a_settled_hook_handoff() {
         use futures_util::FutureExt;
 
+        #[derive(Default)]
+        struct DelayInput {
+            selected: tokio::sync::Notify,
+            child: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for DelayInput {
+            fn id(&self) -> &str {
+                "delay-handoff-input"
+            }
+
+            fn handles_input(&self) -> bool {
+                true
+            }
+
+            async fn input(
+                &self,
+                event: &crate::InputEvent,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::InputAction> {
+                match event.text.as_str() {
+                    "delayed selected steering" => self.selected.notified().await,
+                    "delayed child follow-up" => self.child.notified().await,
+                    _ => {}
+                }
+                Ok(crate::InputAction::Continue)
+            }
+        }
+
+        let delay = Arc::new(DelayInput::default());
         let mut journal = Session::with_store(MemoryStore::default()).unwrap();
         let (parent, selected) = seed_settled_handoff(&mut journal, None);
         let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
@@ -19324,11 +19475,16 @@ mod tests {
                 fired: std::sync::atomic::AtomicBool::new(false),
             }))
             .unwrap()
+            .extension(delay.clone())
+            .unwrap()
             .build(journal)
             .unwrap();
         let control = session.controls();
+        let mut delayed_selected = Box::pin(control.steer("delayed selected steering"));
+        let mut delayed_child = Box::pin(control.follow_up("delayed child follow-up"));
         let mut checkout = selected;
         let mut selected_input = None;
+        let mut child_input = None;
         let mut child_steering_seen = false;
         // Run the pending parent with an observer instead of draining it during startup.
         session
@@ -19336,6 +19492,27 @@ mod tests {
                 Notification::Committed(record) => {
                     if let crate::Event::Checkout { target } = record.event {
                         checkout = target;
+                    }
+                    if record.run_id.is_some_and(|id| id != parent)
+                        && matches!(
+                            record.event,
+                            crate::Event::Run {
+                                state: crate::RunState::Completed,
+                                ..
+                            }
+                        )
+                    {
+                        child_input = Some(
+                            tokio::task::unconstrained(control.follow_up("late child follow-up"))
+                                .now_or_never()
+                                .expect("follow-up fits in the input channel")
+                                .unwrap(),
+                        );
+                        assert!(
+                            tokio::task::unconstrained(delayed_child.as_mut())
+                                .now_or_never()
+                                .is_none()
+                        );
                     }
                 }
                 Notification::RunEnded { run_id, .. } if run_id == parent => {
@@ -19346,18 +19523,38 @@ mod tests {
                             .expect("steering fits in the input channel")
                             .unwrap(),
                     );
+                    assert!(
+                        tokio::task::unconstrained(delayed_selected.as_mut())
+                            .now_or_never()
+                            .is_none()
+                    );
                 }
                 Notification::RunStarted { run_id } if run_id != parent => {
                     assert_ne!(checkout, selected);
+                    delay.selected.notify_one();
+                    assert!(matches!(
+                        tokio::task::unconstrained(delayed_selected.as_mut()).now_or_never(),
+                        Some(Err(Error::Session(message)))
+                            if message == "tree handoff interrupted input before it was queued"
+                    ));
                     tokio::task::unconstrained(control.steer("child steering"))
                         .now_or_never()
                         .expect("steering fits in the input channel")
                         .unwrap();
                 }
+                Notification::RunEnded { .. } => {
+                    delay.child.notify_one();
+                    assert!(matches!(
+                        tokio::task::unconstrained(delayed_child.as_mut()).now_or_never(),
+                        Some(Err(Error::Session(message)))
+                            if message == "tree handoff interrupted input before it was queued"
+                    ));
+                }
                 Notification::Request(request) => {
                     for message in &request.messages {
                         if let Message::User { content } = message {
                             assert_ne!(content, "selected steering");
+                            assert_ne!(content, "delayed selected steering");
                             if content == "child steering" {
                                 assert_eq!(request.model, "model-A");
                                 child_steering_seen = true;
@@ -19377,6 +19574,24 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].input.id, selected_input.unwrap());
         assert_eq!(queued[0].input.content, "selected steering");
+        let late_child = journal
+            .records()
+            .iter()
+            .find(|record| {
+                matches!(
+                    &record.event, crate::Event::InputQueued { input }
+                        if input.id == child_input.unwrap()
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            journal.model_identity_at(late_child.id).unwrap().1,
+            "model-A"
+        );
+        assert!(journal.records().iter().all(|record| !matches!(
+            &record.event, crate::Event::InputQueued { input }
+                if input.content.starts_with("delayed ")
+        )));
     }
 
     #[tokio::test]
@@ -19761,10 +19976,34 @@ mod tests {
                 .unwrap()
                 .export_jsonl(&path)
                 .unwrap();
-            let restored = Session::open(&path).unwrap();
+            let mut restored = Session::open(&path).unwrap();
             assert_eq!(restored.head(), selected);
             assert_eq!(restored.model_selection().unwrap().0, "model-B");
             assert!(restored.pending_tree_trigger_handoff().is_none());
+            if fail_on == FailWrite::EntryCheckout {
+                let [restoration] = &restored.records()[marker as usize..] else {
+                    panic!("expected only the restoration after the child handoff marker");
+                };
+                assert!(
+                    matches!(restoration.event, crate::Event::Checkout { target } if target == selected)
+                );
+                assert_eq!(restored.pending_custom_trigger(), None);
+                assert_eq!(restored.tree_trigger_handoff_target(child), None);
+                let queue_entry = restored
+                    .records()
+                    .iter()
+                    .find(|record| {
+                        matches!(
+                            &record.event, crate::Event::CustomMessageQueued { input }
+                                if input.id == child
+                        )
+                    })
+                    .unwrap()
+                    .id;
+                restored.checkout(queue_entry).unwrap();
+                assert!(restored.is_pending_custom_trigger(child));
+                continue;
+            }
             if fail_on != FailWrite::FirstRunning {
                 assert!(restored.pending_custom_trigger().is_none());
                 continue;

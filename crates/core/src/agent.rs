@@ -565,17 +565,47 @@ fn run_state(result: &Result<String>) -> RunState {
     }
 }
 
-fn finish_tree_handoff(
+fn begin_tree_handoff<T: Into<AgentInput>>(
     session: &mut Session,
+    followups: &mut mpsc::Receiver<T>,
+    run_id: Uuid,
+    scoped_target: Option<u64>,
+    observer: &mut Observer<'_>,
+    run_events: Option<&crate::sdk::RunEventSinks>,
+) -> Result<Option<u64>> {
+    let mut paused = None;
+    let handoff = session.begin_tree_trigger_handoff(run_id, scoped_target, |session| {
+        paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+        queue_inputs(session, followups, observer)
+    })?;
+    Ok(handoff.map(|(return_to, records)| {
+        for record in &records {
+            observer(Notification::Committed(record));
+        }
+        let states = session.extension_states();
+        observer(Notification::BranchState(&states));
+        return_to
+    }))
+}
+
+fn finish_tree_handoff<T: Into<AgentInput>>(
+    session: &mut Session,
+    followups: &mut mpsc::Receiver<T>,
     return_to: u64,
     observer: &mut Observer<'_>,
-) -> Result<()> {
+    run_events: Option<&crate::sdk::RunEventSinks>,
+) -> Result<u64> {
+    let _paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+    if run_events.is_some() {
+        queue_inputs(session, followups, observer)?;
+    }
+    let temporary_head = session.head();
     observer(Notification::Committed(
         session.finish_tree_trigger_handoff(return_to)?,
     ));
     let states = session.extension_states();
     observer(Notification::BranchState(&states));
-    Ok(())
+    Ok(temporary_head)
 }
 
 /// Options for a model-generated branch summary when navigating the tree.
@@ -976,10 +1006,8 @@ impl Agent<'_> {
                 "pending run preflight must be resumed before starting another run".into(),
             ));
         }
-        if let Some(record) = session.recover_tree_trigger_handoff()? {
-            observer(Notification::Committed(record));
-            let states = session.extension_states();
-            observer(Notification::BranchState(&states));
+        if let Some((_, return_to)) = session.pending_tree_trigger_handoff() {
+            finish_tree_handoff(session, followups, return_to, observer, run_events)?;
         }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -987,10 +1015,7 @@ impl Agent<'_> {
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
         let handoff = if input.is_none() {
-            match session.begin_tree_trigger_handoff(run_id, |session| {
-                // Buffered input was submitted on the selected branch.
-                queue_inputs(session, followups, observer)
-            }) {
+            match begin_tree_handoff(session, followups, run_id, None, observer, run_events) {
                 Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id });
@@ -1006,13 +1031,6 @@ impl Agent<'_> {
         } else {
             None
         };
-        if let Some((_, records)) = &handoff {
-            for record in records {
-                observer(Notification::Committed(record));
-            }
-            let states = session.extension_states();
-            observer(Notification::BranchState(&states));
-        }
         let recorded = session
             .records()
             .iter()
@@ -1027,8 +1045,8 @@ impl Agent<'_> {
                 }) != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
-                if let Some((return_to, _)) = handoff {
-                    finish_tree_handoff(session, return_to, observer)?;
+                if let Some(return_to) = handoff {
+                    finish_tree_handoff(session, followups, return_to, observer, run_events)?;
                 }
                 return Err(Error::DuplicateRun(run_id));
             }
@@ -1046,8 +1064,8 @@ impl Agent<'_> {
         }) {
             Ok(model) => model,
             Err(error) => {
-                let error = if let Some((return_to, _)) = handoff {
-                    finish_tree_handoff(session, return_to, observer)
+                let error = if let Some(return_to) = handoff {
+                    finish_tree_handoff(session, followups, return_to, observer, run_events)
                         .err()
                         .unwrap_or(error)
                 } else {
@@ -1101,16 +1119,19 @@ impl Agent<'_> {
         let mut handoff_head = session.head();
         let mut handoff_triggers = VecDeque::new();
         let mut handoff_restored = true;
-        if let Some((return_to, _)) = handoff {
+        if let Some(return_to) = handoff {
             if completion
                 .settlement
                 .is_some_and(|settled| !settled.aborted)
             {
                 handoff_triggers.extend(completion.settled_triggers);
             }
-            if let Err(error) = finish_tree_handoff(session, return_to, observer) {
-                result = Err(error);
-                handoff_restored = false;
+            match finish_tree_handoff(session, followups, return_to, observer, run_events) {
+                Ok(head) => handoff_head = head,
+                Err(error) => {
+                    result = Err(error);
+                    handoff_restored = false;
+                }
             }
         }
         if let (Some(events), Some(settlement)) = (run_events, publication) {
@@ -1136,25 +1157,15 @@ impl Agent<'_> {
             };
             let selected_provider = session.model_provider().map(str::to_owned);
             let selected_cycle = session.cycled_model_at(session.head())?;
-            let handoff = if scoped.is_some() {
-                // The previous RunEnded observer can queue input on the restored branch.
-                queue_inputs(session, followups, observer)
-                    .and_then(|()| session.begin_tree_trigger_handoff_to(trigger_id, handoff_head))
-            } else {
-                session.begin_tree_trigger_handoff(trigger_id, |session| {
-                    queue_inputs(session, followups, observer)
-                })
-            };
-            let handoff = match handoff {
-                Ok(Some((return_to, records))) => {
-                    for record in &records {
-                        observer(Notification::Committed(record));
-                    }
-                    let states = session.extension_states();
-                    observer(Notification::BranchState(&states));
-                    Some(return_to)
-                }
-                Ok(None) => None,
+            let handoff = match begin_tree_handoff(
+                session,
+                followups,
+                trigger_id,
+                scoped.map(|_| handoff_head),
+                observer,
+                run_events,
+            ) {
+                Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id: trigger_id });
                     let message = error.to_string();
@@ -1184,7 +1195,8 @@ impl Agent<'_> {
                     drop(activity);
                     session.set_run_id(None);
                     let restoration = handoff.map_or(Ok(()), |return_to| {
-                        finish_tree_handoff(session, return_to, observer)
+                        finish_tree_handoff(session, followups, return_to, observer, run_events)
+                            .map(|_| ())
                     });
                     let message = restoration.as_ref().err().unwrap_or(&error).to_string();
                     observer(Notification::RunEnded {
@@ -1229,14 +1241,14 @@ impl Agent<'_> {
             session.set_run_id(None);
             let publication = completion.settlement_to_publish();
             let restoration = if let Some(return_to) = handoff {
-                handoff_head = session.head();
                 if completion
                     .settlement
                     .is_some_and(|settled| !settled.aborted)
                 {
                     handoff_triggers.extend(completion.settled_triggers);
                 }
-                finish_tree_handoff(session, return_to, observer)
+                finish_tree_handoff(session, followups, return_to, observer, run_events)
+                    .map(|head| handoff_head = head)
             } else {
                 Ok(())
             };

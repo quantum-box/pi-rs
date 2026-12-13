@@ -6993,8 +6993,10 @@ a journaled temporary handoff to resume there, then restores the selected branch
 on success, failure, or cancellation. Reopening repairs an interrupted handoff.
 A trigger accepted by an `agent_settled` hook during a handoff starts a
 separate run on the same temporary branch after the hook finishes and any
-parent settlement is published. Input buffered on the restored branch is queued
-there before the next hook-triggered handoff. A resumed replay of a saved reply
+parent settlement is published. The SDK queues buffered steering and follow-up
+input on its original branch before each handoff checkout. Submissions still
+in an input hook or waiting for channel capacity receive a branch-change error
+if the handoff proceeds before admission. A resumed replay of a saved reply
 still drains the hook's triggers. The SDK publishes settlement for those new
 runs and suppresses the replay's duplicate.
 The native drain carries only the triggers queued by the settled hook and
@@ -7008,7 +7010,8 @@ on its temporary branch with the same ID after cancellation or an interruption
 between its entry checkout and first run record.
 Pending ordinary triggers remain local to their journal branch. Journal failures
 entering or restoring a handoff reach the caller, and reopen repairs the
-interrupted handoff.
+interrupted handoff. If the entry checkout failed to persist, reopening restores
+the selection and leaves the trigger on its original branch for manual recovery.
 [Pi provider failure handling](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/agent/src/agent.ts#L533-L557)
 [Pi settled callback ordering](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
 [Pi run completion](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)

@@ -782,6 +782,32 @@ impl PublishedQueue {
     }
 }
 
+struct TreeTriggerHandoff<'a> {
+    marker: u64,
+    run_id: Uuid,
+    return_to: u64,
+    following: &'a [Record],
+}
+
+impl TreeTriggerHandoff<'_> {
+    fn checkout(record: &Record) -> Option<(u64, u64)> {
+        match record.event {
+            Event::Checkout { target } => Some((record.id, target)),
+            _ => None,
+        }
+    }
+
+    fn checkouts(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.following.iter().filter_map(Self::checkout)
+    }
+
+    fn entry_checkout(&self) -> Option<(u64, u64)> {
+        // A failed entry write can leave the restoration as the next record.
+        // Only the adjacent entry checkout identifies an automatic retry target.
+        Self::checkout(self.following.first()?).filter(|&(_, target)| target != self.return_to)
+    }
+}
+
 pub struct Session {
     published_queue: Option<Arc<PublishedQueue>>,
     pub(crate) run_status: crate::agent::RunStatus,
@@ -2710,30 +2736,36 @@ impl Session {
             .map(|record| record.id)
     }
 
+    fn tree_trigger_handoffs(&self) -> impl DoubleEndedIterator<Item = TreeTriggerHandoff<'_>> {
+        self.records.iter().filter_map(|record| {
+            let Event::TreeTriggerHandoff { run_id, return_to } = record.event else {
+                return None;
+            };
+            Some(TreeTriggerHandoff {
+                marker: record.id,
+                run_id,
+                return_to,
+                following: &self.records[record.id as usize..],
+            })
+        })
+    }
+
     // A settled-hook trigger has a branch-local queue entry. Its own handoff
     // marker and checkout identify the attempt that startup can resume.
     fn pending_local_trigger_handoffs(
         &self,
         only_id: Option<Uuid>,
     ) -> impl Iterator<Item = (Uuid, u64)> + '_ {
-        self.records.windows(2).filter_map(move |records| {
-            let [marker, checkout] = records else {
-                return None;
-            };
-            let Event::TreeTriggerHandoff { run_id, return_to } = marker.event else {
-                return None;
-            };
-            let Event::Checkout { target } = checkout.event else {
-                return None;
-            };
-            // Recovery may restore the selection immediately after a failed entry checkout.
-            if target == return_to || only_id.is_some_and(|id| id != run_id) {
+        self.tree_trigger_handoffs().filter_map(move |handoff| {
+            let run_id = handoff.run_id;
+            if only_id.is_some_and(|id| id != run_id) {
                 return None;
             }
+            let (checkout, target) = handoff.entry_checkout()?;
 
             let mut head = None;
             let mut state = None;
-            for record in self.records[checkout.id as usize..]
+            for record in self.records[checkout as usize..]
                 .iter()
                 .take_while(|record| !matches!(record.event, Event::Checkout { .. }))
                 .filter(|record| record.run_id == Some(run_id))
@@ -2789,16 +2821,11 @@ impl Session {
     /// The journal position a pending tree trigger would temporarily check out.
     #[doc(hidden)]
     pub fn tree_trigger_handoff_target(&self, run_id: Uuid) -> Option<u64> {
-        self.tree_trigger_handoff_plan(run_id)
-            .map(|(target, _)| target)
-    }
-
-    fn tree_trigger_handoff_plan(&self, run_id: Uuid) -> Option<(u64, bool)> {
         if self.pending_custom_trigger() != Some(run_id) {
             return None;
         }
         if let Some((_, target)) = self.pending_local_trigger_handoffs(Some(run_id)).next() {
-            return (target != self.head).then_some((target, true));
+            return (target != self.head).then_some(target);
         }
         let is_tree_trigger = self.records.iter().any(|record| matches!(&record.event,
             Event::TreeMessageQueued { input } if input.id == run_id && input.delivery == crate::CustomMessageDelivery::TriggerTurn));
@@ -2807,43 +2834,32 @@ impl Session {
         }
         self.tree_trigger_run_head(run_id)
             .filter(|target| *target != self.head)
-            .map(|target| (target, false))
     }
 
     /// Restore the branch that owns an interrupted trigger.
     /// The current branch must be settled; the destination may contain the
-    /// pending operation that recovery is about to reconcile.
+    /// pending operation that recovery is about to reconcile. An in-process
+    /// drain may supply the known head of the branch that queued the trigger.
     pub(crate) fn begin_tree_trigger_handoff(
         &mut self,
         run_id: Uuid,
-        before_local_recovery: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<Option<(u64, Vec<Record>)>> {
-        let Some((target, local_recovery)) = self.tree_trigger_handoff_plan(run_id) else {
+        scoped_target: Option<u64>,
+        before_checkout: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Option<(u64, [Record; 2])>> {
+        let Some(target) = scoped_target
+            .or_else(|| self.tree_trigger_handoff_target(run_id))
+            .filter(|target| *target != self.head)
+        else {
             return Ok(None);
         };
-        if local_recovery {
-            ensure_settled(self.operations())?;
-            before_local_recovery(self)?;
-        }
-        self.begin_tree_trigger_handoff_to(run_id, target)
-    }
-
-    /// Temporarily enter the known branch of a trigger owned by the current drain.
-    pub(crate) fn begin_tree_trigger_handoff_to(
-        &mut self,
-        run_id: Uuid,
-        target: u64,
-    ) -> Result<Option<(u64, Vec<Record>)>> {
-        if self.head == target {
-            return Ok(None);
-        }
         ensure_settled(self.operations())?;
+        before_checkout(self)?;
         let return_to = self.head;
         let marker = self
             .append(Event::TreeTriggerHandoff { run_id, return_to })?
             .clone();
         let checkout = self.append(Event::Checkout { target })?.clone();
-        Ok(Some((return_to, vec![marker, checkout])))
+        Ok(Some((return_to, [marker, checkout])))
     }
 
     /// Restore the selected branch without abandoning the recoverable operation
@@ -2872,15 +2888,15 @@ impl Session {
     }
 
     pub(crate) fn pending_tree_trigger_handoff(&self) -> Option<(u64, u64)> {
-        self.records.iter().rev().find_map(|record| {
-            let Event::TreeTriggerHandoff { return_to, .. } = record.event else {
-                return None;
-            };
-            let returned = self.records[record.id as usize..].iter().any(|later| {
-                matches!(later.event,
-                Event::Checkout { target } if target == return_to)
-            });
-            (!returned).then_some((record.id, return_to))
+        self.unrestored_tree_trigger_handoff()
+            .map(|handoff| (handoff.marker, handoff.return_to))
+    }
+
+    fn unrestored_tree_trigger_handoff(&self) -> Option<TreeTriggerHandoff<'_>> {
+        self.tree_trigger_handoffs().rev().find(|handoff| {
+            !handoff
+                .checkouts()
+                .any(|(_, target)| target == handoff.return_to)
         })
     }
 
@@ -2892,24 +2908,21 @@ impl Session {
             return Err(Error::Session("invalid fork entry".into()));
         }
         let mut target = requested;
-        if let Some((marker, return_to)) = self.pending_tree_trigger_handoff() {
-            let checkout =
-                self.records[marker as usize..]
-                    .iter()
-                    .find_map(|record| match record.event {
-                        Event::Checkout { target } => Some((record.id, target)),
-                        _ => None,
+        if let Some(handoff) = self.unrestored_tree_trigger_handoff() {
+            let temporary_descendant =
+                handoff
+                    .checkouts()
+                    .next()
+                    .is_some_and(|(checkout_id, temporary)| {
+                        requested == checkout_id
+                            || (requested > checkout_id
+                                && self
+                                    .path(requested)
+                                    .iter()
+                                    .any(|record| record.id == temporary))
                     });
-            let temporary_descendant = checkout.is_some_and(|(checkout_id, temporary)| {
-                requested == checkout_id
-                    || (requested > checkout_id
-                        && self
-                            .path(requested)
-                            .iter()
-                            .any(|record| record.id == temporary))
-            });
-            if requested == marker || requested == self.head || temporary_descendant {
-                target = return_to;
+            if requested == handoff.marker || requested == self.head || temporary_descendant {
+                target = handoff.return_to;
             }
         }
         Ok(target)
@@ -6953,7 +6966,7 @@ mod session_metadata_tests {
             .unwrap();
         let head = session.head();
         assert!(
-            matches!(session.begin_tree_trigger_handoff(trigger, |_| Ok(())), Err(Error::Reconciliation(id)) if id == operation_id)
+            matches!(session.begin_tree_trigger_handoff(trigger, None, |_| Ok(())), Err(Error::Reconciliation(id)) if id == operation_id)
         );
         assert_eq!(session.head(), head);
         assert_eq!(session.pending_custom_trigger(), Some(trigger));
@@ -6994,7 +7007,7 @@ mod session_metadata_tests {
             .unwrap();
         let before = session.head();
         let (return_to, _) = session
-            .begin_tree_trigger_handoff(trigger, |_| Ok(()))
+            .begin_tree_trigger_handoff(trigger, None, |_| Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(return_to, before);
@@ -7043,7 +7056,7 @@ mod session_metadata_tests {
             .unwrap();
         let branch_b = session.head();
         session
-            .begin_tree_trigger_handoff(run_id, |_| Ok(()))
+            .begin_tree_trigger_handoff(run_id, None, |_| Ok(()))
             .unwrap()
             .unwrap();
         let temporary_head = session.head();
@@ -7093,7 +7106,7 @@ mod session_metadata_tests {
             .unwrap();
         let original_head = session.head();
         session
-            .begin_tree_trigger_handoff(run_id, |_| Ok(()))
+            .begin_tree_trigger_handoff(run_id, None, |_| Ok(()))
             .unwrap()
             .unwrap();
         drop(session);
