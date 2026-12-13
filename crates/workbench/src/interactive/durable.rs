@@ -157,6 +157,7 @@ struct DeferredRestorations {
     parts: BTreeMap<u64, RestoredPart>,
     text_fingerprint: u64,
     image_fingerprint: u64,
+    separate_tail: bool,
 }
 
 struct RestoredPart {
@@ -180,7 +181,30 @@ impl DeferredRestorations {
             .text
             .get(..text_bytes)
             .filter(|text| fingerprint(text) == self.text_fingerprint);
+        // Keep edits appended to a restored message with that message.
+        // Only look for a separator when we inserted one for a newer draft.
+        let old_text = old_text.map(|text| {
+            if text.is_empty() {
+                return text;
+            }
+            let tail = &view.editor.text[text.len()..];
+            let appended = if self.separate_tail {
+                tail.split_once("\n\n").map_or(tail, |(edit, _)| edit)
+            } else {
+                tail
+            };
+            let end = text.len() + appended.len();
+            if let Some(last) = self.parts.values_mut().rfind(|part| !part.text.is_empty()) {
+                last.text.end = end;
+            }
+            &view.editor.text[..end]
+        });
         let old_text_bytes = old_text.map_or(0, str::len);
+        let cursor_part = self.parts.iter().find_map(|(&order, part)| {
+            let range = &part.text;
+            (!range.is_empty() && (range.start..=range.end).contains(&view.editor.cursor))
+                .then(|| (order, view.editor.cursor - range.start))
+        });
         let old_image_count = view
             .draft_images
             .get(..image_count)
@@ -230,12 +254,17 @@ impl DeferredRestorations {
         self.image_fingerprint = image_fingerprint(&images);
         if old_text.unwrap_or("") != prefix {
             let tail = &view.editor.text[old_text_bytes..];
-            if !tail.is_empty() && (old_text_bytes == 0 || !tail.starts_with("\n\n")) {
+            self.separate_tail = !tail.is_empty();
+            if self.separate_tail && old_text_bytes == 0 {
                 prefix.push_str("\n\n");
             }
-            let tail_cursor = view.editor.cursor.checked_sub(old_text_bytes);
+            let cursor = cursor_part
+                .and_then(|(order, offset)| self.parts.get(&order)
+                    .filter(|part| !part.text.is_empty())
+                    .map(|part| part.text.start + offset))
+                .unwrap_or_else(|| prefix.len() + view.editor.cursor.saturating_sub(old_text_bytes));
             view.editor.replace_range(0..old_text_bytes, &prefix);
-            view.editor.cursor += tail_cursor.unwrap_or(0);
+            view.editor.cursor = cursor;
         }
         images.append(&mut view.draft_images);
         view.draft_images = images;
@@ -2225,6 +2254,35 @@ mod tests {
             panic!("resolved operation must stop polling")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn deferred_restoration_keeps_edits_attached_to_their_draft() {
+        let operation = Uuid::new_v4();
+        for (newer, edit) in [("", " 修正版\n\n次の段落"), ("newer", " 修正版")] {
+            let mut view = View::default();
+            let draft = |order, text| DeferredDraft {
+                operation,
+                submission: Uuid::new_v4(),
+                order,
+                size: 100,
+                acknowledged: false,
+                message: View::default().draft_message(text),
+            };
+            let mut restorations = DeferredRestorations::default();
+            view.editor.replace(newer.into());
+            restorations.restore(&mut view, vec![draft(2, "B")]);
+            view.editor.cursor = 1;
+            view.editor.insert(edit);
+            let tail = if newer.is_empty() { "" } else { "\n\nnewer" };
+            restorations.restore(&mut view, vec![draft(1, "A")]);
+            assert_eq!(view.editor.text, format!("A\n\nB{edit}{tail}"));
+            assert_eq!(view.editor.cursor, "A\n\nB".len() + edit.len());
+            view.editor.cursor = "A\n\nB ".len();
+            restorations.restore(&mut view, vec![draft(3, "C")]);
+            assert_eq!(view.editor.text, format!("A\n\nB{edit}\n\nC{tail}"));
+            assert_eq!(view.editor.cursor, "A\n\nB ".len());
+        }
     }
 
     #[test]
