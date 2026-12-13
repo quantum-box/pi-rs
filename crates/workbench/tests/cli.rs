@@ -7979,6 +7979,8 @@ fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
             "api":"openai-completions", "baseUrl":endpoint, "apiKey":"fixture",
             "models":[{"id":"fixture-model","compat":{"supportsMidConvoSystemMessages":supports_updates}}]
         }}}).to_string()).unwrap();
+        // This checks the connected server's guidance on the first request.
+        // Only direct tools wait for discovery before that request is built.
         std::fs::write(
             root.join("mcp.json"),
             json!({"mcpServers":{"fixture":{
@@ -7987,6 +7989,7 @@ fn native_model_prompt_preserves_builtin_appends_on_empty_import() {
                     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_protocol_parity.py"),
                     "--stdio", "legacy", root.join("mcp-trace").to_str().unwrap()
                 ],
+                "exposure":"direct",
                 "description":"MCP guidance."
             }}})
             .to_string(),
