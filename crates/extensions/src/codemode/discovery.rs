@@ -27,6 +27,12 @@ fn target_name(input: &str) -> String {
     }
 }
 
+pub(super) fn tool_member<'a>(name: &'a str, owner: &str) -> Option<&'a str> {
+    name.strip_prefix(owner)?
+        .strip_prefix("__")
+        .filter(|member| !member.is_empty())
+}
+
 fn is_builtin_namespace(input: &str) -> bool {
     let name = input.trim();
     name.eq_ignore_ascii_case("builtin") || name.eq_ignore_ascii_case("pi")
@@ -130,11 +136,7 @@ impl Discovery {
         let owners: Vec<_> = self
             .pending
             .iter()
-            .filter(|ns| {
-                name.strip_prefix(&ns.name)
-                    .and_then(|s| s.strip_prefix("__"))
-                    .is_some_and(|m| !m.is_empty())
-            })
+            .filter(|ns| tool_member(name, &ns.name).is_some())
             .collect();
         let Some(&handle) = owners.iter().find(|ns| ns.name == owner) else {
             return pi_rs_core::Outcome::Skipped("unknown pending tool namespace".into());
@@ -156,6 +158,50 @@ impl Discovery {
         self.host
             .call_pending_tool(handle, member, args, cancellation)
             .await
+    }
+
+    fn tool_owners(&self, selector: &str) -> BTreeSet<usize> {
+        let path = selector.trim().replace(['.', '/'], "__");
+        let bare = path.strip_prefix("mcp__").unwrap_or(&path);
+        let wanted = target_name(selector);
+        let mut matches = BTreeMap::<_, (u8, BTreeSet<usize>)>::new();
+        let mut consider = |owner: &str, index, exact_rank| {
+            let normalized = target_name(owner);
+            if tool_member(&wanted, &normalized).is_none() {
+                return;
+            }
+            let owner = owner.strip_prefix("mcp__").unwrap_or(owner);
+            let rank = if tool_member(bare, owner).is_some() {
+                exact_rank
+            } else {
+                1
+            };
+            // Rank matches at each possible server/member boundary. A name
+            // can have several owners when either side includes "__".
+            let (best, owners) = matches.entry(normalized).or_default();
+            if rank > *best {
+                *best = rank;
+                owners.clear();
+            }
+            if rank == *best {
+                owners.extend(index);
+            }
+        };
+        for (index, ns) in self.pending.iter().enumerate() {
+            consider(&ns.name, Some(index), 3);
+            for alias in &ns.aliases {
+                consider(alias, Some(index), 2);
+            }
+        }
+        for doc in &*self.documents {
+            if doc.namespace != "builtin" {
+                consider(&doc.namespace, None, 3);
+            }
+        }
+        matches
+            .into_values()
+            .flat_map(|(_, owners)| owners)
+            .collect()
     }
 
     fn named(&self, op: &str, args: &[Value]) -> BTreeSet<usize> {
@@ -186,18 +232,7 @@ impl Discovery {
                     );
                 }
                 Namespace::Unknown if allow_tool => {
-                    // A separator can occur in both a server and a member.
-                    // Wait for the possible owners only, never unrelated servers.
-                    let wanted = target_name(name);
-                    for (i, ns) in self.pending.iter().enumerate() {
-                        if std::iter::once(&ns.name).chain(&ns.aliases).any(|alias| {
-                            wanted
-                                .strip_prefix(&target_name(alias))
-                                .is_some_and(|rest| rest.starts_with("__"))
-                        }) {
-                            indices.insert(i);
-                        }
-                    }
+                    indices.extend(self.tool_owners(name));
                 }
                 _ => {}
             }
@@ -271,9 +306,8 @@ impl Discovery {
                     Err(_) => continue,
                 }
             };
-            let prefix = format!("{}__", ns.name);
             for tool in catalog.tools {
-                if !tool.name.starts_with(&prefix) || !known.insert(tool.name.clone()) {
+                if tool_member(&tool.name, &ns.name).is_none() || !known.insert(tool.name.clone()) {
                     continue;
                 }
                 if let Some(schema) = catalog.output_schemas.get(&tool.name) {
@@ -975,6 +1009,98 @@ mod tests {
         assert!(
             !waits.is_empty() && waits.iter().all(|n| n == "mcp__docs"),
             "{waits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_tool_selectors_do_not_wait_for_folded_neighbors() {
+        let host = Late::with_servers(&["Docs", "docs", "docs__v2", "stalled"]);
+        host.run(
+            r#"
+            // Publish docs only. The exact flat name may also belong to
+            // docs__v2, but cannot belong to its folded neighbor Docs.
+            await describeNamespace("docs");
+            const key = "mcp__docs__v2__up_date";
+            if ((await describeTool(key))?.name !== key) throw Error("wrong description");
+            const declarations = await api(key);
+            if (!declarations.includes("tools." + key) || declarations.includes("mcp__Docs")) {
+                throw Error(declarations);
+            }
+        "#,
+        )
+        .await;
+        let waits = host.waits.lock().unwrap();
+        assert!(
+            waits.iter().any(|name| name == "mcp__docs__v2"),
+            "{waits:?}"
+        );
+        assert!(
+            waits
+                .iter()
+                .all(|name| name == "mcp__docs" || name == "mcp__docs__v2"),
+            "{waits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_selectors_keep_folded_matches_at_other_boundaries() {
+        let host = Late::with_servers(&["Docs", "docs", "docs__V2"]);
+        host.run(
+            r#"
+            const answer = await api("mcp__docs__v2__lookup");
+            if (!answer.includes("tools.mcp__docs__V2__lookup")) throw Error(answer);
+        "#,
+        )
+        .await;
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__docs", "mcp__docs__V2"]);
+    }
+
+    #[tokio::test]
+    async fn a_ready_tool_at_a_pending_namespace_keeps_exact_flat_access() {
+        let host = Late::with_ready_tool(
+            &["docs__v2", "docs__V2", "stalled"],
+            Some(("mcp__docs__v2", "mcp__docs")),
+        );
+        host.run(
+            r#"
+            const prefix = tools.mcp__docs__v2;
+            if (await prefix() !== "static") throw Error("not the ready tool");
+            if ((await prefix) !== prefix || prefix.then !== undefined ||
+                prefix.toJSON !== undefined || prefix.constructor !== Function ||
+                prefix[Symbol.iterator] !== undefined || !Object.isFrozen(prefix)) {
+                throw Error("reserved properties");
+            }
+            if (typeof tools.mcp.docs.v2.update === "function" ||
+                typeof tools.MCP__Docs__V2?.update === "function") {
+                throw Error("invented nested owner");
+            }
+            if (await prefix.update({path:"mixed"}) !== "arrived") throw Error("mixed");
+            if (await tools.mcp__docs__v2__update({path:"flat"}) !== "arrived") throw Error("flat");
+            if (await tools.mcp__docs__V2__lookup({path:"uppercase"}) !== "arrived") {
+                throw Error("uppercase");
+            }
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (
+                    "mcp__docs__v2".into(),
+                    "update".into(),
+                    json!({"path":"mixed"})
+                ),
+                (
+                    "mcp__docs__v2".into(),
+                    "update".into(),
+                    json!({"path":"flat"})
+                ),
+                (
+                    "mcp__docs__V2".into(),
+                    "lookup".into(),
+                    json!({"path":"uppercase"})
+                ),
+            ]
         );
     }
 

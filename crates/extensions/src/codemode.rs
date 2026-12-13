@@ -1015,7 +1015,7 @@ fn install_globals(
         "__pending_namespaces",
         ctx.json_parse(serde_json::to_string(&pending_names).unwrap())?,
     )?;
-    let catalogue: Vec<_> = documents
+    let mut catalogue: Vec<_> = documents
         .iter()
         .map(|document| {
             json!({
@@ -1025,6 +1025,27 @@ fn install_globals(
             })
         })
         .collect();
+    // The turn registry can predate a publication by an earlier script.
+    // Snapshot callable arrivals from the captured attempts without waiting.
+    if !pending.is_empty() {
+        let mut known: BTreeSet<_> = documents.iter().map(|doc| doc.tool.name.clone()).collect();
+        for namespace in &pending {
+            let Ok(Some(catalog)) = host.ready_tool_namespace(namespace) else {
+                continue;
+            };
+            for tool in catalog.tools {
+                if discovery::tool_member(&tool.name, &namespace.name).is_some()
+                    && known.insert(tool.name.clone())
+                {
+                    catalogue.push(json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "arrived": true,
+                    }));
+                }
+            }
+        }
+    }
     globals.set(
         "__catalog",
         ctx.json_parse(serde_json::to_string(&catalogue).unwrap())?,

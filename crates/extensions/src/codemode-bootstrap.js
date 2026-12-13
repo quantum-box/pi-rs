@@ -65,10 +65,24 @@
         return result.value;
     };
     const pendingOwner = key => pendingByLength.find(name => key.startsWith(name + "__") && key.length > name.length + 2);
-    const pendingTool = (owner, member, flat = false, ready = null) => {
+    const memberPath = (call, getMember) => {
+        delete call.name;
+        delete call.length;
+        return new Proxy(Object.freeze(call), {
+            get(object, key, receiver) {
+                if (typeof key !== "string" || key in Object.prototype || key === "then" || key === "toJSON") {
+                    return Reflect.get(object, key, receiver);
+                }
+                return getMember(key);
+            },
+        });
+    };
+    const flatMember = (name, member) => exposedTools[name + "__" + member];
+    const flatPrefix = (name, call) => memberPath((args = {}) => call(args), key => flatMember(name, key));
+    const pendingTool = (owner, member, flat = false) => {
         // Namespace access cannot implicitly select the shorter server
         // when an embedded server reserves the same path.
-        if (!ready && embeddedServers.size && member.includes("__")) {
+        if (embeddedServers.size && member.includes("__")) {
             const path = member.split("__");
             for (const server of embeddedServers) {
                 if (!server.startsWith(owner + "__")) continue;
@@ -82,22 +96,15 @@
         }
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
-        const call = (args = {}) => ready ? ready(args) : invoke(owner + "__" + member, args, owner, flat);
-        delete call.name;
-        delete call.length;
-        return new Proxy(Object.freeze(call), {
-            get(object, key, receiver) {
-                if (typeof key !== "string" || key in Object.prototype || key === "then" || key === "toJSON") {
-                    return Reflect.get(object, key, receiver);
-                }
-                // Re-resolve the full spelling just like direct flat access. Later
-                // segments may complete a longer exact server name or a ready tool.
-                if (flat) return exposedTools[owner + "__" + member + "__" + key];
-                return pendingTool(owner, member + "__" + key);
-            },
-        });
+        const name = owner + "__" + member;
+        const call = (args = {}) => invoke(name, args, owner, flat);
+        // Later segments may complete a longer exact server name or a ready tool.
+        return memberPath(call, key => flat ? flatMember(name, key) : pendingTool(owner, member + "__" + key));
     };
     for (const tool of __catalog) {
+        // Published attempts are listed at startup and still use their captured
+        // pending routes for calls and namespace resolution.
+        if (tool.arrived) continue;
         tools[tool.name] = (args = {}) => invoke(tool.name, args);
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
         if (tool.namespace) registered.set(alias, tool.namespace);
@@ -154,7 +161,9 @@
                 }
                 if ((flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
-                    return object[matches[0].name];
+                    const name = matches[0].name;
+                    // A loose spelling must not select an embedded pending server.
+                    return prefix === "" ? tools[name] : object[name];
                 }
                 if (prefix !== undefined && key.includes("___")) {
                     throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
@@ -301,13 +310,20 @@
     };
     // A ready tool may also be a prefix of a pending tool. Calling it still
     // goes to the ready tool; reading another member continues the flat lookup.
+    let flatTools = tools;
     if (pending.size) {
         for (const key of Object.keys(tools)) {
-            const owner = pendingOwner(key);
-            if (owner) tools[key] = pendingTool(owner, key.slice(owner.length + 2), true, tools[key]);
+            if (pendingOwner(key)) tools[key] = flatPrefix(key, tools[key]);
+        }
+        // When the key itself names a pending server, only exact flat
+        // access may continue into that server's members.
+        for (const key of pending) {
+            if (!Object.hasOwn(tools, key) || pendingOwner(key)) continue;
+            if (flatTools === tools) flatTools = Object.assign(Object.create(null), tools);
+            flatTools[key] = flatPrefix(key, tools[key]);
         }
     }
-    const exposedTools = members(tools, identifiers, "tools", "");
+    const exposedTools = members(flatTools, identifiers, "tools", "");
     globalThis.tools = exposedTools;
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
     const discover = async (operation, args) => {

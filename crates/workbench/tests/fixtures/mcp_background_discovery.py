@@ -289,9 +289,12 @@ return (await tools.mcp__docs__v2__hello({})).content[0].text;
 '''}))
                 expected.append("late MCP greeting")
             elif scenario == "codemode-next-script":
-                follow_up.append(("codemode", {
-                    "code": 'return (await tools.mcp__docs__hello({})).content[0].text;',
-                }))
+                follow_up.append(("codemode", {"code": '''
+const matches = ALL_TOOLS.filter(tool => tool.name === "mcp__docs__hello");
+if (matches.length !== 1) throw Error("missing or duplicate arrived tool in ALL_TOOLS");
+if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__slow__"))) throw Error("listed connecting tool");
+return (await tools.mcp__docs__hello({})).content[0].text;
+'''}))
                 expected.append("late MCP greeting")
 
         with model_fixture(root, initial, stdio_gates=gates, follow_up_calls=follow_up) as model:
