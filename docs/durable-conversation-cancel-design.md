@@ -664,6 +664,31 @@ documents. Backup, migration with reopen, and restore verification took
 The standard runtime rejected the migrated database. The source SHA-256 was
 unchanged. These are fixture timings. Both graph features remain opt-in.
 
+A Linux ARM64 run on `de9789eb64` used Rust 1.89.0 and one container CPU.
+The expanded fixture generated 64 parent conversations, 64 historical forks,
+64 parked tasks, and 256 live documents. Each parent prompt included 512
+segments with distinct UUIDs. It packed 64 transcript entries and 640 fork
+snapshots. Page reclaim reduced the database from 31,055,872 to
+22,622,208 bytes. A read-only comparison of 14 tables found all
+9,608 rows unchanged across reclaim. The migration tool reported 2,945 live
+records at the backup cut.
+
+| Operation on the reclaimed database | Elapsed time |
+| --- | ---: |
+| Create a consistent backup | 1,675 ms |
+| Migrate the copy to v4 and reopen it | 487 ms |
+| Restore and verify the standard backup | 2,127 ms |
+
+The standard runtime rejected the v4 copy. The migrated and restored runtimes
+read the saved entry IDs, history cursors, and document incarnations, created
+new forks at the recorded cuts, and resumed all 64 parked tasks. The source
+SHA-256 stayed unchanged during backup, migration, and restore. The runtime
+checks also exercised document migration and duplicate submissions. They took
+548 seconds on the migrated copy and 951
+seconds on the restored copy. These are synthetic fixture timings. Keep both
+graph features opt-in pending verification of production write latency
+and physical failure recovery.
+
 The separate `durable-store` test
 `full_database_during_index_creation_preserves_packing_cursor_and_history`
 limits one SQLite connection with `max_page_count`. It verifies that a
