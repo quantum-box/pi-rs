@@ -1684,6 +1684,8 @@ elif r["type"] == "command_effects_classified_v1":
     else:
         assert r["arguments"] == "resumed"
         result = {"Ok":{"actions":[{"type":"entry","entry":{"customType":"resumed-command"}}]}}
+elif r["type"] in ("context", "before_request"):
+    result = r["request"]
 print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
     )
@@ -1730,7 +1732,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     );
 
     rpc.send(json!({"type":"prompt","id":"first","message":"hold first response"}));
-    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    let first = rpc.response("first");
+    assert_eq!(first["data"]["disposition"], "started", "{first}");
+    assert!(
+        requests.recv_timeout(Duration::from_secs(20)).is_ok(),
+        "first prompt never reached the model: {:?}",
+        rpc.events.try_iter().collect::<Vec<_>>()
+    );
     rpc.send(json!({"type":"follow_up","id":"queued","message":"automatically resumed input"}));
     assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
     rpc.send(json!({"type":"abort","id":"first-abort"}));
@@ -1954,6 +1962,9 @@ elif r["type"] == "command_effects_classified_v1":
         result = {"Ok":{"actions":[{"type":"entry","entry":{"customType":"late-command"}}]}}
     else:
         raise RuntimeError("unexpected command: " + argument)
+elif r["type"] == "before_tool":
+    assert r["state"]["data"] == "committed during model"
+    result = {"allow":True,"reason":None}
 elif r["type"] in ("context", "before_request"):
     result = r["request"]
 print(json.dumps({"version":1,"response":{"Ok":result}}))
@@ -2025,10 +2036,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             extension.to_str().unwrap(),
         ],
     );
-    let wait_file = |name: &str| {
+    let wait_file = |rpc: &Rpc, name: &str| {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !root.join(name).exists() {
-            assert!(Instant::now() < deadline, "timed out waiting for {name}");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {name}: {:?}",
+                rpc.events.try_iter().collect::<Vec<_>>()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     };
@@ -2047,7 +2062,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
     let mut events = Vec::new();
     rpc.send(json!({"type":"prompt","id":"start","message":"start held model"}));
-    wait_file("preflight-started");
+    wait_file(&rpc, "preflight-started");
     rpc.send(json!({"type":"prompt","id":"preflight-command","message":"/probe preflight"}));
     let preflight = response(&rpc, &mut events, "preflight-command");
     assert_eq!(preflight["success"], false, "{preflight}");
@@ -2067,11 +2082,11 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let held = response(&rpc, &mut events, "held-state");
     assert_eq!(held["data"]["isStreaming"], true, "{held}");
     rpc.send(json!({"type":"prompt","id":"gated-input","message":"gated input","streamingBehavior":"followUp"}));
-    wait_file("input-started");
+    wait_file(&rpc, "input-started");
     rpc.send(json!({"type":"set_steering_mode","id":"gated-mode","mode":"all"}));
     rpc.send(json!({"type":"prompt","id":"gated-slash-text","message":"/unregistered"}));
     rpc.send(json!({"type":"prompt","id":"model-command","message":"/probe model"}));
-    wait_file("command-started");
+    wait_file(&rpc, "command-started");
 
     // This control can reply while the input hook, mode update and command
     // callback are all held. The registered command alone bypasses the FIFO.
@@ -2114,7 +2129,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
 
     release_model.send(()).unwrap();
-    wait_file("tool-started");
+    wait_file(&rpc, "tool-started");
     rpc.send(json!({"type":"prompt","id":"tool-command","message":"/probe tool","streamingBehavior":"steer"}));
     assert_eq!(
         response(&rpc, &mut events, "tool-command"),
@@ -2179,7 +2194,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     assert_eq!(queued["data"]["pendingMessageCount"], 2, "{queued}");
     assert_eq!(queued["data"]["steeringMode"], "all", "{queued}");
     rpc.send(json!({"type":"prompt","id":"late","message":"/probe late"}));
-    wait_file("late-started");
+    wait_file(&rpc, "late-started");
 
     assert!(
         !events.iter().any(|event| {

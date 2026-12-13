@@ -2227,6 +2227,7 @@ impl Agent<'_> {
             }
             Err(error) => return Err(error),
         };
+        let mut state_record_count = session.records().len();
         if let Some((assistant_record, version)) =
             session.branch().iter().rev().find_map(|record| {
                 (record.run_id == Some(run_id) && matches!(record.event, Event::Assistant { .. }))
@@ -2382,6 +2383,7 @@ impl Agent<'_> {
         }
         let mut pending = pending_reply(session, run_id);
         queue_inputs(session, followups, observer)?;
+        refresh_extension_states(session, &mut state_record_count, &mut states);
         if pending.is_none() && !recovering_compaction {
             let accepted = self
                 .deliver_inputs(session, false, cancel, observer)
@@ -2535,7 +2537,6 @@ impl Agent<'_> {
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
-        let mut state_record_count = session.records().len();
         while next_request_index < self.limits.model_requests {
             let request_index = next_request_index;
             next_request_index += 1;
@@ -14167,6 +14168,7 @@ mod tree_tests {
     #[derive(Default)]
     struct CommandWritesState {
         compaction: Option<Arc<CompactionCommandGate>>,
+        request_states: std::sync::Mutex<Vec<Option<crate::ExtensionState>>>,
     }
 
     #[async_trait::async_trait]
@@ -14190,6 +14192,16 @@ mod tree_tests {
                 }),
                 actions: Vec::new(),
             })
+        }
+
+        async fn before_request(
+            &self,
+            _: &mut crate::ContextRequest<'_>,
+            _: crate::RequestPurpose,
+            state: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::ContextChange> {
+            self.request_states.lock().unwrap().push(state.cloned());
+            Ok(crate::ContextChange::Unchanged)
         }
 
         async fn after_compaction_with_host(
@@ -14276,6 +14288,63 @@ mod tree_tests {
             }
             Some(100_000)
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_command_state_accepted_at_start_is_visible_to_first_request_hook() {
+        let model = LateCommandModel::default();
+        let extension = Arc::new(CommandWritesState::default());
+        let mut registry = Registry::default();
+        registry.register(extension.clone()).unwrap();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (registered, arguments) = registry.resolve_command("/write").unwrap();
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut acknowledgement = None;
+
+        let answer = agent
+            .run_correlated_with_start(
+                &mut session,
+                run_id,
+                Some("initial prompt".into()),
+                &mut inputs,
+                &cancel,
+                &mut |started_run| {
+                    let command = registry
+                        .active_extension_command(
+                            &registered,
+                            arguments,
+                            scope.admit(started_run).unwrap(),
+                            None,
+                            || true,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    acknowledgement = Some(buffer_extension_command(&sender, command));
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "answer");
+        acknowledgement.unwrap().try_recv().unwrap().unwrap();
+        assert_eq!(
+            extension.request_states.lock().unwrap().as_slice(),
+            &[Some(crate::ExtensionState {
+                version: 1,
+                data: serde_json::json!({}),
+            })]
+        );
     }
 
     #[tokio::test]
@@ -14441,6 +14510,7 @@ mod tree_tests {
         registry
             .register(Arc::new(CommandWritesState {
                 compaction: Some(gate.clone()),
+                ..Default::default()
             }))
             .unwrap();
         registry
