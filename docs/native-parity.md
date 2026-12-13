@@ -1087,6 +1087,14 @@ changes rerender the active presentation with the host theme. Live tool
 calls render progressively parsed arguments and execution updates render
 partial content before the committed result.
 
+Like Pi's [handler lookup](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L4630-L4632),
+`AgentSession::has_extension_handlers` and `Registry::has_extension_handlers`
+query declared subscriptions by exact event name without invoking handlers.
+Pi stores per-event callbacks. Rust uses the extension's opt-in flags,
+including grouped lifecycle events. The query excludes implicit legacy
+methods without flags and SDK broadcast receivers. Tool progress requires
+all three opt-ins on one extension, matching lifecycle dispatch.
+
 Rust SDK hosts can opt in to live `tool_execution_update` payloads with
 `AgentSession::subscribe_tool_progress()`. Direct and control-triggered runs
 forward the scheduler's partial results, including parent call IDs for nested
@@ -6638,6 +6646,17 @@ cancellation remains independent of input preparation.
 The SDK tests cover handled and transformed queued input, image
 attachments, fork and checkout state, delivery mode during a run and
 clearing the resulting queue.
+
+The Rust SDK accepts an explicit input source through
+`AgentSession::prompt_with_source`, `SessionControl::steer_with_source` and
+`SessionControl::follow_up_with_source`. As in Pi, input hooks see that
+source before they handle or transform the input. The source is transient
+hook metadata. Committed input, attachments, queue modes and notifications
+follow the existing SDK paths. Pi defaults host input to interactive. The
+existing Rust SDK methods and submissions in a session's callback scope use
+`InputSource::Extension`.
+[Pi prompt input](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2281-L2298) ·
+[Pi steering and follow-ups](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2412-L2471)
 
 ### Active-run native custom messages
 

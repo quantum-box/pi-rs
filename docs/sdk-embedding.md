@@ -746,6 +746,22 @@ credential, and network policies. The SDK's session state is not a sandbox.
 See [Tauri's state guide](https://v2.tauri.app/develop/state-management/) and
 [command guide](https://v2.tauri.app/develop/calling-rust/).
 
+### Extension event subscriptions
+
+Call `session.has_extension_handlers("tool_execution_update")` to check
+whether a registered extension opted into intermediate tool results.
+`Registry::has_extension_handlers` also works before building a session.
+Queries use exact, case-sensitive Pi event names and reflect the current
+registry after registration or reload. They do not deliver an event, start
+a model request or count host subscriptions such as `subscribe_tool_progress`.
+
+Native capabilities can cover several events. For example, the tool
+lifecycle flag covers start and end. Progress additionally requires
+the update flag on the same extension. Unknown names and implicit legacy
+callbacks without a subscription flag (`context`, `before_provider_request`)
+return false. Use this information for display only. Keep all hook dispatch
+and policy checks enabled, including legacy tool callbacks.
+
 ### Live tool results
 
 Subscribe with `AgentSession::subscribe_tool_progress()` before starting work.
@@ -784,6 +800,36 @@ This is a Rust API in `pi-rs-core` and also compiles for `wasm32-unknown-unknown
 The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the core
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
+
+## Set the input source
+
+Use `InputSource::Interactive` for input typed into your native UI or
+`InputSource::Rpc` for input received by an RPC host. The source is visible
+to extension input hooks. Pass an empty image list for text-only input.
+
+```rust,ignore
+use pi_rs_core::InputSource;
+
+// Keep this clone outside the host's session lock.
+let control = session.controls();
+let reply = session
+    .prompt_with_source("Review this diagram", images, InputSource::Interactive)
+    .await?;
+
+// From a separate host task, these controls also work during an active prompt.
+let steering_id = control
+    .steer_with_source("Focus on the legend", Vec::new(), InputSource::Interactive)
+    .await?;
+let follow_up_id = control
+    .follow_up_with_source("Summarize the findings", Vec::new(), InputSource::Rpc)
+    .await?;
+```
+
+Existing prompt and queue methods use `InputSource::Extension`. A submission
+within the session's callback scope also uses `Extension`. Active queue
+submissions tell the hook whether the message is steering or a follow-up.
+The source is hook metadata. The journal records the resulting input and its
+attachments through the usual prompt and queue paths.
 
 ## Read the committed input queue
 
