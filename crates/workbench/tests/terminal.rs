@@ -892,16 +892,21 @@ fn read_terminal_until(
     let mut output = Vec::new();
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
-        match master.read(&mut buffer) {
-            Ok(count) => output.extend_from_slice(&buffer[..count]),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        let drained = match master.read(&mut buffer) {
+            Ok(count) => {
+                output.extend_from_slice(&buffer[..count]);
+                count == 0
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => true,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => panic!("terminal read failed: {error}"),
-        }
+        };
         if predicate(&String::from_utf8_lossy(&output)) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if drained {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let tail = output.len().saturating_sub(8192);
     panic!(
@@ -11884,10 +11889,11 @@ fn tool_model_before_reply(
         listener.local_addr().unwrap()
     );
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut gate = Some(before_first_reply);
-        for (delta, finish) in replies {
-            let mut socket = loop {
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut gate = Some(before_first_reply);
+            let mut replies = replies.into_iter();
+            while replies.len() > 0 {
                 let mut socket = match listener.accept() {
                     Ok((socket, _)) => socket,
                     Err(error)
@@ -11902,7 +11908,7 @@ fn tool_model_before_reply(
                 let mut reader = BufReader::new(&socket);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                let post = line.starts_with("POST ");
+                let request = line.trim_end().to_owned();
                 let mut length = 0;
                 loop {
                     line.clear();
@@ -11914,23 +11920,32 @@ fn tool_model_before_reply(
                     }
                 }
                 reader.read_exact(&mut vec![0; length]).unwrap();
-                if post {
-                    break socket;
+                if request.starts_with("GET /v1/models ") {
+                    let models = json!({"data":[{"id":"fixture"},{"id":"picker-fixture"}]});
+                    let body = models.to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else if request.starts_with("POST /v1/chat/completions ") {
+                    let (delta, finish) = replies.next().unwrap();
+                    let before_reply = gate.take();
+                    // Keep serving the model catalog while the first chat response is gated.
+                    scope.spawn(move || {
+                        if let Some(before_reply) = before_reply {
+                            before_reply();
+                        }
+                        let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                        let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    });
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
                 }
-                socket
-                    .write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
-            };
-            if let Some(before_reply) = gate.take() {
-                before_reply();
             }
-            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
-            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
-            let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-        }
+        });
     });
     (endpoint, server)
 }
@@ -11947,6 +11962,8 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
             "--no-trust",
             "--no-mcp",
             "--offline",
+            "--provider",
+            "ollama",
             "--model",
             "fixture",
             "--endpoint",
@@ -11963,7 +11980,7 @@ fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
     std::fs::write(
         &extension,
         r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 
 redirect = os.environ.get("PI_RS_TEST_EDIT_REDIRECT")
 renderer = os.environ.get("PI_RS_TEST_EDIT_RENDERER")
@@ -12011,8 +12028,17 @@ elif request["type"] == "render_tool_override":
         else:
             text = "unexpected edit arguments: " + json.dumps(args)
     result = {"lines":[[{"text":text,"color":"accent"}]]}
-elif request["type"] == "tool_result" and request["outcome"]["status"] == "succeeded_with_details":
-    result = {"status":"succeeded","detail":"Fixture edit committed"}
+elif request["type"] == "tool_result":
+    if request["outcome"]["status"] == "succeeded_with_details":
+        result = {"status":"succeeded","detail":"Fixture edit committed"}
+    elif renderer == "result":
+        # The test releases the result only after it sees the live diagnostic.
+        deadline = time.monotonic() + 20
+        release = os.path.join(os.path.dirname(__file__), "release-edit-result")
+        while not os.path.exists(release):
+            if time.monotonic() >= deadline:
+                sys.exit("timed out waiting for the live edit error")
+            time.sleep(0.01)
 print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
 "#,
     )
@@ -12161,6 +12187,7 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
 
 fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
     use serde_json::json;
+    use std::cell::Cell;
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("sample.txt");
@@ -12173,31 +12200,67 @@ fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
             "edits": [{"oldText": format!("original-{index}"), "newText": format!("updated-{index}")}],
         }))
         .collect();
+    let expected_diffs: Vec<_> = (1..=8)
+        .map(|index| {
+            (
+                format!("-{index} original-{index}"),
+                format!("+{index} updated-{index}"),
+            )
+        })
+        .collect();
+    let extension = edit_preview_extension(root.path());
     let (endpoint, server) = edit_preview_model(edits, 1);
     let mut command = edit_preview_command(root.path(), &endpoint);
-    command.args(["--tui-mode", "regular", "--no-session"]);
+    command
+        .args(["--tui-mode", "regular", "--no-session", "--extension"])
+        .arg(extension);
     // The first diff goes to scrollback while the pending call panels fill the viewport.
     let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
     output_until(&mut master, |text| text.contains("Ctrl+O"));
     master.write_all(b"edit all eight lines\r").unwrap();
 
-    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    let consumed = Cell::new(0);
+    let previews = Cell::new(0);
     read_terminal_until(
         &mut master,
         Duration::from_secs(30),
         "all eight edits to finish without a frame timeout",
         |text| {
-            let plain = sgr.replace_all(text, "");
-            assert!(
-                !plain.contains("terminal did not display it before the deadline"),
-                "a written preview timed out waiting for its frame acknowledgement"
-            );
-            plain.contains("-1 original-1")
-                && plain.contains("+1 updated-1")
-                && plain.contains("Edit fixture finished")
+            // Scan each completed frame once so parsing does not hold up the PTY reader
+            // as more of the transcript is redrawn into scrollback.
+            const FRAME_END: &str = "\x1b[?2026l";
+            let Some((frames, _)) = text[consumed.get()..].rsplit_once(FRAME_END) else {
+                return false;
+            };
+            let end = consumed.get() + frames.len() + FRAME_END.len();
+            let settled = completed_frame(&text[consumed.get()..end], |frame| {
+                let plain = completion_terminal_text(frame);
+                assert!(
+                    !plain.contains("terminal did not display it before the deadline"),
+                    "preview frame timeout after {} of {} diffs:\n{plain}",
+                    previews.get(),
+                    expected_diffs.len()
+                );
+                if let Some((old, new)) = expected_diffs.get(previews.get())
+                    && plain.contains(old)
+                    && plain.contains(new)
+                {
+                    previews.set(previews.get() + 1);
+                }
+                plain.contains("Edit fixture finished")
+            });
+            consumed.set(end);
+            settled
         },
-        String::new,
+        || {
+            format!(
+                "\nObserved {} of {} edit diffs",
+                previews.get(),
+                expected_diffs.len()
+            )
+        },
     );
+    assert_eq!(previews.get(), expected_diffs.len());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     server.join().unwrap();
 }
@@ -12322,18 +12385,39 @@ text("nested edit finished");"#;
             String::new,
         );
         master.write_all(b"\x0c").unwrap();
-        output_until(&mut master, |text| {
-            completed_frame(text, |frame| frame.contains("Select model"))
-        });
+        let picker_is_open = |frame: &str| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("Select model") && plain.contains("picker-fixture")
+        };
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(15),
+            "the model picker with the local model catalog",
+            |text| completed_frame(text, picker_is_open),
+            String::new,
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
         release.send(()).unwrap();
         read_terminal_until(
             &mut master,
             Duration::from_secs(10),
-            &format!("the {name} edit to write while the model picker is open"),
-            |_| std::fs::read_to_string(&path).is_ok_and(|contents| contents == "new\n"),
+            &format!("the {name} edit to finish while the model picker is open"),
+            |text| {
+                server.is_finished()
+                    && completed_frame(text, picker_is_open)
+                    && std::fs::read_to_string(&path).is_ok_and(|contents| contents == "new\n")
+            },
             String::new,
         );
+        // A fresh frame after the completed model request must still accept
+        // input in the picker. The running model remains unchanged.
+        master.write_all(b"picker-fixture").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                picker_is_open(frame) && plain.matches("picker-fixture").count() >= 2
+            })
+        });
         master.write_all(b"\x1b").unwrap();
         output_until(&mut master, |text| {
             completed_frame(text, |frame| {
@@ -12446,21 +12530,33 @@ fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
         output_until(&mut master, |text| text.contains("Ctrl+O"));
         master.write_all(b"edit the sample\r").unwrap();
+        let diagnostic = "Could not find the exact text in sample.txt.";
+        let custom = format!("Custom error: {diagnostic}");
         read_terminal_until(
             &mut master,
-            Duration::from_secs(30),
-            &format!("{mode} result-only edit error"),
+            Duration::from_secs(15),
+            &format!("{mode} live edit error before the result hook returns"),
             |text| {
                 completed_frame(text, |frame| {
                     let plain = completion_terminal_text(frame);
-                    if !plain.contains("Custom error: Tool failed: Could not find") {
+                    assert!(!plain.contains("terminal did not display it before the deadline"));
+                    plain.contains(diagnostic) && !plain.contains("Custom error:")
+                })
+            },
+            String::new,
+        );
+        std::fs::write(root.path().join("release-edit-result"), "").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            &format!("{mode} settled result-only edit error"),
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    if !plain.contains("Edit fixture finished") || !plain.contains(&custom) {
                         return false;
                     }
-                    assert_eq!(
-                        plain.matches("Could not find").count(),
-                        1,
-                        "{mode}: {plain}"
-                    );
+                    assert_eq!(plain.matches(diagnostic).count(), 1, "{mode}: {plain}");
                     true
                 })
             },

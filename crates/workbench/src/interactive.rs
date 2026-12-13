@@ -726,7 +726,11 @@ impl RegularState {
     fn live_prefix_matches(&self, rows: &[Line]) -> bool {
         rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
             prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
-                row.image == previous.image
+                // A fresh preview needs a flushed frame even when its rows
+                // look identical to rows already in scrollback.
+                (row.edit_preview_frame.is_none()
+                    || row.edit_preview_frame == previous.edit_preview_frame)
+                    && row.image == previous.image
                     && row.background == previous.background
                     && row.spans == previous.spans
             })
@@ -6249,8 +6253,8 @@ render_call_id: None,
                 self.regular.committed_rows += 1;
             }
         }
-        let scrollback_start = if committing {
-            let already_written = self.regular.live_prefix.len();
+        let already_written = self.regular.live_prefix.len();
+        if committing {
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics.paint_history(line, &mut out, screen_rows)?;
@@ -6260,19 +6264,16 @@ render_call_id: None,
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
-            0
         } else {
             // The overlay replaces only mutable rows. Fresh transcript rows
             // can reach scrollback even while a picker or dialog is open.
-            let start = self.regular.live_prefix.len();
-            for line in &live_prefix[start..] {
+            for line in &live_prefix[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
-            start
-        };
+        }
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
@@ -6335,10 +6336,14 @@ render_call_id: None,
         }
         self.regular.started = true;
         out.finish()?;
-        let scrollback = &self.regular.live_prefix[scrollback_start..];
+        let scrollback = if committing {
+            &pending
+        } else {
+            &self.regular.live_prefix
+        };
         Ok(Self::take_ready_edit_previews(
             &mut self.lines,
-            scrollback.iter().chain(&active),
+            scrollback[already_written..].iter().chain(&active),
             modal,
         ))
     }
@@ -17504,6 +17509,29 @@ exit {exit}
         );
         let next = render(&view);
         assert!(View::take_ready_edit_previews(&mut view.lines, &next, false).is_empty());
+    }
+
+    #[test]
+    fn edit_preview_rewrites_identical_scrollback_for_a_new_frame() {
+        use super::*;
+
+        let diff = Line::themed("+1 updated", &Theme::system(), "toolDiffAdded");
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let mut regular = RegularState {
+            live_prefix: vec![diff.clone()],
+            ..Default::default()
+        };
+        let mut preview = diff.clone();
+        preview.edit_preview_frame = Some(first);
+        assert!(!regular.live_prefix_matches(std::slice::from_ref(&preview)));
+
+        regular.live_prefix[0] = preview.clone();
+        assert!(regular.live_prefix_matches(std::slice::from_ref(&preview)));
+        assert!(regular.live_prefix_matches(&[diff]));
+
+        preview.edit_preview_frame = Some(second);
+        assert!(!regular.live_prefix_matches(&[preview]));
     }
 
     #[test]

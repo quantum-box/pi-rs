@@ -3773,8 +3773,9 @@ diagnostic in the call panel.
 The full bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
 A standalone edit waits for the frontend to flush preview rows to the visible
-transcript or to regular terminal scrollback. If a picker or dialog covers
-the panel, the frontend releases the wait after drawing the modal. Fresh
+transcript or to regular terminal scrollback. Regular mode flushes a fresh
+preview even if its rows match rows already in scrollback. If a picker or
+dialog covers the panel, the frontend releases the wait after drawing the modal. Fresh
 scrollback rows can still show the preview in regular mode. If the frontend
 does not respond within two seconds, the worker reports the preview as omitted
 and proceeds. Cancellation during the wait prevents dispatch.
@@ -3802,11 +3803,16 @@ and when a custom tool renderer is active. Unlike upstream, a slow
 preview may therefore be omitted. There is no additional file-size limit.
 Validation errors rejected before authorization appear as execution diagnostics.
 
-PTY checks cover fast sequential edit previews in regular and restored fullscreen
-sessions, an edit redirected by an authorization hook with both standard and
-custom headings, and a short-deadline Codemode edit with the fullscreen model
-picker open. The standalone preview checks suppress the final diff so only
-pre-execution output can satisfy them.
+PTY checks cover all eight previews of a batch in a short regular terminal
+and a preview reaching scrollback under the settings picker. They also cover
+fast sequential edits in regular and restored fullscreen sessions and edits
+redirected by an authorization hook with both standard and custom headings.
+These fixtures suppress the final diff so the displayed diff comes from the
+preview. In both terminal modes, the result-only renderer fixture observes the
+live error before releasing the result hook, then checks for a single settled
+diagnostic. The fullscreen picker test serves a local model list while
+the fixture holds the tool calls, then verifies that both a standalone edit
+and a short-deadline Codemode edit finish with the picker open.
 A worker protocol check holds the frame acknowledgement to verify that the
 file has not changed and that cancellation prevents mutation.
 
