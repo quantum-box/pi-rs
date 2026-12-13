@@ -1,5 +1,5 @@
 //! File operations from the projected context being compacted.
-use crate::{Event, Message, Session};
+use crate::{Event, Message, Record, Result, Session};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -30,7 +30,7 @@ impl FileOperations {
         });
     }
 
-    pub(crate) fn collect(session: &Session, boundary: Option<u64>) -> Self {
+    pub(crate) fn collect(session: &Session, boundary: Option<u64>) -> Result<Self> {
         let branch = session.branch();
         let mut files = Self::default();
         if let Some(previous) = branch
@@ -56,49 +56,49 @@ impl FileOperations {
             }
         }
         let messages = session.current_message_entries();
-        let result_operations: HashMap<_, _> = branch
-            .iter()
-            .filter_map(|record| match record.event {
-                Event::ToolFinished { operation_id, .. }
-                | Event::ToolReconciled { operation_id, .. } => Some((record.id, operation_id)),
-                _ => None,
-            })
-            .collect();
+        // A standalone Pi source beside a native result is only metadata.
+        // In an imported history, inconsistencies in candidate conversions are errors.
+        let import_header = branch.iter().find(|record| {
+            matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == "pi" && entry["type"] == "session")
+        });
         let mut stack = Vec::new();
         let mut imported_results = Vec::new();
         for (source, message) in messages
             .iter()
             .filter(|(id, _)| boundary.is_none_or(|cut| *id < cut))
         {
-            match message {
-                Message::Assistant { calls, .. } => {
+            let record = &session.records()[(*source - 1) as usize];
+            match (&record.event, message) {
+                (_, Message::Assistant { calls, .. }) => {
                     calls.iter().for_each(|call| files.add_native_call(call))
                 }
-                Message::Tool { .. } => {
-                    if let Some(operation_id) = result_operations.get(source) {
-                        stack.push(*operation_id);
-                        if let Some((source_id, calls)) = imported_nested_calls(session, *source) {
-                            imported_results.push((source_id, *source, calls));
-                        }
-                    }
-                }
+                (
+                    Event::ToolFinished { operation_id, .. }
+                    | Event::ToolReconciled { operation_id, .. },
+                    Message::Tool { .. },
+                ) => stack.push(*operation_id),
                 _ => {}
+            }
+            if import_header.is_some_and(|header| header.id < *source)
+                && (matches!(message, Message::Tool { .. })
+                    || matches!(record.event, Event::ImportedUnattributedToolResult { .. }))
+                && let Some((source_id, calls)) = imported_nested_calls(session, record)
+            {
+                imported_results.push((source_id, *source, calls));
             }
         }
         if !imported_results.is_empty() {
             let sources = imported_results.iter().map(|(id, _, _)| *id).collect();
-            if let Ok(counts) = crate::pi_import::validate_conversions(session, &sources) {
-                for (source_id, result_id, calls) in imported_results {
-                    // The tool result is the last record in its source conversion.
-                    if counts.get(&source_id) != Some(&(result_id - source_id)) {
-                        continue;
-                    }
-                    for call in calls {
-                        if let Some(name) = call["name"].as_str() {
-                            files.add_call(name, || {
-                                file_path(&call["arguments"]).map(str::to_owned)
-                            });
-                        }
+            let counts = crate::pi_import::validate_conversions(session, &sources)?;
+            for (source_id, result_id, calls) in imported_results {
+                // The tool result is the last record in its source conversion.
+                if counts.get(&source_id) != Some(&(result_id - source_id)) {
+                    continue;
+                }
+                for call in calls {
+                    if let Some(name) = call["name"].as_str() {
+                        files.add_call(name, || file_path(&call["arguments"]).map(str::to_owned));
                     }
                 }
             }
@@ -132,7 +132,7 @@ impl FileOperations {
             }
         }
         files.read.retain(|path| !files.modified.contains(path));
-        files
+        Ok(files)
     }
 
     fn sorted(values: &HashSet<String>) -> Vec<&str> {
@@ -219,12 +219,14 @@ fn file_path(arguments: &Value) -> Option<&str> {
     arguments["path"].as_str().filter(|path| !path.is_empty())
 }
 
-fn imported_nested_calls(session: &Session, result_id: u64) -> Option<(u64, &[Value])> {
-    let record = |id: u64| session.records().get((id - 1) as usize);
-    let result = record(result_id)?;
-    if !matches!(result.event, Event::ToolFinished { .. }) {
+fn imported_nested_calls<'a>(session: &'a Session, result: &Record) -> Option<(u64, &'a [Value])> {
+    if !matches!(
+        result.event,
+        Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. }
+    ) {
         return None;
     }
+    let record = |id: u64| session.records().get((id - 1) as usize);
     let parent = record(result.parent?)?;
     // A Pi tool result with usage emits a completion before the tool result.
     let source = if matches!(parent.event, Event::ModelFinished { .. }) {
@@ -343,7 +345,7 @@ mod tests {
                 states: Default::default(),
             })
             .unwrap();
-        let files = FileOperations::collect(&session, Some(boundary));
+        let files = FileOperations::collect(&session, Some(boundary)).unwrap();
         assert_eq!(
             files.details(),
             serde_json::json!({"readFiles":["a"],"modifiedFiles":["b","nested","z"]})
@@ -362,7 +364,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            FileOperations::collect(&session, Some(boundary)).details(),
+            FileOperations::collect(&session, Some(boundary))
+                .unwrap()
+                .details(),
             serde_json::json!({"readFiles":[],"modifiedFiles":[]})
         );
     }
@@ -411,7 +415,7 @@ mod tests {
                 .any(|(id, message)| *id == result_id && matches!(message, Message::Tool { .. }))
         );
         assert_eq!(
-            FileOperations::collect(&session, None).details(),
+            FileOperations::collect(&session, None).unwrap().details(),
             serde_json::json!({"readFiles":["native.txt"],"modifiedFiles":[]})
         );
     }
@@ -433,7 +437,7 @@ mod tests {
                     input_id: None,
                 })
                 .unwrap();
-            let files = FileOperations::collect(&session, Some(session.head()));
+            let files = FileOperations::collect(&session, Some(session.head())).unwrap();
             let expected = if from_hook {
                 serde_json::json!({"readFiles":[],"modifiedFiles":[]})
             } else {

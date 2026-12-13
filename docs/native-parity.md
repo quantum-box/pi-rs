@@ -369,8 +369,14 @@ the summarized prefix, including native nested calls and Pi JSONL
 Only nested calls with a recorded, nonempty string `arguments.path` contribute,
 regardless of the completeness flag or call status. Modified files are
 excluded from the read-only list. Paths are deduplicated and sorted using
-JavaScript string order. Imported nested calls contribute file paths as
-historical metadata. The generated file lists are retained as compaction
+JavaScript string order. Verified nested calls on attributable and
+unattributed Pi tool results contribute file paths as historical metadata.
+Unattributed results keep their historical label. Compaction uses their
+nested paths solely for the file lists. Compaction verifies the selected
+import conversions together and returns the provenance error before
+committing if verification fails. A Pi session header identifies imported
+history. In a native session, a standalone Pi source beside a native result
+is unverified metadata. The generated file lists are retained as compaction
 `details` on metadata-capable stores and carried forward from earlier
 model-generated compactions. Extension-provided summaries and their details
 are preserved as supplied.

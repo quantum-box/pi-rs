@@ -7103,9 +7103,11 @@ impl Agent<'_> {
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<bool> {
         let file_operations = if extension_result.is_none() {
-            minimum_retention.map(|retention| {
-                crate::compaction_files::FileOperations::collect(session, retention.boundary)
-            })
+            minimum_retention
+                .map(|retention| {
+                    crate::compaction_files::FileOperations::collect(session, retention.boundary)
+                })
+                .transpose()?
         } else {
             None
         };
@@ -10979,7 +10981,8 @@ mod tree_tests {
             })
             .unwrap();
         let inherited =
-            crate::compaction_files::FileOperations::collect(&reopened, Some(reopened.head()));
+            crate::compaction_files::FileOperations::collect(&reopened, Some(reopened.head()))
+                .unwrap();
         assert!(inherited.bounded_details(4 * 1024 * 1024).1);
     }
 

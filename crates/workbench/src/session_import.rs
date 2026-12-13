@@ -521,23 +521,47 @@ mod tests {
     use pi_rs::{Message, Outcome};
     use serde_json::json;
 
+    struct SummaryModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for SummaryModel {
+        async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            assert!(request.tools.is_empty());
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(pi_rs::ModelEvent::Text("summary".into())),
+                Ok(pi_rs::ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    async fn summarize_import(session: &mut Session) -> Result<()> {
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: &SummaryModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Default::default(),
+        };
+        agent
+            .summarize(session, 1, &pi_rs::CancellationToken::new(), &mut |_| {})
+            .await
+    }
+
+    fn write_jsonl(path: &Path, entries: &[Value]) {
+        let jsonl = entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, jsonl + "\n").unwrap();
+    }
+
     #[tokio::test]
     async fn compaction_tracks_imported_nested_file_calls_in_visible_prefix() {
-        struct SummaryModel;
-
-        #[async_trait::async_trait]
-        impl pi_rs::Model for SummaryModel {
-            async fn stream(&self, _: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
-                Ok(Box::pin(futures_util::stream::iter([
-                    Ok(pi_rs::ModelEvent::Text("summary".into())),
-                    Ok(pi_rs::ModelEvent::Complete {
-                        calls: vec![],
-                        usage: None,
-                    }),
-                ])))
-            }
-        }
-
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("pi.jsonl");
         let nested_calls = json!({
@@ -564,12 +588,7 @@ mod tests {
             json!({"type":"message","id":"new-script","parentId":"new","message":{"role":"assistant","content":[{"type":"toolCall","id":"codemode-2","name":"codemode","arguments":{}}]}}),
             json!({"type":"message","id":"new-result","parentId":"new-script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-2","content":[],"isError":false,"nestedCalls":{"complete":true,"calls":[{"id":"codemode-2/1","name":"read","arguments":{"path":"retained.ts"},"status":"ok"}]}}}),
         ];
-        let jsonl = entries
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&path, jsonl + "\n").unwrap();
+        write_jsonl(&path, &entries);
         let mut session = read(&path).unwrap();
         assert!(
             !session
@@ -577,15 +596,6 @@ mod tests {
                 .iter()
                 .any(|record| matches!(record.event, Event::ToolPlanned { .. }))
         );
-        let registry = pi_rs::Registry::default();
-        let agent = pi_rs::Agent {
-            model: &SummaryModel,
-            model_name: "fixture",
-            registry: &registry,
-            system_prompt: "",
-            limits: Default::default(),
-        };
-        let cancel = pi_rs::CancellationToken::new();
         for (next_turn, read_paths) in [
             (None, &["a.ts"][..]),
             (Some("latest turn"), &["a.ts", "retained.ts"][..]),
@@ -595,10 +605,7 @@ mod tests {
                     .append_user_with_images(content.into(), Vec::new(), None)
                     .unwrap();
             }
-            agent
-                .summarize(&mut session, 1, &cancel, &mut |_| {})
-                .await
-                .unwrap();
+            summarize_import(&mut session).await.unwrap();
             let record = session
                 .records()
                 .iter()
@@ -620,6 +627,122 @@ mod tests {
                 json!({"readFiles": read_paths, "modifiedFiles": ["b.ts", "c.ts"]})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_tracks_nested_files_from_unattributed_imported_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pi.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({"type":"session","version":3,"id":"fixture"}),
+                json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+                json!({"type":"message","id":"a","parentId":"old","message":{"role":"assistant","content":[{"type":"toolCall","id":"reused","name":"codemode","arguments":{}}]}}),
+                json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"toolCall","id":"reused","name":"codemode","arguments":{}}]}}),
+                json!({"type":"message","id":"result","parentId":"b","message":{
+                    "role":"toolResult","toolCallId":"reused","toolName":"codemode",
+                    "content":[{"type":"text","text":"unattributed output"}],
+                    "usage":{"input":2,"output":1},
+                    "nestedCalls":{"complete":true,"calls":[
+                        {"id":"reused/1","name":"write","arguments":{"path":"lost.ts"},"status":"ok"}
+                    ]}
+                }}),
+                json!({"type":"message","id":"new","parentId":"result","message":{"role":"user","content":"retained turn"}}),
+            ],
+        );
+        let mut session = read(&path).unwrap();
+        let operations = session.operations();
+        assert_eq!(operations.len(), 2);
+        for (invocation, _) in operations {
+            session
+                .reconcile(
+                    invocation.operation_id,
+                    Outcome::Succeeded("confirmed separately".into()),
+                )
+                .unwrap();
+        }
+        assert!(session.current_messages().iter().any(|message| matches!(
+            message,
+            Message::User { content }
+                if content.starts_with("Historical unattributed tool result")
+                    && content.contains("unattributed output")
+        )));
+
+        let before = session.records().len();
+        summarize_import(&mut session).await.unwrap();
+        let [record] = &session.records()[before..] else {
+            panic!("expected only a compaction record to be appended");
+        };
+        assert!(matches!(&record.event, Event::Compacted { summary, .. }
+            if summary.ends_with("<modified-files>\nlost.ts\n</modified-files>")));
+        assert_eq!(
+            session.record_metadata(record.id).unwrap()["details"],
+            json!({"readFiles":[], "modifiedFiles":["lost.ts"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_rejects_corrupt_nested_call_provenance_before_commit() {
+        let session = import_pi(vec![
+            json!({"type":"session","version":3,"id":"fixture"}),
+            json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+            json!({"type":"message","id":"script","parentId":"old","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"first","name":"codemode","arguments":{}},
+                {"type":"toolCall","id":"second","name":"codemode","arguments":{}}
+            ]}}),
+            json!({"type":"message","id":"first-result","parentId":"script","message":{
+                "role":"toolResult","toolCallId":"first","toolName":"codemode","content":[],
+                "nestedCalls":{"complete":true,"calls":[{"id":"first/1","name":"write","arguments":{"path":"first.ts"},"status":"ok"}]}
+            }}),
+            json!({"type":"message","id":"second-result","parentId":"first-result","message":{
+                "role":"toolResult","toolCallId":"second","toolName":"codemode","content":[],
+                "nestedCalls":{"complete":true,"calls":[{"id":"second/1","name":"write","arguments":{"path":"second.ts"},"status":"ok"}]}
+            }}),
+            json!({"type":"message","id":"new","parentId":"second-result","message":{"role":"user","content":"retained turn"}}),
+        ]).unwrap();
+        let second_source = session
+            .records()
+            .iter()
+            .find(|record| {
+                matches!(&record.event,
+                Event::SourceEntry { entry, .. } if entry["id"] == "second-result")
+            })
+            .unwrap()
+            .id;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        session.export_jsonl(&path).unwrap();
+
+        let mut valid = read(&path).unwrap();
+        summarize_import(&mut valid).await.unwrap();
+        assert_eq!(
+            valid.record_metadata(valid.head()).unwrap()["details"],
+            json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+        );
+
+        let mut entries: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let second = entries
+            .iter_mut()
+            .find(|entry| entry["id"].as_u64() == Some(second_source))
+            .unwrap();
+        let count = &mut second["piRsRecordMetadata"]["pi_rs_import_conversion_count_v1"];
+        assert_eq!(*count, json!(1));
+        *count = json!(0);
+        write_jsonl(&path, &entries);
+
+        let mut corrupted = read(&path).unwrap();
+        let head = corrupted.head();
+        let records = corrupted.records().len();
+        let error = summarize_import(&mut corrupted).await.unwrap_err();
+        assert!(matches!(error, Error::Session(message)
+            if message == "invalid imported Pi conversion provenance"));
+        assert_eq!(corrupted.head(), head);
+        assert_eq!(corrupted.records().len(), records);
     }
 
     #[test]
