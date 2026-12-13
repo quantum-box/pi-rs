@@ -7731,9 +7731,13 @@ completion and leave the draft in the editor. Tab inserts the selected
 completion, and Escape keeps the original draft. Command submission accepts
 Pi's leading whitespace, including a BOM. Ordinary prompts keep their draft
 whitespace, and confirming a multi-component absolute path leaves the completed
-path in the editor. Explicitly submitting a slash command still looks up the
-entire name in the worker, including a name such as `ops/status`. This follows
-[Pi's command lookup](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2353-L2362).
+path in the editor. Explicitly submitting a slash-led draft checks the full
+normalized command name in the worker, including a name such as `ops/status`.
+When lookup misses on a multi-component name such as `/tmp/report.md`, the
+original draft goes through ordinary prompt handling with its leading and
+trailing whitespace. An unknown single-component slash command still reports
+`Unknown command. Use /help.`
+[Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash

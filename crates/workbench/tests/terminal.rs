@@ -5637,8 +5637,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
         );
         wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
-        for (prefix, argument) in [("", "plain"), ("\u{feff}", "normalized")] {
-            write!(master, "\x1b[200~{prefix}/ops/status {argument}\x1b[201~\r").unwrap();
+        for (prefix, argument, suffix) in
+            [("", "plain", ""), ("  \u{feff}\u{a0}", "normalized", "  ")]
+        {
+            write!(
+                master,
+                "\x1b[200~{prefix}/ops/status {argument}{suffix}\x1b[201~\r"
+            )
+            .unwrap();
             wait_for_fixture_frame(
                 &mut master,
                 root.path(),
@@ -5646,6 +5652,48 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 &format!("Extension received {argument}"),
             );
         }
+    }
+}
+
+fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &[
+                "--tui-mode",
+                mode,
+                "--session",
+                journal.to_str().unwrap(),
+                "--endpoint",
+                "http://127.0.0.1:9",
+            ],
+            "if event['type'] == 'session_start': notify('Padded path prompt ready')",
+            "",
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Padded path prompt ready");
+        let draft = "  /tmp/report.md  ";
+        write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("{mode} committed padded path prompt"),
+            |_| {
+                pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+                    let prompts: Vec<_> = session
+                        .records()
+                        .iter()
+                        .filter_map(|record| match &record.event {
+                            pi_rs::Event::User { content, .. } => Some(content.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    prompts == [draft]
+                })
+            },
+            String::new,
+        );
     }
 }
 
@@ -11574,6 +11622,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
         submitted_multi_component_extension_commands_reach_the_worker_in_both_modes,
+        padded_absolute_path_prompt_preserves_the_draft_in_both_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
         native_dynamic_completion_and_widget_share_the_editor_in_both_modes,

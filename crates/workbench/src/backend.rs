@@ -137,6 +137,8 @@ enum Request {
         queued_only: bool,
         #[serde(default)]
         require_command: bool,
+        #[serde(default, rename = "_terminal_command_probe")]
+        command_probe: Option<String>,
         #[serde(default)]
         images: Vec<pi_rs::ImageContent>,
         #[serde(default)]
@@ -1298,14 +1300,14 @@ async fn run_worker(
                         }
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, command_probe: None, rpc: false, id: None, rpc_operation: None }, false),
                             Ok((false, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, command_probe: None, rpc: false, id: None, rpc_operation: None }, false),
             }
         };
         cache.clear(&args.session, "conversation context changed");
@@ -1754,6 +1756,7 @@ async fn run_worker(
                     mut images,
                     queued_only,
                     require_command,
+                    command_probe,
                     rpc,
                     ..
                 } => {
@@ -1769,7 +1772,10 @@ async fn run_worker(
                     {
                         return Ok(());
                     }
-                    let command = if let Some(input) = content.as_deref() {
+                    let command_probe = command_probe
+                        .as_deref()
+                        .filter(|_| args.terminal_managed_worker && !rpc);
+                    let command = if let Some(input) = command_probe.or(content.as_deref()) {
                         if rpc {
                             match agent.try_extension_command_rpc(session, input, &mut observer) {
                                 Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
@@ -1807,6 +1813,10 @@ async fn run_worker(
                         }
                         content = None;
                         images.clear();
+                    } else if command_probe.is_some()
+                        && let Some(input) = content.as_deref()
+                    {
+                        output(json!({"type":"prompt_fallback","content":input}));
                     }
                     if runtime.registry.has_input_hooks()
                         && (content.is_some() || !images.is_empty())

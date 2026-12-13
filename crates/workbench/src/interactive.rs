@@ -4690,6 +4690,11 @@ impl View {
 
     fn receive(&mut self, value: &Value) {
         match value["type"].as_str() {
+            Some("prompt_fallback") => {
+                if let Some(content) = value["content"].as_str() {
+                    self.lines.push(Entry::user(content.to_owned()));
+                }
+            }
             Some("bash_execution_start") => {
                 self.shell_running = true;
                 self.lines.push(Entry::Tool {
@@ -9869,6 +9874,19 @@ pub(super) async fn run(
                                     if let Some(mut request) = view.pending_request.take() {
                                         let prompt = request["type"] == "prompt";
                                         if prompt {
+                                            // Nested slash names can be paths or extension
+                                            // commands. Probe with normalized text, but keep
+                                            // the original for a miss.
+                                            if request["require_command"] == true
+                                                && command_name
+                                                    .strip_prefix('/')
+                                                    .is_some_and(|name| name.contains('/'))
+                                            {
+                                                request["_terminal_command_probe"] =
+                                                    json!(command_input);
+                                                request["content"] = json!(input);
+                                                request["require_command"] = json!(false);
+                                            }
                                             request["images"] = json!(view.draft_images);
                                         }
                                         match start_request(&args, request, &mut worker) {
