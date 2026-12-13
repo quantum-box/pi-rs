@@ -312,14 +312,11 @@ impl Processor {
         let callback = tokio::task::spawn_blocking(move || {
             let records = snapshot.lock().expect("session snapshot").records.clone();
             let states = Session::from_records(records)?.extension_states();
-            callback_admission.check()?;
-            if !control
-                .lock()
-                .expect("worker control")
-                .command_run_is_active(&callback_run)
-            {
-                return Err(settled().into());
-            }
+            check_command_dispatch(
+                &control.lock().expect("worker control"),
+                &callback_run,
+                &callback_admission,
+            )?;
             let events = registry
                 .dispatch_active_input_command(
                     &command,

@@ -162,8 +162,11 @@ impl Registry {
         run_is_active: impl Fn() -> bool,
     ) -> std::result::Result<Option<ActiveExtensionCommand>, CommandDispatchError> {
         let check = || {
+            // Inspect cancellation after the host's run lookup. It may have
+            // waited for an abort to finish while acquiring the worker lock.
+            let active = run_is_active();
             admission.check()?;
-            if !run_is_active() {
+            if !active {
                 return Err(Error::Session(
                     "extension command's model run has settled".into(),
                 ));
@@ -14702,6 +14705,41 @@ mod tree_tests {
         ));
         assert_eq!(session.records().len(), records);
         assert!(session.queued_custom_messages().is_empty());
+    }
+
+    #[test]
+    fn rpc_active_extension_command_observes_abort_during_run_lookup() {
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        // The same check guards entry into migration and the callback itself.
+        for abort_at in [1, 2] {
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let checks = std::cell::Cell::new(0);
+            let result = registry.active_extension_command(
+                &registered,
+                arguments,
+                scope.admit(Uuid::new_v4()).unwrap(),
+                None,
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == abort_at {
+                        cancel.cancel();
+                        return false;
+                    }
+                    true
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(CommandDispatchError::Other(Error::Cancelled))
+            ));
+            assert_eq!(checks.get(), abort_at);
+        }
     }
 
     #[test]
