@@ -17,6 +17,7 @@ use super::{
     ActiveModelRun, ControlState, Request, RpcSelectionHooks, SessionSnapshot, control_response,
     output,
 };
+use crate::process::RpcModelRun;
 
 pub(super) struct PendingActiveInput {
     run: ActiveModelRun,
@@ -149,44 +150,53 @@ impl Processor {
     pub(super) fn start_command(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
-        run_generation: u64,
+        submitted: RpcModelRun,
         content: &str,
+        streaming_kind: Option<InputKind>,
         id: Option<Value>,
-    ) -> bool {
+    ) -> Result<()> {
+        let unavailable = || {
+            Error::Config(
+                if streaming_kind.is_some() {
+                    "an extension command cannot be queued"
+                } else {
+                    crate::rpc::STREAMING_BEHAVIOR_REQUIRED
+                }
+                .into(),
+            )
+        };
+        if submitted.generation == 0 {
+            return Err(unavailable());
+        }
         let run = self
             .active
             .lock()
             .expect("worker control")
-            .rpc_model_run(run_generation)
-            .cloned();
-        let Some(run) = run else {
-            return false;
-        };
-        let admission = run.scope.admit(run.id);
-        let Some((command, arguments)) = self.registry.resolve_extension_command(content) else {
-            return false;
-        };
-        let admission = match admission {
-            Ok(admission) => admission,
-            Err(error) => {
-                control_response("prompt", id, Err(error));
-                return true;
-            }
-        };
-        let Ok(slot) = self.command_slots.clone().try_acquire_owned() else {
-            control_response(
-                "prompt",
-                id,
-                Err(Error::Config("too many active extension commands".into())),
-            );
-            return true;
-        };
+            .rpc_model_run(submitted.generation)
+            .cloned()
+            .ok_or_else(|| Error::Config(MODEL_RUN_SETTLED.into()))?;
+        let admission = run.scope.admit(run.id)?;
+        let (command, arguments) = self
+            .registry
+            .resolve_extension_command(content)
+            .ok_or_else(unavailable)?;
+        let active_input = self.registry.command_accepts_active_input(&command);
+        // A prompt captured during preflight cannot acquire broader permissions
+        // just because the worker reads it after the start hooks finish.
+        if !submitted.started && !active_input {
+            return Err(unavailable());
+        }
+        let slot = self
+            .command_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Config("too many active extension commands".into()))?;
         let processor = self.clone();
         let arguments = arguments.to_owned();
         let invocation = command.invocation_name.clone();
         runtime.spawn(async move {
             let _slot = slot;
-            let result = if processor.registry.command_accepts_active_input(&command) {
+            let result = if active_input {
                 processor.submit_active_input(PendingActiveInput {
                     run,
                     admission: Ok(admission),
@@ -209,7 +219,7 @@ impl Processor {
                 result.map(|()| json!({"disposition":"handled"})),
             );
         });
-        true
+        Ok(())
     }
 
     async fn apply_rpc_command(
@@ -655,8 +665,10 @@ fn queue_full() -> Error {
     Error::Config("queue control channel is full or closed".into())
 }
 
+const MODEL_RUN_SETTLED: &str = "extension command's model run has settled";
+
 fn settled() -> Error {
-    Error::Session("extension command's model run has settled".into())
+    Error::Session(MODEL_RUN_SETTLED.into())
 }
 
 fn channel_closed() -> Error {
@@ -709,14 +721,18 @@ mod tests {
             rpc_operation: Some(operation),
             ..Default::default()
         };
-        control.start_rpc_model_run(&phase, Uuid::new_v4(), scope.clone());
+        control.begin_model_run(Some(&phase), Uuid::new_v4(), scope.clone());
+        phase.mark_model_run_started(phase.model_run().generation);
         // Capture the generation carried by a prompt before the worker reads it.
-        let previous = phase.model_run_generation();
+        let previous = phase.model_run();
         control.clear_model_run(Some(&phase));
-        assert_eq!(phase.model_run_generation(), 0);
-        control.start_rpc_model_run(&phase, Uuid::new_v4(), scope);
-        let current = phase.model_run_generation();
-        assert_ne!(previous, current);
+        assert_eq!(phase.model_run().generation, 0);
+        control.begin_model_run(Some(&phase), Uuid::new_v4(), scope);
+        let preflight = phase.model_run();
+        phase.mark_model_run_started(preflight.generation);
+        let current = phase.model_run();
+        assert_ne!(previous.generation, current.generation);
+        assert_eq!(preflight.generation, current.generation);
         assert_eq!(phase.snapshot(), (operation, 1));
 
         let mut registry = Registry::default();
@@ -739,9 +755,19 @@ mod tests {
             trace: false,
         });
         let runtime = tokio::runtime::Handle::current();
-        assert!(!processor.start_command(&runtime, previous, "/probe stale", None));
-        assert!(!processor.start_command(&runtime, 0, "/probe preflight", None));
-        assert!(processor.start_command(&runtime, current, "/probe current", None));
+        assert!(
+            processor
+                .start_command(&runtime, previous, "/probe stale", None, None)
+                .is_err()
+        );
+        assert!(
+            processor
+                .start_command(&runtime, preflight, "/probe preflight", None, None)
+                .is_err()
+        );
+        processor
+            .start_command(&runtime, current, "/probe current", None, None)
+            .unwrap();
         let input = tokio::time::timeout(Duration::from_secs(5), receive.recv())
             .await
             .unwrap()

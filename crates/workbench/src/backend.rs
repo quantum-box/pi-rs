@@ -179,7 +179,7 @@ enum Request {
         images: Vec<pi_rs::ImageContent>,
     },
     ActivePrompt {
-        run_generation: u64,
+        run: super::process::RpcModelRun,
         content: String,
         kind: Option<InputKind>,
         id: Option<serde_json::Value>,
@@ -403,17 +403,23 @@ impl ControlState {
         current.is_some_and(|current| current.id == run.id)
     }
 
-    fn start_rpc_model_run(
+    fn begin_model_run(
         &mut self,
-        phase: &super::process::RpcPhase,
+        phase: Option<&super::process::RpcPhase>,
         id: Uuid,
         scope: pi_rs::ActiveExtensionCommandScope,
     ) {
         self.model_run = Some(ActiveModelRun {
-            generation: phase.begin_model_run(),
+            generation: phase.map_or(0, super::process::RpcPhase::begin_model_run),
             id,
             scope,
         });
+    }
+
+    fn end_model_run(&mut self, id: Uuid, phase: Option<&super::process::RpcPhase>) {
+        if self.model_run.as_ref().is_some_and(|run| run.id == id) {
+            self.clear_model_run(phase);
+        }
     }
 
     fn clear_model_run(&mut self, phase: Option<&super::process::RpcPhase>) {
@@ -1736,13 +1742,12 @@ async fn run_worker(
             let session = run_session.insert(args.open_session()?);
             let command_scope = extension_input_enabled
                 .then(|| session.active_extension_command_scope(cancel.clone()));
-            let register_command_run = |id: Uuid| {
-                if let (Some(scope), Some(phase)) = (&command_scope, &rpc_phase) {
-                    active.lock().expect("worker control").start_rpc_model_run(
-                        phase,
-                        id,
-                        scope.clone(),
-                    );
+            let mark_command_run_started = |id: Uuid| {
+                if let Some(phase) = &rpc_phase {
+                    let control = active.lock().expect("worker control");
+                    if let Some(run) = control.model_run.as_ref().filter(|run| run.id == id) {
+                        phase.mark_model_run_started(run.generation);
+                    }
                 }
             };
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
@@ -1790,32 +1795,35 @@ async fn run_worker(
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
                 match &event {
-                    pi_rs::Notification::RunStarted { run_id } if rpc_phase.is_none() => {
-                        if let Some(scope) = &command_scope {
-                            active.lock().expect("worker control").model_run =
-                                Some(ActiveModelRun {
-                                    generation: 0,
-                                    id: *run_id,
-                                    scope: scope.clone(),
-                                });
+                    pi_rs::Notification::Committed(record) => {
+                        if let (pi_rs::Event::Run { state, .. }, Some(run_id)) =
+                            (&record.event, record.run_id)
+                        {
+                            let mut control = active.lock().expect("worker control");
+                            if *state == pi_rs::RunState::Running {
+                                if let Some(scope) = &command_scope {
+                                    control.begin_model_run(
+                                        rpc_phase.as_deref(),
+                                        run_id,
+                                        scope.clone(),
+                                    );
+                                }
+                            } else {
+                                // The terminal record precedes the idle agent_end hook.
+                                control.end_model_run(run_id, rpc_phase.as_deref());
+                            }
+                        }
+                        if let Some(update) = tool_model_context.as_mut() {
+                            update(record);
                         }
                     }
                     pi_rs::Notification::RunEnded { run_id, .. } => {
-                        let mut control = active.lock().expect("worker control");
-                        if control
-                            .model_run
-                            .as_ref()
-                            .is_some_and(|run| run.id == *run_id)
-                        {
-                            control.clear_model_run(rpc_phase.as_ref());
-                        }
+                        active
+                            .lock()
+                            .expect("worker control")
+                            .end_model_run(*run_id, rpc_phase.as_deref());
                     }
                     _ => {}
-                }
-                if let Some(update) = tool_model_context.as_mut()
-                    && let pi_rs::Notification::Committed(record) = &event
-                {
-                    update(record);
                 }
                 snapshot
                     .lock()
@@ -1837,7 +1845,7 @@ async fn run_worker(
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            register_command_run(run_id);
+                            mark_command_run_started(run_id);
                             if rpc_agent && !started {
                                 started = true;
                                 output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
@@ -2007,7 +2015,7 @@ async fn run_worker(
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            register_command_run(run_id);
+                            mark_command_run_started(run_id);
                             if rpc_agent && !started {
                                 if let Some(id) = prompt_response.take() {
                                     control_response(
@@ -2915,30 +2923,19 @@ fn read_requests(
             };
             match request {
                 Request::ActivePrompt {
-                    run_generation,
+                    run,
                     content,
                     kind,
                     id,
                 } => {
-                    if !processor.start_command(&runtime, run_generation, &content, id.clone()) {
-                        // This was classified as a command in the frontend.
-                        // A run that just settled must not redirect it through
-                        // the input queue or into the next run.
-                        let error = if run_generation != 0 {
-                            "extension command's model run has settled"
-                        } else if kind.is_some() {
-                            "an extension command cannot be queued"
-                        } else {
-                            super::rpc::STREAMING_BEHAVIOR_REQUIRED
-                        };
+                    if let Err(error) =
+                        processor.start_command(&runtime, run, &content, kind, id.clone())
+                    {
                         let mut request = json!({"type":"prompt"});
                         if let Some(id) = id {
                             request["id"] = id;
                         }
-                        output(super::rpc::response_value(
-                            &request,
-                            Err(Error::Config(error.into())),
-                        ));
+                        output(super::rpc::response_value(&request, Err(error)));
                     }
                 }
                 Request::RenderChrome {

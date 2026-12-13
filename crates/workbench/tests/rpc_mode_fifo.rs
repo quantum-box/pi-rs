@@ -1653,6 +1653,207 @@ fn loopback_model(root: &std::path::Path) -> std::net::TcpListener {
 }
 
 #[cfg(unix)]
+fn command_boundary_fixture(
+    root: &std::path::Path,
+    hook: &str,
+) -> (Rpc, mpsc::Receiver<Value>, std::thread::JoinHandle<()>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let extension = root.join("boundary.py");
+    std::fs::write(root.join("hook"), hook).unwrap();
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+r = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+hook = (root / "hook").read_text()
+
+def wait_for_release():
+    (root / "hook-started").touch()
+    deadline = time.monotonic() + 15
+    while not (root / "release-hook").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("hook gate timed out")
+        time.sleep(0.01)
+
+result = None
+if r["type"] == "describe":
+    result = {"id":"boundary","dependencies":[],"commands":["send","ordinary"],"tools":[],
+              "command_effects":True,"active_input_commands":["send"],
+              "before_agent_start_hook":hook == "before_agent_start",
+              "lifecycle_hook":hook == "agent_end"}
+elif r["type"] == "before_agent_start":
+    wait_for_release()
+    result = {}
+elif r["type"] == "lifecycle" and r["event"]["type"] == "agent_end":
+    wait_for_release()
+elif r["type"] == "command_effects":
+    name = r["name"]
+    (root / (name + "-called")).touch()
+    if name == "send":
+        result = {"actions":[{"type":"send_user_message",
+                              "message":{"content":r["arguments"],"deliverAs":"steer"}}]}
+    else:
+        result = {"actions":[{"type":"entry","entry":{"customType":"ordinary-command"}}]}
+elif r["type"] in ("context", "before_request"):
+    result = r["request"]
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = loopback_model(root);
+    let (send_request, requests) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (socket, request) = read_loopback_request(&listener);
+        write_loopback_response(
+            socket,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        );
+        send_request.send(request).unwrap();
+    });
+    let journal = root.join("session.jsonl");
+    let rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    (rpc, requests, server)
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
+    use pi_rs::{Event, InputKind, RunState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "before_agent_start");
+    rpc.send(json!({"type":"prompt","id":"start","message":"initial prompt"}));
+    wait_for_callback_file(
+        root,
+        "before_agent_start",
+        "hook-started",
+        Duration::from_secs(20),
+    );
+
+    rpc.send(json!({"type":"prompt","id":"ordinary","message":"/ordinary"}));
+    let ordinary = rpc.response("ordinary");
+    assert_eq!(ordinary["success"], false, "{ordinary}");
+    assert_eq!(
+        ordinary["error"],
+        "streamingBehavior is required while running"
+    );
+    assert!(!root.join("ordinary-called").exists());
+
+    rpc.send(json!({"type":"prompt","id":"input","message":"/send startup steering"}));
+    let input = rpc.response("input");
+    assert_eq!(input["data"]["disposition"], "handled", "{input}");
+    let journal = root.join("session.jsonl");
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    let running = session
+        .records()
+        .iter()
+        .find(|record| {
+            matches!(
+                record.event,
+                Event::Run {
+                    state: RunState::Running,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let run_id = running.run_id.unwrap();
+    assert!(session.records().iter().any(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::InputQueued { input }
+                if input.kind == InputKind::Steer && input.content == "startup steering")
+    }));
+    assert!(
+        !session
+            .records()
+            .iter()
+            .any(|record| matches!(record.event, Event::ModelRequested { .. }))
+    );
+
+    std::fs::write(root.join("release-hook"), "").unwrap();
+    assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+    let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(
+        request["messages"].to_string().contains("startup steering"),
+        "{request}"
+    );
+    while rpc.next()["type"] != "agent_settled" {}
+    assert!(!root.join("ordinary-called").exists());
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_active_command_does_not_execute_during_terminal_agent_end() {
+    use pi_rs::{Event, RunState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "agent_end");
+    rpc.send(json!({"type":"prompt","id":"start","message":"finish the model turn"}));
+    assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    wait_for_callback_file(root, "agent_end", "hook-started", Duration::from_secs(20));
+    let journal = root.join("session.jsonl");
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert!(session.records().iter().any(|record| {
+        matches!(
+            record.event,
+            Event::Run {
+                state: RunState::Completed,
+                ..
+            }
+        )
+    }));
+
+    rpc.send(json!({"type":"prompt","id":"ordinary","message":"/ordinary"}));
+    let ordinary = rpc.response("ordinary");
+    assert_eq!(ordinary["success"], false, "{ordinary}");
+    assert!(!root.join("ordinary-called").exists());
+
+    std::fs::write(root.join("release-hook"), "").unwrap();
+    while rpc.next()["type"] != "agent_settled" {}
+    assert!(!root.join("ordinary-called").exists());
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert!(!session.records().iter().any(|record| {
+        matches!(&record.event, Event::CustomEntry { entry } if entry.custom_type == "ordinary-command")
+    }));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
 #[test]
 fn rpc_active_extension_command_on_resumed_queue_stops_at_aborted_migration() {
     use std::os::unix::fs::PermissionsExt;

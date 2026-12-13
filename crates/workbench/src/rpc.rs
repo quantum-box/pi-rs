@@ -415,7 +415,7 @@ pub(super) fn run(
                 let active = worker.as_ref().filter(|active| {
                     active.operation_busy() && active.recognizes_extension_command(message)
                 })?;
-                Some(active.rpc_model_run_generation())
+                Some(active.rpc_model_run())
             })
         } else {
             None
@@ -1088,7 +1088,7 @@ fn submit_prompt(
     request: &Value,
     args: &Cli,
     worker: &mut Option<Worker>,
-    active_command: Option<u64>,
+    active_command: Option<super::process::RpcModelRun>,
 ) -> Result<()> {
     use pi_rs::{InputKind, QueuedInput, QueuedMessage};
     let name = request["type"].as_str().expect("prompt command");
@@ -1109,14 +1109,14 @@ fn submit_prompt(
         Some("followUp") => Some(InputKind::FollowUp),
         _ => None,
     };
-    if let Some(run_generation) = active_command {
+    if let Some(run) = active_command {
         return worker
             .as_mut()
             .expect("active command worker")
             .send_active_prompt(
                 args,
                 json!({
-                    "type":"active_prompt","run_generation":run_generation,"content":message,
+                    "type":"active_prompt","run":run,"content":message,
                     "images":images,"kind":streaming_kind,"id":request.get("id")
                 }),
             );

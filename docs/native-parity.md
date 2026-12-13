@@ -766,10 +766,13 @@ registered commands. Commands that opt into active user input can submit literal
 user messages with explicit `Steer` or `FollowUp` delivery. The command's delivery
 choice governs each message, including when the RPC request supplies
 `streamingBehavior`. The input hooks receive the extension source before the
-session owner records the queue entries. Other commands can steer with an
-explicit custom message (`TriggerMessage`) or add context after tool results
-(`Message`). When
-a run would otherwise finish successfully, steering accepted by the final
+session owner records the queue entries. Once the run is recorded, opted-in
+input commands can submit input while the start hooks are pending. Other
+commands become eligible after those hooks finish. A terminal run record
+closes command admission before the idle `agent_end` hook starts.
+Other commands can steer with an explicit custom message (`TriggerMessage`)
+or add context after tool results (`Message`). When a run would otherwise
+finish successfully, steering accepted by the final
 input drain can continue that run. Native binds each command to the model run
 active at submission, including when one RPC operation drives multiple runs.
 It rechecks the run and compaction state after migration, before invoking the

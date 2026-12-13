@@ -159,11 +159,17 @@ fn shutdown_reason(reason: SessionStartReason) -> SessionShutdownReason {
 
 const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
 
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct RpcModelRun {
+    pub(super) generation: u64,
+    pub(super) started: bool,
+}
+
 /// Shared state lets the controller observe the worker's lifecycle
 /// boundary without waiting for its stdout reader to deliver an event.
 /// The first word stores the current operation and its phase. The second
 /// allocates unique operation and model run IDs. The third identifies the
-/// model run accepting commands, including runs within the same operation.
+/// model run accepting commands and whether it has passed its start hooks.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
     _file: Option<tempfile::NamedTempFile>,
@@ -268,16 +274,25 @@ impl RpcPhase {
     pub(super) fn begin_model_run(&self) -> u64 {
         let generation = self.next_id();
         self.word(2)
-            .store(generation, std::sync::atomic::Ordering::SeqCst);
+            .store(generation << 1, std::sync::atomic::Ordering::SeqCst);
         generation
+    }
+
+    pub(super) fn mark_model_run_started(&self, generation: u64) {
+        self.word(2)
+            .store((generation << 1) | 1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn clear_model_run(&self) {
         self.word(2).store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
-    pub(super) fn model_run_generation(&self) -> u64 {
-        self.word(2).load(std::sync::atomic::Ordering::SeqCst)
+    pub(super) fn model_run(&self) -> RpcModelRun {
+        let word = self.word(2).load(std::sync::atomic::Ordering::SeqCst);
+        RpcModelRun {
+            generation: word >> 1,
+            started: word & 1 != 0,
+        }
     }
 }
 
@@ -1106,10 +1121,10 @@ impl Worker {
             .is_some_and(|(name, _)| self.extension_commands.contains(name))
     }
 
-    pub(super) fn rpc_model_run_generation(&self) -> u64 {
+    pub(super) fn rpc_model_run(&self) -> RpcModelRun {
         self.rpc_phase
             .as_ref()
-            .map_or(0, RpcPhase::model_run_generation)
+            .map_or_else(RpcModelRun::default, RpcPhase::model_run)
     }
 
     pub(super) fn send_active_prompt(&mut self, args: &Cli, mut request: Value) -> Result<()> {
