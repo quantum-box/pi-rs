@@ -2511,7 +2511,6 @@ else:
 fn rpc_first_html_export_waits_for_startup_usage() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.jsonl");
-    let output = root.path().join("transcript.html");
     let mut session = pi_rs::Session::open(&source).unwrap();
     session.set_working_directory(root.path()).unwrap();
     session
@@ -2532,12 +2531,21 @@ fn rpc_first_html_export_waits_for_startup_usage() {
             extension.to_str().unwrap(),
         ],
     );
-    wait_for_callback_file(
-        root.path(),
-        "export_usage",
-        "waiting",
-        Duration::from_secs(30),
-    );
+    assert_html_export_waits_for_startup_usage(root.path(), &mut rpc, "export this conversation");
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn assert_html_export_waits_for_startup_usage(
+    root: &std::path::Path,
+    rpc: &mut Rpc,
+    conversation: &str,
+) {
+    let output = root.join("transcript.html");
+    wait_for_callback_file(root, "export_usage", "waiting", Duration::from_secs(30));
     rpc.send(json!({"type":"export_html","id":"export","outputPath":output}));
     // The barrier can overtake a deferred export while the callback is blocked.
     rpc.send(json!({"type":"abort_bash","id":"barrier"}));
@@ -2551,7 +2559,7 @@ fn rpc_first_html_export_waits_for_startup_usage() {
     }
     assert!(!output.exists());
 
-    std::fs::write(root.path().join("release"), "").unwrap();
+    std::fs::write(root.join("release"), "").unwrap();
     let mut usage_appended = false;
     loop {
         let event = rpc.next();
@@ -2568,11 +2576,7 @@ fn rpc_first_html_export_waits_for_startup_usage() {
     }
     let html = std::fs::read_to_string(&output).unwrap();
     assert!(html.contains("<b>Branch usage</b> · Input: 37 · Output: 2"));
-    assert!(html.contains("export this conversation"));
-
-    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    while rpc.next()["id"] != "shutdown" {}
-    assert!(rpc.child.wait().unwrap().success());
+    assert!(html.contains(conversation));
 }
 
 #[cfg(unix)]
@@ -2840,6 +2844,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         "missing",
         "swapped",
         "swapped_in_describe",
+        "restart_and_export",
         "swap_before_append",
         "swapped_in_discovery",
     ] {
@@ -2876,7 +2881,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         };
         let hook = match case {
             "ready" => "discover_resources",
-            "swapped_in_describe" => "describe",
+            "swapped_in_describe" | "restart_and_export" => "describe",
             "swap_before_append" => "swap_before_append",
             "swapped_in_discovery" => "swap_in_discovery",
             _ => "lifecycle",
@@ -2995,7 +3000,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                 break;
             }
         }
-        if matches!(case, "swapped_in_describe" | "swap_before_append") {
+        if hook == "describe" || case == "swap_before_append" {
             assert!(journal_changed);
         }
         if let Some((head, original)) = pending_handoff {
@@ -3013,7 +3018,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                 };
             assert_eq!(
                 appended_during_start(&moved),
-                !matches!(case, "swapped_in_describe" | "swap_before_append")
+                hook != "describe" && case != "swap_before_append"
             );
             if case != "missing" {
                 let replacement = pi_rs::Session::snapshot(&target).unwrap();
@@ -3030,6 +3035,20 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                     assert_eq!(event["data"]["entries"], initial_entries);
                     break;
                 }
+            }
+            if case == "restart_and_export" {
+                std::fs::remove_file(root.path().join("waiting")).unwrap();
+                std::fs::remove_file(root.path().join("release")).unwrap();
+                std::fs::write(root.path().join("hold"), "export_usage").unwrap();
+                rpc.send(json!({"type":"set_auto_retry","id":"retry","enabled":true}));
+                loop {
+                    let event = rpc.next();
+                    if event["id"] == "retry" {
+                        assert_eq!(event["success"], true, "{event}");
+                        break;
+                    }
+                }
+                assert_html_export_waits_for_startup_usage(root.path(), &mut rpc, "hello");
             }
             if case == "swapped_in_describe" {
                 // Only a request requiring a new worker starts the source again.
@@ -3074,71 +3093,124 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
 
 #[cfg(unix)]
 #[test]
-fn rpc_failed_switch_preparation_does_not_rename_the_source() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.jsonl");
-    let missing = root.path().join("missing.jsonl");
-    let mut session = pi_rs::Session::open(&source).unwrap();
-    session.set_working_directory(root.path()).unwrap();
-    session.set_name("source name").unwrap();
-    drop(session);
-    let extension = startup_gate_extension(root.path());
-    std::fs::write(root.path().join("hold"), "discover_resources").unwrap();
-    let mut rpc = Rpc::start_inner(
-        root.path(),
-        false,
-        &[
-            "--offline",
-            "--session",
-            source.to_str().unwrap(),
-            "--extension",
-            extension.to_str().unwrap(),
-        ],
-    );
+fn rpc_failed_session_preparation_does_not_rename_the_source() {
+    for command in [
+        "switch_session",
+        "new_session",
+        "fork",
+        "clone",
+        "set_session_name",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.jsonl");
+        let missing = root.path().join("missing.jsonl");
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let mut session = pi_rs::Session::open(&source).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        session.set_name("source name").unwrap();
+        session
+            .append_user_with_images("fork here".into(), vec![], None)
+            .unwrap();
+        let entry_id = session.head().to_string();
+        drop(session);
+        let extension = startup_gate_extension(root.path());
+        std::fs::write(root.path().join("hold"), "discover_resources").unwrap();
+        let mut rpc = Rpc::start_inner(
+            root.path(),
+            false,
+            &[
+                "--offline",
+                "--session",
+                source.to_str().unwrap(),
+                "--session-dir",
+                sessions.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+        );
 
-    // Queue both requests behind initial discovery so their order does not
-    // depend on how quickly the missing-file check runs.
-    wait_for_callback_file(
-        root.path(),
-        "discover_resources",
-        "waiting",
-        Duration::from_secs(30),
-    );
-    rpc.send(json!({"type":"switch_session","sessionPath":missing,"id":"switch"}));
-    rpc.send(json!({"type":"set_session_name","name":"destination only","id":"queued-name"}));
-    rpc.send(json!({"type":"abort_bash","id":"barrier"}));
-    loop {
-        let event = rpc.next();
-        assert_ne!(event["id"], "switch", "{event}");
-        assert_ne!(event["id"], "queued-name", "{event}");
-        if event["id"] == "barrier" {
-            assert_eq!(event["success"], true, "{event}");
-            break;
+        // The barrier confirms both requests are queued behind discovery.
+        wait_for_callback_file(
+            root.path(),
+            "discover_resources",
+            "waiting",
+            Duration::from_secs(30),
+        );
+        let first = match command {
+            "switch_session" => json!({"type":command,"id":"first","sessionPath":missing}),
+            "fork" => json!({"type":command,"id":"first","entryId":entry_id}),
+            "set_session_name" => json!({"type":command,"id":"first","name":null}),
+            _ => json!({"type":command,"id":"first"}),
+        };
+        rpc.send(first);
+        rpc.send(json!({"type":"set_session_name","name":"queued name","id":"queued-name"}));
+        rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "first", "{command}: {event}");
+            assert_ne!(event["id"], "queued-name", "{command}: {event}");
+            if event["id"] == "barrier" {
+                assert_eq!(event["success"], true, "{command}: {event}");
+                break;
+            }
         }
+        if matches!(command, "new_session" | "fork" | "clone") {
+            // A file at the session directory path prevents publication even
+            // when the test runs with permission to ignore directory modes.
+            std::fs::remove_dir(&sessions).unwrap();
+            std::fs::write(&sessions, "").unwrap();
+        }
+        std::fs::write(root.path().join("release"), "").unwrap();
+
+        let transition = command != "set_session_name";
+        let mut first_failed = false;
+        loop {
+            let event = rpc.next();
+            if event["id"] == "first" {
+                assert_eq!(event["success"], false, "{command}: {event}");
+                match command {
+                    "switch_session" => assert_eq!(event["error"], "session file not found"),
+                    "set_session_name" => assert_eq!(
+                        event["error"],
+                        "Cannot read properties of null (reading 'trim')"
+                    ),
+                    _ => {
+                        let error = event["error"].as_str().unwrap();
+                        assert!(
+                            error.contains("File exists") || error.contains("Not a directory"),
+                            "{command}: {event}"
+                        );
+                    }
+                }
+                first_failed = true;
+            }
+            if event["id"] == "queued-name" {
+                assert!(first_failed, "{command}: {event}");
+                assert_eq!(event["success"], !transition, "{command}: {event}");
+                if transition {
+                    assert_eq!(
+                        event["error"], "session startup failed",
+                        "{command}: {event}"
+                    );
+                }
+                break;
+            }
+        }
+        let expected_name = if transition {
+            "source name"
+        } else {
+            "queued name"
+        };
+        assert_eq!(
+            pi_rs::Session::snapshot(&source).unwrap().name(),
+            Some(expected_name),
+            "{command}"
+        );
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        while rpc.next()["id"] != "shutdown" {}
+        assert!(rpc.child.wait().unwrap().success());
     }
-    std::fs::write(root.path().join("release"), "").unwrap();
-    let mut switch_failed = false;
-    loop {
-        let event = rpc.next();
-        if event["id"] == "switch" {
-            assert_eq!(event["success"], false, "{event}");
-            assert_eq!(event["error"], "session file not found", "{event}");
-            switch_failed = true;
-        }
-        if event["id"] == "queued-name" {
-            assert!(switch_failed);
-            assert_eq!(event["success"], false, "{event}");
-            assert_eq!(event["error"], "session startup failed", "{event}");
-            break;
-        }
-    }
-    assert_eq!(
-        pi_rs::Session::snapshot(&source).unwrap().name(),
-        Some("source name")
-    );
-    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    while rpc.next()["id"] != "shutdown" {}
-    assert!(rpc.child.wait().unwrap().success());
 }
 
 #[cfg(unix)]

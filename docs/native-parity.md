@@ -968,9 +968,9 @@ RPC `export_html` defaults to `pi-session-<session-basename>.html` in the
 invocation directory. An explicit output path selects the destination
 independently of its extension and can replace a previous export. The
 destination is written atomically, and the active session file is protected
-from being replaced by its own export. RPC waits for worker startup to
-complete before taking the session snapshot, so the native renderer includes
-usage recorded by startup hooks.
+from being replaced by its own export. RPC waits for worker startup before
+taking the session snapshot, including when a later command starts a worker.
+The native renderer includes usage recorded by startup hooks.
 
 Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
@@ -3391,8 +3391,10 @@ RPC clients can discover and cycle endpoint models, set or cycle thinking,
 inspect native entries and the session tree, retrieve forkable user messages,
 and clone, fork or switch sessions. Selection restores with the chosen branch.
 Forking returns the selected user text and starts its copy before that message.
-Source journals remain intact. `get_entries` accepts a native record ID in
-`since`; entries and tree nodes retain the native journal schema.
+Source journals remain intact. When replacement preparation or startup fails,
+RPC rejects queued session reads and writes before processing later commands
+for the source session. `get_entries` accepts a native record ID in `since`.
+Entries and tree nodes retain the native journal schema.
 
 The native `AgentSession::fork_messages` SDK method and RPC
 `get_fork_messages` use the same journal projection, matching Pi's all-branch

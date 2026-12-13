@@ -96,13 +96,13 @@ pub(super) fn run(
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     // Subscribe before an extension can append entries, even if the first
     // command will be a read that normally never starts a worker.
-    let mut pending_start = Worker::extension_worker(&mut worker, &args)?
-        .map(|_| PendingStart::Initial);
+    let _ = Worker::extension_worker(&mut worker, &args)?;
+    let mut pending_start = None;
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
     let mut pending_shutdown = None;
     let mut shutdown_waiting = false;
-    let mut mode_worker_pid = None;
+    let mut worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
     let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
     let mut deferred = VecDeque::<Value>::new();
@@ -197,13 +197,12 @@ pub(super) fn run(
                         }
                     }
                     Err(error) => {
-                        let boundary = accepted.load(Ordering::Acquire);
-                        response(&request, Err(error))?;
-                        startup_drain = Some(reject_failed_startup(
-                            boundary,
+                        startup_drain = Some(fail_transition(
+                            &request,
+                            error,
+                            &accepted,
                             &mut deferred,
                             &mut pending_shutdown,
-                            response,
                         )?);
                     }
                 }
@@ -226,8 +225,17 @@ pub(super) fn run(
                 Err(mpsc::TryRecvError::Empty) => index += 1,
             }
         }
+        if startup_drain
+            .as_ref()
+            .is_some_and(|drain| !drain.contains(received))
+        {
+            startup_drain = None;
+        }
         if let Some(active) = &mut worker {
-            if mode_worker_pid != Some(active.child.id()) {
+            if worker_pid != Some(active.child.id()) {
+                // Any command that needs a worker can start one. Track its
+                // readiness before processing events or dispatching more input.
+                pending_start.get_or_insert(PendingStart::Current);
                 if let Ok(session) = Session::snapshot(&args.session) {
                     reconcile_worker_queue_modes(
                         &session,
@@ -235,7 +243,7 @@ pub(super) fn run(
                         &mut active.follow_up_mode,
                     );
                 }
-                mode_worker_pid = Some(active.child.id());
+                worker_pid = Some(active.child.id());
             }
             for mut event in active.drain_events() {
                 if session_start_event(
@@ -294,6 +302,7 @@ pub(super) fn run(
                 }
             }
             if let Some(status) = active.child.try_wait()? {
+                worker_pid = None;
                 live_prompt = false;
                 let mut finished = worker.take().expect("active worker");
                 for reader in finished.readers.drain(..) {
@@ -404,6 +413,8 @@ pub(super) fn run(
                     )?;
                 }
             }
+        } else {
+            worker_pid = None;
         }
         // Check the fixed stdin boundary before sending any deferred command.
         let draining = startup_drain
@@ -626,7 +637,15 @@ pub(super) fn run(
             match prepared {
                 Ok(Some(receiver)) => transition = Some((request, receiver)),
                 Ok(None) => response(&request, Ok(Some(json!({"cancelled":true}))))?,
-                Err(error) => response(&request, Err(error))?,
+                Err(error) => {
+                    startup_drain = Some(fail_transition(
+                        &request,
+                        error,
+                        &accepted,
+                        &mut deferred,
+                        &mut pending_shutdown,
+                    )?);
+                }
             }
             continue;
         }
@@ -951,11 +970,21 @@ pub(super) fn run(
                 }
             }
         }
-        if result.is_err() && let Some(prior) = previous {
-            args = *prior;
-            response(&request, result)?;
-        } else {
-            respond_after_start(&mut pending_start, previous.filter(|_| replaced), request, result)?;
+        match (previous, result) {
+            (Some(prior), Err(error)) => {
+                args = *prior;
+                startup_drain = Some(fail_transition(
+                    &request,
+                    error,
+                    &accepted,
+                    &mut deferred,
+                    &mut pending_shutdown,
+                )?);
+            }
+            (Some(previous), Ok(data)) if replaced => {
+                pending_start = Some(PendingStart::Replacement { request, data, previous });
+            }
+            (_, result) => response(&request, result)?,
         }
     }
     drop(worker);
@@ -963,7 +992,7 @@ pub(super) fn run(
 }
 
 enum PendingStart {
-    Initial,
+    Current,
     Replacement {
         request: Value,
         data: Option<Value>,
@@ -973,8 +1002,8 @@ enum PendingStart {
 
 impl PendingStart {
     fn blocks(&self, request: &Value) -> bool {
-        // During initial discovery keep reserving operations in the worker so
-        // active prompts and compactions can be aborted before discovery ends.
+        // Keep reserving operations during discovery for the current session
+        // so active prompts and compactions can be aborted before it ends.
         let name = request["type"].as_str().unwrap_or_default();
         matches!(self, Self::Replacement { .. })
             || name == "export_html"
@@ -1108,6 +1137,18 @@ fn fail_startup(
     reject_failed_startup(boundary, deferred, pending_shutdown, respond)
 }
 
+fn fail_transition(
+    request: &Value,
+    error: Error,
+    accepted: &AtomicUsize,
+    deferred: &mut VecDeque<Value>,
+    pending_shutdown: &mut Option<Value>,
+) -> Result<StartupDrain> {
+    let boundary = accepted.load(Ordering::Acquire);
+    response(request, Err(error))?;
+    reject_failed_startup(boundary, deferred, pending_shutdown, response)
+}
+
 fn reject_failed_startup(
     boundary: usize,
     deferred: &mut VecDeque<Value>,
@@ -1173,21 +1214,6 @@ fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
     Ok(())
 }
 
-fn respond_after_start(
-    pending: &mut Option<PendingStart>,
-    previous: Option<Box<Cli>>,
-    request: Value,
-    result: Result<Option<Value>>,
-) -> Result<()> {
-    match (previous, result) {
-        (Some(previous), Ok(data)) => {
-            *pending = Some(PendingStart::Replacement { request, data, previous });
-            Ok(())
-        }
-        (_, other) => response(&request, other),
-    }
-}
-
 fn session_start_event(
     pending: &mut Option<PendingStart>,
     startup_drain: &mut Option<StartupDrain>,
@@ -1202,7 +1228,12 @@ fn session_start_event(
     if event["pid"] == pid
         && let Some(start) = pending.take()
     {
-        *startup_drain = Some(start.complete(args, accepted, response)?);
+        let drain = start.complete(args, accepted, response)?;
+        // A source worker started by a transition check can report ready
+        // after preparation fails. Preserve the outstanding rejection boundary.
+        if startup_drain.as_ref().is_none_or(|pending| !pending.failed) {
+            *startup_drain = Some(drain);
+        }
     }
     Ok(true)
 }
@@ -3660,7 +3691,7 @@ mod tests {
         }
         let mut deferred = VecDeque::new();
         let mut drain = None;
-        let mut pending = Some(PendingStart::Initial);
+        let mut pending = Some(PendingStart::Current);
         assert!(
             session_start_event(
                 &mut pending,
@@ -3800,20 +3831,42 @@ mod tests {
             responses.push(response_value(request, result));
             Ok(())
         };
-        let drain = fail_startup(
-            PendingStart::Replacement {
-                request: json!({"type":"switch_session","id":"switch"}),
-                data: None,
-                previous,
-            },
-            &mut args,
-            accepted.load(Ordering::Acquire),
-            &mut deferred,
-            &mut pending_shutdown,
-            &mut respond,
-        )
-        .unwrap();
+        let mut drain = Some(
+            fail_startup(
+                PendingStart::Replacement {
+                    request: json!({"type":"switch_session","id":"switch"}),
+                    data: None,
+                    previous,
+                },
+                &mut args,
+                accepted.load(Ordering::Acquire),
+                &mut deferred,
+                &mut pending_shutdown,
+                &mut respond,
+            )
+            .unwrap(),
+        );
         assert_eq!(args.session.as_path(), std::path::Path::new("source.jsonl"));
+
+        // Readiness from a newly started source worker must preserve the
+        // failed transition's cutoff for commands already accepted.
+        let later = json!({"type":"get_state","id":"after-failure"});
+        accepted.fetch_add(1, Ordering::Release);
+        send.send(later.clone()).unwrap();
+        let mut pending = Some(PendingStart::Current);
+        assert!(
+            session_start_event(
+                &mut pending,
+                &mut drain,
+                &accepted,
+                &json!({"type":"worker_session_started","pid":42}),
+                42,
+                &args,
+            )
+            .unwrap()
+        );
+        assert!(pending.is_none());
+        let drain = drain.unwrap();
         let mut received = 0;
         while drain.contains(received) {
             let request = recv.try_recv().unwrap();
@@ -3832,6 +3885,7 @@ mod tests {
             );
         }
         assert!(deferred.is_empty());
+        assert_eq!(recv.try_recv().unwrap(), later);
         assert_eq!(pending_shutdown.unwrap()["id"], "stop");
         assert_eq!(responses.len(), 3, "{responses:?}");
         for (event, id) in responses.iter().zip(["switch", "prompt", "name"]) {
