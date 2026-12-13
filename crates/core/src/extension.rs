@@ -2522,9 +2522,12 @@ pub trait RegistryRefresher: Send + Sync {
         false
     }
 
+    /// Refresh using the arguments that will actually reach the tool.
     async fn refresh_before_call(
         &self,
         _current: &Registry,
+        _name: &str,
+        _arguments: &Value,
         _budget: Duration,
     ) -> Result<Option<RegistryUpdate>> {
         Ok(None)
@@ -3740,10 +3743,16 @@ impl Registry {
 
     pub(crate) async fn refreshed_before_call(
         &self,
+        name: &str,
+        arguments: &Value,
         budget: Duration,
     ) -> Result<Option<RegistryUpdate>> {
         match &self.refresher {
-            Some(refresher) => refresher.refresh_before_call(self, budget).await,
+            Some(refresher) => {
+                refresher
+                    .refresh_before_call(self, name, arguments, budget)
+                    .await
+            }
             None => Ok(None),
         }
     }

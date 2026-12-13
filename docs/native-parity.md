@@ -1738,8 +1738,9 @@ listing/reading. Configuration can reference environment variables or bounded
 credential commands. Server processes are isolated into process groups/jobs,
 and the CLI closes connections after each run.
 For agent runs, MCP servers connect in the background and enable their
-discovery tools from configuration. The first prompt waits up to ten seconds
-for direct tools, including per-tool direct overrides. The MCP manager is
+discovery tools from configuration. Direct tools, including per-tool direct
+overrides and servers registered while the first prompt starts, share a
+deadline capped by ten seconds and the model timeout. The MCP manager is
 available during startup. Late tools appear on subsequent requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
 preparation retain foreground discovery.
@@ -1747,17 +1748,19 @@ Model prompts and the open MCP manager reflect connecting and failed attempts.
 The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
-The manager also shows the latest failure after a reconnect attempt.
-Disabling a pending server also removes it from the model's catalog. In model
-tool order, native gives the outstanding catalog up to ten seconds (capped by
-the model timeout) after validating the arguments to `tool_search` or
-Codemode's full-catalog discovery. Earlier calls settle before this wait, and
-following calls run after the discovery call. A Codemode tool that opts into
-the host's pending-namespace API can wait for individual namespaces within the
-script, following upstream Pi. Each wait uses the connection attempt captured
-for the script. Reconnect, reload, and shutdown discard superseded attempts.
-A background OAuth challenge is available in the manager and in the worker's
-next sign-in check.
+Reconnect runs in the background. The manager shows the connection progress
+and the latest failure. Disabling a pending server also removes it from the
+model's catalog. Native gives the outstanding catalog up to ten seconds
+(capped by the model timeout) after argument preparation and authorization for
+`tool_search` or a script host that needs a complete catalog. Blank search
+queries skip this wait, using the query after extension changes. Earlier calls
+settle before this wait, and following calls run after the discovery call.
+A Codemode host that resolves pending namespaces can wait for one server
+inside a script. Each wait is bound to the connection attempt captured at
+script startup. Reconnect, reload, and shutdown discard superseded attempts.
+After the initial connection attempts settle, the terminal reports servers
+that need sign-in once and points to `/mcp`. The manager and the worker's
+next sign-in check can use the challenge.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the

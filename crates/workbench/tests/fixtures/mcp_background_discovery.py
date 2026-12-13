@@ -21,6 +21,8 @@ def wait_for(path, timeout):
 
 
 FAILURE_CANARY = "fixture-secret-in-mcp-error"
+RECONNECT_CANARY = "fixture-secret-in-reconnect-error"
+AUTH_CANARY = "fixture-secret-in-auth-challenge"
 
 
 def stdio(root, mode):
@@ -28,12 +30,22 @@ def stdio(root, mode):
         "ready": None,
         "list": "tools/list",
         "list-error": "tools/list",
+        "reconnect-error": "tools/list",
         "ordered-search": "tools/list",
     }.get(mode, "initialize")
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
         if method == "initialize":
+            if mode == "reconnect-error" and (root / "gated").exists():
+                (root / "reconnect-initialized").touch()
+                wait_for(root / "release-reconnect", 30)
+                print(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32000, "message": RECONNECT_CANARY},
+                }), flush=True)
+                return
             (root / "pid").write_text(str(os.getpid()))
             result = {
                 "protocolVersion": request["params"]["protocolVersion"],
@@ -62,7 +74,7 @@ def stdio(root, mode):
             if mode == "ordered-search":
                 assert not (root / "after-search").exists()
                 (root / "catalog-created").touch()
-        if mode == "list-error" and method == "tools/list":
+        if mode in ("list-error", "reconnect-error") and method == "tools/list":
             print(json.dumps({
                 "jsonrpc": "2.0",
                 "id": request["id"],
@@ -99,6 +111,17 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
     class Chat(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == f"/mcp/{AUTH_CANARY}":
+                assert request["method"] == "initialize", request
+                body = json.dumps({"error": "invalid_token", "error_description": AUTH_CANARY}).encode()
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", f'Bearer realm="{AUTH_CANARY}"')
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                (root / "auth-challenged").touch()
+                return
             requests.append(((root / "release").exists(), request))
             first = len(requests) == 1
             if first:
@@ -142,6 +165,9 @@ def configure(root, exposure="codemode", mode="ok", overrides=None, ready=False)
         "args": [__file__, "--stdio", str(root), mode],
         "exposure": exposure,
     }
+    if mode == "reconnect-error":
+        # Exercise the new initialize attempt without falling back to a respawn.
+        server["protocol"] = "auto"
     if overrides:
         server["toolExposure"] = overrides
     servers = {"slow": server}
@@ -188,6 +214,7 @@ def check(cli, scenario, exposure="codemode", overrides=None):
             "failed": "fail",
             "foreground-deadline": "list",
             "invalid-search": "list",
+            "blank-search": "list",
             "ordered-search": "ordered-search",
         }.get(scenario, "ok")
         configure(root, exposure, mode, overrides)
@@ -197,6 +224,10 @@ def check(cli, scenario, exposure="codemode", overrides=None):
             "codemode": [codemode],
             "search": [search],
             "invalid-search": [("tool_search", {}), ("read", {"path": "independent.txt"})],
+            "blank-search": [
+                ("tool_search", {"query": " \t\u00a0 "}),
+                ("read", {"path": "independent.txt"}),
+            ],
             "failed": [codemode],
             "ordered-search": [
                 ("write", {"path": "release", "content": "allow discovery"}),
@@ -236,7 +267,7 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     # Initialization itself times out at ten seconds.
                     shutdown_deadline = float((root / "gated").read_text()) + 5
                     assert first_reply.wait(2), requests
-                elif scenario == "invalid-search":
+                elif scenario in ("invalid-search", "blank-search"):
                     assert first_reply.wait(7), requests
                     assert second_request.wait(5), "invalid search waited for the pending MCP catalog"
                     assert not (root / "release").exists()
@@ -257,14 +288,14 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 else:
                     assert "mcp__slow__hello" not in offered(first), first
                     discovery = (
-                        "tool_search" if scenario in ("search", "invalid-search", "ordered-search")
+                        "tool_search" if scenario in ("search", "invalid-search", "blank-search", "ordered-search")
                         else "codemode"
                     )
                     assert discovery in offered(first), first
                     assert "slow: connecting" in json.dumps(first["messages"]), first
                 if calls:
                     released, second = requests[1]
-                    assert released == (scenario not in ("dispatch-deadline", "invalid-search")), second
+                    assert released == (scenario not in ("dispatch-deadline", "invalid-search", "blank-search")), second
                     messages = json.dumps(second["messages"])
                     if scenario == "failed":
                         assert "MCP slow" in stderr, stderr
@@ -273,13 +304,16 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                         assert "read" in offered(first), first
                         tool_results = json.dumps([m for m in second["messages"] if m["role"] == "tool"])
                         assert "1234" in tool_results and "independent tool result" in tool_results, second
-                    elif scenario == "invalid-search":
+                    elif scenario in ("invalid-search", "blank-search"):
                         results = {
                             message["tool_call_id"]: json.dumps(message)
                             for message in second["messages"] if message["role"] == "tool"
                         }
-                        assert "Tool did not start" in results["call-0"], results
-                        assert "arguments" in results["call-0"], results
+                        if scenario == "invalid-search":
+                            assert "Tool did not start" in results["call-0"], results
+                            assert "arguments" in results["call-0"], results
+                        else:
+                            assert "query must not be empty" in results["call-0"], results
                         assert "independent tool result" in results["call-1"], results
                     elif scenario == "ordered-search":
                         assert_ordered_tools(stdout)
@@ -329,6 +363,7 @@ class Worker:
     def __init__(self, process):
         self.process = process
         self.events = queue.Queue()
+        self.notifications = []
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
@@ -336,7 +371,10 @@ class Worker:
         try:
             for line in self.process.stdout:
                 try:
-                    self.events.put(json.loads(line))
+                    event = json.loads(line)
+                    if event.get("type") == "extension_ui_request" and event.get("method") == "notify":
+                        self.notifications.append(event)
+                    self.events.put(event)
                 except json.JSONDecodeError:
                     continue
         finally:
@@ -417,11 +455,16 @@ def check_late_first_prompt(cli):
                     worker.reader.join()
 
 
-def assert_failure_detail(detail):
+def assert_failure_detail(detail, after_reconnect=False):
     screen = json.dumps(detail, ensure_ascii=False)
     assert "Status · failed" in screen, detail
-    assert "The MCP server did not return its tool list." in screen, detail
-    assert FAILURE_CANARY not in screen, detail
+    list_failure = "The MCP server did not return its tool list."
+    if after_reconnect:
+        assert "The MCP server could not complete initialization." in screen, detail
+        assert list_failure not in screen, detail
+    else:
+        assert list_failure in screen, detail
+    assert FAILURE_CANARY not in screen and RECONNECT_CANARY not in screen, detail
 
 
 def check_manager(cli, scenario):
@@ -434,7 +477,7 @@ def check_manager(cli, scenario):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         configure(root, exposure="direct" if direct else "deferred" if reconnect else "codemode",
-                  mode="list-error" if failure else "ok",
+                  mode="reconnect-error" if reconnect else "list-error" if failure else "ok",
                   ready=bool(submenu))
         with model_fixture(root) as (endpoint, requests, _, _, _), (root / "stderr").open("w+") as log:
             args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
@@ -473,9 +516,14 @@ def check_manager(cli, scenario):
                     elif failure:
                         assert_failure_detail(detail)
                         if reconnect:
+                            assert any(action["value"] == "reconnect" for action in detail["actions"])
                             worker.reply(detail, "reconnect")
                             detail = worker.dialog(title)
-                            assert_failure_detail(detail)
+                            assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                            wait_for(root / "reconnect-initialized", 4)
+                            (root / "release-reconnect").touch()
+                            detail = worker.dialog(title, previous=detail)
+                            assert_failure_detail(detail, after_reconnect=True)
                     else:
                         assert "Status · connected" in json.dumps(detail, ensure_ascii=False), detail
                         assert any(action["value"] == "tools" for action in detail["actions"]), detail
@@ -507,7 +555,7 @@ def check_manager(cli, scenario):
                         if reconnect:
                             assert "slow: failed" in messages, request
                             assert "tool_search" in offered(request), request
-                            assert FAILURE_CANARY not in messages, request
+                            assert FAILURE_CANARY not in messages and RECONNECT_CANARY not in messages, request
                         else:
                             assert "codemode" not in offered(request), request
                     process.stdin.close()
@@ -516,7 +564,57 @@ def check_manager(cli, scenario):
                         log.seek(0)
                         diagnostics = log.read()
                         assert "The MCP server did not return its tool list." in diagnostics
-                        assert FAILURE_CANARY not in diagnostics, diagnostics
+                        assert FAILURE_CANARY not in diagnostics and RECONNECT_CANARY not in diagnostics, diagnostics
+                finally:
+                    (root / "release").touch()
+                    (root / "release-reconnect").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    worker.reader.join()
+
+
+def check_startup_auth_notice(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, mode="list")
+        with model_fixture(root) as (endpoint, requests, _, _, _):
+            config = root / "mcp.json"
+            value = json.loads(config.read_text())
+            url = endpoint.split("/v1/")[0] + f"/mcp/{AUTH_CANARY}"
+            value["mcpServers"]["needs-login"] = {"url": url, "exposure": "codemode"}
+            config.write_text(json.dumps(value))
+            args = command(cli, root, endpoint) + [
+                "--terminal-managed-worker", "--session", str(root / "session.jsonl"), "serve",
+            ]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as process:
+                worker = Worker(process)
+                try:
+                    worker.expect("backend_ready")
+                    wait_for(root / "gated", 5)
+                    wait_for(root / "auth-challenged", 5)
+                    worker.assert_dialog_stays_open("startup batch still pending")
+                    (root / "release").touch()
+                    notice = worker.expect("extension_ui_request", lambda event: event.get("method") == "notify")
+                    assert notice["notifyType"] == "warning", notice
+                    assert notice["message"] == (
+                        "MCP servers need attention:\n  needs-login: needs sign-in\nRun /mcp to fix."
+                    ), notice
+                    assert AUTH_CANARY not in json.dumps(notice), notice
+                    worker.send(type="mcp_status", inspect=True)
+                    listing = worker.dialog("MCP servers")
+                    assert any("needs-login · needs sign-in" in item for item in listing["options"])
+                    worker.reply(listing, None)
+                    assert worker.expect("agent_settled")["success"]
+                    process.stdin.close()
+                    assert process.wait(timeout=5) == 0
+                    worker.reader.join()
+                    assert worker.notifications == [notice], worker.notifications
+                    assert AUTH_CANARY not in process.stderr.read()
+                    assert not requests, requests
                 finally:
                     (root / "release").touch()
                     if process.poll() is None:
@@ -539,8 +637,10 @@ if __name__ == "__main__":
             check(cli, "failed")
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
-        elif scenario in ("ordered-search", "invalid-search"):
+        elif scenario in ("ordered-search", "invalid-search", "blank-search"):
             check(cli, scenario, "deferred")
+        elif scenario == "startup-auth-notice":
+            check_startup_auth_notice(cli)
         elif scenario == "delayed-first-prompt":
             check_late_first_prompt(cli)
         else:

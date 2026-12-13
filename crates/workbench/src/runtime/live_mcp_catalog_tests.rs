@@ -152,6 +152,7 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
     use pi_rs::RegistryRefresher as _;
     let scenario = async {
         assert!(catalog.refresh(&registry).await.unwrap().is_none());
+        catalog.wait_for_first_model(Duration::from_secs(8)).await;
         registry
             .register_mcp_server("fixture-owner", server("old"))
             .unwrap();
@@ -306,6 +307,7 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
         );
         assert!(wait.err().unwrap().contains("no longer available"));
 
+        catalog.wait_for_first_model(Duration::from_secs(8)).await;
         let updated = catalog
             .refresh(&replacement)
             .await
@@ -648,6 +650,262 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
     let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
     peer.abort();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
+    use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, SessionBuilder};
+
+    struct RegisterOnStart(McpServerDeclaration);
+    #[async_trait::async_trait]
+    impl Extension for RegisterOnStart {
+        fn id(&self) -> &str {
+            "register-on-start"
+        }
+
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_mcp_registry(&self) -> bool {
+            true
+        }
+
+        async fn lifecycle_with_mcp_registry(
+            &self,
+            event: &LifecycleEvent,
+            _: Option<&pi_rs::ExtensionState>,
+            _: Arc<dyn pi_rs::ToolHost>,
+            mcp: Arc<dyn pi_rs::McpRegistryHost>,
+        ) -> pi_rs::ExtensionResult<()> {
+            if matches!(event, LifecycleEvent::AgentStart { .. }) {
+                mcp.register_mcp_server(self.0.clone()).await?;
+            }
+            Ok(())
+        }
+    }
+
+    struct FixtureModel;
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            assert!(
+                !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.starts_with("mcp__"))
+            );
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text("done".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    // An open socket accepts connections, but neither initialize receives a reply.
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = |name: &str| McpServerDeclaration {
+        name: name.into(),
+        config: json!({
+            "url": format!("http://{}/{name}", stalled.local_addr().unwrap()),
+            "oauth": false,
+            "exposure": "direct",
+        }),
+    };
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args =
+        Cli::try_parse_from(["pi", "--offline", "--no-trust", "--model-timeout-secs", "2"])
+            .unwrap();
+    args.workspace = workspace.path().into();
+    let limits = effective_limits(&args);
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(RegisterOnStart(server("second"))))
+        .unwrap();
+    registry
+        .register_mcp_server("register-on-start", server("first"))
+        .unwrap();
+    registry.set_refresher(catalog.clone());
+    let initial = mcp_config::discover_registered(
+        &catalog.args,
+        &registry.registered_mcp_servers(),
+        &catalog.configured_namespaces,
+        false,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    catalog.startups.lock().unwrap().pending = initial.background;
+    catalog.state.lock().unwrap().declarations = catalog.declared_configs(&registry);
+    assert_eq!(
+        catalog.startups.lock().unwrap().status("first"),
+        Some("connecting")
+    );
+    let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+        .registry(registry)
+        .limits(limits.clone())
+        .in_memory()
+        .unwrap();
+
+    // The worker starts its wait before AgentStart registers the second server.
+    catalog.wait_for_first_model(limits.model_timeout).await;
+    let answer = session.prompt("Continue while MCP connects").await;
+    assert_eq!(
+        catalog.startups.lock().unwrap().status("first"),
+        Some("connecting")
+    );
+    assert_eq!(
+        catalog.startups.lock().unwrap().status("second"),
+        Some("connecting")
+    );
+    catalog.close().await;
+    assert_eq!(answer.unwrap(), "done");
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_search_waits_for_query_normalized_by_extension() {
+    use pi_rs::{Decision, Message, ModelEvent, SessionBuilder};
+
+    struct NormalizeSearch(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+    #[async_trait::async_trait]
+    impl Extension for NormalizeSearch {
+        fn id(&self) -> &str {
+            "normalize-search"
+        }
+
+        async fn tool_call(
+            &self,
+            name: &str,
+            args: &mut serde_json::Value,
+            _: &pi_rs::ToolContext,
+            _: Option<&pi_rs::ExtensionState>,
+        ) -> pi_rs::ExtensionResult<Decision> {
+            if name == "tool_search" {
+                assert_eq!(args["query"], " ");
+                args["query"] = json!("replacement");
+                self.0.lock().unwrap().take().unwrap().send(()).unwrap();
+            }
+            Ok(Decision::Allow)
+        }
+    }
+
+    struct FixtureModel;
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            let declares = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+            let mut events = Vec::new();
+            let calls = if let Some(Message::Tool {
+                content, is_error, ..
+            }) = request
+                .messages
+                .iter()
+                .find(|message| matches!(message, Message::Tool { .. }))
+            {
+                assert!(
+                    !is_error && content.contains("mcp__sample__replacement"),
+                    "{content}"
+                );
+                assert!(declares("mcp__sample__replacement"));
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                assert!(declares("tool_search"));
+                assert!(!declares("mcp__sample__replacement"));
+                vec![pi_rs::ToolCall {
+                    id: "search".into(),
+                    name: "tool_search".into(),
+                    arguments: json!({"query":" "}).to_string(),
+                }]
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/replacement", listener.local_addr().unwrap());
+    let (release, ready) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        if ready.await.is_ok() {
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = reply_to_mcp(socket, Default::default(), Default::default()).await;
+            }
+        }
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args =
+        Cli::try_parse_from(["pi", "--offline", "--no-trust", "--tools", "tool_search"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: true,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(NormalizeSearch(std::sync::Mutex::new(Some(
+            release,
+        )))))
+        .unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+            vec![],
+        )))
+        .unwrap();
+    registry
+        .register_mcp_server(
+            "normalize-search",
+            pi_rs::McpServerDeclaration {
+                name: "sample".into(),
+                config: json!({"url":url,"oauth":false,"exposure":"codemode"}),
+            },
+        )
+        .unwrap();
+    registry.set_refresher(catalog.clone());
+    let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+        .registry(registry)
+        .limits(Limits {
+            model_timeout: Duration::from_secs(2),
+            ..Limits::default()
+        })
+        .in_memory()
+        .unwrap();
+    let answer =
+        tokio::time::timeout(Duration::from_secs(8), session.prompt("Find the tool")).await;
+    catalog.close().await;
+    peer.abort();
+    assert_eq!(answer.unwrap().unwrap(), "done");
 }
 
 #[tokio::test]

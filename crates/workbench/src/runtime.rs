@@ -447,6 +447,48 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) fn mcp_startup_auth_notice(
+        &self,
+    ) -> impl std::future::Future<Output = Option<String>> + Send + use<> {
+        let catalog = self.catalog.clone();
+        let (names, ready) = {
+            let startups = catalog.startups.lock().expect("MCP startups");
+            let names = startups
+                .pending
+                .keys()
+                .chain(startups.failed.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            let ready = startups
+                .pending
+                .values()
+                .map(mcp_config::BackgroundDiscovery::readiness)
+                .collect::<Vec<_>>();
+            (names, ready)
+        };
+        async move {
+            futures_util::future::join_all(ready).await;
+            let startups = catalog.startups.lock().expect("MCP startups");
+            let needs_sign_in = names
+                .into_iter()
+                .filter(|name| {
+                    startups.failed.get(name).is_some_and(|failure| failure.sign_in.is_some())
+                        || matches!(
+                            startups.pending.get(name).and_then(mcp_config::BackgroundDiscovery::result),
+                            Some(Err(error)) if matches!(error.as_ref(), pi_rs::Error::AuthorizationRequired { .. })
+                        )
+                })
+                .map(|name| format!("  {name}: needs sign-in"))
+                .collect::<Vec<_>>();
+            (!needs_sign_in.is_empty()).then(|| {
+                format!(
+                    "MCP servers need attention:\n{}\nRun /mcp to fix.",
+                    needs_sign_in.join("\n")
+                )
+            })
+        }
+    }
+
     pub async fn mcp_status(&mut self, args: &Cli) -> Result<()> {
         self.sync_mcp_startups().await?;
         let servers = self.catalog.current_servers(&self.registry);
@@ -504,9 +546,16 @@ impl Runtime {
                     }
                 }
             }
-            let selected = status
-                .as_ref()
-                .map(|(name, message)| (name.as_str(), *message));
+            let selected = status.as_ref().and_then(|(name, message)| {
+                if *message == "Reconnecting" {
+                    servers
+                        .iter()
+                        .any(|server| server.server_name == *name)
+                        .then_some((name.as_str(), "Reconnected"))
+                } else {
+                    Some((name.as_str(), *message))
+                }
+            });
             let Some(mut request) = (tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
@@ -526,9 +575,9 @@ impl Runtime {
             };
             let result = match request.action {
                 mcp_config::ManagerAction::Reconnect => self
-                    .reconnect_mcp(args, &request.name, &request.config, cancel)
+                    .start_mcp_reconnect(args, &request.name, &request.config, cancel)
                     .await
-                    .map(|()| "Reconnected"),
+                    .map(|()| "Reconnecting"),
                 mcp_config::ManagerAction::SetEnabled { enabled, .. } => {
                     self.set_mcp_enabled(args, &mut request, enabled, cancel)
                         .await
@@ -690,6 +739,46 @@ impl Runtime {
         if let Some(old) = disconnect.old {
             catalog.close_in_background(old);
         }
+    }
+
+    async fn start_mcp_reconnect(
+        &mut self,
+        args: &Cli,
+        name: &str,
+        config: &pi_rs_workbench::mcp::ServerConfig,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let catalog = self.catalog.clone();
+        let _mutation = catalog.refresh.lock().await;
+        mcp_config::check_manager_connection(
+            args,
+            &self.registry.registered_mcp_servers(),
+            name,
+            config,
+        )?;
+        if cancel.is_cancelled() {
+            return Err(pi_rs::Error::Cancelled);
+        }
+        let disconnect = self.prepare_mcp_disconnect(&catalog, name)?;
+        catalog.stop_startup(name);
+        if let Some(disconnect) = disconnect {
+            self.apply_mcp_disconnect(&catalog, disconnect);
+        }
+        self.mcp_sign_in.retain(|pending| pending != name);
+        self.mcp_auth_required.remove(name);
+        let attempt = mcp_config::BackgroundDiscovery::reconnect(
+            args.clone(),
+            name.into(),
+            config.clone(),
+            self.registry.clone(),
+        );
+        catalog
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .pending
+            .insert(name.into(), attempt);
+        Ok(())
     }
 
     async fn reconnect_mcp(
@@ -1308,7 +1397,7 @@ struct LiveMcpCatalog {
 struct McpStartups {
     pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
-    waited_for_first_model: bool,
+    first_model_deadline: Option<tokio::time::Instant>,
 }
 
 struct FailedMcpStartup {
@@ -1390,14 +1479,11 @@ impl McpStartups {
     }
 
     fn first_model_readiness(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
-        let ready = if self.waited_for_first_model {
-            Vec::new()
-        } else {
-            self.pending
-                .values()
-                .filter_map(mcp_config::BackgroundDiscovery::direct_readiness)
-                .collect::<Vec<_>>()
-        };
+        let ready = self
+            .pending
+            .values()
+            .filter_map(mcp_config::BackgroundDiscovery::direct_readiness)
+            .collect::<Vec<_>>();
         async move {
             futures_util::future::join_all(ready).await;
         }
@@ -1425,8 +1511,12 @@ impl McpStartups {
             match result {
                 Ok(server) => connected.push(server),
                 Err(error) => {
-                    let failure =
-                        FailedMcpStartup::new(&name, &attempt.config, &error, Some(attempt.namespace));
+                    let failure = FailedMcpStartup::new(
+                        &name,
+                        &attempt.config,
+                        &error,
+                        Some(attempt.namespace),
+                    );
                     self.failed.insert(name, failure);
                 }
             }
@@ -1539,16 +1629,15 @@ impl LiveMcpCatalog {
     }
 
     async fn wait_for_first_model(&self, budget: Duration) {
-        let ready = self
-            .startups
-            .lock()
-            .expect("MCP startups")
-            .first_model_readiness();
-        let _ = tokio::time::timeout(budget.min(mcp_config::STARTUP_WAIT_LIMIT), ready).await;
-        self.startups
-            .lock()
-            .expect("MCP startups")
-            .waited_for_first_model = true;
+        let (deadline, ready) = {
+            let mut startups = self.startups.lock().expect("MCP startups");
+            // Worker preflight and model refresh share the first prompt's deadline.
+            let deadline = *startups.first_model_deadline.get_or_insert_with(|| {
+                tokio::time::Instant::now() + budget.min(mcp_config::STARTUP_WAIT_LIMIT)
+            });
+            (deadline, startups.first_model_readiness())
+        };
+        let _ = tokio::time::timeout_at(deadline, ready).await;
     }
 
     async fn wait_for_startups(&self, current: &Registry, budget: Duration) {
@@ -1827,8 +1916,13 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         let reaches_catalog = match name {
             "codemode" => {
                 current.tool_reaches_tools(name) && !current.tool_resolves_pending_namespaces(name)
-            },
-            "tool_search" => self.builtin_tool_search,
+            }
+            "tool_search" => {
+                self.builtin_tool_search
+                    && current
+                        .registered_tool(name)
+                        .is_some_and(|tool| tool.extension_id == "tool-search")
+            }
             _ => false,
         };
         reaches_catalog
@@ -1843,8 +1937,17 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     async fn refresh_before_call(
         &self,
         current: &Registry,
+        name: &str,
+        arguments: &serde_json::Value,
         budget: Duration,
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
+        if name == "tool_search"
+            && arguments["query"]
+                .as_str()
+                .is_none_or(|query| query.trim().is_empty())
+        {
+            return Ok(None);
+        }
         self.wait_for_startups(current, budget.min(mcp_config::STARTUP_WAIT_LIMIT))
             .await;
         self.publish_startups(current).await
@@ -1989,13 +2092,19 @@ impl LiveMcpCatalog {
                 catalog: self,
                 servers: added.connected,
             };
-            let ready = futures_util::future::join_all(
-                added
-                    .background
-                    .values()
-                    .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
-            );
-            let _ = tokio::time::timeout(mcp_config::STARTUP_WAIT_LIMIT, ready).await;
+            let deadline = {
+                let startups = self.startups.lock().expect("MCP startups");
+                startups.first_model_deadline
+            };
+            if let Some(deadline) = deadline {
+                let ready = futures_util::future::join_all(
+                    added
+                        .background
+                        .values()
+                        .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
+                );
+                let _ = tokio::time::timeout_at(deadline, ready).await;
+            }
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
                 for (name, attempt) in added.background {
@@ -2350,6 +2459,20 @@ async fn configure_after(
         discovered.background.extend(extra.background);
         let mut startups = McpStartups {
             pending: std::mem::take(&mut discovered.background),
+            failed: discovered
+                .sign_in
+                .iter()
+                .map(|pending| {
+                    (
+                        pending.name.clone(),
+                        FailedMcpStartup {
+                            exposure: mcp_config::StartupExposure::from_config(&pending.config),
+                            sign_in: Some(pending.clone()),
+                            diagnostic: None,
+                        },
+                    )
+                })
+                .collect(),
             ..McpStartups::default()
         };
         mcp_connections.extend(startups.take_ready());

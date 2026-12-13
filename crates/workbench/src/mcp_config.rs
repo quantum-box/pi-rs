@@ -591,22 +591,57 @@ pub(super) struct BackgroundDiscovery {
 
 impl BackgroundDiscovery {
     fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
-        let (sender, outcome) = tokio::sync::watch::channel(None);
         let task_config = config.clone();
-        let namespace = pi_rs::PendingToolNamespace::new(
-            pi_rs_workbench::mcp::tool_namespace(&name),
-            vec![name.clone()],
-        );
-        let task_namespace = namespace.clone();
-        let task = tokio::spawn(async move {
+        Self::spawn(name.clone(), config, async move {
             let result = connect(&args, &name, &task_config).await;
             if let Err(error) = &result
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
             {
                 eprintln!("MCP {name}: {}", startup_diagnostic(&name, error));
             }
+            result
+        })
+    }
+
+    pub(super) fn reconnect(
+        args: Cli,
+        name: String,
+        config: ServerConfig,
+        registry: pi_rs::Registry,
+    ) -> Self {
+        let task_config = config.clone();
+        Self::spawn(name.clone(), config, async move {
+            let result = connect(&args, &name, &task_config).await;
+            if let Err(error) = check_manager_connection(
+                &args,
+                &registry.registered_mcp_servers(),
+                &name,
+                &task_config,
+            ) {
+                if let Ok(server) = result {
+                    server.close().await;
+                }
+                return Err(error);
+            }
+            result
+        })
+    }
+
+    fn spawn(
+        name: String,
+        config: ServerConfig,
+        connect: impl std::future::Future<Output = Result<McpExtension>> + Send + 'static,
+    ) -> Self {
+        let namespace = pi_rs::PendingToolNamespace::new(
+            pi_rs_workbench::mcp::tool_namespace(&name),
+            vec![name],
+        );
+        let task_namespace = namespace.clone();
+        let (sender, outcome) = tokio::sync::watch::channel(None);
+        let task = tokio::spawn(async move {
             sender.send_replace(Some(
-                result
+                connect
+                    .await
                     .map(|server| Arc::new(server.with_startup_namespace(task_namespace)))
                     .map_err(Arc::new),
             ));
@@ -1995,7 +2030,7 @@ async fn show_inspection(
     }
     let can_edit = entry.is_some_and(|entry| entry.scope != InspectionScope::Extension);
     if enabled == Some(true) {
-        if entry.is_some_and(|entry| entry.status != "disabled") {
+        if entry.is_some_and(|entry| !matches!(entry.status, "disabled" | "connecting")) {
             actions.push(UiComponentAction {
                 key: "r".into(),
                 value: "reconnect".into(),
