@@ -41,8 +41,14 @@ impl Keys {
             ("tui.editor.jumpBackward", &["ctrl+alt+]"]),
             ("tui.editor.pageUp", &["pageup", "ctrl+pageup"]),
             ("tui.editor.pageDown", &["pagedown", "ctrl+pagedown"]),
-            ("tui.editor.deleteCharBackward", &["backspace"]),
-            ("tui.editor.deleteCharForward", &["delete", "ctrl+d"]),
+            (
+                "tui.editor.deleteCharBackward",
+                &["backspace", "shift+backspace"],
+            ),
+            (
+                "tui.editor.deleteCharForward",
+                &["delete", "shift+delete", "ctrl+d"],
+            ),
             (
                 "tui.editor.deleteWordBackward",
                 &["ctrl+w", "alt+backspace"],
@@ -191,37 +197,50 @@ impl Keys {
         }
         Ok(bindings)
     }
-    pub fn load() -> Result<Self> {
+    fn load_from_path(path: &std::path::Path) -> Result<Self> {
         let mut bindings = Self::defaults()?;
-        let custom =
-            crate::config::read_object(&crate::config::agent_dir().join("keybindings.json"))?;
+        let custom = crate::config::read_object(path)?;
         for (action, value) in custom.as_object().expect("object") {
             if action == "$schema" {
                 continue;
             }
             let values = match value {
                 Value::String(key) => vec![key.as_str()],
-                Value::Array(keys) => keys
-                    .iter()
-                    .map(|v| {
-                        v.as_str().ok_or_else(|| {
-                            Error::Config(format!("keybinding {action} must contain strings"))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                _ => {
-                    return Err(Error::Config(format!(
-                        "keybinding {action} must be a string or array"
-                    )));
+                Value::Array(keys) => {
+                    let Some(values) = keys.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    values
                 }
+                _ => continue,
             };
-            bindings.insert(
-                action.clone(),
-                values.into_iter().map(parse).collect::<Result<Vec<_>>>()?,
-            );
+            let Ok(parsed) = values.into_iter().map(parse).collect::<Result<Vec<_>>>() else {
+                continue;
+            };
+            bindings.insert(action.clone(), parsed);
         }
         Ok(Self { bindings })
     }
+    pub fn load_with_warning() -> Result<(Self, Option<String>)> {
+        Self::load_from_path_with_warning(&crate::config::agent_dir().join("keybindings.json"))
+    }
+
+    fn load_from_path_with_warning(path: &std::path::Path) -> Result<(Self, Option<String>)> {
+        match Self::load_from_path(path) {
+            Ok(keys) => Ok((keys, None)),
+            Err(error) => Ok((
+                Self {
+                    bindings: Self::defaults()?,
+                },
+                Some(format!(
+                    "Invalid keybindings file {}: {error}",
+                    path.display()
+                )),
+            )),
+        }
+    }
+
     pub fn matches(&self, action: &str, key: KeyEvent) -> bool {
         let key = normalize(key);
         self.bindings.get(action).is_some_and(|keys| {
@@ -290,8 +309,16 @@ impl Keys {
         &self,
         matches_dispatch: impl Fn(KeyEvent) -> bool,
     ) -> Option<KeyEvent> {
+        self.matching_binding("app.interrupt", matches_dispatch)
+    }
+
+    pub fn matching_binding(
+        &self,
+        action: &str,
+        matches_dispatch: impl Fn(KeyEvent) -> bool,
+    ) -> Option<KeyEvent> {
         self.bindings
-            .get("app.interrupt")?
+            .get(action)?
             .iter()
             .copied()
             .find(|key| matches_dispatch(*key))
@@ -516,6 +543,29 @@ pub(super) fn parse(text: &str) -> Result<KeyEvent> {
 mod tests {
     use super::*;
     #[test]
+    fn invalid_keybindings_warn_and_reload_recovers_with_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        for invalid in [r#"{"app.exit": ["ctrl+q"],}"#, "[]"] {
+            std::fs::write(&path, invalid).unwrap();
+            let (keys, warning) = Keys::load_from_path_with_warning(&path).unwrap();
+            assert!(keys.matches("app.exit", parse("ctrl+d").unwrap()));
+            assert!(!keys.matches("app.exit", parse("ctrl+q").unwrap()));
+            assert!(warning.unwrap().contains(&path.display().to_string()));
+        }
+        std::fs::write(&path, r#"{"app.exit":"ctrl+q","app.clear":42}"#).unwrap();
+        let (keys, warning) = Keys::load_from_path_with_warning(&path).unwrap();
+        assert!(warning.is_none());
+        assert!(keys.matches("app.exit", parse("ctrl+q").unwrap()));
+        assert!(!keys.matches("app.exit", parse("ctrl+d").unwrap()));
+        std::fs::write(&path, b"\xef\xbb\xbf{\"app.exit\":\"ctrl+q\"}").unwrap();
+        let (keys, warning) = Keys::load_from_path_with_warning(&path).unwrap();
+        assert!(warning.is_none());
+        assert!(keys.matches("app.exit", parse("ctrl+q").unwrap()));
+        assert!(!keys.matches("app.exit", parse("ctrl+d").unwrap()));
+    }
+
+    #[test]
     fn parses_combined_modifiers_and_literal_plus() {
         assert_eq!(
             parse("alt+ctrl+x").unwrap(),
@@ -526,6 +576,29 @@ mod tests {
         );
         assert_eq!(parse("ctrl++").unwrap().code, KeyCode::Char('+'));
         assert!(parse("f99").is_err());
+    }
+
+    #[test]
+    fn draft_shifted_character_deletion_respects_remaps() {
+        use crate::ui::editor::Editor;
+
+        for (key, action, cursor) in [
+            ("shift+backspace", "tui.editor.deleteCharBackward", 2),
+            ("shift+delete", "tui.editor.deleteCharForward", 1),
+        ] {
+            let mut keys = Keys::default();
+            let event = parse(key).unwrap();
+            let mut editor = Editor::default();
+            editor.insert("ab");
+            editor.cursor = cursor;
+            assert_eq!(keys.action(event, false), Some(action));
+            assert!(editor.action(keys.action(event, false).unwrap()));
+            assert_eq!(editor.text, "a");
+
+            keys.set_test_binding(action, "f4");
+            assert_eq!(keys.action(event, false), None);
+            assert_eq!(keys.action(parse("f4").unwrap(), false), Some(action));
+        }
     }
 
     #[test]
