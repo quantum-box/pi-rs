@@ -1721,8 +1721,7 @@ impl Agent<'_> {
                                         OperationState::Finished(Outcome::Pending { .. })
                                     ) && !self
                                         .registry
-                                        .tools
-                                        .get(&invocation.call.name)
+                                        .tool(&invocation.call.name)
                                         .is_some_and(|tool| tool.tool.can_poll())
                                 })
                         {
@@ -1904,8 +1903,7 @@ impl Agent<'_> {
                             matches!(state, OperationState::Finished(Outcome::Pending { .. }))
                                 && !self
                                     .registry
-                                    .tools
-                                    .get(&invocation.call.name)
+                                    .tool(&invocation.call.name)
                                     .is_some_and(|tool| tool.tool.can_poll())
                         })
                 {
@@ -2143,6 +2141,7 @@ impl Agent<'_> {
         }
 
         let mut runtime_registry = self.registry.clone();
+        runtime_registry.isolate_tool_runtime();
         let mut runtime_prompt = self.system_prompt.to_owned();
         // Durable requests already consumed the same run's limits before a
         // restart. Pending replies and saved summaries are charged below when
@@ -2237,6 +2236,7 @@ impl Agent<'_> {
             } }).await?;
             if let Some(update) = update {
                 runtime_registry = update.registry;
+                runtime_registry.isolate_tool_runtime();
                 if let Some(prompt) = update.system_prompt {
                     runtime_prompt = prompt;
                 }
@@ -3002,7 +3002,10 @@ impl Agent<'_> {
                 }).await
             };
             let dispatch_update = match dispatch_update {
-                Ok(update) => update,
+                Ok(update) => update.map(|mut update| {
+                    update.registry.isolate_tool_runtime();
+                    update
+                }),
                 Err(error) => {
                     recover_unstarted(session, observer)?;
                     return Err(error);
@@ -5080,10 +5083,8 @@ impl Agent<'_> {
             let prepared = if marked {
                 let tool = self
                     .registry
-                    .tools
-                    .get(&invocation.call.name)
+                    .tool(&invocation.call.name)
                     .filter(|tool| tool.tool.can_poll())
-                    .cloned()
                     .ok_or(Error::PendingOperation(invocation.operation_id))?;
                 let identity = turn_scheduler::turn_recovery_identity(&tool)
                     .map_err(|_| Error::PendingOperation(invocation.operation_id))?;
@@ -5184,8 +5185,7 @@ impl Agent<'_> {
                                 .ok_or(Error::PendingOperation(invocation.operation_id))?;
                             let tool = self
                                 .registry
-                                .tools
-                                .get(&invocation.call.name)
+                                .tool(&invocation.call.name)
                                 .ok_or(Error::PendingOperation(invocation.operation_id))?;
                             let (proven, _) = session
                                 .execution_provenance(
@@ -5371,8 +5371,7 @@ impl Agent<'_> {
             8 * 1024 * 1024
         } else {
             self.registry
-                .tools
-                .get(&invocation.call.name)
+                .tool(&invocation.call.name)
                 .map_or(1024 * 1024, |tool| {
                     tool.tool.output_limit().min(8 * 1024 * 1024)
                 })
@@ -5399,8 +5398,7 @@ impl Agent<'_> {
         let operation_id = invocation.operation_id;
         let event_metadata = if allow_event_metadata {
             self.registry
-                .tools
-                .get(&invocation.call.name)
+                .tool(&invocation.call.name)
                 .and_then(|registered| registered.tool.event_structured_content(&outcome))
                 .filter(|value| {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max_output_bytes)
@@ -5447,13 +5445,11 @@ impl Agent<'_> {
             if serde_json::to_vec(&update)?.len() > 4 * 1024 * 1024 {
                 return Err(Error::Config("tool state exceeds size limit".into()));
             }
-            let owner = &self
+            let tool = self
                 .registry
-                .tools
-                .get(name)
-                .ok_or_else(|| Error::Config("tool state has no owning extension".into()))?
-                .owner;
-            changes.insert(owner.clone(), update);
+                .tool(name)
+                .ok_or_else(|| Error::Config("tool state has no owning extension".into()))?;
+            changes.insert(tool.owner.clone(), update);
         }
         for extension in &self.registry.extensions {
             if let Some(state) = hook(
@@ -5668,30 +5664,47 @@ impl Agent<'_> {
             })
             .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))?;
         let states = self.migrate(session, observer)?;
-        let result = if matches!(
+        let rpc = matches!(
             invocation,
             CommandInvocation::Rpc | CommandInvocation::Submit { rpc: true }
-        ) {
+        );
+        let classified = |error| match error {
+            crate::CommandCallbackFailure::Callback(message) if rpc => {
+                CommandDispatchError::Callback {
+                    id: extension_id.into(),
+                    message,
+                }
+            }
+            crate::CommandCallbackFailure::Callback(message)
+            | crate::CommandCallbackFailure::Transport(message) => {
+                CommandDispatchError::Other(Error::Extension {
+                    id: extension_id.into(),
+                    message,
+                })
+            }
+        };
+        let previous = states.get(extension_id);
+        let registration = extension
+            .supports_dynamic_tool_commands()
+            .then(|| crate::extension::RegistrationScope::new(self.registry, extension_id))
+            .flatten();
+        let result = if let Some(registration) = registration {
             extension
-                .command_effects_classified(command, arguments, states.get(extension_id))
-                .map_err(|error| match error {
-                    crate::CommandCallbackFailure::Callback(message) => {
-                        CommandDispatchError::Callback {
-                            id: extension_id.into(),
-                            message,
-                        }
-                    }
-                    crate::CommandCallbackFailure::Transport(message) => {
-                        CommandDispatchError::Other(Error::Extension {
-                            id: extension_id.into(),
-                            message,
-                        })
-                    }
-                })?
+                .command_effects_with_tool_registration(
+                    command,
+                    arguments,
+                    previous,
+                    registration.host(None),
+                )
+                .map_err(classified)?
+        } else if rpc {
+            extension
+                .command_effects_classified(command, arguments, previous)
+                .map_err(classified)?
         } else {
             hook(
                 extension.as_ref(),
-                extension.command_effects(command, arguments, states.get(extension_id)),
+                extension.command_effects(command, arguments, previous),
             )?
         };
         // Validate every action before committing any of the command's effects.
@@ -16966,7 +16979,7 @@ mod pending_decision_recovery_tests {
             .register(Arc::new(CaptureHook(observed.clone())))
             .unwrap();
         let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-        let spec = registry.tools.get("job").unwrap().spec.clone();
+        let spec = registry.tool("job").unwrap().spec.clone();
         let request = ModelRequest {
             model: "fixture".into(),
             messages: vec![],
@@ -17486,7 +17499,7 @@ mod pending_decision_recovery_tests {
             .register(Arc::new(PollExtension(count.clone())))
             .unwrap();
         let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-        let spec = registry.tools.get("job").unwrap().spec.clone();
+        let spec = registry.tool("job").unwrap().spec.clone();
         let request = ModelRequest {
             model: "fixture".into(),
             messages: vec![],
