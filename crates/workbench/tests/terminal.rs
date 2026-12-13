@@ -3154,6 +3154,84 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
     }
 }
 
+fn markdown_show_link_urls_redraws_saved_messages_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let home = workspace.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let settings_path = home.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"terminal":{"hyperlinks":true},"markdown":{"codeBlockIndent":""}}"#,
+        )
+        .unwrap();
+
+        let local = workspace.join("source.md");
+        std::fs::write(&local, "").unwrap();
+        let local_url = reqwest::Url::from_file_path(&local).unwrap();
+        let file_link = format!("\x1b]8;;{local_url}\x1b\\");
+        let session_path = workspace.join("session.jsonl");
+        pi_rs::Session::open(&session_path)
+            .unwrap()
+            .append_user_with_images(
+                "[Local](source.md:23:5) [Missing](missing.md)".into(),
+                vec![],
+                None,
+            )
+            .unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(&workspace)
+                .env("PI_RS_HOME", &home)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&session_path),
+        );
+        let shows_target = |text: &str| text.contains(" (source.md:23:5)");
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains(" (missing.md)");
+            if ready {
+                assert!(text.contains(&file_link), "{mode}: {text}");
+                assert!(!shows_target(text), "{mode}: {text}");
+                assert!(!text.contains("\x1b]8;;missing.md"), "{mode}: {text}");
+            }
+            ready
+        });
+
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Settings"));
+        master.write_all(b"Show link URLs").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "Show link URLs", "false")
+        });
+        master.write_all(b"\r").unwrap();
+        let redrawn = std::cell::Cell::new(false);
+        output_until(&mut master, |text| {
+            redrawn.set(redrawn.get() || (shows_target(text) && text.contains(&file_link)));
+            settings_row_shows(text, "Show link URLs", "true")
+        });
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(saved["markdown"]["showLinkUrls"], true);
+        assert_eq!(saved["markdown"]["codeBlockIndent"], "");
+        master.write_all(b"\x03").unwrap();
+        if !redrawn.get() {
+            output_until(&mut master, |text| {
+                shows_target(text) && text.contains(&file_link)
+            });
+        }
+    }
+}
+
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -11821,6 +11899,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         model_command_preserves_qualified_literal_and_unlisted_routes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
+        markdown_show_link_urls_redraws_saved_messages_in_both_modes,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
         terminal_resume_prompts_again_for_a_shared_workspace,
         terminal_resume_prompts_again_for_shared_project_configuration,
