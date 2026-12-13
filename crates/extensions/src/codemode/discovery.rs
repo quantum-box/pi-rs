@@ -133,14 +133,33 @@ impl Discovery {
         args: Value,
         cancellation: CancellationToken,
     ) -> pi_rs_core::Outcome {
+        if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
+            return pi_rs_core::Outcome::Skipped("cancelled before nested dispatch".into());
+        }
         let owners: Vec<_> = self
             .pending
             .iter()
             .filter(|ns| tool_member(name, &ns.name).is_some())
             .collect();
-        let Some(&handle) = owners.iter().find(|ns| ns.name == owner) else {
+        let Some(handle) = self.pending.iter().find(|ns| ns.name == owner) else {
             return pi_rs_core::Outcome::Skipped("unknown pending tool namespace".into());
         };
+        if !owners.contains(&handle) {
+            if !flat
+                || !self
+                    .host
+                    .ready_tool_namespace(handle)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|catalog| catalog.detached_names.contains(name))
+            {
+                return pi_rs_core::Outcome::Skipped("unknown pending tool alias".into());
+            }
+            return self
+                .host
+                .call_pending_tool(handle, name, args, cancellation)
+                .await;
+        }
         // A dotted access has already chosen an owner. A leading underscore
         // in the member must not become part of a neighboring server name.
         let handle = if flat && owners.len() > 1 {
@@ -262,7 +281,11 @@ impl Discovery {
         indices
     }
 
-    pub(super) async fn lookup(&self, op: &str, args: &[Value]) -> ExtensionResult<Value> {
+    pub(super) async fn lookup(
+        &self,
+        op: &str,
+        args: &[Value],
+    ) -> ExtensionResult<(Value, BTreeMap<String, String>)> {
         let named = self.named(op, args);
         // Poll the named attempts together. A search across all servers uses
         // only what has arrived, even if another script call is still waiting.
@@ -288,6 +311,7 @@ impl Discovery {
         let mut schemas = self.schemas.clone();
         let mut connecting = Vec::new();
         let mut known = BTreeSet::new();
+        let mut detached_names = BTreeMap::new();
         if !self.pending.is_empty() {
             known.extend(self.documents.iter().map(|doc| doc.tool.name.clone()));
         }
@@ -307,8 +331,14 @@ impl Discovery {
                 }
             };
             for tool in catalog.tools {
-                if tool_member(&tool.name, &ns.name).is_none() || !known.insert(tool.name.clone()) {
+                let detached = catalog.detached_names.contains(&tool.name);
+                if (!detached && tool_member(&tool.name, &ns.name).is_none())
+                    || !known.insert(tool.name.clone())
+                {
                     continue;
+                }
+                if detached {
+                    detached_names.insert(tool.name.clone(), ns.name.clone());
                 }
                 if let Some(schema) = catalog.output_schemas.get(&tool.name) {
                     Arc::make_mut(&mut schemas).insert(tool.name.clone(), schema.clone());
@@ -360,7 +390,7 @@ impl Discovery {
                 Value::Array(
                     found
                         .into_iter()
-                        .map(|d| describe_tool(&d.tool, &schemas))
+                        .map(|d| json!({"name":d.tool.name,"description":d.tool.description}))
                         .collect(),
                 )
             }
@@ -382,7 +412,7 @@ impl Discovery {
             }
             _ => return Err("unknown discovery operation".into()),
         };
-        Ok(answer)
+        Ok((answer, detached_names))
     }
 }
 
@@ -471,6 +501,9 @@ mod tests {
     use pi_rs_core::{Outcome, ScriptToolCatalog, Tool, ToolContext, ToolSpec};
     use std::{sync::Mutex, time::Duration};
 
+    const LONG_SERVER: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef";
+    const SHORTENED_TOOL: &str = "mcp__abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx_abcdef01";
+
     fn spec(name: &str) -> ToolSpec {
         ToolSpec {
             name: name.into(),
@@ -529,14 +562,24 @@ mod tests {
         }
 
         fn catalog(ns: &PendingToolNamespace) -> ScriptToolCatalog {
-            let name = format!("{}__{}", ns.name, Self::member(ns));
-            ScriptToolCatalog {
+            let detached = ns.name.strip_prefix("mcp__") == Some(LONG_SERVER);
+            let name = if detached {
+                SHORTENED_TOOL.to_owned()
+            } else {
+                format!("{}__{}", ns.name, Self::member(ns))
+            };
+            let mut catalog = ScriptToolCatalog {
                 tools: vec![spec(&name), spec(&name), spec("mcp__elsewhere__wrong")],
                 output_schemas: BTreeMap::from([(
-                    name,
+                    name.clone(),
                     Arc::new(json!({"type":"object","properties":{"chapter":{"type":"number"}}})),
                 )]),
+                ..ScriptToolCatalog::default()
+            };
+            if detached {
+                catalog.detached_names.insert(name);
             }
+            catalog
         }
 
         async fn run(self: &Arc<Self>, code: &str) {
@@ -624,7 +667,12 @@ mod tests {
                 name.to_ascii_lowercase()
                     .replace(|ch: char| !ch.is_ascii_alphanumeric(), "")
             };
-            if comparable(member) != comparable(Self::member(ns)) {
+            let valid = if ns.name.strip_prefix("mcp__") == Some(LONG_SERVER) {
+                member == SHORTENED_TOOL
+            } else {
+                comparable(member) == comparable(Self::member(ns))
+            };
+            if !valid {
                 return Outcome::Skipped("member unavailable".into());
             }
             let fails = args["fail"] == true;
@@ -1181,6 +1229,39 @@ mod tests {
         "#).await;
         assert_eq!(*host.waits.lock().unwrap(), ["mcp__pi", "mcp__builtin"]);
         assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shortened_pending_names_stay_callable_after_discovery_and_in_the_next_script() {
+        let host = Late::with_servers(&[LONG_SERVER, "stalled"]);
+        let server = json!(LONG_SERVER);
+        let key = json!(SHORTENED_TOOL);
+        host.run(&format!(
+            r#"
+            const ns = await describeNamespace({server});
+            if (ns.tools.length !== 1 || ns.tools[0].name !== {key}) throw Error("wrong owner");
+            const hits = await searchTools("manual", {{namespace:{server}}});
+            if (hits.length !== 1 || hits[0].name !== {key} || Object.hasOwn(hits[0], "declaration"))
+                throw Error("wrong search result");
+            if (await tools[{key}]() !== "arrived") throw Error("wrong route");
+            "#
+        ))
+        .await;
+        host.run(&format!(
+            r#"
+            if (!ALL_TOOLS.some(tool => tool.name === {key})) throw Error("missing arrival");
+            if (await tools[{key}]() !== "arrived") throw Error("wrong captured route");
+            "#
+        ))
+        .await;
+        assert_eq!(host.calls.lock().unwrap().len(), 2);
+        assert!(
+            host.waits
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|ns| ns != "mcp__stalled")
+        );
     }
 
     #[tokio::test]

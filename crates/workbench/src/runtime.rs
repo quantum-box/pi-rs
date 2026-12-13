@@ -6,6 +6,7 @@ use pi_rs::{
     UiRequest, UiResponse,
 };
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
+use pi_rs_workbench::mcp::{McpExtension, McpToolNameOwners};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
 use std::sync::Arc;
@@ -99,14 +100,14 @@ impl Runtime {
         }
     }
 
-    pub async fn discover_resources(
+    pub(super) async fn discover_resources_observed(
         &mut self,
         args: &Cli,
         session: &mut Session,
         reason: pi_rs::ResourceDiscoveryReason,
+        observer: &mut pi_rs::Observer<'_>,
     ) -> Result<pi_rs::DiscoveredResources> {
-        self.discover_resources_checked(args, session, reason, false)
-            .await
+        self.discover_resources_checked(args, session, reason, false, Some(observer)).await
     }
 
     async fn discover_resources_checked(
@@ -115,6 +116,7 @@ impl Runtime {
         session: &mut Session,
         reason: pi_rs::ResourceDiscoveryReason,
         require_complete: bool,
+        mut observer: Option<&mut pi_rs::Observer<'_>>,
     ) -> Result<pi_rs::DiscoveredResources> {
         if !self.registry.has_resource_discovery_hooks() {
             return Ok(pi_rs::DiscoveredResources::default());
@@ -153,7 +155,18 @@ impl Runtime {
                     &event,
                     session,
                     args.tool_timeout(),
-                    &mut |event| super::observe(event, args.trace),
+                    &mut |event| {
+                        if let Some(observer) = &mut observer {
+                            observer(event);
+                        } else if !matches!(
+                            event,
+                            pi_rs::Notification::Committed(record)
+                                if matches!(record.event, pi_rs::Event::UsageRecorded { .. })
+                        ) {
+                            // Share preparation records usage only in its in-memory copy.
+                            super::observe(event, args.trace);
+                        }
+                    },
                     &mut on_error,
                 )
                 .await?
@@ -611,13 +624,16 @@ impl Runtime {
         let catalog = self.catalog.clone();
         let _mutation = catalog.refresh.lock().await;
         let mut servers = catalog.servers();
+        let mut tool_name_owners = catalog.tool_name_owners();
         let staged = if let Some(index) = servers
             .iter()
             .position(|server| server.server_name == request.name)
         {
-            let updated = Arc::new(servers[index].with_exposure(exposure.into()));
+            let updated =
+                tool_name_owners.resolve(Arc::new(servers[index].with_exposure(exposure.into())));
             let mut registry = self.registry.clone();
             registry.replace(updated.clone())?;
+            tool_name_owners.remember(&updated);
             servers[index] = updated;
             let system_prompt = catalog.select_mcp_tools(&mut registry, &servers, None)?;
             Some((registry, system_prompt))
@@ -640,6 +656,13 @@ impl Runtime {
             }
         }
         if let Some((registry, system_prompt)) = staged {
+            catalog
+                .startups
+                .lock()
+                .expect("MCP startups")
+                .deferred_polls
+                .remove(&request.name);
+            catalog.set_tool_name_owners(tool_name_owners);
             self.registry = registry;
             self.system_prompt = system_prompt;
             catalog.state.lock().expect("MCP catalog").servers = servers;
@@ -776,8 +799,9 @@ impl Runtime {
             _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
             result = mcp_config::connect(args, name, config) => result,
         };
+        let mut tool_name_owners = catalog.tool_name_owners();
         let replacement = match result {
-            Ok(server) => Arc::new(server),
+            Ok(server) => tool_name_owners.resolve(Arc::new(server)),
             Err(error) => {
                 check_config()?;
                 let failure = FailedMcpStartup::new(name, config, &error, None, true);
@@ -805,6 +829,8 @@ impl Runtime {
             let mut registry = self.registry.clone();
             registry.register(replacement.clone())?;
             let prompt = catalog.select_mcp_tools(&mut registry, &servers, None)?;
+            tool_name_owners.remember(&replacement);
+            catalog.set_tool_name_owners(tool_name_owners);
             self.registry = registry;
             self.system_prompt = prompt;
             let declaration = catalog.declared_configs(&self.registry).remove(name);
@@ -907,14 +933,15 @@ impl Runtime {
         )?;
         let catalog = self.catalog.clone();
         let _mutation = catalog.refresh.lock().await;
-        let connected_oauth = catalog
+        let generation = catalog
             .current_servers(&self.registry)
             .iter()
-            .any(|server| server.server_name == name && server.uses_oauth());
-        let url = config
+            .find(|server| server.server_name == name)
+            .and_then(|server| server.oauth_generation());
+        let (url, generation) = config
             .url
             .as_deref()
-            .filter(|_| connected_oauth)
+            .zip(generation)
             .ok_or_else(|| {
                 pi_rs::Error::Config("MCP server has no active OAuth connection".into())
             })?;
@@ -922,17 +949,25 @@ impl Runtime {
             return Err(pi_rs::Error::Cancelled);
         }
         let disconnect = self.prepare_mcp_disconnect(&catalog, name)?;
-        pi_rs_workbench::mcp_auth::logout(name, url).await?;
+        catalog.stop_startup(name);
         self.mcp_sign_in.retain(|pending| pending != name);
-        self.mcp_auth_required
-            .entry(name.into())
-            .or_insert_with(|| mcp_config::PendingSignIn {
-                name: name.into(),
-                config: config.clone(),
-                challenge: None,
-            });
-        if let Some(disconnect) = disconnect {
+        let pending = self.mcp_auth_required.remove(name);
+        if let Some(mut disconnect) = disconnect {
+            let server = disconnect.old.take();
             self.apply_mcp_disconnect(&catalog, disconnect);
+            if let Some(server) = server {
+                server.close().await;
+            }
+        }
+        if pi_rs_workbench::mcp_auth::logout_generation(name, url, generation).await? {
+            self.mcp_auth_required.insert(
+                name.into(),
+                pending.unwrap_or_else(|| mcp_config::PendingSignIn {
+                    name: name.into(),
+                    config: config.clone(),
+                    challenge: None,
+                }),
+            );
         }
         Ok(())
     }
@@ -1006,16 +1041,6 @@ impl Runtime {
         self.refresh_read_image_policy(args);
         Ok(())
     }
-    pub async fn session_lifecycle(
-        &self,
-        args: &Cli,
-        session: &Session,
-        event: pi_rs::LifecycleEvent,
-    ) {
-        self.session_lifecycle_failed(args, session, event, |_| true)
-            .await;
-    }
-
     async fn session_lifecycle_failed(
         &self,
         args: &Cli,
@@ -1119,12 +1144,16 @@ impl Runtime {
                 }
                 startup?;
             } else {
+                let mut usage_entries = super::backend::JsonUsageEntries::new(args);
                 pi_rs::notify_extension_lifecycle_in_session(
                     &self.registry,
                     session,
                     event,
                     args.tool_timeout(),
-                    &mut observer,
+                    &mut |notification| {
+                        usage_entries.observe(args, &notification);
+                        observer(notification);
+                    },
                 )
                 .await?;
             }
@@ -1262,6 +1291,7 @@ async fn standalone_share_snapshot_with_runtime(
                 &mut session,
                 pi_rs::ResourceDiscoveryReason::Startup,
                 true,
+                None,
             )
             .await?;
         let base = runtime.share_base();
@@ -1357,6 +1387,30 @@ struct McpStartups {
     pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
     first_model_deadline: Option<tokio::time::Instant>,
+    first_model_refreshed: bool,
+    deferred_polls: std::collections::BTreeMap<String, McpCatalogPoll>,
+    published_tool_names: McpToolNameOwners,
+}
+
+struct McpCatalogPoll {
+    server: Arc<McpExtension>,
+    task: tokio::task::JoinHandle<Result<Option<McpExtension>>>,
+}
+
+impl McpCatalogPoll {
+    fn start(server: &Arc<McpExtension>) -> Self {
+        let polling = server.clone();
+        Self {
+            server: server.clone(),
+            task: tokio::spawn(async move { polling.refresh_if_changed().await }),
+        }
+    }
+}
+
+impl Drop for McpCatalogPoll {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct FailedMcpStartup {
@@ -1508,6 +1562,7 @@ struct McpCatalogState {
 
 struct PreparedMcpRefresh {
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
+    tool_name_owners: McpToolNameOwners,
     installed_ids: std::collections::BTreeSet<String>,
     update: pi_rs::RegistryUpdate,
 }
@@ -1519,8 +1574,12 @@ struct PendingMcpConnections<'a> {
 
 impl PendingMcpConnections<'_> {
     fn retain_unadopted(&mut self, servers: &[Arc<pi_rs_workbench::mcp::McpExtension>]) {
-        self.servers
-            .retain(|pending| !servers.iter().any(|adopted| Arc::ptr_eq(pending, adopted)));
+        // Resolving a name collision can wrap an adopted transport in a new extension.
+        self.servers.retain(|pending| {
+            !servers
+                .iter()
+                .any(|adopted| pending.shares_connection(adopted))
+        });
     }
 }
 
@@ -1626,6 +1685,7 @@ impl LiveMcpCatalog {
     fn stop_startup(&self, name: &str) {
         let mut startups = self.startups.lock().expect("MCP startups");
         startups.failed.remove(name);
+        startups.deferred_polls.remove(name);
         if let Some(mut attempt) = startups.pending.remove(name) {
             let task = attempt.abort();
             let mut closing = self.closing.lock().expect("MCP shutdown tasks");
@@ -1728,6 +1788,7 @@ impl LiveMcpCatalog {
             .collect();
         let prepared = self.prepare_refresh(current, previous, servers, &ready.servers)?;
         ready.retain_unadopted(&prepared.servers);
+        self.set_tool_name_owners(prepared.tool_name_owners);
         report_mcp_demotions(&previous.servers, &prepared.servers);
         let mut state = self.state.lock().expect("MCP catalog");
         state.servers = prepared.servers;
@@ -1785,9 +1846,14 @@ impl LiveMcpCatalog {
                         .map(|tool| tool.name),
                 )
                 .map_err(|error| error.to_string())?;
-            registry
-                .register(server.clone())
-                .map_err(|error| error.to_string())?;
+            if !registry
+                .replace(server.clone())
+                .map_err(|error| error.to_string())?
+            {
+                registry
+                    .register(server.clone())
+                    .map_err(|error| error.to_string())?;
+            }
             let selection = super::tool_selection::Selection::new(&self.args)
                 .map_err(|error| error.to_string())?;
             registry.retain_tools(|tool| {
@@ -1816,6 +1882,21 @@ impl LiveMcpCatalog {
         Ok(None)
     }
 
+    fn tool_name_owners(&self) -> McpToolNameOwners {
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .published_tool_names
+            .clone()
+    }
+
+    fn set_tool_name_owners(&self, owners: McpToolNameOwners) {
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .published_tool_names = owners;
+    }
+
     fn snapshot(&self) -> McpCatalogState {
         self.state.lock().expect("MCP catalog").clone()
     }
@@ -1835,6 +1916,11 @@ impl LiveMcpCatalog {
 
     async fn close(&self) {
         let _refresh = self.refresh.lock().await;
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .deferred_polls
+            .clear();
         for row in self.startup_rows() {
             self.stop_startup(&row.name);
         }
@@ -1876,7 +1962,12 @@ impl LiveMcpCatalog {
 #[async_trait::async_trait]
 impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     async fn refresh(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
-        self.reconcile(current, false).await
+        let update = self.reconcile(current, false).await?;
+        let mut startups = self.startups.lock().expect("MCP startups");
+        if startups.first_model_deadline.is_some() {
+            startups.first_model_refreshed = true;
+        }
+        Ok(update)
     }
 
     async fn refresh_for_dispatch(
@@ -2010,6 +2101,59 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
 }
 
 impl LiveMcpCatalog {
+    // Called with the refresh lock so dispatch and model refreshes can share one poll.
+    async fn poll_server(
+        &self,
+        server: &Arc<McpExtension>,
+        first_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Arc<McpExtension>> {
+        let deferred = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .deferred_polls
+            .remove(&server.server_name)
+            .filter(|poll| poll.server.shares_connection(server));
+
+        let poll = if let Some(mut poll) = deferred {
+            if poll.task.is_finished() {
+                if let Ok(Ok(refreshed)) = (&mut poll.task).await {
+                    let refreshed = refreshed.map_or_else(|| server.clone(), Arc::new);
+                    // A tool may have rebound the service while this poll was in flight.
+                    if refreshed.catalog_is_current().await {
+                        return Ok(refreshed);
+                    }
+                }
+                McpCatalogPoll::start(server)
+            } else {
+                poll
+            }
+        } else if let Some(deadline) = first_deadline {
+            let mut poll = McpCatalogPoll::start(server);
+            if deadline > tokio::time::Instant::now()
+                && let Ok(result) = tokio::time::timeout_at(deadline, &mut poll.task).await
+            {
+                let refreshed = result.map_err(|_| {
+                    pi_rs::Error::Config("MCP tool catalog refresh task failed".into())
+                })??;
+                return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
+            }
+            poll
+        } else {
+            let refreshed = server.refresh_if_changed().await?;
+            return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
+        };
+
+        // Once the first deadline expires, publish the last available definitions
+        // while the same poll continues. Later boundaries can adopt its result.
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .deferred_polls
+            .insert(server.server_name.clone(), poll);
+        Ok(server.clone())
+    }
+
     async fn refresh_dispatch(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
@@ -2019,11 +2163,7 @@ impl LiveMcpCatalog {
         for server in &previous.servers {
             let registered: Arc<dyn pi_rs::Extension> = server.clone();
             if !server.is_retired() && current.contains_extension_instance(&registered) {
-                let refreshed_server = server
-                    .refresh_if_changed()
-                    .await?
-                    .map(Arc::new)
-                    .unwrap_or_else(|| server.clone());
+                let refreshed_server = self.poll_server(server, None).await?;
                 refreshed.push(refreshed_server.clone());
                 catalog.push(refreshed_server);
             } else {
@@ -2038,6 +2178,17 @@ impl LiveMcpCatalog {
         // Keep the request's transports for dispatch. Same-name replacements
         // become callable only at a new model request.
         let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
+        // The state must keep the same extension instances as the dispatch registry.
+        for server in &mut catalog {
+            if let Some(registered) = prepared
+                .servers
+                .iter()
+                .find(|registered| server.shares_connection(registered))
+            {
+                *server = registered.clone();
+            }
+        }
+        self.set_tool_name_owners(prepared.tool_name_owners);
         report_mcp_demotions(&previous.servers, &catalog);
         let mut state = self.state.lock().expect("MCP catalog");
         state.servers = catalog;
@@ -2082,6 +2233,12 @@ impl LiveMcpCatalog {
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
+        let first_refresh_deadline = {
+            let startups = self.startups.lock().expect("MCP startups");
+            startups
+                .first_model_deadline
+                .filter(|_| !startups.first_model_refreshed)
+        };
         loop {
             let registrations = current.registered_mcp_servers();
             let declarations = mcp_config::effective_registered_configs(
@@ -2090,6 +2247,7 @@ impl LiveMcpCatalog {
             );
             if previous.servers.is_empty()
                 && previous.installed_ids.is_empty()
+                && !current.dynamic_tools_changed_since_prompt()
                 && declarations == previous.declarations
                 && self.startup_rows().is_empty()
                 && (!retry_missing || declarations.is_empty())
@@ -2103,12 +2261,7 @@ impl LiveMcpCatalog {
                 .iter()
                 .filter(|server| !server.is_retired())
             {
-                let refreshed = server
-                    .refresh_if_changed()
-                    .await?
-                    .map(Arc::new)
-                    .unwrap_or_else(|| server.clone());
-                servers.push(refreshed);
+                servers.push(self.poll_server(server, first_refresh_deadline).await?);
             }
 
             let connecting = {
@@ -2179,6 +2332,7 @@ impl LiveMcpCatalog {
                 continue;
             }
             pending.retain_unadopted(&prepared.servers);
+            self.set_tool_name_owners(prepared.tool_name_owners);
             report_mcp_demotions(&previous.servers, &prepared.servers);
             *self.state.lock().expect("MCP catalog") = McpCatalogState {
                 declarations,
@@ -2208,14 +2362,21 @@ impl LiveMcpCatalog {
         {
             registry.try_unregister(removed)?;
         }
-        for server in &servers {
+        let mut tool_name_owners = self.tool_name_owners();
+        for server in &mut servers {
+            *server = tool_name_owners.resolve(server.clone());
             if !registry.replace(server.clone())? {
                 registry.register(server.clone())?;
             }
+            tool_name_owners.remember(server);
         }
         for server in added {
+            let server = tool_name_owners.resolve(server.clone());
             match registry.register(server.clone()) {
-                Ok(()) => servers.push(server.clone()),
+                Ok(()) => {
+                    tool_name_owners.remember(&server);
+                    servers.push(server);
+                }
                 Err(error) => {
                     eprintln!("MCP {}: {error}", server.server_name);
                 }
@@ -2226,6 +2387,7 @@ impl LiveMcpCatalog {
         installed_ids.extend(servers.iter().map(|server| server.id().to_owned()));
         Ok(PreparedMcpRefresh {
             servers,
+            tool_name_owners,
             installed_ids,
             update: pi_rs::RegistryUpdate {
                 registry,
@@ -2349,6 +2511,7 @@ async fn configure_after(
         .await?
     };
     let mut mcp_connections = std::mem::take(&mut discovered.connected);
+    let mut tool_name_owners = McpToolNameOwners::default();
     let result = async {
         let only_code = match args.settings.value()["codemode"]["mode"]
             .as_str()
@@ -2418,7 +2581,9 @@ async fn configure_after(
         if let Some(endpoint) = args.fixtures.as_deref() {
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
-        for connection in &mcp_connections {
+        for connection in &mut mcp_connections {
+            *connection = tool_name_owners.resolve(connection.clone());
+            tool_name_owners.remember(connection);
             extensions.push(connection.clone());
         }
 
@@ -2537,9 +2702,12 @@ async fn configure_after(
         mcp_connections.extend(startups.take_ready(None, |_, _, result| result));
         let startup = startups.rows();
 
-        for connection in &mcp_connections[configured_count..] {
+        for connection in &mut mcp_connections[configured_count..] {
+            *connection = tool_name_owners.resolve(connection.clone());
             registry.register(connection.clone())?;
+            tool_name_owners.remember(connection);
         }
+        startups.published_tool_names = tool_name_owners;
         let (selection, documents, hidden) =
             tool_discovery(args, &registry, &mcp_connections, &startup)?;
         if builtin_tool_search {
@@ -2830,6 +2998,12 @@ fn select_tools(
         .map(|tool| tool.name)
         .collect();
     registry.set_active_tools(active)?;
+    let selection = selection.clone();
+    registry.set_dynamic_tool_selection(move |tool| {
+        selection
+            .callable(&tool.name)
+            .then(|| tool.name != super::operation_models::TOOL && selection.includes(&tool.name))
+    });
     let visible_tools: Vec<_> = registry
         .active_tool_specs()
         .into_iter()

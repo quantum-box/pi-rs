@@ -1034,13 +1034,16 @@ fn install_globals(
                 continue;
             };
             for tool in catalog.tools {
-                if discovery::tool_member(&tool.name, &namespace.name).is_some()
+                let detached = catalog.detached_names.contains(&tool.name);
+                if (detached || discovery::tool_member(&tool.name, &namespace.name).is_some())
                     && known.insert(tool.name.clone())
                 {
                     catalogue.push(json!({
                         "name": tool.name,
                         "description": tool.description,
+                        "namespace": namespace.name,
                         "arrived": true,
+                        "detached": detached,
                     }));
                 }
             }
@@ -1256,7 +1259,9 @@ fn install_globals(
             async move {
                 let reply = match serde_json::from_str::<Vec<Value>>(&arguments) {
                     Ok(args) => match discovery.lookup(&op, &args).await {
-                        Ok(value) => json!({"ok":true,"value":value}),
+                        Ok((value, detached_names)) => {
+                            json!({"ok":true,"value":value,"detachedNames":detached_names})
+                        }
                         Err(error) => json!({"ok":false,"error":error}),
                     },
                     Err(error) => json!({"ok":false,"error":error.to_string()}),
@@ -1308,19 +1313,13 @@ fn tool_value(outcome: Outcome) -> Value {
     }
 }
 fn tool_namespace(name: &str) -> String {
-    if name.starts_with("mcp__") {
-        normalize_namespace(name)
+    // Hosts without registration metadata provide only a flat tool name.
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let server = rest.split_once("__").map_or(rest, |(server, _)| server);
+        format!("mcp__{}", server.replace('-', "_"))
     } else {
         "builtin".into()
     }
-}
-fn normalize_namespace(name: &str) -> String {
-    let name = name.trim().replace('-', "_");
-    if matches!(name.as_str(), "builtin" | "pi") {
-        return "builtin".into();
-    }
-    let name = name.strip_prefix("mcp__").unwrap_or(&name);
-    format!("mcp__{}", name.split("__").next().unwrap_or(name))
 }
 fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
     let mut groups = BTreeMap::<String, Vec<(usize, usize)>>::new();
@@ -4802,6 +4801,10 @@ mod tests {
                     "mcp__docs__v2_preview__run",
                     "mcp__docsv2__preview",
                     "mcp__docs__v2__search",
+                    "mcp__docs__V_3__search",
+                    "mcp__docs__v3__search",
+                    "mcp__docs__v4_search",
+                    "mcp__DOCS__v4__search",
                     "mcp__lab__info",
                     "mcp___lab__info",
                     "mcp__lab___list",
@@ -4825,6 +4828,10 @@ mod tests {
                     ("mcp__docs__v2_preview__run", "mcp__docs"),
                     ("mcp__docsv2__preview", "mcp__docsv2"),
                     ("mcp__docs__v2__search", "mcp__docs__v2"),
+                    ("mcp__docs__V_3__search", "mcp__docs"),
+                    ("mcp__docs__v3__search", "mcp__docs__v3"),
+                    ("mcp__docs__v4_search", "mcp__docs"),
+                    ("mcp__DOCS__v4__search", "mcp__DOCS__v4"),
                     ("mcp__lab__info", "mcp__lab"),
                     ("mcp___lab__info", "mcp___lab"),
                     ("mcp__lab___list", "mcp__lab_"),
@@ -4844,6 +4851,20 @@ mod tests {
         }
         .invoke_transaction(
             json!({ "code": r#"
+                const v2 = await describeNamespace("mcp__docs__v2");
+                if (v2?.name !== "mcp__docs__v2" ||
+                    v2.tools.map(tool => tool.name).sort().join(",") !== "mcp__docs__v2__search,mcp__docs__v2__update")
+                    throw new Error("wrong namespace membership " + JSON.stringify(v2));
+                const parent = await describeNamespace("docs");
+                if (!parent.tools.some(tool => tool.name === "mcp__docs__v2__up_date") ||
+                    parent.tools.some(tool => tool.name === "mcp__docs__v2__search"))
+                    throw new Error("nested tool ownership was inferred from its name");
+                const hits = await searchTools("search", {namespace: "docs__v2"});
+                if (hits.length !== 1 || hits[0].name !== "mcp__docs__v2__search" ||
+                    (await searchTools("search", {namespace: "mcp__docs"})).some(tool => tool.name === hits[0].name))
+                    throw new Error("search crossed namespaces " + JSON.stringify(hits));
+                if (await describeNamespace("docs__missing") !== undefined)
+                    throw new Error("missing namespace resolved to its parent");
                 for (const read of [
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
@@ -4852,6 +4873,16 @@ mod tests {
                     () => tools.mcp.docs___V2Preview.Run,
                     () => tools.mcp.Lab.Info, () => tools.mcp.docs__v2.Update,
                     () => tools.MCP__Docs__V2.Update, () => tools.mcp.docs__v2__Update,
+                    () => tools.mcp.docs.v3.search,
+                    () => tools.MCP.Docs.V_3.Search,
+                    () => tools.mcp.docs.V_3__search,
+                    () => tools.mcp.docs__V_3__search,
+                    () => tools.McpDocsV3Search,
+                    () => tools.mcp.DOCS__v4__search,
+                    () => tools.mcp["D-O-C-S__V-4__Search"],
+                    () => tools.MCP__Docs__V4__Search,
+                    () => tools.mcp.DOCS__V4Search,
+                    () => tools.mcp.docs.V4Search,
                 ]) {
                     let error;
                     try { read(); } catch (e) { error = e; }
@@ -4866,6 +4897,10 @@ mod tests {
                     await tools.mcp.docs__V2Preview.Run() !== "mcp__docs__v2_preview__run" ||
                     await tools.mcp.docsv2.Preview() !== "mcp__docsv2__preview" ||
                     await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
+                    await tools.mcp__docs__V_3__search() !== "mcp__docs__V_3__search" ||
+                    await tools.mcp__docs__v3__search() !== "mcp__docs__v3__search" ||
+                    await tools.mcp.docs.v4_search() !== "mcp__docs__v4_search" ||
+                    await tools.mcp__DOCS__v4__search() !== "mcp__DOCS__v4__search" ||
                     await tools.mcp.lab.Info() !== "mcp__lab__info" ||
                     await tools.mcp___lab__info() !== "mcp___lab__info" ||
                     await tools.mcp__lab___list() !== "mcp__lab___list") {

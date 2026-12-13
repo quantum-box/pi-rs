@@ -1,6 +1,8 @@
 fn run_fixture(scenario: &str) {
     let interpreter = if cfg!(windows) { "python" } else { "python3" };
     let output = std::process::Command::new(interpreter)
+        // The CLI emits UTF-8 over pipes even when Windows uses another code page.
+        .args(["-X", "utf8"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/mcp_background_discovery.py"
@@ -117,6 +119,31 @@ fn mcp_shutdown_cancels_stalled_initialization_before_startup_timeout() {
 #[test]
 fn mcp_dispatch_deadline_preserves_other_advertised_tool_calls() {
     run_fixture("dispatch-deadline");
+}
+
+#[test]
+fn mcp_published_tool_call_completes_during_a_stalled_catalog_recheck() {
+    run_fixture("stalled-recheck-call");
+}
+
+#[test]
+fn mcp_sign_out_closes_the_session_before_removing_credentials() {
+    run_fixture("stalled-recheck-sign-out");
+}
+
+#[test]
+fn mcp_sign_out_with_a_credential_store_error_leaves_the_server_disconnected() {
+    run_fixture("stalled-recheck-sign-out-failure");
+}
+
+#[test]
+fn mcp_sign_out_uses_the_last_sent_token_without_refreshing() {
+    run_fixture("stalled-recheck-sign-out-expiring");
+}
+
+#[test]
+fn mcp_sign_out_preserves_a_login_saved_during_session_cleanup() {
+    run_fixture("stalled-recheck-sign-out-concurrent-login");
 }
 
 #[test]

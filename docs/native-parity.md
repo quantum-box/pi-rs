@@ -674,10 +674,10 @@ deadline. After the deadline the worker cannot start a new attempt. An admitted
 request can still persist a rotated credential after timeout or cancellation. Live Kimi acceptance remains
 open.
 
-On terminals without OSC 8 support, Markdown links use the reference's text
-fallback: link text is underlined and destinations appear in parentheses only
-when they differ from the visible URL or email address. Supported terminals use
-OSC 8 hyperlinks, as described in the terminal capabilities checkpoint below.
+On terminals without OSC 8 support, openable Markdown links retain the
+underlined label and print the target when it differs from the displayed text.
+Unresolved links display the label without link styling and print the target
+under the same rule.
 
 MiniMax and MiniMax CN use their separate Pi v1.5.0 Messages endpoints and
 `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY` credentials. Their bundled catalogs
@@ -760,6 +760,9 @@ RPC validates images before command dispatch. An idle command that triggers a
 model turn reports `handled` before that turn completes, as in Pi. Commands
 submitted while a turn is active cannot yet execute immediately. A normal model turn returns
 `started` before completion. Wait for `agent_settled` to know the run is idle.
+RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
+wait and clears it when the run settles. Manual compaction reports
+`isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start`. Each `agent_end` carries the messages
@@ -1424,9 +1427,10 @@ On hyperlink-capable terminals, destinations beyond Pi's 8,192 UTF-16 unit
 limit retain their visible link text without OSC 8. Wrapping therefore cannot
 repeat a very long destination on every line.
 [Pinned Pi hyperlink limit](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/tui/src/terminal-image.ts#L795-L815)
-Bare HTTP, HTTPS and FTP URLs, `www.` links and email addresses receive link
-styling and the same terminal-dependent behavior. Bare URLs stop before CJK
-punctuation while explicit links retain it in their destination. Markdown
+Bare HTTP and HTTPS URLs, `www.` links and email addresses use the same
+terminal-dependent behavior. FTP URLs and other unsupported schemes render as
+ordinary text. Bare URLs stop before CJK punctuation while explicit links
+retain it in their destination. Markdown
 delimiters inside bare links are treated as URL text before inline formatting,
 while explicit links and code spans retain their normal interpretation.
 Bare email links support ASCII dot-atom and quoted local parts, including
@@ -1714,6 +1718,23 @@ description takes precedence over initialization instructions. Like Pi, the
 summary skips blank lines and headings ending in a colon when a descriptive
 line follows, and keeps the first heading if there is no descriptive line.
 
+MCP tool names that exceed 64 characters after sanitization use Pi's
+eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
+the allowed ASCII characters with one underscore. For short names that
+normalize to the same spelling, pi-rs retains its original tool-only hash to
+keep existing scripts working. Literal short names take priority if a generated
+alias collides with one. The alias then uses the server and tool hash, retrying
+with a counter if necessary. Once published, a name stays bound to the same
+server and remote tool for the life of the runtime, including across catalog
+updates, withdrawal and reconnection. A resource or prompt helper and a
+server tool with the same spelling have separate reservations.
+The registered script namespace keeps the full normalized server name.
+Codemode uses that owner for `api`, `describeNamespace`, and scoped
+`searchTools` calls. A server named `docs__v2` stays separate from a
+`v2__search` tool on `docs`, even when the names share a prefix.
+[Pi MCP tool ownership](https://github.com/earendil-works/pi/blob/db59616a6ff116e36e8d43dd711b887f04769428/packages/coding-agent/src/extensions/mcp/index.ts#L412-L451).
+[Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
+
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
 configuration files against concurrent pi-rs writers and rechecks the
@@ -1741,7 +1762,12 @@ For agent runs, MCP servers connect in the background and enable their
 discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
-a prompt will run the model, after command dispatch and input hooks.
+a prompt will run the model, after command dispatch and input hooks. Catalog
+rechecks before the first model request share that deadline. When it expires,
+model requests and tool dispatch use the last available catalog while
+unfinished rechecks continue in the background. These rechecks leave the MCP
+connection available for published tool calls. Signing out cancels the
+server's outstanding recheck and closes its connection before reporting success.
 The MCP manager is available during startup. Late tools appear on subsequent
 requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
@@ -1761,11 +1787,14 @@ queries skip this wait, using the query after extension changes. Earlier calls
 settle before this wait, and following calls run after the discovery call.
 Native Codemode starts while MCP servers connect. Reading a member or
 performing a calculation does not start a wait. As in
-[Pi's discovery helpers](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/src/discovery.ts),
+[Pi's discovery helpers](https://github.com/earendil-works/pi/blob/e89292e28adaaff5d033bd1e0bbc4d258d65dcc9/packages/codemode/src/discovery.ts),
 `api`, `searchTools`, `describeTool` and `describeNamespace` can wait for
 the named servers. A search across servers uses the tools already available.
 `api({query: "..."})` also lists servers it could not search yet. `ALL_TOOLS`
 remains a snapshot of the tools visible at script startup.
+When shortening a tool name to the provider's length limit removes its namespace
+prefix, the alias stays associated with the server that published it. After
+discovery, scripts can call it by that exact registered name.
 Disabling the built-in tool search leaves script-only and deferred tools
 available to nested calls without adding their schemas to model requests.
 Calling a pending tool waits for its server. If a flat name such as
@@ -1804,8 +1833,10 @@ and their extension controls their enabled state and exposure. The manager offer
 and Sign out for a live OAuth connection. Sign-in opens the browser, checks
 the applied configuration before saving credentials, and reconnects the
 server. Sign-in can validate a read-only trusted project without creating
-a project lock file there. Sign-out clears the selected server's stored credentials and removes
-its live tools. The sign-in panel shows the authorization URL and can accept
+a project lock file there. Sign-out cancels pending tool discovery, removes the
+server's live tools, and closes its connection before clearing its stored OAuth
+credentials. A credential-store error leaves the server disconnected.
+The sign-in panel shows the authorization URL and can accept
 a pasted redirect URL if the browser cannot reach the loopback callback.
 Both routes validate the callback origin, path and OAuth state. Loopback
 tests covered nonstandard metadata discovery, browser and pasted callbacks,
@@ -2870,9 +2901,11 @@ Use the exact flat key from `ALL_TOOLS` for such names. For example,
 `tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
 does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
 also carry the server name, so a server named `docs__v2` is never exposed
-as a child of `docs`. Use the exact flat key for a server with an embedded
-`__` or a leading or trailing underscore. A unique flat alias such as
-`Web__Search` still resolves to `web-search` alongside `web__status`, but
+as a child of `docs`. Use the exact flat key for names that cross such a
+server boundary, including matches that differ in case or punctuation.
+The exact flat key is also required for a server with a leading or trailing
+underscore. A unique flat alias such as `Web__Search` still resolves to
+`web-search` alongside `web__status`, but
 requires an exact name if `web__search` also exists. An exact namespace also
 takes precedence over a loosely matching tool here. For example,
 `tools.mcp.changes.update.preview()` stays under `update` even when
@@ -3280,6 +3313,8 @@ is the compaction boundary, the export advances the boundary to the first
 emitted entry in the retained history, or to the compaction itself when none
 precede it. The export retains recorded summary billing and infers legacy
 model summary billing only from a matching completion on the selected branch.
+Extension usage entries on the selected branch carry their recorded provider,
+model, kind, token counts, cost and optional note.
 [Pi branch serializer](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/session-export.ts#L8-L44).
 
 `--export <input> [output]` exports native or imported Pi sessions to HTML and
@@ -3474,9 +3509,10 @@ string `entryId` format.
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
 a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
-asynchronously. An in-flight model request and its response metadata keep the
-original level. The next model
-request, including a follow-up within the same run, uses the new selection.
+asynchronously. The session records usage from this hook during MCP refreshes,
+including a refresh before tool execution. An in-flight model request and its
+response metadata keep the original level. The next model request, including
+a follow-up within the same run, uses the new selection.
 For a live llama.cpp router selection, the response reports the worker's
 effective level in `data.level`. The change event and state use that same
 level, even if the router's capabilities changed during selection.
@@ -3721,6 +3757,25 @@ the native process and nested shell stop before a delayed side effect. Frames
 are bounded to 4 MiB. Native invocation uses the host's tool deadline, while
 legacy metadata hooks retain their existing bounded execution.
 
+### Runtime tool registration
+
+An extension can publish a tool during `session_start` or from an idle
+extension command. Like Pi's `/add-echo-tool` example, the callback and the next model
+request can see the new tool without reloading the extension. The Rust SDK
+reports the tool's owner, source and active status through its normal inventory
+APIs. The command and startup paths work through the terminal, RPC and the
+embedded Rust session.
+
+The host applies its normal name and input-schema checks and tool selection.
+An extension can replace its own tool by name. Native pi-rs rejects a name
+owned by a different extension. Native tool loadouts and the terminal's
+tool listing use the Rust tool description. Executable extensions negotiate
+runtime registration through the versioned native protocol and resolve each
+invocation by name, since a later request can run in a different process.
+A full reload can register tools again during its startup callback. The tool
+definitions live in the registry instead of the session journal.
+[Pi dynamic tools example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/dynamic-tools.ts)
+
 ### Markdown presentation checkpoint
 
 Terminal Markdown keeps the code block height stable while a closing fence
@@ -3832,7 +3887,10 @@ Edit tool panels retain unified hunk information, show original and updated line
 numbers, and highlight changed words for one-line replacements. Added, removed
 and context lines use their dedicated theme colors. Tabs expand to three spaces,
 and word comparison follows Pi's `diffWords` token grouping and whitespace
-deduplication, including the first changed fragment's indentation treatment.
+deduplication. After tab expansion, the common leading whitespace is kept
+on both rows before the word comparison. This keeps the indentation visible
+and free of inverse styling when a word is inserted at the start of a line,
+matching [Pi at `9fc4b72cf`](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/modes/interactive/components/diff.ts#L25-L40).
 Numbered diff gutters use JavaScript's whitespace and line-terminator rules,
 including its treatment of BOM and U+0085.
 Completed edits show the full bounded numbered diff in the call panel,
@@ -3848,7 +3906,12 @@ word highlighting in fullscreen and regular mode.
 
 ### Terminal input and redraw checkpoint
 
-Editor history retains the 100 most recent distinct prompts. Repeating a prompt
+Prompt drafts and single-line editor inputs keep the newest 1,000 undo
+snapshots. After the limit, each new snapshot evicts the oldest. Undo restores
+the saved text and cursor in reverse order, including collapsed paste state
+where applicable. [Pinned Pi undo stack](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/undo-stack.ts#L1-L27).
+
+Submitted-prompt history retains the 100 most recent distinct prompts. Repeating a prompt
 moves it to the most recent position. Reopening a session or navigating the
 session tree re-adds the visible branch's prompts in order. Earlier entries
 remain available until the history reaches its limit, matching
@@ -4552,7 +4615,10 @@ starts discovery, dynamic client registration and a browser-based PKCE flow
 with a loopback callback. `--client-id` selects a pre-registered public client,
 and repeated `--scope` options select scopes. Pass `--local` to log in to a
 project-scoped definition.
-`pi mcp logout NAME` removes the saved credentials.
+`pi mcp logout NAME` removes the saved credentials. In the interactive MCP
+manager, sign-out attempts HTTP session deletion with the last token sent on
+that connection and clears the saved grant only if its generation still matches
+the connection.
 
 Login publishes a single credential file using a synced temporary file and
 atomic replacement inside the user agent directory. A process interrupted
@@ -5728,6 +5794,14 @@ The Rust SDK exposes the active branch's effective level with
 `AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
 It checks the session's exact registered client binding before reporting the
 selection and uses `off` when the branch has no explicit level.
+`AgentSession::thinking_options(&catalog)` also returns the active model's
+reasoning flag and display choices, following Pi's
+[session methods](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L2899-L2913)
+and [default levels](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/ai/src/models.ts#L1312-L1325).
+Native hosts can supply their own ordered list, including an empty list,
+which takes precedence. Missing reasoning metadata remains unknown. Only
+the exact provider and model from the supplied snapshot can supply choices.
+Display defaults leave the catalog and explicit client binding policy unchanged.
 The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
@@ -7465,8 +7539,8 @@ final model's confirmed template settings. Unknown models on the same router
 receive no auto-detected thinking kwargs. Native discovery caps the template
 probe batch at two seconds and still publishes available
 model metadata when a probe fails or exceeds the time limit. Read-only
-refreshes retain the last known
-capability in memory for the same router, resolved credential, and model, with
+refreshes retain the last known capability in memory for the same router,
+resolved credential, and model, with
 the matching shared snapshot as a fallback. If the model list request fails,
 the matching in-memory catalog remains available. A newer matching shared
 snapshot takes precedence. A successful plain-template probe clears thinking
@@ -7479,7 +7553,68 @@ refreshing the selected router and reports the effective level back to the TUI.
 Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
-Interactive router management remains separate.
+
+#### Interactive router management
+
+`/llama` appears in command completion as `Manage llama.cpp router models`.
+It opens a searchable picker for the router configured through
+`LLAMA_BASE_URL` or the saved llama.cpp entry in `auth.json`. The picker uses
+the configured prefix and bound bearer credential when present. Loaded and
+sleeping models appear first, followed by other states in source rank and ID
+order. The list includes unloaded and failed entries with the same preset,
+models-directory and Hugging Face cache labels as chat discovery.
+
+Selecting an unloaded row offers to load it. Selecting a loaded or sleeping
+row offers to unload it. Confirmation sends a single `POST /models/load` or
+`POST /models/unload` with the selected model ID. The router may evict models
+under its configured capacity or memory limits when loading the selected
+model. Workbench sends unload requests only for the explicitly confirmed model.
+
+A load completes when the catalog reports `loaded`, or when the selected
+model is absent from the catalog and its latest router status event reports
+`loaded`. An unload completes when the model is absent or `unloaded`.
+`--model-timeout-secs` bounds the change request and status polling together.
+The picker reports a timeout and refreshes the catalog. The router can still
+finish an accepted operation. Router failure status and exit codes appear in
+the picker. **Refresh status** and **Retry** fetch a fresh catalog. Escape
+before confirmation returns to the catalog. During a request it stops
+waiting locally. The native picker keeps its refresh, retry, and stop
+controls independent of the selected chat model.
+
+**Download GGUF by repository** accepts `owner/repo` or
+`owner/repo:quant`. **Search Hugging Face** submits a public GGUF search
+and opens the selected repository in the same editable input. A separate
+confirmation starts the router download with `POST /models` and the exact
+model ID. The picker follows selected-model SSE events and polls catalog status.
+Catalog polls update the displayed progress when the router provides it.
+Workbench records the catalog before starting the download and reloads it on
+completion. If a bare repository ID disappears, a single newly completed
+cache row for that repository can confirm completion. This includes a
+previously incomplete quantization that finished after the download resumed.
+An unchanged partial file or a sibling already downloading before the request
+cannot confirm it. For an explicit quantization, the repository must match
+exactly and the tag can differ in letter case.
+Only a single matching cache entry that became complete after the request
+can confirm a missing ID. Requests and SSE events use the original model ID.
+Escape opens a stop confirmation for the current download. Workbench checks
+the exact model ID in a fresh catalog and sends `POST /models/unload` only
+while that row is `downloading`.
+The router retains partial files when it pauses a download. Workbench
+recognizes the stopped SSE result or the `incomplete` row after a confirmed
+stop. An `incomplete` row on its own is reported as incomplete.
+
+The router uses its own Hub access to fetch files. The optional `HF_TOKEN`
+environment value authenticates search on `https://huggingface.co` and stays
+separate from router credentials. Native search runs on submit. Live search
+as you type, Hub token file discovery, repository details, quantization
+recommendations and sizes, and gated-repository prompts remain upstream-only.
+Enter a known quantization in the repository field.
+
+Like Pi, the explicit command can contact the router in offline mode. Public
+Hub searches require online mode. Plain HTTP loopback requests connect directly.
+HTTPS requests use the configured proxy settings. Redirects are disabled.
+
+[llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and
@@ -7943,6 +8078,44 @@ detection. Existing non-boolean values in `terminal.hyperlinks` and
 Both transcript modes redraw Markdown links after `/reload`. Returning from
 a boolean hyperlink override to automatic mode refreshes detection, including
 the tmux client capability probe. Subsequent draws reuse the detected result.
+
+In both transcript modes, Markdown accepts `http:`, `https:`, `mailto:` and
+`file:` destinations. Relative and absolute paths that exist resolve to
+`file://` URLs against the session's working directory. A trailing line or
+column reference such as `:12:3` or `#L12-L14` is removed from the opened URL.
+Missing paths and unsupported schemes keep the label's surrounding Markdown
+style and display the original target in `mdLinkUrl` when it differs from the
+label. Openable links use the theme's link styling. Displayed targets inherit
+surrounding bold, italic, and strikethrough formatting. The
+`markdown.showLinkUrls` boolean defaults to `false`. Turning on **Show link
+URLs** in `/settings` redraws existing messages and prints the original
+target after clickable labels when the label does not already show it.
+A trusted project setting takes precedence over the user preference, as in Pi.
+When a trusted project defines `markdown.showLinkUrls`, pi-rs labels the
+effective value as project-controlled and the picker leaves both settings
+files untouched.
+Full built-in and extension changelogs use this setting and the same
+session-relative link resolver. Relative session directories are resolved
+against the host's current directory before converting paths to absolute file
+URLs. pi-rs gives an existing literal working directory precedence, including
+one whose name starts with a tilde. It resolves parent components in existing
+literal directories through the filesystem, preserving the restored directory
+when a symlink precedes `..`. A later symlink remains literal, so a session
+restored from `../alias` resolves a link to `../notes.md` beside the alias.
+If the literal directory does not exist, pi-rs
+expands saved `~` and `~/...` or resolves `..` lexically in other relative and
+absolute paths, then checks the resulting directory.
+On Windows a drive-relative link on the same drive uses the session directory.
+Angle-bracketed and bare email links preserve the visible address and
+percent-encode characters such as a literal `%` in the opened address.
+The same encoding applies inside strikethrough. Explicit `mailto:`
+destinations retain their existing encoding.
+[Pinned Pi settings merge and persistence](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/settings-manager.ts#L645-L659).
+[Pinned Pi link rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/markdown.ts#L942-L960),
+[Markdown settings](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1591-L1597),
+and [changelog rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2483-L2492).
+[Pinned Pi session cwd normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/session-manager.ts#L1800-L1822)
+and [path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/utils/paths.ts#L118-L146).
 
 ### Terminal color capability
 
@@ -8604,8 +8777,9 @@ time until the next decision, an in-flight refresh, and the reason a
 refresh stopped. When pricing is available it shows the expected savings,
 refresh cost, cache miss penalty, and any extension override. The command
 can read the journal during model and tool execution and does not become
-a queued prompt. Changing the active journal head invalidates an idle
-status for the previous head.
+a queued prompt. Appending extension usage to the same branch preserves an
+idle refresh and its displayed status. Other changes at the active journal
+head invalidate the previous idle refresh.
 
 ### Compaction and branch summary billing checkpoint
 
@@ -9662,3 +9836,30 @@ trimmed on submission, and a
 label that becomes empty is removed. The native login flow routes provider
 arguments directly and creates a fresh input for each credential or
 authorization prompt.
+
+### Extension usage records
+
+Upstream Pi's [`pi.appendUsage()`](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/docs/extensions.md#piappendusagerecord)
+records externally incurred model usage. The native API exposes the
+same record through [the extension host and command effects](native-extensions.md#recording-external-model-usage).
+A usage entry advances the branch, preserves provider, model, kind, usage and
+an optional note, and contributes to session statistics and the model
+breakdown across branches. It is excluded from model context and message
+counts. Pi-compatible entry streams expose its `usage` type and report the
+new entry through `entry_appended`. RPC dispatches startup hooks when its first
+worker-backed request starts the worker. Workbench input hooks can record usage
+for queued inputs and inputs submitted by extensions. Executable extensions that
+do not advertise support for usage entries receive a source-entry placeholder
+in tree and compaction hooks, with the journal IDs and parent links preserved.
+Lifecycle hooks can record usage during model and thinking
+selection or session shutdown. RPC selection hooks can commit usage while MCP
+catalog discovery holds the prompt. The native footer and `/session` include totals
+from all branches, including provider attempts recorded during retries.
+Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
+with the same note share a cache warming notice, including native and imported
+entries. Regular terminal mode starts a new notice once an earlier one is part
+of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+file-backed native journal writes the entry immediately, including before the
+first user or assistant message. Pi defers creating the session file until
+one of those messages exists. The terminal retains its native footer and
+session information layout.

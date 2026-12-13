@@ -198,12 +198,7 @@ pub(super) fn run(
                 acknowledge(&mut pending_inputs, &event);
                 match event["type"].as_str() {
                     Some("agent_preparing") => live_prompt = true,
-                    Some("agent_settled") => {
-                        live_prompt = false;
-                        active.retrying = false;
-                    }
-                    Some("auto_retry_start") => active.retrying = true,
-                    Some("auto_retry_end" | "request") => active.retrying = false,
+                    Some("agent_settled") => live_prompt = false,
                     Some("compaction_start") => active.compacting = true,
                     Some("compaction_end") => active.compacting = false,
                     Some("bash_execution_end") => active.bashing = false,
@@ -2149,7 +2144,13 @@ pub(super) fn snapshot_command(name: &str) -> bool {
 }
 
 fn state_flags(args: &Cli, worker: &Option<Worker>) -> Result<Value> {
-    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| (worker.operation_busy()) && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
+    let mut state = json!({
+        "isStreaming": worker.as_ref().is_some_and(|worker| worker.operation_busy() && !worker.compacting),
+        "isCompacting": worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),
+        "isBashRunning": worker.as_ref().is_some_and(|worker| worker.bashing),
+        "model": model_value(args, &args.provider, &args.model),
+        "thinkingLevel": args.thinking.as_deref().unwrap_or("off"),
+    });
     if !args.no_session {
         state["sessionFile"] = json!(args.session);
     }
@@ -3210,10 +3211,12 @@ mod tests {
         assert_eq!(stats["tokens"]["total"], 9);
         assert_eq!(stats["tokens"]["output"], 3);
         assert_eq!(stats["cost"], 0.125);
-        let summary =
-            serde_json::to_value(super::super::sessions::summary(&path, &session)).unwrap();
-        assert_eq!(summary["operation_usage"], usage);
-        assert_eq!(summary["output_tokens"], 3);
+        let summary = super::super::sessions::summary(&path, &session);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}]));
+        assert_eq!(summary.total_tokens, 9);
+        assert_eq!(serde_json::to_value(summary.operation_usage).unwrap(), usage);
+        assert_eq!(summary.output_tokens, 3);
         let (messages, _) = super::super::rpc_messages::snapshot(&session);
         let results: Vec<_> = messages
             .iter()

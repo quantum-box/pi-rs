@@ -52,6 +52,7 @@
     const tools = Object.create(null);
     const aliases = new Map();
     const registered = new Map();
+    const detachedPendingNames = new Map();
     // Only namespace names reach JavaScript. The Rust host retains the
     // original connection attempt across awaits, replacement and cancellation.
     const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
@@ -80,23 +81,10 @@
     const flatMember = (name, member) => exposedTools[name + "__" + member];
     const flatPrefix = (name, call) => memberPath((args = {}) => call(args), key => flatMember(name, key));
     const pendingTool = (owner, member, flat = false) => {
-        // Namespace access cannot implicitly select the shorter server
-        // when an embedded server reserves the same path.
-        if (embeddedServers.size && member.includes("__")) {
-            const path = member.split("__");
-            for (const server of embeddedServers) {
-                if (!server.startsWith(owner + "__")) continue;
-                const suffix = server.slice(owner.length + 2);
-                const boundary = suffix.split("__");
-                if (path.length > boundary.length &&
-                    boundary.every((part, index) => comparable(part) === comparable(path[index]))) {
-                    throw new TypeError("Ambiguous namespace tools." + owner + "__" + member + ". Use an exact flat tool name.");
-                }
-            }
-        }
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
         const name = owner + "__" + member;
+        checkMemberPath(owner + "__", member, "tools." + name, flat ? owner : undefined);
         const call = (args = {}) => invoke(name, args, owner, flat);
         // Later segments may complete a longer exact server name or a ready tool.
         return memberPath(call, key => flat ? flatMember(name, key) : pendingTool(owner, member + "__" + key));
@@ -104,7 +92,10 @@
     for (const tool of __catalog) {
         // Published attempts are listed at startup and still use their captured
         // pending routes for calls and namespace resolution.
-        if (tool.arrived) continue;
+        if (tool.arrived) {
+            if (tool.detached) detachedPendingNames.set(tool.name, tool.namespace);
+            continue;
+        }
         tools[tool.name] = (args = {}) => invoke(tool.name, args);
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
         if (tool.namespace) registered.set(alias, tool.namespace);
@@ -114,22 +105,49 @@
     for (const [alias, original] of aliases) {
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
+    const comparablePath = name => name.split("__").map(comparable).join("__");
+    const checkEmbeddedNamespace = (parts, label, flatOwner) => {
+        if (!embeddedServers.size || parts.length < 3) return;
+        const path = parts.map(comparable).join("__");
+        const selected = flatOwner === undefined ? undefined : comparablePath(flatOwner);
+        for (const server of embeddedServers) {
+            const owner = comparablePath(server);
+            if (selected === owner || selected?.startsWith(owner + "__")) continue;
+            if (path === owner || path.startsWith(owner + "__")) {
+                throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+    };
+    const checkMemberPath = (prefix, key, label, flatOwner) => {
+        if (embeddedServers.size && prefix !== undefined) {
+            checkEmbeddedNamespace((prefix + key).split("__").slice(0, -1), label, flatOwner);
+        }
+    };
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
     const members = (target, names, label, prefix) => {
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || Object.hasOwn(object, key) || key in Object.prototype ||
+                if (typeof key !== "string" || key in Object.prototype ||
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
+                if (Object.hasOwn(object, key)) {
+                    // Only the full flat key identifies the tool across a server boundary.
+                    if (prefix) checkMemberPath(prefix, key, label + "." + key);
+                    return Reflect.get(object, key, receiver);
+                }
                 if (prefix === "" && pending.size) {
+                    const detachedOwner = detachedPendingNames.get(key);
+                    if (detachedOwner) return (args = {}) => invoke(key, args, detachedOwner, true);
                     const owner = pendingOwner(key);
                     if (owner) {
                         return pendingTool(owner, key.slice(owner.length + 2), true);
                     }
                 }
+                // Check the supplied boundary before resolving the parent or normalizing a member.
+                checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
@@ -156,13 +174,14 @@
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
-                if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
+                if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if ((flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     const name = matches[0].name;
-                    // A loose spelling must not select an embedded pending server.
+                    checkMemberPath(prefix, name, label + "." + key);
+                    // Loose aliases do not inherit a ready tool's flat pending route.
                     return prefix === "" ? tools[name] : object[name];
                 }
                 if (prefix !== undefined && key.includes("___")) {
@@ -194,6 +213,9 @@
     // Reserve aliases relative to each real parent. Flattening the entire
     // path could shadow an unrelated server such as docs__v2 vs docsv2.
     const exactOnly = new Set();
+    const embeddedAliases = new Set();
+    const requiresExactName = (prefix, key) => exactOnly.has(prefix + key) ||
+        (embeddedAliases.size > 0 && embeddedAliases.has(comparablePath(prefix) + key));
     const identifiers = [];
     const namespaces = new Set();
     for (const name of aliases.keys()) {
@@ -208,7 +230,8 @@
                     // A server may also be spelled by a different server's
                     // child path. Reserve the alias at each boundary.
                     for (let i = owner.indexOf("__", 5); i !== -1; i = owner.indexOf("__", i + 2)) {
-                        exactOnly.add(owner.slice(0, i + 2) + comparable(name.slice(i + 2)));
+                        const parent = comparablePath(owner.slice(0, i + 2));
+                        embeddedAliases.add(parent + comparable(name.slice(i + 2)));
                     }
                 }
                 exactOnly.add(comparable(name));
@@ -267,10 +290,10 @@
             candidates = nested.filter(path => path[i] === part);
             if (candidates.length) continue;
             const parent = i ? nested[0].slice(0, i).join("__") + "__" : "";
-            if (exactOnly.has(parent + comparable(part))) {
+            const wanted = comparable(part);
+            if (requiresExactName(parent, wanted)) {
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
             }
-            const wanted = comparable(part);
             candidates = nested.filter(path => comparable(path[i]) === wanted);
             if (!candidates.length) return undefined;
             if (candidates.some(path => path[i] !== candidates[0][i])) {
@@ -281,11 +304,7 @@
         // server docs__v2. A namespace view cannot disambiguate that
         // path, so require an exact flat tool name before dispatch.
         const resolved = candidates[0].slice(0, parts.length);
-        for (let i = 3; i <= resolved.length && embeddedServers.size; i++) {
-            if (embeddedServers.has(resolved.slice(0, i).join("__"))) {
-                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
-            }
-        }
+        checkEmbeddedNamespace(resolved, "tools." + requested);
         const prefix = resolved.join("__");
         if (groups.has(prefix)) return groups.get(prefix);
         const label = "tools." + prefix;
@@ -329,6 +348,9 @@
     const discover = async (operation, args) => {
         const reply = JSON.parse(await __discover(operation, JSON.stringify(args)));
         if (!reply.ok) throw new Error(reply.error);
+        for (const [name, owner] of Object.entries(reply.detachedNames)) {
+            detachedPendingNames.set(name, owner);
+        }
         return reply.value;
     };
     globalThis.searchTools = async (...args) => {

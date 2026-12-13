@@ -1,6 +1,7 @@
 """Gate a real stdio handshake or tool listing while pi uses a loopback model."""
 
 from contextlib import contextmanager
+import hashlib
 import http.server
 import json
 import os
@@ -420,7 +421,8 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 ("read", {"path": "independent.txt"}),
             ],
         }.get(scenario, [])
-        gates = [root / "gated"] if scenario == "shutdown" else []
+        gated = scenario in ("shutdown", "ordered-search", "invalid-search", "blank-search")
+        gates = [root / "gated"] if gated else []
         with model_fixture(root, calls, stdio_gates=gates) as model:
             endpoint, requests, first_request, first_reply, second_request = model
             args = command(cli, root, endpoint) + ["--no-session"]
@@ -436,7 +438,11 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 stderr=subprocess.PIPE, text=True,
             )
             try:
-                wait_for(root / "gated", 10)
+                # In JSON mode the CLI may fill a Windows pipe before discovery.
+                # Let communicate drain it now. The model waits for the gate
+                # before returning the write/search/write calls in this case.
+                if scenario != "ordered-search":
+                    wait_for(root / "gated", 10)
                 shutdown_deadline = None
                 if scenario == "foreground":
                     assert not first_request.wait(0.25), requests
@@ -495,6 +501,7 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                             assert "query must not be empty" in results["call-0"], results
                         assert "independent tool result" in results["call-1"], results
                     elif scenario == "ordered-search":
+                        assert (root / "gated").exists()
                         assert_ordered_tools(stdout)
                         results = [m for m in second["messages"] if m["role"] == "tool"]
                         assert [m["tool_call_id"] for m in results] == ["call-0", "call-1", "call-2"], results
@@ -1040,6 +1047,257 @@ def check_startup_auth_notice(cli):
                     worker.reader.join()
 
 
+def check_stalled_catalog_recheck(cli, scenario):
+    sign_out = scenario != "stalled-recheck-call"
+    logout_failure = scenario == "stalled-recheck-sign-out-failure"
+    expiring = scenario == "stalled-recheck-sign-out-expiring"
+    concurrent_login = scenario == "stalled-recheck-sign-out-concurrent-login"
+    closed = threading.Event()
+    called = threading.Event()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+    deleted = threading.Event()
+    refreshing = threading.Event()
+    release_refresh = threading.Event()
+    initialize_count = 0
+    list_count = 0
+    tool = "mcp__fixture__hello"
+    greeting = "published MCP tool result"
+    session_id = "fixture-session"
+    access_token = "fixture-token"
+
+    def publish_credentials(envelope):
+        staged = credentials.with_suffix(".tmp")
+        staged.write_text(json.dumps(envelope))
+        staged.replace(credentials)
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def reply(self, status, result=None, session=None):
+            body = json.dumps(result).encode() if result is not None else b""
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if session is not None:
+                self.send_header("Mcp-Session-Id", session)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/mcp":
+                self.reply(405)
+                return
+            assert self.path == "/metadata", self.path
+            self.reply(200, {
+                "issuer": base,
+                "authorization_endpoint": base + "/authorize",
+                "token_endpoint": base + "/token",
+                "response_types_supported": ["code"],
+                "token_endpoint_auth_methods_supported": ["none"],
+            })
+
+        def do_DELETE(self):
+            assert self.path == "/mcp", self.path
+            assert self.headers.get("Mcp-Session-Id") == session_id
+            if self.headers.get("Authorization") != f"Bearer {access_token}":
+                self.reply(401)
+                return
+            assert closed.wait(2), "the stalled recheck was still open during session cleanup"
+            deleting.set()
+            assert release_delete.wait(3), "session cleanup response was never released"
+            assert credentials.is_file(), "credentials were removed before session cleanup finished"
+            if logout_failure:
+                # Make acquiring the local credential lock fail without changing the grant.
+                lock = credentials.with_suffix(".lock")
+                lock.unlink()
+                lock.mkdir()
+            deleted.set()
+            self.reply(204)
+
+        def do_POST(self):
+            nonlocal initialize_count, list_count
+            if self.path == "/token" and expiring:
+                refreshing.set()
+                release_refresh.wait(10)
+                return
+            assert self.path == "/mcp", self.path
+            if sign_out:
+                assert self.headers.get("Authorization") == f"Bearer {access_token}"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            if sign_out and method != "initialize":
+                assert self.headers.get("Mcp-Session-Id") == session_id
+            session = None
+            if method == "initialize":
+                initialize_count += 1
+                session = session_id if sign_out else None
+                result = {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }
+            elif method == "tools/list":
+                list_count += 1
+                if list_count == 2:
+                    # Withhold the first recheck response until the client cancels the POST.
+                    self.connection.settimeout(20)
+                    (root / "gated").touch()
+                    try:
+                        if self.connection.recv(1) == b"":
+                            closed.set()
+                    except ConnectionResetError:
+                        closed.set()
+                    except TimeoutError:
+                        pass
+                    return
+                result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+            elif method == "tools/call":
+                assert request["params"]["name"] == "hello", request
+                called.set()
+                result = {"content": [{"type": "text", "text": greeting}]}
+            else:
+                self.reply(202)
+                return
+            self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result}, session)
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        base = f"http://127.0.0.1:{mcp.server_port}"
+        url = base + "/mcp"
+        server = {"url": url, "oauth": sign_out, "timeout": 60, "exposure": "direct"}
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": server}}))
+        (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
+        if sign_out:
+            # A fixed local grant exercises sign-out without running an OAuth flow.
+            digest = hashlib.sha256(json.dumps(
+                ["fixture", url], separators=(",", ":"),
+            ).encode()).hexdigest()
+            credentials = root / "mcp-auth" / f"{digest}.json"
+            credentials.parent.mkdir()
+            envelope = {
+                "generation": "113affda-52b0-4d61-9511-ff673910c778",
+                "credentials": {
+                    "client_id": "fixture-client",
+                    "token_response": {"access_token": access_token, "token_type": "Bearer"},
+                },
+                "registration": {
+                    "redirect_uri": "http://127.0.0.1:1/callback",
+                    "auth_server_metadata_url": base + "/metadata",
+                },
+            }
+            publish_credentials(envelope)
+
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        calls = () if sign_out else [(tool, {})]
+        # Keep ambient model and MCP credentials out of the worker.
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
+        try:
+            with model_fixture(root, calls=calls, stdio_gates=[root / "gated"]) as model:
+                endpoint, requests, _, _, _ = model
+                args = command(cli, root, endpoint) + [
+                    "--terminal-managed-worker", "--model-timeout-secs", "2",
+                    "--tool-timeout-secs", "1", "--session", str(root / "session.jsonl"), "serve",
+                ]
+                with subprocess.Popen(
+                    args, cwd=root, env=env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                ) as process:
+                    worker = Worker(process)
+                    try:
+                        worker.expect("backend_ready")
+                        worker.send(type="prompt", content="Use the fixture model")
+                        wait_for(root / "gated", 5)
+                        assert worker.expect("agent_settled")["success"]
+                        assert tool in offered(requests[0][1]), requests
+                        assert not closed.is_set(), "the fixture recheck ended before verification"
+
+                        if sign_out:
+                            worker.send(type="mcp_status", inspect=True)
+                            worker.reply(worker.dialog("MCP servers"), "fixture")
+                            title = "MCP server · fixture"
+                            connected = worker.dialog(title)
+                            if expiring:
+                                # The stored rotation was never sent on this session.
+                                grant = envelope["credentials"]
+                                grant["token_received_at"] = int(time.time())
+                                grant["token_response"].update(
+                                    access_token="fixture-unsent-token",
+                                    expires_in=20,
+                                    refresh_token="fixture-refresh",
+                                )
+                                publish_credentials(envelope)
+                            worker.reply(connected, "sign-out")
+                            try:
+                                assert deleting.wait(3), (
+                                    "sign-out tried to refresh the access token"
+                                    if refreshing.is_set()
+                                    else "no authenticated DELETE for the MCP session"
+                                )
+                                worker.assert_dialog_stays_open(connected)
+                                assert credentials.is_file()
+                                if concurrent_login:
+                                    # Publish a new login from the fixture process while the
+                                    # worker still waits for the DELETE response.
+                                    envelope["generation"] = "da912b3a-ad98-449d-86fb-89c67f117abb"
+                                    envelope["credentials"]["token_response"]["access_token"] = (
+                                        "fixture-new-login-token"
+                                    )
+                                    publish_credentials(envelope)
+                            finally:
+                                release_delete.set()
+                            detail = worker.dialog(title)
+                            assert deleted.is_set(), "the fixture did not accept session deletion"
+                            assert not refreshing.is_set(), "sign-out tried to refresh the access token"
+                            rendered = json.dumps(detail, ensure_ascii=False)
+                            if logout_failure:
+                                assert "MCP update failed" in rendered, detail
+                                assert "Status · disconnected" in rendered, detail
+                                assert '"reconnect"' in rendered and '"sign-out"' not in rendered, detail
+                                assert credentials.is_file()
+                            elif concurrent_login:
+                                assert "Signed out" in rendered, detail
+                                assert "Status · disconnected" in rendered, detail
+                                assert '"reconnect"' in rendered, detail
+                                assert json.loads(credentials.read_text()) == envelope
+                            else:
+                                assert "Signed out" in rendered, detail
+                                assert "needs sign-in" in rendered, detail
+                                assert not credentials.exists()
+                            worker.reply(detail, "back")
+                            worker.reply(worker.dialog("MCP servers"), None)
+                            assert worker.expect("agent_settled")["success"]
+                            worker.send(type="prompt", content="Answer after sign-out")
+                            assert worker.expect("agent_settled")["success"]
+                            assert len(requests) == 2 and tool not in offered(requests[1][1]), requests
+                        else:
+                            assert called.is_set(), "the published tool was never sent to the server"
+                            assert len(requests) == 2, requests
+                            assert any(
+                                message.get("role") == "tool" and greeting in json.dumps(message)
+                                for message in requests[1][1]["messages"]
+                            ), requests
+
+                        process.stdin.close()
+                        assert process.wait(timeout=5) == 0
+                        if sign_out:
+                            assert initialize_count == 1, "sign-out unexpectedly reconnected"
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                        worker.reader.join()
+        finally:
+            release_refresh.set()
+            mcp.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--stdio":
         stdio(Path(sys.argv[2]), sys.argv[3])
@@ -1063,6 +1321,14 @@ if __name__ == "__main__":
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):
             check(cli, scenario, "deferred")
+        elif scenario in (
+            "stalled-recheck-call",
+            "stalled-recheck-sign-out",
+            "stalled-recheck-sign-out-failure",
+            "stalled-recheck-sign-out-expiring",
+            "stalled-recheck-sign-out-concurrent-login",
+        ):
+            check_stalled_catalog_recheck(cli, scenario)
         elif scenario == "startup-auth-notice":
             check_startup_auth_notice(cli)
         elif scenario == "delayed-first-prompt":

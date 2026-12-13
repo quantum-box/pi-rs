@@ -832,6 +832,20 @@ pub async fn logout(name: &str, url: &str) -> Result<()> {
     store.clear().await.map_err(auth_error)
 }
 
+/// Clear the signed-out connection's grant. Returns false if a newer login is saved.
+pub async fn logout_generation(name: &str, url: &str, generation: Uuid) -> Result<bool> {
+    let mut store = FileCredentials::new(name, url)?;
+    store.generation = Some(generation);
+    let _guard = store.acquire_refresh_guard().await.map_err(auth_error)?;
+    match store.read() {
+        Ok(Some(_)) => store.clear().await.map_err(auth_error)?,
+        Ok(None) => (),
+        Err(AuthError::AuthorizationRequired) => return Ok(false),
+        Err(error) => return Err(auth_error(error)),
+    }
+    Ok(true)
+}
+
 /// Start an authorization-code flow with server-provided client registration.
 pub async fn login(
     name: &str,

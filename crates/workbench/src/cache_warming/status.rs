@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pi_rs::{CacheWarmingAction, CacheWarmingPhase};
+use pi_rs::{CacheWarmingAction, CacheWarmingPhase, Session};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::MINIMUM_SAVINGS_USD;
+use super::{MINIMUM_SAVINGS_USD, Scope};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Decision {
@@ -111,7 +111,7 @@ pub(in crate::cache_warming) fn scheduled(
     );
 }
 
-pub(crate) fn describe(state: Option<&State>, mode: &str, current_head: u64) -> String {
+pub(crate) fn describe(state: Option<&State>, mode: &str, session: &Session) -> String {
     let (status, decision) = if mode == "off" {
         ("Inactive (cache warming disabled)".into(), None)
     } else {
@@ -123,7 +123,9 @@ pub(crate) fn describe(state: Option<&State>, mode: &str, current_head: u64) -> 
                 | State::Refreshing {
                     head: Some(head), ..
                 },
-            ) if *head != current_head => ("Inactive (conversation context changed)".into(), None),
+            ) if !Scope::Idle(*head).current(session, session.session_id()) => {
+                ("Inactive (conversation context changed)".into(), None)
+            }
             Some(State::Inactive { reason, decision }) => {
                 let status = match decision {
                     Some(decision) if decision.available || decision.overridden => {
