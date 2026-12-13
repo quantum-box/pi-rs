@@ -2431,6 +2431,37 @@ non-ASCII case. Valid Unicode host normalization still applies. Backends enforce
 including matching, ignore rules, and ordering. A set is an `Extension` and can
 be registered directly with `Registry`; overlapping sets have duplicate tool names.
 
+### SDK virtual models
+
+Native extensions declare virtual models with `Extension::virtual_models`.
+Rust hosts list them through `AgentSession::virtual_models` and commit a
+provider-qualified selection and thinking level with
+`AgentSession::select_virtual_model`. The selected identity remains visible
+through tool continuations, retries, compaction, checkout, forks, and native
+reopen. Each agent request routes to a physical identity. The completion records
+that physical model and context checks use its capacity.
+
+The router receives the request reason, model-visible messages, the selected
+thinking level, the previous physical reply, retry information, and its JSON
+state on the current branch. A successful routing decision can update that
+state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+custom entries, so checkout restores older state and forks inherit only their
+ancestor state. Compaction and branch summaries route as direct requests and
+skip router state. A summary supplied by an extension requires no routing.
+When reopening interrupted compaction with extensions, the SDK settles
+recorded usage on the physical client before reporting that the existing
+extension reconciliation policy applies.
+
+A virtual declaration contains display metadata and a Rust router. The route
+names an exact physical model from the host's `ModelCatalog`; a host can
+also supply a resolver for per-request thinking levels. Opaque client
+construction and credentials remain entirely host-owned. The Rust entry
+points are available to embedded hosts using `AgentSession`, including a
+host-built Tauri session. The browser JavaScript facade and terminal model
+picker expose their existing host-specific catalog APIs.
+[Pi virtual model example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/jev-router.ts)
+[Pi virtual model regression tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/test/suite/virtual-models.test.ts)
+
 ### Persistent runtime checkpoint
 
 Terminal and RPC prompts now reuse a runtime rather than rebuilding model and
