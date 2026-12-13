@@ -6816,6 +6816,12 @@ def autocomplete(request):
         });
         wait_for_fixture_record(&mut master, root.path(), mode, "slash-force.txt", "/model");
 
+        // Enter leaves the forced literal in the draft even though /model is a command.
+        master.write_all(b"\x15\x1b[200~/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
+        master.write_all(b"\rE").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/modelE");
+
         // Paste the first line and partial token, then trigger one natural lookup.
         write!(master, "\x15\x1b[200~猫 \"unfinished\n/m\x1b[201~o").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
@@ -6832,9 +6838,10 @@ def autocomplete(request):
 fn slash_catalog_next_keeps_absolute_paths_editable_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
         let (mut master, _process) = start_ui_extension_script(
             root.path(),
-            &["--tui-mode", mode],
+            &["--tui-mode", mode, "--session", journal.to_str().unwrap()],
             r#"#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -6850,6 +6857,11 @@ if '--pi-rs-extension-v1' in sys.argv:
         call = request['call']
         if call['method'] in ('getSuggestions', 'applyCompletion'):
             reply = {'type':'next'}
+        if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hot':
+            assert not call['force']
+            reply = {'type':'suggestions', 'prefix':'/hot', 'items':[
+                {'value':'/hotkeys', 'label':'Callback hotkeys'}
+            ]}
         if call['method'] == 'afterNext' and call['result'] and call['call']['method'] == 'getSuggestions':
             prefix = call['result']['prefix']
             paths = {
@@ -6868,6 +6880,10 @@ if '--pi-rs-extension-v1' in sys.argv:
                     reply = call['result']
         if call['method'] == 'applyCompletion':
             Path(__file__).with_name('selected-value').write_text(call['item']['value'])
+            if call['prefix'] == '/hot':
+                assert call['draft'] == {'text':'/hot', 'cursor':4}
+                assert call['item']['value'] == '/hotkeys'
+                reply = {'type':'edit', 'start':0, 'end':4, 'text':'/hotkeys', 'cursor':8}
     elif request['type'] == 'command_effects':
         assert request['name'] in ('nested/status', 'fixture.command')
         reply = {'actions':[{'type':'message','message':{
@@ -6888,6 +6904,7 @@ if event['type'] == 'session_start':
         {'value':'/tmp/report.txt', 'label':'Catalog report'},
         {'value':'/nested/status', 'label':'Catalog command'},
         {'value':'/fixture.command', 'label':'Catalog dotted command'},
+        {'value':'/name Review Q4', 'label':'Catalog review name'},
     ]}) is None
     assert ui('setAutocompleteCallback', key='next', extension='slash-catalog', triggers=['/']) is True
     assert ui('notify', message='Slash catalog ready') is None
@@ -6966,6 +6983,33 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
             wait_for_fixture_frame(&mut master, root.path(), mode, &format!("Ran {name}"));
             wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", name);
         }
+
+        master.write_all(b"\x1b[200~/n\x1b[201~a").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog review name");
+        master.write_all(b"\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("{mode} session renamed by completion"),
+            |_| {
+                pi_rs::Session::snapshot(&journal)
+                    .is_ok_and(|session| session.name() == Some("Review Q4"))
+            },
+            String::new,
+        );
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "selected-value",
+            "name Review Q4",
+        );
+
+        master.write_all(b"\x1b[200~/ho\x1b[201~t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Callback hotkeys");
+        master.write_all(b"\r").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Scroll to bottom");
+        wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", "/hotkeys");
     }
 }
 

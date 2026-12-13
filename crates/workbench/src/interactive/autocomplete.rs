@@ -371,9 +371,7 @@ fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
 enum SlashCompletion {
     None,
     Commands,
-    Catalog(BTreeSet<String>),
-    // Combined-provider results carry bare command names or literal values.
-    BareCommands,
+    Candidates(BTreeSet<String>),
 }
 
 impl SlashCompletion {
@@ -381,8 +379,7 @@ impl SlashCompletion {
         match self {
             Self::None => false,
             Self::Commands => true,
-            Self::Catalog(commands) => commands.contains(value),
-            Self::BareCommands => !value.starts_with('/'),
+            Self::Candidates(commands) => commands.contains(value),
         }
     }
 
@@ -506,6 +503,7 @@ struct Pending {
     fallback: Option<AutocompleteReply>,
     slash: SlashCompletion,
     file_completion: FileCompletion,
+    forced_slash_values: BTreeSet<String>,
     refreshing_file_menu: bool,
     submit: Option<KeyEvent>,
 }
@@ -649,6 +647,7 @@ impl DynamicAutocomplete {
             fallback,
             slash,
             file_completion,
+            forced_slash_values: BTreeSet::new(),
             refreshing_file_menu: false,
             submit: None,
         });
@@ -883,10 +882,11 @@ impl View {
         sent
     }
 
-    fn catalog_command(&self, args: &Cli, value: &str) -> bool {
-        let Some(name) = value.strip_prefix('/') else {
+    fn known_slash_command(&self, args: &Cli, value: &str) -> bool {
+        let Some((command, _)) = slash_submission(value) else {
             return false;
         };
+        let name = &command[1..];
         self.dynamic_autocomplete.extension_commands.contains(name)
             || self.resources.prompts.contains_key(name)
             || name
@@ -894,7 +894,7 @@ impl View {
                 .is_some_and(|skill| self.resources.skills.contains_key(skill))
             || BUILTIN_SLASH_COMPLETIONS
                 .iter()
-                .any(|(command, _)| *command == value)
+                .any(|(builtin, _)| *builtin == command)
             // These terminal commands are accepted without a built-in completion row.
             || matches!(
                 name,
@@ -931,10 +931,10 @@ impl View {
             return Some(SuggestionFallback {
                 slash: if slash && prefix.starts_with('/') {
                     // A slash catalog can mix command names with literal paths.
-                    SlashCompletion::Catalog(
+                    SlashCompletion::Candidates(
                         items
                             .iter()
-                            .filter(|item| self.catalog_command(args, &item.value))
+                            .filter(|item| self.known_slash_command(args, &item.value))
                             .map(|item| item.value.clone())
                             .collect(),
                     )
@@ -1077,7 +1077,7 @@ impl View {
     }
 
     pub(super) fn reply_autocomplete_fallback(
-        &self,
+        &mut self,
         args: &Cli,
         worker: &mut Worker,
         event: &Value,
@@ -1091,6 +1091,19 @@ impl View {
             .as_ref()
             .filter(|pending| pending.id == id && self.autocomplete_current(pending.call.draft()))
             .and_then(|_| self.delegated_fallback(args, &call));
+        if matches!(call, AutocompleteCall::GetSuggestions { force: true, .. })
+            && let Some((AutocompleteReply::Suggestions { items, .. }, _)) = &fallback
+            && let Some(pending) = &mut self.dynamic_autocomplete.pending
+        {
+            // A forced lookup can return a literal path spelled like a command.
+            // Remember its value even if the callback changes its label or prefix.
+            pending.forced_slash_values.extend(
+                items
+                    .iter()
+                    .filter(|item| item.value.starts_with('/'))
+                    .map(|item| item.value.clone()),
+            );
+        }
         let native_files = fallback
             .as_ref()
             .is_some_and(|(_, native_files)| *native_files);
@@ -1233,8 +1246,21 @@ impl View {
                 };
                 let slash = if native {
                     pending.slash
-                } else if prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor]) {
-                    SlashCompletion::BareCommands
+                } else if !force
+                    && prefix.starts_with('/')
+                    && slash_name(&draft.text[..draft.cursor])
+                {
+                    SlashCompletion::Candidates(
+                        items
+                            .iter()
+                            .filter(|item| {
+                                !item.value.starts_with('/')
+                                    || (!pending.forced_slash_values.contains(&item.value)
+                                        && self.known_slash_command(args, &item.value))
+                            })
+                            .map(|item| item.value.clone())
+                            .collect(),
+                    )
                 } else {
                     SlashCompletion::None
                 };
@@ -1302,6 +1328,7 @@ mod tests {
             fallback: None,
             slash: SlashCompletion::None,
             file_completion: FileCompletion::None,
+            forced_slash_values: BTreeSet::new(),
             refreshing_file_menu: false,
             submit: None,
         });

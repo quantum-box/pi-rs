@@ -8099,10 +8099,12 @@ completed command from the slash command-name menu. Both keys insert a file
 completion and leave the draft in the editor. A slash catalog can offer an
 absolute path, including a root-level file such as `/report.txt`. The path
 keeps its leading slash through callback delegation and stays in the editor
-after confirmation. In a command-name lookup, catalog entries that match
-known commands are passed to callbacks as bare names and retain command
-confirmation. A forced catalog lookup returns its literal values. Tab inserts
-the selected completion, and Escape keeps the original draft.
+after confirmation. In a command-name lookup, catalog entries for known
+commands are passed to callbacks without the leading slash and keep any
+arguments. Enter also runs known slash-led commands returned by a callback
+in this context. A forced catalog lookup returns literal values that stay in
+the editor after confirmation. Tab inserts the selected completion, and
+Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a
