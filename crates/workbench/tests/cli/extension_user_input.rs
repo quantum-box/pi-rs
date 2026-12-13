@@ -164,6 +164,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 
 #[tokio::test]
 async fn rpc_image_input_notifies_once_when_started_or_cancelled() {
+    use base64::Engine;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
@@ -179,21 +180,29 @@ import json, os, pathlib, sys, time
 request = json.load(sys.stdin)
 kind = request['type']
 result = None
+gate = pathlib.Path(os.environ['PI_TEST_EXTENSION_IMAGE_GATE'])
 if kind == 'describe':
     result = {'id':'image-input','dependencies':[],'tools':[],
               'commands':['ask'],'command_effects':True,
-              'lifecycle_hook':True,'before_agent_start_hook':True}
+              'lifecycle_hook':True,'before_agent_start_hook':True,'message_lifecycle_hook':True}
 elif kind == 'command_effects':
     label = request['arguments']
     png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC'
-    data = 'iVBORw0KGgo=' if label.endswith('omit') else png
+    wide_png = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAECAYAAADvRz3UAAAAFUlEQVR4nGNQcEhoGEjMMOqAgXYAAPtkoAHWGX3PAAAAAElFTkSuQmCC'
+    if label.endswith('omit'):
+        data = 'iVBORw0KGgo='
+    elif label.endswith('unsupported'):
+        data = 'bm90IGFuIGltYWdl'
+    elif label.endswith('wide'):
+        data = wide_png
+    else:
+        data = png
     content = [{'type':'text','text':label}, {'type':'image','mimeType':'image/png','data':data}]
     result = {'actions':[{'type':'send_user_message','message':{'content':content}}]}
 elif kind == 'before_agent_start' or (kind == 'lifecycle' and request['event']['type'] == 'agent_start'):
     phase = 'before_agent_start' if kind == 'before_agent_start' else 'agent_start'
     if phase == 'before_agent_start':
         result = {}
-    gate = pathlib.Path(os.environ['PI_TEST_EXTENSION_IMAGE_GATE'])
     if gate.exists() and gate.read_text() == phase:
         gate.with_suffix('.waiting').touch()
         deadline = time.monotonic() + 30
@@ -201,6 +210,9 @@ elif kind == 'before_agent_start' or (kind == 'lifecycle' and request['event']['
             if time.monotonic() >= deadline:
                 raise TimeoutError(f'{phase} fixture was not cancelled')
             time.sleep(0.01)
+elif kind == 'message_lifecycle':
+    if gate.exists() and gate.read_text() == 'before_agent_start':
+        gate.with_suffix('.message-hook-called').touch()
 elif kind in ('before_request','context'):
     result = request['request']
 print(json.dumps({'version':1,'response':{'Ok':result}}))
@@ -227,7 +239,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     )
     .unwrap();
     let server = std::thread::spawn(move || {
-        let mut requests = 0;
+        let mut requests = Vec::<Value>::new();
         handle_proxy_requests(listener, |mut socket, mut reader, first| {
             assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
             let mut length = 0;
@@ -240,15 +252,16 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                     length = value.trim().parse().unwrap();
                 }
             }
-            reader.read_exact(&mut vec![0; length]).unwrap();
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).unwrap();
+            requests.push(serde_json::from_slice(&payload).unwrap());
             let body = concat!(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n",
             );
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            requests += 1;
-            (requests == 2).then_some(())
-        });
+            (requests.len() == 3).then(|| std::mem::take(&mut requests))
+        })
     });
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
@@ -288,7 +301,26 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     let mut expected_history = Vec::new();
     for (label, abort_at, direct, omitted) in [
         (
+            "cancel-before-start-omit",
+            Some("before_agent_start"),
+            false,
+            true,
+        ),
+        ("text-after-cancel", None, false, false),
+        (
+            "cancel-before-start-unsupported",
+            Some("before_agent_start"),
+            false,
+            true,
+        ),
+        (
             "cancel-before-start",
+            Some("before_agent_start"),
+            false,
+            false,
+        ),
+        (
+            "cancel-before-start-wide",
             Some("before_agent_start"),
             false,
             false,
@@ -300,10 +332,13 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         ("normal-omit", None, false, true),
     ] {
         let aborted = abort_at.is_some();
+        let plain = label == "text-after-cancel";
         if let Some(phase) = abort_at {
             std::fs::write(&gate, phase).unwrap();
         }
-        let prompt = if direct {
+        let prompt = if plain {
+            json!({"type":"prompt","id":label,"message":label})
+        } else if direct {
             json!({
                 "type":"prompt","id":label,"message":label,
                 "images":[{"type":"image","data":PNG,"mimeType":"image/png"}]
@@ -352,6 +387,10 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             let response = events.last().unwrap();
             assert_eq!(response["command"], "abort", "{events:?}");
             assert_eq!(response["success"], true, "{events:?}");
+            assert!(
+                !gate.with_extension("message-hook-called").exists(),
+                "{label}: a message hook ran after the preflight abort"
+            );
         }
 
         let mapped: Vec<_> = events
@@ -406,7 +445,11 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         expected_history.push((*inputs[0]).clone());
         let content = &message["content"];
         assert_eq!(content[0]["text"], inputs[0]["content"]);
-        if omitted {
+        if plain {
+            assert_eq!(inputs[0]["type"], "user");
+            assert_eq!(content[0]["text"], label);
+            assert_eq!(content.as_array().unwrap().len(), 1);
+        } else if omitted {
             assert_eq!(inputs[0]["type"], "user");
             assert!(
                 content[0]["text"]
@@ -422,7 +465,13 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             assert_eq!(content[1]["type"], "image");
             assert_eq!(content[1]["mimeType"], "image/png");
             assert_eq!(content[1]["data"], inputs[0]["images"][0]["data"]);
-            if direct || abort_at == Some("before_agent_start") {
+            if label.ends_with("wide") {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(content[1]["data"].as_str().unwrap())
+                    .unwrap();
+                let image = image::load_from_memory(&bytes).unwrap();
+                assert_eq!((image.width(), image.height()), (16, 2));
+            } else {
                 assert_eq!(content[1]["data"], PNG);
             }
         }
@@ -446,7 +495,24 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             .success()
     );
     group.disarm();
-    server.join().unwrap();
+    let requests = server.join().unwrap();
+    let after_cancel = &requests[0];
+    assert_eq!(after_cancel["model"], "vision");
+    let sent_users: Vec<_> = after_cancel["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| &message["content"])
+        .collect();
+    assert_eq!(
+        sent_users,
+        [
+            &expected_history[0]["content"],
+            &expected_history[1]["content"]
+        ],
+        "{after_cancel}"
+    );
 
     let snapshot = Session::snapshot(&journal).unwrap();
     let history: Vec<_> = snapshot

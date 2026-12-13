@@ -27,7 +27,7 @@ pub(crate) struct ImagePrompt {
 }
 
 pub(crate) enum ImagePromptSource {
-    Original(ImagePrompt),
+    Interrupted(ImagePrompt),
     Prepared(u64),
 }
 
@@ -573,11 +573,10 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     }
     if cancel.is_cancelled() {
         if let Some(prompt) = image_prompt {
-            // The hook was interrupted before image preparation. Keep the admitted input.
             Box::pin(agent.commit_starting_image_prompt(
                 session,
                 run_id,
-                Some(ImagePromptSource::Original(prompt)),
+                Some(ImagePromptSource::Interrupted(prompt)),
                 observer,
             ))
             .await?;
@@ -605,7 +604,8 @@ async fn prepare_image_prompt<T: Into<AgentInput>>(
     cancel: &CancellationToken,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
-    let prompt = crate::agent::prepare_starting_images(session, prompt, cancel, observer).await?;
+    let prompt =
+        crate::agent::prepare_starting_images(session, prompt, Some(cancel), observer).await?;
     let event = Session::user_input_event(prompt.text, prompt.images, Some(run_id))?;
     crate::agent::queue_inputs(session, inputs, observer)?;
     if cancel.is_cancelled() {

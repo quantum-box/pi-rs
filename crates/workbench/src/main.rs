@@ -3882,16 +3882,12 @@ async fn execute(
             &mut receiver
         };
         let image_profile = args.model_image_resize();
-        let image_cancel = cancel.clone();
         let answer = pi_rs::with_user_image_preparer(
-            move |mut text, mut images, delivery| {
-                let cancel = image_cancel.clone();
-                async move {
-                    if matches!(delivery, pi_rs::UserImagePreparation::Initial(_)) {
-                        backend::resize_extension_images(&mut text, &mut images, image_profile, &cancel).await?;
-                    }
-                    Ok((text, images))
+            move |mut text, mut images, delivery| async move {
+                if matches!(delivery, pi_rs::UserImagePreparation::Initial(_)) {
+                    backend::resize_extension_images(&mut text, &mut images, image_profile).await?;
                 }
+                Ok((text, images))
             },
             Box::pin(agent.run_correlated_with_start_and_images(
                 &mut session,
