@@ -5550,9 +5550,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
         if adapter.image_profile(&self.state.config.model) != profile
             || !adapter.supports_durable_blocks()
         {
-            return Err(DError::InvalidSessionAdmission(
-                "model image profile changed during admission".into(),
-            ));
+            return Err(
+                self.image_profile_change_error("model image profile changed during admission")
+            );
         }
         self.admit_prepared_user_blocks(
             request_id,
@@ -5609,9 +5609,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
             .image_profile_guard
             .is_some_and(|previous| previous != profile)
         {
-            return Err(DError::InvalidSessionAdmission(
-                "model image profile changed between admissions".into(),
-            ));
+            return Err(
+                self.image_profile_change_error("model image profile changed between admissions")
+            );
         }
         let prompt_index = self.state.messages.len();
         let id =
@@ -6041,6 +6041,7 @@ impl Harness {
             self.provider_adapter.clone(),
             self.clock.clone(),
         )?;
+        tx.task_image_admission = true;
         for item in prior {
             tx.table_written = false;
             admit_task_draft(
@@ -6173,6 +6174,7 @@ impl Harness {
             self.provider_adapter.clone(),
             self.clock.clone(),
         )?;
+        tx.task_image_admission = has_fitted_input;
         let mut changed = false;
         let mut reservations = Vec::new();
         for item in &intent.admissions {
@@ -6191,22 +6193,7 @@ impl Harness {
             changed |= tx.table_written;
         }
         tx.table_written = changed;
-        let (state, batch, changed, tasks, children) = tx.into_parts().map_err(|error| {
-            // A fitted draft is replayable only against the adapter profile
-            // used to prepare it. Route a stale profile through the task's
-            // normal conflict/reconciliation policy instead of retaining an
-            // unfinishable settlement indefinitely.
-            match error {
-                DError::InvalidSessionAdmission(message)
-                    if has_fitted_input
-                        && (message == "model image profile changed during transaction"
-                            || message == "block adapter changed during transaction") =>
-                {
-                    DError::Store(durable_store::Error::Conflict { key: key.clone() })
-                }
-                other => other,
-            }
-        })?;
+        let (state, batch, changed, tasks, children) = tx.into_parts()?;
         if !tasks.is_empty()
             || !children.is_empty()
             || !batch.checks.is_empty()
