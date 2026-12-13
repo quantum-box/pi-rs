@@ -372,14 +372,14 @@ excluded from the read-only list. Paths are deduplicated and sorted using
 JavaScript string order. Verified nested calls on attributable and
 unattributed Pi tool results contribute file paths as historical metadata.
 Unattributed results keep their historical label. Compaction uses their
-nested paths solely for the file lists. Compaction verifies the selected
-import conversions together and returns the provenance error before
-committing if verification fails. A Pi session header identifies imported
-history. In a native session, a standalone Pi source beside a native result
-is unverified metadata. The generated file lists are retained as compaction
-`details` on metadata-capable stores and carried forward from earlier
-model-generated compactions. Extension-provided summaries and their details
-are preserved as supplied.
+nested paths solely for the file lists. Manual compaction verifies the selected
+import conversions before extension migration for both generated and
+caller-supplied summaries. A Pi session header identifies imported history.
+In a native session, a standalone Pi source beside a native result is
+unverified metadata. The generated file lists are retained as compaction
+`details` on metadata-capable stores and carried forward across compactions.
+Caller-supplied summary text is preserved subject to legacy compaction hooks.
+Extension-provided summaries and their details are preserved as supplied.
 If appending the complete file listing would exceed the native 64 KiB summary
 limit, native omits the listing from the summary but retains it in `details`
 on metadata-capable stores. Generated file details are bounded to at most 4 MiB
@@ -5249,9 +5249,10 @@ Pi's treatment of unsuccessful responses.
 Model metadata can retain an optional USD total, preserving old journals that
 omit it. Pi imports preserve the reported total for assistant and tool-result
 messages, standalone usage, compaction and branch summaries. Session statistics
-sum each measured request once across all branches. Missing prices, invalid
-negative prices or unconfirmed usage keep the total unknown instead of implying
-zero cost. An empty session has zero recorded cost.
+sum each measured request once across all branches and exclude a duplicate
+imported usage completion immediately following its tool result. Missing
+prices, invalid negative prices or unconfirmed usage keep the total unknown
+instead of implying zero cost. An empty session has zero recorded cost.
 
 Tests verify reported costs across branches and compaction, file reopening,
 missing costs and invalid costs. The same fixture returns USD 0.9375 from both

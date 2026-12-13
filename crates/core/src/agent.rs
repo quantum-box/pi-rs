@@ -3665,7 +3665,7 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
-                CompactionSource::Existing,
+                CompactionSource::Recovered,
                 None,
                 cancel,
                 observer,
@@ -5783,9 +5783,10 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
-        self.commit_compaction(session, compaction, &states, None, None, observer)
-            .map(|_| ())
+        self.commit_compaction(session, compaction, &states, None, *prefix, observer)
     }
 
     /// Compact a supplied summary while servicing asynchronous extension host calls.
@@ -5797,6 +5798,8 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host::<AgentInput>(
             session,
@@ -5804,7 +5807,7 @@ impl Agent<'_> {
             &states,
             None,
             None,
-            CompactionSource::Existing,
+            CompactionSource::Supplied(prefix),
             None,
             cancel,
             observer,
@@ -5824,6 +5827,8 @@ impl Agent<'_> {
         inputs: &mut mpsc::Receiver<AgentInput>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host(
             session,
@@ -5831,7 +5836,7 @@ impl Agent<'_> {
             &states,
             None,
             None,
-            CompactionSource::Existing,
+            CompactionSource::Supplied(prefix),
             None,
             cancel,
             observer,
@@ -5849,12 +5854,14 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let states = self.migrate(session, observer)?;
-        let retention = configured_retention(
+        let prefix = configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
-        )?;
+        )?
+        .prepare_summary(session)?;
+        let retention = prefix.retention;
+        let states = self.migrate(session, observer)?;
         self.commit_compaction(
             session,
             Compaction {
@@ -5862,11 +5869,10 @@ impl Agent<'_> {
                 keep_turns: retention.keep_turns,
             },
             &states,
-            None,
             Some(retention),
+            *prefix,
             observer,
         )
-        .map(|_| ())
     }
 
     /// Compact a supplied summary with configured retention and host-aware hooks.
@@ -5878,12 +5884,13 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let SummaryPrefix { retention, files } = *configured_retention(
+        let prefix = configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
         )?
         .prepare_summary(session)?;
+        let retention = prefix.retention;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host::<AgentInput>(
             session,
@@ -5894,7 +5901,7 @@ impl Agent<'_> {
             &states,
             None,
             Some(retention),
-            CompactionSource::Prepared(files),
+            CompactionSource::Supplied(prefix),
             None,
             cancel,
             observer,
@@ -7076,7 +7083,7 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
-                CompactionSource::Prepared(files),
+                CompactionSource::Generated(files),
                 prestart.map(|prior| prior.tokens_before),
                 cancel,
                 observer,
@@ -7131,8 +7138,8 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<bool> {
-        let (file_operations, extension_result) = match source {
-            CompactionSource::Existing => (
+        let (file_operations, extension_result, supplied_prefix) = match source {
+            CompactionSource::Recovered => (
                 minimum_retention
                     .map(|retention| {
                         crate::compaction_files::FileOperations::collect(
@@ -7142,9 +7149,11 @@ impl Agent<'_> {
                     })
                     .transpose()?,
                 None,
+                None,
             ),
-            CompactionSource::Prepared(files) => (Some(files), None),
-            CompactionSource::Extension(result) => (None, Some(result)),
+            CompactionSource::Generated(files) => (Some(files), None, None),
+            CompactionSource::Supplied(prefix) => (None, None, Some(prefix)),
+            CompactionSource::Extension(result) => (None, Some(result), None),
         };
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
@@ -7211,6 +7220,10 @@ impl Agent<'_> {
             }
             _ => retain_from(&session.branch(), compaction.keep_turns),
         };
+        let file_operations = match supplied_prefix {
+            Some(prefix) => Some(prefix.files_for_boundary(session, retain_from)?),
+            None => file_operations,
+        };
         if extension_result.is_some()
             && retain_from
                 .is_some_and(|boundary| !complete_compaction_boundary(&session.branch(), boundary))
@@ -7249,9 +7262,6 @@ impl Agent<'_> {
             || prior_tokens.unwrap_or_else(|| session.context_usage_estimate().tokens),
             |result| result.tokens_before,
         );
-        let persist_metadata = (from_extension && extension_result.is_some())
-            || (session.supports_record_metadata()
-                && (from_extension || file_operations.is_some()));
         let event = Event::Compacted {
             summary: compaction.summary,
             system_prompt: None,
@@ -7261,47 +7271,14 @@ impl Agent<'_> {
             usage,
             usage_metadata,
         };
-        // First measure the exact envelope without a truncation marker. If
-        // entries must be dropped, account for the marker and select again.
-        let generated_details = if let Some(files) = &file_operations {
-            let budget = session.compaction_details_budget(&event, from_extension, false)?;
-            let details = files.bounded_details(budget);
-            Some(if details.1 {
-                let budget = session.compaction_details_budget(&event, from_extension, true)?;
-                files.bounded_details(budget)
-            } else {
-                details
-            })
-        } else {
-            None
-        };
-        commit_compaction_record(
+        let metadata = compaction_metadata(
             session,
-            event,
-            persist_metadata.then(|| {
-                let mut metadata = serde_json::json!({});
-                if from_extension {
-                    metadata["fromExtension"] = true.into();
-                }
-                if from_extension && file_operations.is_some() {
-                    metadata["nativeGeneratedFileDetails"] = true.into();
-                }
-                if generated_details
-                    .as_ref()
-                    .is_some_and(|(_, truncated)| *truncated)
-                {
-                    metadata["nativeFileDetailsTruncated"] = true.into();
-                }
-                if let Some(details) = extension_result
-                    .and_then(|result| result.details.clone())
-                    .or_else(|| generated_details.map(|(details, _)| details))
-                {
-                    metadata["details"] = details;
-                }
-                metadata
-            }),
-            observer,
+            &event,
+            from_extension,
+            file_operations,
+            extension_result,
         )?;
+        commit_compaction_record(session, event, metadata, observer)?;
         Ok(from_extension)
     }
 
@@ -7310,10 +7287,10 @@ impl Agent<'_> {
         session: &mut Session,
         mut compaction: Compaction,
         states: &ExtensionStates,
-        billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
+        prefix: SummaryPrefix,
         observer: &mut Observer<'_>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
             if let Decision::Deny(reason) = hook(
@@ -7340,6 +7317,7 @@ impl Agent<'_> {
             Some(retention) if retention.keep_turns == compaction.keep_turns => retention.boundary,
             _ => retain_from(&session.branch(), compaction.keep_turns),
         };
+        let files = prefix.files_for_boundary(session, retain_from)?;
         let mut changes = ExtensionStates::new();
         for extension in &self.registry.extensions {
             if let Some(state) = hook(
@@ -7349,26 +7327,18 @@ impl Agent<'_> {
                 changes.insert(extension.id().into(), state);
             }
         }
-        let (usage, usage_metadata) =
-            billing.map_or((None, None), |(usage, metadata)| (Some(usage), metadata));
-        let tokens_before = session.context_usage_estimate().tokens;
         let from_extension = original_summary != compaction.summary;
-        let persist_metadata = from_extension && session.supports_record_metadata();
-        commit_compaction_record(
-            session,
-            Event::Compacted {
-                summary: compaction.summary,
-                system_prompt: None,
-                retain_from,
-                tokens_before: Some(tokens_before),
-                states: changes,
-                usage,
-                usage_metadata,
-            },
-            persist_metadata.then(|| serde_json::json!({"fromExtension": true})),
-            observer,
-        )?;
-        Ok(from_extension)
+        let event = Event::Compacted {
+            summary: compaction.summary,
+            system_prompt: None,
+            retain_from,
+            tokens_before: Some(session.context_usage_estimate().tokens),
+            states: changes,
+            usage: None,
+            usage_metadata: None,
+        };
+        let metadata = compaction_metadata(session, &event, from_extension, Some(files), None)?;
+        commit_compaction_record(session, event, metadata, observer)
     }
 }
 
@@ -7810,9 +7780,10 @@ fn has_summary_prefix(session: &Session, boundary: Option<u64>) -> bool {
 }
 
 enum CompactionSource<'a> {
-    /// A caller-supplied summary or one recovered from a prior model request.
-    Existing,
-    Prepared(crate::compaction_files::FileOperations),
+    /// A summary recovered from a prior model request.
+    Recovered,
+    Generated(crate::compaction_files::FileOperations),
+    Supplied(Box<SummaryPrefix>),
     Extension(&'a crate::ExtensionCompaction),
 }
 
@@ -7825,6 +7796,21 @@ struct RetentionPlan {
 struct SummaryPrefix {
     retention: RetentionPlan,
     files: crate::compaction_files::FileOperations,
+}
+
+impl SummaryPrefix {
+    fn files_for_boundary(
+        self,
+        session: &Session,
+        boundary: Option<u64>,
+    ) -> Result<crate::compaction_files::FileOperations> {
+        // A legacy hook can change keep_turns after the initial validation.
+        if self.retention.boundary == boundary {
+            Ok(self.files)
+        } else {
+            crate::compaction_files::FileOperations::collect(session, boundary)
+        }
+    }
 }
 
 impl RetentionPlan {
@@ -9442,6 +9428,43 @@ mod metadata_scope_tests {
 fn commit(session: &mut Session, event: Event, observer: &mut Observer<'_>) -> Result<()> {
     observer(Notification::Committed(session.append(event)?));
     Ok(())
+}
+
+fn compaction_metadata(
+    session: &Session,
+    event: &Event,
+    from_extension: bool,
+    file_operations: Option<crate::compaction_files::FileOperations>,
+    extension_result: Option<&crate::ExtensionCompaction>,
+) -> Result<Option<serde_json::Value>> {
+    let persist_metadata = (from_extension && extension_result.is_some())
+        || (session.supports_record_metadata() && (from_extension || file_operations.is_some()));
+    if !persist_metadata {
+        return Ok(None);
+    }
+    let mut metadata = serde_json::json!({});
+    if from_extension {
+        metadata["fromExtension"] = true.into();
+    }
+    if let Some(files) = file_operations {
+        // Measure the exact envelope again if truncation requires a marker.
+        let budget = session.compaction_details_budget(event, from_extension, false)?;
+        let (details, truncated) = files.bounded_details(budget);
+        let details = if truncated {
+            let budget = session.compaction_details_budget(event, from_extension, true)?;
+            metadata["nativeFileDetailsTruncated"] = true.into();
+            files.bounded_details(budget).0
+        } else {
+            details
+        };
+        metadata["details"] = details;
+        if from_extension {
+            metadata["nativeGeneratedFileDetails"] = true.into();
+        }
+    } else if let Some(details) = extension_result.and_then(|result| result.details.clone()) {
+        metadata["details"] = details;
+    }
+    Ok(Some(metadata))
 }
 
 fn commit_compaction_record(

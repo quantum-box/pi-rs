@@ -764,11 +764,23 @@ mod tests {
         rejects_before_summary(&path, &entries).await;
     }
 
+    fn insert_after(entries: &mut Vec<Value>, index: usize, mut extra: Value) {
+        // This fixture is linear, so every following parent moves by one.
+        let parent = entries[index]["id"].as_u64().unwrap();
+        extra["id"] = json!(parent + 1);
+        extra["parent"] = json!(parent);
+        for following in &mut entries[index + 1..] {
+            following["id"] = json!(following["id"].as_u64().unwrap() + 1);
+            following["parent"] = json!(following["parent"].as_u64().unwrap() + 1);
+        }
+        entries.insert(index + 1, extra);
+    }
+
     #[tokio::test]
     async fn compaction_checks_the_entire_imported_result_conversion() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("native.jsonl");
-        let mut entries = imported_nested_history(&path);
+        let entries = imported_nested_history(&path);
         let usage = usage_index(&entries);
         let mut swapped = entries.clone();
         swapped[usage]["event"] = serde_json::to_value(Event::SessionInfo {
@@ -778,19 +790,59 @@ mod tests {
         .unwrap();
         rejects_before_summary(&path, &swapped).await;
 
-        // Inserting a second, individually valid usage event must also
-        // fail. Both its UUID and the following record links are consistent.
-        let mut extra = entries[usage].clone();
-        let id = extra["id"].as_u64().unwrap();
-        extra["id"] = json!(id + 1);
-        extra["parent"] = json!(id);
-        extra["event"]["request_id"] = json!(Uuid::new_v4());
-        for following in &mut entries[usage + 1..] {
-            following["id"] = json!(following["id"].as_u64().unwrap() + 1);
-            following["parent"] = json!(following["parent"].as_u64().unwrap() + 1);
+        // The duplicates carry fresh request IDs and valid journal links.
+        assert_eq!(entries[usage + 1]["event"]["type"], "tool_finished");
+        for after in [usage, usage + 1] {
+            let mut duplicate = entries.clone();
+            let mut extra = entries[usage].clone();
+            extra["event"]["request_id"] = json!(Uuid::new_v4());
+            insert_after(&mut duplicate, after, extra);
+            rejects_before_summary(&path, &duplicate).await;
+            if after > usage {
+                let session = read(&path).unwrap();
+                assert!(session.validated_pi_conversion_counts().is_err());
+                assert_eq!(session.statistics().tokens.total, 3);
+                assert_eq!(session.branch_statistics().tokens.total, 3);
+            }
         }
-        entries.insert(usage + 1, extra);
-        rejects_before_summary(&path, &entries).await;
+    }
+
+    #[tokio::test]
+    async fn native_request_usage_between_imported_results_is_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
+        let usage = usage_index(&entries);
+        let request_id = Uuid::new_v4();
+        let mut completion = entries[usage].clone();
+        completion["event"]["request_id"] = json!(request_id);
+        let mut request = completion.clone();
+        request["event"] = serde_json::to_value(Event::ModelRequested {
+            model: "fixture".into(),
+            messages: 1,
+            tools: 0,
+            max_output_tokens: 16,
+            request_id: Some(request_id),
+            context_head: None,
+            context_sha256: None,
+            context_transformed: None,
+            context_configuration_sha256: None,
+            tool_decision: None,
+        })
+        .unwrap();
+        insert_after(&mut entries, usage + 1, request);
+        insert_after(&mut entries, usage + 2, completion);
+        write_jsonl(&path, &entries);
+
+        let mut session = read(&path).unwrap();
+        session.validated_pi_conversion_counts().unwrap();
+        assert_eq!(session.statistics().tokens.total, 6);
+        assert_eq!(session.branch_statistics().tokens.total, 6);
+        summarize_import(&mut session).await.unwrap();
+        assert_eq!(
+            session.record_metadata(session.head()).unwrap()["details"],
+            json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+        );
     }
 
     fn corrupt_conversion_count() -> Session {
@@ -825,8 +877,46 @@ mod tests {
             limits: Default::default(),
         };
         let cancel = pi_rs::CancellationToken::new();
-        for supplied in [false, true] {
-            let result = if supplied {
+        let supplied = || pi_rs::Compaction {
+            summary: "supplied".into(),
+            keep_turns: 1,
+        };
+        let (_tx, mut inputs) = tokio::sync::mpsc::channel(1);
+        let results = [
+            (
+                "generated",
+                agent
+                    .summarize(&mut corrupted, 1, &cancel, &mut |_| {})
+                    .await,
+            ),
+            (
+                "sync",
+                agent.compact(&mut corrupted, supplied(), &mut |_| {}),
+            ),
+            (
+                "sync configured",
+                agent.compact_configured(&mut corrupted, "supplied".into(), &mut |_| {}),
+            ),
+            (
+                "host",
+                agent
+                    .compact_with_host(&mut corrupted, supplied(), &cancel, &mut |_| {})
+                    .await,
+            ),
+            (
+                "host with inputs",
+                agent
+                    .compact_with_host_and_inputs(
+                        &mut corrupted,
+                        supplied(),
+                        &cancel,
+                        &mut |_| {},
+                        &mut inputs,
+                    )
+                    .await,
+            ),
+            (
+                "host configured",
                 agent
                     .compact_configured_with_host(
                         &mut corrupted,
@@ -834,19 +924,53 @@ mod tests {
                         &cancel,
                         &mut |_| {},
                     )
-                    .await
-            } else {
-                agent
-                    .summarize(&mut corrupted, 1, &cancel, &mut |_| {})
-                    .await
-            };
+                    .await,
+            ),
+        ];
+        for (mode, result) in results {
             assert!(
                 matches!(result, Err(Error::Session(ref message))
                 if message == "invalid imported Pi conversion provenance"),
-                "{result:?}"
+                "{mode}: {result:?}"
             );
-            assert_eq!(corrupted.head(), head);
-            assert_eq!(corrupted.records().len(), records);
+        }
+        assert_eq!(corrupted.head(), head);
+        assert_eq!(corrupted.records().len(), records);
+    }
+
+    #[tokio::test]
+    async fn sdk_supplied_compaction_keeps_text_and_imported_file_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        imported_nested_history(&path);
+        let summary = "  supplied\nsummary  ";
+        for asynchronous in [false, true] {
+            let journal = read(&path).unwrap();
+            let mut sdk = pi_rs::SessionBuilder::new(std::sync::Arc::new(SummaryModel), "fixture")
+                .build(journal)
+                .unwrap();
+            sdk.start().await.unwrap();
+            let before = sdk.journal().unwrap().records().len();
+            let compaction = pi_rs::Compaction {
+                summary: summary.into(),
+                keep_turns: 1,
+            };
+            if asynchronous {
+                sdk.compact_with_hooks(compaction).await.unwrap();
+            } else {
+                sdk.compact(compaction).unwrap();
+            }
+            let journal = sdk.journal().unwrap();
+            let [record] = &journal.records()[before..] else {
+                panic!("supplied compaction must append only its compacted record");
+            };
+            assert!(
+                matches!(&record.event, Event::Compacted { summary: text, .. } if text == summary)
+            );
+            assert_eq!(
+                journal.record_metadata(record.id).unwrap()["details"],
+                json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+            );
         }
     }
 

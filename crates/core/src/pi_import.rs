@@ -130,6 +130,70 @@ fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage
     Some(usage)
 }
 
+/// A tool-result conversion puts any usage immediately before its result.
+/// A matching synthetic completion attached to the result is surplus.
+/// Native requests have their own request record and may report the same usage.
+pub(crate) fn is_duplicate_imported_tool_usage(
+    records: &[crate::Record],
+    candidate: &crate::Record,
+) -> bool {
+    if candidate.run_id.is_some()
+        || !matches!(&candidate.event, Event::ModelFinished {
+            usage: crate::UsageReport::Measured { .. }, failure: None, reply: None, partial, ..
+        } if partial.is_empty())
+    {
+        return false;
+    }
+    let previous = |record: &crate::Record| {
+        let parent = record.parent?;
+        records.get(parent.checked_sub(1)? as usize)
+    };
+    let Some(result) = previous(candidate).filter(|result| {
+        result.run_id.is_none()
+            && result.timestamp == candidate.timestamp
+            && matches!(
+                result.event,
+                Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. }
+            )
+    }) else {
+        return false;
+    };
+    let Some(original) = previous(result).filter(|original| {
+        original.id + 1 == result.id
+            && original.run_id.is_none()
+            && original.timestamp == result.timestamp
+            && matches!(original.event, Event::ModelFinished { .. })
+    }) else {
+        return false;
+    };
+    let Some(source) = previous(original).filter(|source| {
+        source.id + 1 == original.id
+            && source.run_id.is_none()
+            && source.timestamp == original.timestamp
+    }) else {
+        return false;
+    };
+    let Event::SourceEntry { format, entry } = &source.event else {
+        return false;
+    };
+    if format != "pi" || entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
+        return false;
+    }
+    let mut events = Vec::new();
+    append_imported_usage(&mut events, &entry["message"]["usage"]);
+    events.first().is_some_and(|expected| {
+        [original, candidate].into_iter().all(|record| {
+            conversion_equal(
+                expected,
+                &record.event,
+                &mut PersistentMap::new(),
+                &mut PersistentMap::new(),
+            )
+            .unwrap_or(false)
+        })
+    })
+}
+
 fn summary_usage_metadata(events: &[Event]) -> Option<Box<crate::SummaryUsageMetadata>> {
     let (_, metadata) = crate::SummaryUsageMetadata::from_completion(events.last()?)?;
     Some(Box::new(metadata))
@@ -611,6 +675,11 @@ impl StreamVerifier {
         }
         while self.processed < records.len() {
             let record = &records[self.processed];
+            if is_duplicate_imported_tool_usage(records, record) {
+                return Err(Error::Session(
+                    "invalid imported Pi conversion provenance: duplicate tool result usage".into(),
+                ));
+            }
             if let Some(parent) = record.parent
                 && record.id != parent + 1
                 && let Some((expected, timestamp)) = self.legacy_candidates.get(&parent)
@@ -1351,6 +1420,20 @@ pub(crate) fn validate_conversions(
                 parent = actual.id;
             }
             verified.insert(record.id, count);
+        }
+        if entry["type"] == "message"
+            && entry["message"]["role"] == "toolResult"
+            && entry["message"]["usage"].is_object()
+            && verified.get(&record.id) == Some(&count)
+            && direct_children
+                .get(&(record.id + count))
+                .into_iter()
+                .flatten()
+                .any(|id| is_duplicate_imported_tool_usage(records, &records[(*id - 1) as usize]))
+        {
+            return Err(Error::Session(
+                "invalid imported Pi conversion provenance: duplicate tool result usage".into(),
+            ));
         }
         branch.entry_start = record.id + u64::from(count != 0);
         branch.context_target = None;
