@@ -2042,7 +2042,7 @@ impl SessionControl {
                             classifier: hooks.classifier.clone(),
                             session_id: None,
                             custom_messages: true,
-                            run: active_token.as_ref().expect("active operation").clone(),
+                            run: active_token.as_deref().expect("active operation").clone(),
                             callback: None,
                         })).await
                     } else {
@@ -2634,7 +2634,7 @@ impl SessionControl {
             biased;
             result = receiver => result
                 .map_err(|_| Error::Config("queue control response was lost".into()))?
-                .map(|result| (result, Some(token.clone()))),
+                .map(|result| (result, Some(token.as_ref().clone()))),
             _ = token.cancelled() => Err(Error::Cancelled),
         }
     }
