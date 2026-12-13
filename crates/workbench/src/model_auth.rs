@@ -264,30 +264,27 @@ struct SavedKey {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct CopilotListingSnapshot(Arc<Mutex<Option<Keys>>>);
+pub(super) struct CopilotListingSnapshot {
+    reader: Arc<tokio::sync::Mutex<()>>,
+    current: Arc<Mutex<Option<Keys>>>,
+}
 
 impl CopilotListingSnapshot {
     pub(super) async fn refresh_keys(&self, path: &std::path::Path, keys: &mut Keys) {
         const PROVIDER: &str = "github-copilot";
         const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-        if let Ok(acquired) =
-            tokio::time::timeout(LOCK_WAIT, super::auth_lock::acquire_async(path)).await
-        {
-            // Keep the guard until publication. Read-only stores use the same
-            // checked snapshot as ordinary configuration reads.
-            let value = match acquired {
-                Ok(ref guard) => config::read_auth_object_locked(guard),
-                Err(error) => config::read_readonly_auth(path, error),
-            };
-            if let Ok(value) = value {
-                let mut current = Keys::parse(&value);
+        // Serialize a read and its publication, including the read-only store
+        // path. A caller that times out can still use the last complete result.
+        let refresh = async {
+            let _reader = self.reader.lock().await;
+            if let Ok(mut current) = Keys::load_path_async(path).await {
                 current.entries.retain(|provider, _| provider == PROVIDER);
-                *self.0.lock().expect("Copilot listing snapshot") = Some(current);
+                *self.current.lock().expect("Copilot listing snapshot") = Some(current);
             }
-        }
-
-        let snapshot = self.0.lock().expect("Copilot listing snapshot");
+        };
+        let _ = tokio::time::timeout(LOCK_WAIT, refresh).await;
+        let snapshot = self.current.lock().expect("Copilot listing snapshot");
         if let Some(snapshot) = snapshot.as_ref() {
             if let Some(entry) = snapshot.entries.get(PROVIDER) {
                 keys.entries.insert(PROVIDER.into(), entry.clone());
@@ -1277,6 +1274,39 @@ mod tests {
         snapshot.refresh_keys(&path, &mut keys).await;
         std::fs::set_permissions(dir.path(), original).unwrap();
         assert_eq!(keys.available_model_ids(&provider, provider.default_endpoint()).unwrap(), ["after"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copilot_listing_has_one_wait_budget_for_read_and_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let endpoint = provider.default_endpoint();
+        let snapshot = CopilotListingSnapshot::default();
+        let subscriber = snapshot.clone();
+        let saved = Keys::parse(&json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": ["last-readable"]
+            }
+        }));
+        let mut keys = Keys::default();
+        std::fs::write(&path, "{}").unwrap();
+
+        // Pause another listing between its read and publication. This
+        // subscriber cannot publish out of order or wait a second time.
+        let reader = snapshot.reader.lock().await;
+        *snapshot.current.lock().unwrap() = Some(saved);
+        let start = tokio::time::Instant::now();
+        subscriber.refresh_keys(&path, &mut keys).await;
+        assert!((100..=101).contains(&start.elapsed().as_millis()));
+        assert_eq!(
+            keys.available_model_ids(&provider, endpoint).unwrap(),
+            ["last-readable"]
+        );
+        drop(reader);
+        subscriber.refresh_keys(&path, &mut keys).await;
+        assert!(keys.credential(&provider, endpoint).is_none());
     }
 
     #[tokio::test]
