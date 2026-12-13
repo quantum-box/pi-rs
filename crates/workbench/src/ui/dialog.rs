@@ -24,7 +24,15 @@ pub struct Dialog {
     external_error: Option<String>,
     masked: bool,
     details: Option<String>,
+    browser_sign_in: Option<BrowserSignIn>,
 }
+
+struct BrowserSignIn {
+    authorization_url: reqwest::Url,
+    pending: bool,
+    copied: Option<bool>,
+}
+
 impl Dialog {
     pub fn validate_keys(request: &UiRequest) -> Result<()> {
         if let UiRequest::Custom { actions, .. } = request {
@@ -70,6 +78,7 @@ impl Dialog {
             external_error: None,
             masked: false,
             details: None,
+            browser_sign_in: None,
         }
     }
     pub fn secret(title: String) -> Self {
@@ -89,6 +98,45 @@ impl Dialog {
         dialog.masked = true;
         dialog.details = details;
         dialog
+    }
+
+    pub fn browser_sign_in(
+        title: String,
+        placeholder: &str,
+        authorization_url: reqwest::Url,
+    ) -> Self {
+        let mut dialog = Self::masked_input(title, placeholder, None);
+        dialog.browser_sign_in = Some(BrowserSignIn {
+            authorization_url,
+            pending: false,
+            copied: None,
+        });
+        dialog
+    }
+
+    pub fn authorization_url(&self) -> Option<&str> {
+        self.browser_sign_in
+            .as_ref()
+            .map(|sign_in| sign_in.authorization_url.as_str())
+    }
+
+    pub fn set_authorization_url_copied(&mut self, copied: bool) {
+        if let Some(sign_in) = &mut self.browser_sign_in {
+            sign_in.copied = Some(copied);
+        }
+    }
+
+    pub fn wait_for_browser_sign_in(&mut self) {
+        if let Some(sign_in) = &mut self.browser_sign_in {
+            sign_in.pending = true;
+            self.editor = Editor::default();
+        }
+    }
+
+    fn browser_sign_in_pending(&self) -> bool {
+        self.browser_sign_in
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.pending)
     }
 
     fn visible<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -138,6 +186,9 @@ impl Dialog {
         }
     }
     pub fn paste(&mut self, text: &str) {
+        if self.browser_sign_in_pending() {
+            return;
+        }
         let text = match self.request {
             UiRequest::Input { .. } => Cow::Owned(text.replace(['\r', '\n'], "")),
             UiRequest::Editor { .. } if text.contains('\r') => {
@@ -162,6 +213,9 @@ impl Dialog {
         };
         if cancel {
             return Some(UiResponse::Cancelled);
+        }
+        if self.browser_sign_in_pending() {
+            return None;
         }
         let up = keys.matches("tui.select.up", key);
         let down = keys.matches("tui.select.down", key);
@@ -297,21 +351,30 @@ impl Dialog {
         )
     }
     fn details(&self, width: usize, height: usize, color: crossterm::style::Color) -> Vec<Line> {
-        self.details.as_ref().map_or_else(Vec::new, |details| {
-            let maximum = height.saturating_sub(
-                self.heading_height(width, height) + 2 + usize::from(self.external_error.is_some()),
-            );
-            wrap(&[Span::new(details, color)], width)
-                .into_iter()
-                .take(maximum)
-                .collect()
-        })
+        self.authorization_url()
+            .or(self.details.as_deref())
+            .map_or_else(Vec::new, |details| {
+                let maximum = height.saturating_sub(
+                    self.heading_height(width, height)
+                        + 2
+                        + usize::from(self.external_error.is_some()),
+                );
+                if maximum == 0 {
+                    return Vec::new();
+                }
+                wrap(&[Span::new(details, color)], width)
+                    .into_iter()
+                    .take(maximum)
+                    .collect()
+            })
     }
     pub fn cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
-        if !matches!(
-            self.request,
-            UiRequest::Input { .. } | UiRequest::Editor { .. }
-        ) {
+        if self.browser_sign_in_pending()
+            || !matches!(
+                self.request,
+                UiRequest::Input { .. } | UiRequest::Editor { .. }
+            )
+        {
             return None;
         }
         let prefix = wrap(
@@ -361,7 +424,12 @@ impl Dialog {
             .skip(start)
             .take(heading_height)
             .collect();
-        lines.extend(self.details(width, height, theme.color("text")));
+        let details_role = if self.browser_sign_in.is_some() {
+            "accent"
+        } else {
+            "text"
+        };
+        lines.extend(self.details(width, height, theme.color(details_role)));
         let available = height
             .saturating_sub(lines.len() + 1 + usize::from(self.external_error.is_some()))
             .max(1);
@@ -409,6 +477,9 @@ impl Dialog {
                         .skip(self.selected.min(max))
                         .take(available),
                 );
+            }
+            UiRequest::Input { .. } if self.browser_sign_in_pending() => {
+                lines.push(Line::themed("Signing in…", theme, "dim"));
             }
             UiRequest::Input { placeholder, .. } if self.editor.text.is_empty() => {
                 lines.push(Line::themed(
@@ -476,7 +547,22 @@ impl Dialog {
                     .take(1),
             );
         }
-        lines.push(Line::themed(&hint, theme, "dim"));
+        let mut hint = Line::themed(&hint, theme, "dim");
+        if let Some(sign_in) = &self.browser_sign_in
+            && let Some(copy) = keys.first_binding("app.message.copy")
+        {
+            let copy = keys::binding_hint(Some(copy));
+            hint = Line::themed(&format!("{copy} copy URL"), theme, "dim");
+            if let Some(copied) = sign_in.copied {
+                let (feedback, role) = if copied {
+                    (" · Copied", "success")
+                } else {
+                    (" · Copy failed", "error")
+                };
+                hint.spans.push(Span::themed(feedback, theme, role));
+            }
+        }
+        lines.push(hint);
         lines.truncate(height);
         lines
     }

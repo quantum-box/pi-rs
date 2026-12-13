@@ -1,7 +1,49 @@
-//! Clipboard reads happen only after an explicit paste action.
-use base64::Engine;
+//! Clipboard access for explicit copy and paste actions.
+use std::io::{IsTerminal, Write};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
 use pi_rs::{Error, ImageContent, Result};
 use pi_rs_workbench::image_profile::{self, ImageResizeProfile};
+
+const OSC52_LIMIT: usize = 100_000;
+
+pub(super) fn remote_terminal() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|value| value == "1")
+}
+
+pub(super) fn copy_browser_url(url: &str) -> Result<()> {
+    let remote = remote_terminal();
+    // In an SSH session the browser and clipboard are on the terminal client.
+    if remote && emit_osc52(url) {
+        return Ok(());
+    }
+    let native = super::sessions::copy_text(url);
+    if !remote && native.is_err() && emit_osc52(url) {
+        return Ok(());
+    }
+    native
+}
+
+pub(super) fn osc52_sequence(text: &str) -> Option<String> {
+    if text.len() > OSC52_LIMIT / 4 * 3 {
+        return None;
+    }
+    Some(format!("\x1b]52;c;{}\x07", STANDARD.encode(text)))
+}
+
+pub(super) fn emit_osc52(text: &str) -> bool {
+    let stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return false;
+    }
+    osc52_sequence(text).is_some_and(|sequence| {
+        let mut stdout = stdout.lock();
+        stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok()
+    })
+}
 
 #[derive(Debug)]
 pub enum Content {
