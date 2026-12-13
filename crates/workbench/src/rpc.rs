@@ -109,7 +109,7 @@ pub(super) fn run(
     let mut received = 0usize;
     let mut startup_drain = None;
     let mut stream = super::rpc_events::Stream::default();
-    'run: loop {
+    let shutdown = 'run: loop {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(active) = &mut worker {
                 active.interrupt_shutdown();
@@ -134,9 +134,7 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
                     if request["type"] == "shutdown" {
-                        drop(worker.take());
-                        response(&request, Ok(None))?;
-                        break 'run;
+                        break 'run Some(request);
                     }
                     response(&request, Ok(None))?;
                     continue 'run;
@@ -424,9 +422,7 @@ pub(super) fn run(
             && pending_aborts.is_empty()
             && let Some(request) = pending_shutdown.take()
         {
-            drop(worker.take());
-            response(&request, Ok(None))?;
-            break;
+            break Some(request);
         }
         // Keep a following session change from replacing the discovery worker.
         if !pending_queries.is_empty() {
@@ -471,7 +467,7 @@ pub(super) fn run(
                         && pending_thinking.is_none()
                         && pending_aborts.is_empty() =>
                 {
-                    break;
+                    break None;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // Do not drop accepted model-list requests when a batch client
@@ -549,9 +545,7 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
             if request["type"] == "shutdown" {
-                drop(worker.take());
-                response(&request, Ok(None))?;
-                break;
+                break Some(request);
             }
             response(&request, Ok(None))?;
             continue;
@@ -884,9 +878,7 @@ pub(super) fn run(
                 pending_shutdown = Some(request);
                 continue;
             }
-            drop(worker.take());
-            response(&request, Ok(None))?;
-            break;
+            break Some(request);
         }
         if busy(&worker) && snapshot_command(request["type"].as_str().unwrap_or_default()) {
             let state = state_flags(&args, &worker)?;
@@ -993,8 +985,17 @@ pub(super) fn run(
             }
             (_, result) => response(&request, result)?,
         }
+    };
+    if let Some(worker) = worker {
+        // The worker handles retry cancellation before the following shutdown
+        // on its stdin. Forward replies that arrived after the last event drain.
+        for event in worker.shutdown_responses("abort_retry") {
+            emit(event)?;
+        }
     }
-    drop(worker);
+    if let Some(request) = shutdown {
+        response(&request, Ok(None))?;
+    }
     Ok(())
 }
 
@@ -3830,6 +3831,7 @@ mod tests {
             ("abort", true),
             ("set_auto_retry", false),
             ("abort_retry", true),
+            ("shutdown", false),
         ];
         // The reader has already accepted the whole batch when the switch fails.
         let drain = StartupDrain {
@@ -3858,6 +3860,10 @@ mod tests {
             if cancel {
                 assert_eq!(routed, Some(request));
                 assert!(responses.is_empty());
+            } else if command == "shutdown" {
+                assert!(routed.is_none());
+                assert!(responses.is_empty());
+                assert_eq!(pending_shutdown.as_ref(), Some(&request));
             } else {
                 assert!(routed.is_none());
                 assert_eq!(

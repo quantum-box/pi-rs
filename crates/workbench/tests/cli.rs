@@ -6414,11 +6414,12 @@ fn rpc_replacement_retry_case(live_retry: bool) {
 async fn headless_streams_delimit_retried_model_attempts() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
-    for (mode, rejects, abort_retry) in [
-        ("json", 1, false),
-        ("rpc", 1, false),
-        ("rpc", 2, false),
-        ("rpc", 1, true),
+    for (mode, rejects, abort_retry, shutdown_during_retry) in [
+        ("json", 1, false, false),
+        ("rpc", 1, false, false),
+        ("rpc", 2, false, false),
+        ("rpc", 1, true, false),
+        ("rpc", 1, true, true),
     ] {
         let check_compaction = mode == "rpc" && rejects == 1 && !abort_retry;
         let (finish_compaction, compaction_gate) = tokio::sync::oneshot::channel();
@@ -6535,10 +6536,32 @@ async fn headless_streams_delimit_retried_model_attempts() {
         let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let mut events = Vec::new();
         let mut acknowledged_abort = false;
+        let mut shutdown_responses = Vec::new();
         tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(line) = output.next_line().await.unwrap() {
                 let event: Value = serde_json::from_str(&line).unwrap();
                 let kind = event["type"].as_str().unwrap();
+                if shutdown_during_retry {
+                    if kind == "auto_retry_start" {
+                        input
+                            .take()
+                            .expect("RPC stdin")
+                            .write_all(
+                                concat!(
+                                    "{\"id\":\"switch\",\"type\":\"switch_session\",\"sessionPath\":\"target.jsonl\"}\n",
+                                    "{\"id\":\"cancel-retry\",\"type\":\"abort_retry\"}\n",
+                                    "{\"id\":\"stop\",\"type\":\"shutdown\"}\n",
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    if kind == "response" && event.get("id").is_some() {
+                        shutdown_responses.push(event);
+                    }
+                    continue;
+                }
                 if abort_retry && kind == "auto_retry_start" {
                     input
                         .as_mut()
@@ -6636,7 +6659,9 @@ async fn headless_streams_delimit_retried_model_attempts() {
         })
         .await
         .unwrap_or_else(|_| {
-            panic!("{mode} with {rejects} rejects, abort={abort_retry}: {events:?}")
+            panic!(
+                "{mode} with {rejects} rejects, abort={abort_retry}, shutdown={shutdown_during_retry}: {events:?}, {shutdown_responses:?}"
+            )
         });
         drop(input);
         assert!(
@@ -6647,6 +6672,19 @@ async fn headless_streams_delimit_retried_model_attempts() {
                 .success()
         );
         server.await.unwrap();
+
+        if shutdown_during_retry {
+            assert_eq!(
+                shutdown_responses,
+                [
+                    json!({"type":"response","id":"switch","command":"switch_session","success":false,
+                        "error":"wait for the current operation before switching sessions"}),
+                    json!({"type":"response","id":"cancel-retry","command":"abort_retry","success":true}),
+                    json!({"type":"response","id":"stop","command":"shutdown","success":true}),
+                ],
+            );
+            continue;
+        }
 
         let mut expected = vec![
             "agent_start",

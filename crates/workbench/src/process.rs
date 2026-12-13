@@ -1274,8 +1274,18 @@ fn configuration(args: &Cli) -> Value {
     })
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    pub(super) fn shutdown_responses(mut self, command: &str) -> Vec<Value> {
+        let mut responses = Vec::new();
+        self.finish(|event| {
+            if event["type"] == "response" && event["command"] == command {
+                responses.push(event);
+            }
+        });
+        responses
+    }
+
+    fn finish(&mut self, mut observe: impl FnMut(Value)) {
         if self.child.try_wait().ok().flatten().is_none() {
             let force = self.prompt_shutdown
                 || TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
@@ -1303,13 +1313,21 @@ impl Drop for Worker {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-        for event in self.events.try_iter().chain(self.pending_events.drain(..)) {
+        for event in self.pending_events.drain(..).chain(self.events.try_iter()) {
             if event["type"] == "selection_shutdown_warning"
                 && let Some(message) = event["message"].as_str()
             {
                 eprintln!("Extension selection notifications: {message}");
+            } else {
+                observe(event);
             }
         }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.finish(drop);
     }
 }
 
@@ -1411,28 +1429,15 @@ mod tests {
         );
     }
     use clap::Parser;
+
     #[cfg(unix)]
-    #[test]
-    fn rpc_transition_wait_and_worker_shutdown_respond_to_cancellation() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-        use std::time::{Duration, Instant};
-        let root = tempfile::tempdir().unwrap();
-        let mut args = super::Cli::parse_from(["pi"]);
-        args.session = root.path().join("session.jsonl");
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+    fn test_worker(
+        args: &super::Cli,
+        mut child: super::Child,
+        events: super::Receiver<super::Value>,
+    ) -> super::Worker {
         let stdin = child.stdin.take();
-        let (sender, events) = mpsc::channel();
-        let mut worker = super::Worker {
+        super::Worker {
             compacting: false,
             bashing: false,
             steering_mode: pi_rs::QueueMode::All,
@@ -1466,7 +1471,73 @@ mod tests {
             trusted: args.trusted,
             readers: Vec::new(),
             refresh_barrier: tempfile::NamedTempFile::new().unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_shutdown_collects_late_retry_response_once() {
+        use super::{BufRead, BufReader, Command, Stdio, Value, json, mpsc};
+
+        let args = super::Cli::parse_from(["pi", "--offline"]);
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                r#"read -r abort && read -r shutdown || exit 1
+case "$abort" in *'"type":"abort_retry"'*) ;; *) exit 1 ;; esac
+case "$shutdown" in *'"type":"shutdown"'*) ;; *) exit 1 ;; esac
+printf '%s\n' '{"type":"agent_settled","aborted":true}' \
+    '{"type":"response","command":"abort_retry","id":"late","success":true}'
+"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let (sender, events) = mpsc::channel();
+        let early = json!({"type":"response","command":"abort_retry","id":"early","success":true});
+        sender.send(early.clone()).unwrap();
+        let mut worker = test_worker(&args, child, events);
+        worker.readers.push(std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let event = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+                sender.send(event).unwrap();
+            }
+        }));
+
+        assert_eq!(worker.drain_events(), [early]);
+        worker
+            .send(json!({"type":"abort_retry","id":"late"}))
+            .unwrap();
+        // The fixture produces the late reply only after reading shutdown.
+        assert_eq!(
+            worker.shutdown_responses("abort_retry"),
+            [json!({"type":"response","command":"abort_retry","id":"late","success":true})]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_transition_wait_and_worker_shutdown_respond_to_cancellation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
         };
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.session = root.path().join("session.jsonl");
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (sender, events) = mpsc::channel();
+        let mut worker = test_worker(&args, child, events);
         worker.rpc_pending_submission = Some(1);
         worker.observe_rpc_settlement(2);
         assert!(worker.operation_busy());
