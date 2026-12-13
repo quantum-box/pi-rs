@@ -142,7 +142,7 @@ fn validate_file_url_path(path: &str, windows: bool) -> Result<()> {
     pi_rs_file_url::validate_path(path, windows).map_err(Error::Config)
 }
 
-pub(super) fn resolve(root: &Path, input: &Path) -> PathBuf {
+pub fn resolve(root: &Path, input: &Path) -> PathBuf {
     let absolute = if input.is_absolute() {
         input.to_path_buf()
     } else {

@@ -2024,8 +2024,8 @@ fn resolve_markdown_link<'a>(href: &'a str, cwd: Option<&Path>) -> Option<Cow<'a
     if file.is_empty() {
         return None;
     }
-    let path = crate::coding_paths::normalize_plain(&file).ok()?;
-    let path = crate::coding_paths::resolve(cwd, &path);
+    let path = pi_rs_workbench::normalize_path(&file).ok()?;
+    let path = pi_rs_workbench::resolve_local_path(cwd, &path);
     if !path.exists() {
         return None;
     }
@@ -8168,6 +8168,7 @@ mod tests {
         for href in [
             "@source #1.md",
             "./@source #1.md:12",
+            "not-created/../@source #1.md:12",
             "@source #1.md:12:3",
             "@source #1.md#L12",
             "@source #1.md#L12-L14",

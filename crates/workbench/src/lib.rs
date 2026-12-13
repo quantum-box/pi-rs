@@ -20,6 +20,8 @@ mod cli_attachment_sniff;
 pub mod coding;
 pub mod coding_factories;
 mod coding_paths;
+#[doc(hidden)]
+pub use coding_paths::resolve as resolve_local_path;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use coding_paths::windows_shell_path;
