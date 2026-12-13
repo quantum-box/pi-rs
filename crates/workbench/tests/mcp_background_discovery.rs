@@ -92,6 +92,16 @@ fn mcp_dispatch_deadline_preserves_other_advertised_tool_calls() {
 }
 
 #[test]
+fn mcp_published_tool_call_completes_during_a_stalled_catalog_recheck() {
+    run_fixture("stalled-recheck-call");
+}
+
+#[test]
+fn mcp_sign_out_closes_a_stalled_catalog_recheck() {
+    run_fixture("stalled-recheck-sign-out");
+}
+
+#[test]
 fn mcp_invalid_tool_search_does_not_wait_for_pending_discovery() {
     run_fixture("invalid-search");
 }

@@ -948,6 +948,7 @@ impl Runtime {
         }
         let disconnect = self.prepare_mcp_disconnect(&catalog, name)?;
         pi_rs_workbench::mcp_auth::logout(name, url).await?;
+        catalog.stop_startup(name);
         self.mcp_sign_in.retain(|pending| pending != name);
         self.mcp_auth_required
             .entry(name.into())
@@ -956,8 +957,12 @@ impl Runtime {
                 config: config.clone(),
                 challenge: None,
             });
-        if let Some(disconnect) = disconnect {
+        if let Some(mut disconnect) = disconnect {
+            let server = disconnect.old.take();
             self.apply_mcp_disconnect(&catalog, disconnect);
+            if let Some(server) = server {
+                server.close().await;
+            }
         }
         Ok(())
     }
@@ -1920,7 +1925,11 @@ impl LiveMcpCatalog {
         let poll = if let Some(mut poll) = deferred {
             if poll.task.is_finished() {
                 if let Ok(Ok(refreshed)) = (&mut poll.task).await {
-                    return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
+                    let refreshed = refreshed.map_or_else(|| server.clone(), Arc::new);
+                    // A tool may have rebound the service while this poll was in flight.
+                    if refreshed.catalog_is_current().await {
+                        return Ok(refreshed);
+                    }
                 }
                 McpCatalogPoll::start(server)
             } else {

@@ -976,6 +976,14 @@ impl McpExtension {
             .map(Some)
     }
 
+    /// Check whether a background refresh still describes the current service.
+    pub async fn catalog_is_current(&self) -> bool {
+        let service = self.connection.service.lock().await;
+        !self.is_retired()
+            && !service.is_closed()
+            && Arc::ptr_eq(&self.catalog.signal, &service.service().catalog)
+    }
+
     /// Rebuild the local declarations from the last catalog without restarting the server.
     pub fn with_exposure(&self, exposure: String) -> Self {
         Self::from_catalog(
@@ -989,17 +997,21 @@ impl McpExtension {
         let name = &connection.name;
         let timeout = connection.timeout;
         let service = connection.service.lock().await;
-        let info = service.peer_info();
+        let peer = service.peer().clone();
+        let info = peer.peer_info();
         let signal = service.service().catalog.clone();
         // A notification received during discovery leaves this snapshot dirty.
         let revision = signal.revision.load(Ordering::SeqCst);
+        // Use the peer for the read-only request so a slow listing does not block
+        // tool calls or transport shutdown.
+        drop(service);
         let definitions = if info
             .as_ref()
             .is_some_and(|info| info.capabilities.tools.is_some())
         {
-            let service = &*service;
+            let peer = &peer;
             let listing = all_pages("tools/list", |params| async move {
-                let result = service.list_tools(Some(params)).await?;
+                let result = peer.list_tools(Some(params)).await?;
                 Ok((result.tools, result.next_cursor))
             });
             tokio::time::timeout(timeout, listing)
@@ -1024,7 +1036,6 @@ impl McpExtension {
                 .is_some_and(|info| info.capabilities.prompts.is_some()),
             instructions: info.and_then(|info| info.instructions.clone()),
         });
-        drop(service);
         Ok(Self::from_catalog(connection, catalog, exposure))
     }
 

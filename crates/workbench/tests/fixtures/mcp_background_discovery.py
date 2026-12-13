@@ -1,6 +1,7 @@
 """Gate a real stdio handshake or tool listing while pi uses a loopback model."""
 
 from contextlib import contextmanager
+import hashlib
 import http.server
 import json
 import os
@@ -871,6 +872,158 @@ def check_startup_auth_notice(cli):
                     worker.reader.join()
 
 
+def check_stalled_catalog_recheck(cli, sign_out):
+    closed = threading.Event()
+    called = threading.Event()
+    list_count = 0
+    tool = "mcp__fixture__hello"
+    greeting = "published MCP tool result"
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def reply(self, status, result=None):
+            body = json.dumps(result).encode() if result is not None else b""
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            assert self.path == "/metadata", self.path
+            self.reply(200, {
+                "issuer": base,
+                "authorization_endpoint": base + "/authorize",
+                "token_endpoint": base + "/token",
+                "response_types_supported": ["code"],
+                "token_endpoint_auth_methods_supported": ["none"],
+            })
+
+        def do_POST(self):
+            nonlocal list_count
+            assert self.path == "/mcp", self.path
+            if sign_out:
+                assert self.headers.get("Authorization") == "Bearer fixture-token"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            if method == "initialize":
+                result = {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }
+            elif method == "tools/list":
+                list_count += 1
+                if list_count == 2:
+                    # Withhold the first recheck response until the client cancels the POST.
+                    self.connection.settimeout(20)
+                    (root / "gated").touch()
+                    try:
+                        if self.connection.recv(1) == b"":
+                            closed.set()
+                    except ConnectionResetError:
+                        closed.set()
+                    except TimeoutError:
+                        pass
+                    return
+                result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+            elif method == "tools/call":
+                assert request["params"]["name"] == "hello", request
+                called.set()
+                result = {"content": [{"type": "text", "text": greeting}]}
+            else:
+                self.reply(202)
+                return
+            self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result})
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        base = f"http://127.0.0.1:{mcp.server_port}"
+        url = base + "/mcp"
+        server = {"url": url, "oauth": sign_out, "timeout": 60, "exposure": "direct"}
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": server}}))
+        (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
+        if sign_out:
+            # A fixed local grant exercises sign-out without running an OAuth flow.
+            digest = hashlib.sha256(json.dumps(
+                ["fixture", url], separators=(",", ":"),
+            ).encode()).hexdigest()
+            credentials = root / "mcp-auth" / f"{digest}.json"
+            credentials.parent.mkdir()
+            credentials.write_text(json.dumps({
+                "generation": "113affda-52b0-4d61-9511-ff673910c778",
+                "credentials": {
+                    "client_id": "fixture-client",
+                    "token_response": {"access_token": "fixture-token", "token_type": "Bearer"},
+                },
+                "registration": {
+                    "redirect_uri": "http://127.0.0.1:1/callback",
+                    "auth_server_metadata_url": base + "/metadata",
+                },
+            }))
+
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        calls = () if sign_out else [(tool, {})]
+        try:
+            with model_fixture(root, calls=calls, wait_for_stdio=True) as (endpoint, requests, _, _, _):
+                args = command(cli, root, endpoint) + [
+                    "--terminal-managed-worker", "--model-timeout-secs", "2",
+                    "--tool-timeout-secs", "1", "--session", str(root / "session.jsonl"), "serve",
+                ]
+                with subprocess.Popen(
+                    args, cwd=root, env=subprocess_env(), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                ) as process:
+                    worker = Worker(process)
+                    try:
+                        worker.expect("backend_ready")
+                        worker.send(type="prompt", content="Use the fixture model")
+                        wait_for(root / "gated", 5)
+                        assert worker.expect("agent_settled")["success"]
+                        assert tool in offered(requests[0][1]), requests
+                        assert not closed.is_set(), "the fixture recheck ended before verification"
+
+                        if sign_out:
+                            worker.send(type="mcp_status", inspect=True)
+                            worker.reply(worker.dialog("MCP servers"), "fixture")
+                            title = "MCP server · fixture"
+                            worker.reply(worker.dialog(title), "sign-out")
+                            detail = worker.dialog(title)
+                            assert "Signed out" in json.dumps(detail), detail
+                            assert "needs sign-in" in json.dumps(detail), detail
+                            assert closed.wait(2), "sign-out left the recheck request open"
+                            assert not credentials.exists()
+                            worker.reply(detail, "back")
+                            worker.reply(worker.dialog("MCP servers"), None)
+                            assert worker.expect("agent_settled")["success"]
+                            worker.send(type="prompt", content="Answer after sign-out")
+                            assert worker.expect("agent_settled")["success"]
+                            assert len(requests) == 2 and tool not in offered(requests[1][1]), requests
+                        else:
+                            assert called.is_set(), "the published tool was never sent to the server"
+                            assert len(requests) == 2, requests
+                            assert any(
+                                message.get("role") == "tool" and greeting in json.dumps(message)
+                                for message in requests[1][1]["messages"]
+                            ), requests
+
+                        process.stdin.close()
+                        assert process.wait(timeout=5) == 0
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                        worker.reader.join()
+        finally:
+            mcp.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--stdio":
         stdio(Path(sys.argv[2]), sys.argv[3])
@@ -887,6 +1040,8 @@ if __name__ == "__main__":
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):
             check(cli, scenario, "deferred")
+        elif scenario in ("stalled-recheck-call", "stalled-recheck-sign-out"):
+            check_stalled_catalog_recheck(cli, sign_out=scenario == "stalled-recheck-sign-out")
         elif scenario == "startup-auth-notice":
             check_startup_auth_notice(cli)
         elif scenario == "delayed-first-prompt":
