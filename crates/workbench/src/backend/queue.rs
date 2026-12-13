@@ -63,7 +63,6 @@ impl RpcCommands {
 type JournalReply = oneshot::Receiver<Result<()>>;
 
 pub(super) struct Processor {
-    pub commands: mpsc::Sender<Request>,
     pub inputs: mpsc::Sender<AgentInput>,
     pub active: Arc<Mutex<ControlState>>,
     pub snapshot: Arc<Mutex<SessionSnapshot>>,
@@ -500,7 +499,11 @@ impl Processor {
                 .clone();
             let (session_id, managed, states) = {
                 let session = Session::from_records(records)?;
-                (session.session_id(), session.host_binding().is_some(), session.extension_states())
+                (
+                    session.session_id(),
+                    session.host_binding().is_some(),
+                    session.extension_states(),
+                )
             };
             let event = InputEvent {
                 text: message.input.content,
@@ -509,13 +512,15 @@ impl Processor {
                 streaming_behavior: streaming.then_some(message.input.kind),
             };
             let prepared = if !managed {
-                self.registry.prepare_queued_input(
-                    event,
-                    &states,
-                    self.inputs.clone(),
-                    session_id,
-                    pi_rs::CancellationToken::new(),
-                ).await?
+                self.registry
+                    .prepare_queued_input(
+                        event,
+                        &states,
+                        self.inputs.clone(),
+                        session_id,
+                        pi_rs::CancellationToken::new(),
+                    )
+                    .await?
             } else {
                 self.registry.prepare_input(event, &states).await?
             };
@@ -545,87 +550,61 @@ impl Processor {
         preflight: Option<Arc<RpcPromptPreflight>>,
     ) {
         let input_id = message.input.id;
+        let tracked = preflight.is_some();
+        let (reply, receiver) = oneshot::channel();
         let delivery = {
             let mut state = self.active.lock().expect("worker control");
-            if state.token.is_some() || state.queued > 0 {
-                let (reply, receiver) = oneshot::channel();
-                self.inputs
-                    .try_send(AgentInput::Enqueue { message, reply })
-                    .map(|()| {
-                        let tracked = preflight.is_some();
-                        if let Some(preflight) = preflight {
-                            state.rpc_queue_preflights.insert(input_id, preflight);
-                        }
-                        Some((receiver, tracked))
-                    })
-                    .map_err(|_| queue_full())
-            } else {
-                self.commands
-                    .try_send(Request::QueueInput {
-                        message,
-                        command: command.clone(),
-                        id: id.clone(),
-                        prompt_operation: None,
-                        preflight,
-                    })
-                    .map(|()| None)
-                    .map_err(|_| queue_full())
-            }
-        };
-        match delivery {
-            Ok(Some((receiver, tracked))) => {
-                let active = self.active.clone();
-                tokio::spawn(async move {
-                    let result = receiver
-                        .await
-                        .map_err(|_| channel_closed())
-                        .and_then(|result| result)
-                        .map(|()| json!({"disposition":"queued"}));
-                    if tracked {
-                        active
-                            .lock()
-                            .expect("worker control")
-                            .rpc_queue_preflights
-                            .remove(&input_id);
+            self.inputs
+                .try_send(AgentInput::Enqueue { message, reply })
+                .map(|()| {
+                    if let Some(preflight) = preflight {
+                        state.rpc_queue_preflights.insert(input_id, preflight);
                     }
-                    control_response(&command, id, result);
-                });
-            }
-            Ok(None) => {}
-            Err(error) => control_response(&command, id, Err(error)),
+                })
+        };
+        if delivery.is_err() {
+            control_response(&command, id, Err(queue_full()));
+            return;
         }
+        let active = self.active.clone();
+        tokio::spawn(async move {
+            let result = receiver
+                .await
+                .map_err(|_| channel_closed())
+                .and_then(|result| result)
+                .map(|()| json!({"disposition":"queued"}));
+            if tracked {
+                active
+                    .lock()
+                    .expect("worker control")
+                    .rpc_queue_preflights
+                    .remove(&input_id);
+            }
+            control_response(&command, id, result);
+        });
     }
 
     fn clear(&self, id: Option<Value>) {
+        // A settled operation can still have unacknowledged enqueues in inputs.
+        // Use the same FIFO for enqueues and clears across that boundary.
+        let (reply, receiver) = oneshot::channel();
         let delivery = {
-            let state = self.active.lock().expect("worker control");
-            if state.token.is_none() && state.queued == 0 {
-                self.commands
-                    .try_send(Request::ClearQueue { id: id.clone() })
-                    .map(|()| None)
-                    .map_err(|_| queue_full())
-            } else {
-                let (reply, receiver) = oneshot::channel();
-                self.inputs
-                    .try_send(AgentInput::ClearQueue { reply })
-                    .map(|()| Some(receiver))
-                    .map_err(|_| queue_full())
-            }
+            // Keep clear ordered with active command batch admission.
+            let _state = self.active.lock().expect("worker control");
+            self.inputs.try_send(AgentInput::ClearQueue { reply })
         };
-        match delivery {
-            Ok(Some(receiver)) => {
-                tokio::spawn(async move {
-                    let result = receiver
-                        .await
-                        .map_err(|_| channel_closed())
-                        .and_then(|result| result)
-                        .map(clear_payload);
-                    control_response("clear_queue", id, result);
-                });
-            }
-            Ok(None) => {}
-            Err(error) => control_response("clear_queue", id, Err(error)),
+        if delivery.is_err() {
+            control_response("clear_queue", id, Err(queue_full()));
+            return;
         }
+        tokio::spawn(async move {
+            let result = receiver
+                .await
+                .map_err(|_| channel_closed())
+                .and_then(|result| result)
+                .map(clear_payload);
+            control_response("clear_queue", id, result);
+        });
     }
 
     fn set_label(&self, target: u64, label: Option<String>, id: Option<Value>) {
@@ -690,7 +669,14 @@ impl Processor {
                             &mut |event| crate::observe(event, trace),
                             false,
                             |usage, scope| async move {
-                                AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                                AgentInput::request_usage(
+                                    inputs,
+                                    usage,
+                                    Some(session_id),
+                                    &scope,
+                                    None,
+                                )
+                                .await
                             },
                         )
                         .await;
@@ -757,7 +743,7 @@ impl Processor {
     }
 }
 
-pub(super) fn clear_payload(messages: Vec<QueuedMessage>) -> Value {
+fn clear_payload(messages: Vec<QueuedMessage>) -> Value {
     let steering: Vec<_> = messages
         .iter()
         .filter(|message| message.input.kind == InputKind::Steer)
@@ -898,7 +884,6 @@ mod tests {
         registry.register(Arc::new(ProbeCommand)).unwrap();
         let (inputs, receive) = mpsc::channel(2);
         let processor = Arc::new(Processor {
-            commands: mpsc::channel(1).0,
             inputs,
             active: Arc::new(Mutex::new(control)),
             snapshot: Arc::new(Mutex::new(SessionSnapshot::new(
@@ -915,6 +900,76 @@ mod tests {
             trace: false,
         });
         (processor, receive)
+    }
+
+    #[tokio::test]
+    async fn idle_clear_follows_enqueue_waiting_for_its_journal_reply() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut args = <super::super::Cli as clap::Parser>::parse_from(["pi"]);
+        args.session = root.path().join("session.jsonl");
+        let session = Session::open(&args.session).unwrap();
+        let (processor, mut queued) = probe_processor(
+            &session,
+            ControlState {
+                token: Some(CancellationToken::new()),
+                ..Default::default()
+            },
+        );
+        drop(session);
+        let preflight = Arc::new(RpcPromptPreflight {
+            operation: Some(1),
+            handled: AtomicBool::new(false),
+        });
+        let message = |content: &str| QueuedMessage {
+            input: QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::FollowUp,
+                content: content.into(),
+            },
+            images: vec![],
+        };
+        let concurrent = message("concurrent prompt");
+        let concurrent_id = concurrent.input.id;
+        // Submit the concurrent hook's prepared input while the first hook
+        // still owns the journal. Leave the enqueue and its reply untouched.
+        processor.queue_rpc(concurrent, "prompt".into(), None, Some(preflight.clone()));
+        assert_eq!(queued.len(), 1);
+
+        processor.active.lock().unwrap().token = None;
+        preflight.handled.store(true, Ordering::Release);
+        processor.clear(None);
+        let enqueue = queued.try_recv().unwrap();
+        let fresh = message("after clear");
+        let fresh_id = fresh.input.id;
+        processor.queue_rpc(fresh, "follow_up".into(), None, None);
+
+        let clear = queued
+            .try_recv()
+            .expect("idle clear must follow the earlier enqueue");
+        assert!(matches!(clear, AgentInput::ClearQueue { .. }));
+        let fresh = queued.try_recv().unwrap();
+        let mut resume_inputs = std::collections::HashSet::new();
+        assert_eq!(
+            super::super::apply_idle_inputs(
+                &args,
+                &processor.snapshot,
+                &processor.active,
+                [enqueue, clear, fresh],
+                &mut resume_inputs,
+            )
+            .unwrap(),
+            (false, None)
+        );
+        assert_eq!(resume_inputs, [concurrent_id].into_iter().collect());
+        let session = Session::snapshot(&args.session).unwrap();
+        assert!(session.records().iter().any(|record| {
+            matches!(&record.event, pi_rs::Event::InputQueueCleared { ids } if ids == &[concurrent_id])
+        }));
+        let queued = session.queued_inputs();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].input.id, fresh_id);
     }
 
     #[tokio::test]
@@ -1040,7 +1095,10 @@ mod tests {
                 .clone();
             let admission = run.scope.admit(run.id).unwrap();
             let (processor, mut receive) = probe_processor(&session, control);
-            let (command, arguments) = processor.registry.resolve_extension_command(prompt).unwrap();
+            let (command, arguments) = processor
+                .registry
+                .resolve_extension_command(prompt)
+                .unwrap();
             let arguments = arguments.to_owned();
             let (respond, mut response) = oneshot::channel();
             let commands = processor.rpc_commands.clone();
@@ -1059,7 +1117,10 @@ mod tests {
             let AgentInput::ApplyExtensionCommand { command, reply } = input else {
                 panic!("unexpected journal input for {prompt}");
             };
-            assert!(receive.is_empty(), "unexpected second journal input for {prompt}");
+            assert!(
+                receive.is_empty(),
+                "unexpected second journal input for {prompt}"
+            );
 
             // The owner has taken the input but its write is still in progress
             // when the parent ends the shutdown grace period.
@@ -1093,7 +1154,11 @@ mod tests {
                 .expect("shutdown did not finish after the journal replied");
             let result = response.try_recv().unwrap().unwrap();
             if write_succeeds {
-                assert_eq!(result.unwrap(), json!({"disposition":"handled"}), "{prompt}");
+                assert_eq!(
+                    result.unwrap(),
+                    json!({"disposition":"handled"}),
+                    "{prompt}"
+                );
             } else {
                 assert!(
                     matches!(result, Err(Error::Session(message)) if message == "probe journal write failed"),

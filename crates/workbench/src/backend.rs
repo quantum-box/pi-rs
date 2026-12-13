@@ -1508,7 +1508,12 @@ async fn run_worker(
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
                     }
-                }, if !resume_inputs.is_empty() || !post_run_inputs.is_empty() => {
+                }, if queued.is_empty() && (!resume_inputs.is_empty() || !post_run_inputs.is_empty()) => {
+                    // A clear can arrive after select evaluates the guard.
+                    // Apply pending inputs before choosing a continuation.
+                    if !queued.is_empty() {
+                        continue;
+                    }
                     // A clear or an intervening turn can consume the inputs
                     // that requested this continuation before we select it.
                     let mut scheduled = std::mem::take(&mut resume_inputs);
@@ -1766,39 +1771,6 @@ async fn run_worker(
             share_ready.send_replace(true);
             continue;
         }
-        let request = match request {
-            Request::QueueInput {
-                message,
-                command,
-                id,
-                preflight,
-                ..
-            } => {
-                let input_id = message.input.id;
-                let result = apply_idle_queue(&args, &snapshot, AgentInput::from(message))
-                    .map(|()| json!({"disposition":"queued"}));
-                if result.is_ok()
-                    && preflight.is_some_and(|preflight| preflight.handled.load(Ordering::Acquire))
-                {
-                    resume_inputs.insert(input_id);
-                }
-                control_response(&command, id, result);
-                continue;
-            }
-            Request::ClearQueue { id } => {
-                let (reply, mut receiver) = tokio::sync::oneshot::channel();
-                let result = apply_idle_queue(&args, &snapshot, AgentInput::ClearQueue { reply })
-                    .and_then(|()| {
-                        receiver
-                            .try_recv()
-                            .map_err(|_| Error::Config("queue control channel closed".into()))?
-                    })
-                    .map(queue::clear_payload);
-                control_response("clear_queue", id, result);
-                continue;
-            }
-            request => request,
-        };
         post_run_inputs.clear();
         let idle_callback_operation = matches!(
             &request,
@@ -3267,7 +3239,6 @@ fn read_requests(
         || registry.has_resource_discovery_hooks()
         || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
-        commands: commands.clone(),
         inputs,
         active: active.clone(),
         snapshot: snapshot.clone(),

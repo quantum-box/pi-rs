@@ -1957,6 +1957,13 @@ fn explicit_queued_input_does_not_resume_a_handled_prompt() {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn clearing_a_concurrent_prompt_does_not_start_a_new_follow_up() {
+    for concurrent_hook_finishes_first in [false, true] {
+        clear_concurrent_prompt(concurrent_hook_finishes_first);
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn clear_concurrent_prompt(concurrent_hook_finishes_first: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", true);
@@ -1976,17 +1983,43 @@ fn clearing_a_concurrent_prompt_does_not_start_a_new_follow_up() {
         "follow-up-started",
         Duration::from_secs(20),
     );
+    if concurrent_hook_finishes_first {
+        std::fs::write(root.join("release-follow-up"), "").unwrap();
+        // This later hook runs after the queue processor has sent the
+        // concurrent prompt's enqueue to the journal owner.
+        rpc.send(json!({"type":"steer","id":"barrier","message":"barrier"}));
+        assert_eq!(rpc.response("barrier")["data"]["disposition"], "handled");
+    }
     std::fs::write(root.join("release-first"), "").unwrap();
     assert_eq!(rpc.response("first")["data"]["disposition"], "handled");
     while rpc.next()["type"] != "agent_settled" {}
-    std::fs::write(root.join("release-follow-up"), "").unwrap();
-    assert_eq!(rpc.response("concurrent")["data"]["disposition"], "queued");
+    if !concurrent_hook_finishes_first {
+        std::fs::write(root.join("release-follow-up"), "").unwrap();
+    }
 
     rpc.send(json!({"type":"clear_queue","id":"clear"}));
-    assert_eq!(
-        rpc.response("clear")["data"]["followUp"],
-        json!(["follow-up"])
-    );
+    let mut queued = false;
+    let mut cleared = false;
+    while !queued || !cleared {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["type"] != "response" {
+            continue;
+        }
+        match event["id"].as_str() {
+            Some("concurrent") => {
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                queued = true;
+            }
+            Some("clear") => {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["followUp"], json!(["follow-up"]), "{event}");
+                cleared = true;
+            }
+            _ => {}
+        }
+    }
     rpc.send(json!({"type":"follow_up","id":"fresh","message":"after clear"}));
     assert_eq!(rpc.response("fresh")["data"]["disposition"], "queued");
     std::fs::write(root.join("release-queue-resume"), "").unwrap();
