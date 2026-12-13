@@ -3776,10 +3776,11 @@ A standalone edit waits for the frontend to flush preview rows to the visible
 transcript or to regular terminal scrollback. Regular mode flushes a fresh
 preview even if its rows match rows already in scrollback. During normal
 fullscreen transcript display, the frame shifts to an awaiting preview if
-later planned calls would otherwise push it out of view. If the diff exceeds
-the viewport, the live frame shows a numbered excerpt including both additions
-and deletions when present. The 50 KiB preview limit also retains both kinds of
-changes when present. The user's scroll position is preserved. A picker,
+later planned calls would otherwise push it out of view. The frame reserves
+transcript rows for diffs, error diagnostics, and omission notices. If the diff
+exceeds the viewport, the live frame shows a numbered excerpt including both
+additions and deletions when present. The 50 KiB preview limit also retains both
+kinds of changes when present. The user's scroll position is preserved. A picker,
 dialog, or active fullscreen transcript search lets a covered edit proceed
 after the frontend draws the current view. Fresh scrollback rows can still show
 the preview in regular mode. If the frontend does not respond within two seconds,
@@ -3818,9 +3819,11 @@ redirected by an authorization hook with both standard and custom headings.
 These fixtures suppress the final diff so the displayed diff comes from the
 preview. In both terminal modes, the result-only renderer fixture observes the
 live error before releasing the result hook, then checks for a single settled
-diagnostic. The fullscreen picker test serves a local model list while
-the fixture holds the tool calls, then verifies that both a standalone edit
-and a short-deadline Codemode edit finish with the picker open.
+diagnostic. A seven-row fullscreen fixture keeps a two-line draft visible during
+a failed match and verifies that the edit proceeds after the diagnostic frame
+without a preview timeout. The fullscreen picker test serves a local model list
+while the fixture holds the tool calls, then verifies that both a standalone
+edit and a short-deadline Codemode edit finish with the picker open.
 A worker protocol check holds the frame acknowledgement to verify that the
 file has not changed and that cancellation prevents mutation.
 

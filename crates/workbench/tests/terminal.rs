@@ -11839,6 +11839,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
+        edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft,
         edit_previews_settle_without_moving_fullscreen_search,
         invalid_utf8_edit_preview_error_is_shown_once,
         regular_edit_preview_reaches_scrollback_under_settings,
@@ -12322,6 +12323,91 @@ fn oversized_edit_preview_shows_both_sides_in_short_fullscreen() {
         live && settled
     });
     assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+    server.join().unwrap();
+}
+
+fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
+    use serde_json::json;
+
+    const WIDTH: u16 = 140;
+    const DIAGNOSTIC: &str = "Could not find the exact text in sample.txt. The old text must match exactly including all whitespace and newlines.";
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, "original\n").unwrap();
+
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({"path":"sample.txt","oldText":"missing","newText":"unused"})],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "fullscreen", "--no-session"]);
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, WIDTH, 7);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("pi v"))
+    });
+    master.write_all(b"edit the sample\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "the blocked model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+
+    master
+        .write_all(b"\x1b[200~first draft line\nsecond draft line\x1b[201~")
+        .unwrap();
+    let has_draft =
+        |text: &str| text.contains("first draft line") && text.contains("second draft line");
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| has_draft(&completion_terminal_text(frame)))
+    });
+    release.send(()).unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the full edit diagnostic alongside both draft lines in the seven-row frame",
+        |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                has_draft(&plain)
+                    && plain.contains(DIAGNOSTIC)
+                    && !plain.contains("Edit preview omitted:")
+                    && !plain.contains("Edit fixture finished")
+            })
+        },
+        String::new,
+    );
+
+    // Keep the terminal short through the follow-up. A missed acknowledgement
+    // would leave an omission notice in the settled transcript after resizing.
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the follow-up model response while the terminal is still seven rows",
+        |_| server.is_finished(),
+        String::new,
+    );
+    resize_widget_terminal(&master, &process, 32, WIDTH);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(!plain.contains("Edit preview omitted:"), "{plain}");
+            assert_eq!(plain.matches(DIAGNOSTIC).count(), 1, "{plain}");
+            assert!(has_draft(&plain), "{plain}");
+            true
+        })
+    });
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
     server.join().unwrap();
 }
 

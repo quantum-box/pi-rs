@@ -5508,10 +5508,11 @@ render_call_id: None,
         let dialog = self.dialog().is_some();
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
+        // Errors and omission notices also need visible rows before acknowledgement.
         let previewing = !modal && !searching && self.lines.iter().any(|entry| {
             matches!(entry, Entry::Tool { finished: false, parts, .. }
                 if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
-                    is_error: false, omitted: false, awaiting_frame: Some(_), ..
+                    awaiting_frame: Some(_), ..
                 })))
         });
         let min_body = if searching {
