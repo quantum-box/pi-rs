@@ -289,6 +289,16 @@ pub struct Placement {
     offset: usize,
 }
 
+impl PartialEq for Placement {
+    fn eq(&self, other: &Self) -> bool {
+        self.image.id == other.image.id
+            && self.columns == other.columns
+            && self.column == other.column
+            && self.rows == other.rows
+            && self.offset == other.offset
+    }
+}
+
 impl Placement {
     pub fn intersects(&self, row: usize, rows: &Range<usize>, columns: &Range<usize>) -> bool {
         let top = row.saturating_sub(self.offset);
@@ -299,6 +309,14 @@ impl Placement {
             && top < rows.end
             && columns.start < self.column + self.columns
             && self.column < columns.end
+    }
+}
+
+/// Keep a scrollback boundary out of the middle of an image.
+pub fn history_boundary(lines: &[Line], end: usize) -> usize {
+    match lines.get(end).and_then(|line| line.image.as_ref()) {
+        Some(placement) => end.saturating_sub(placement.offset),
+        None => end,
     }
 }
 
@@ -488,6 +506,20 @@ impl Renderer {
     ) -> std::io::Result<()> {
         self.paint_region(line, out, row, available_rows, 2)
     }
+    pub fn paint_history(
+        &mut self,
+        line: &Line,
+        out: &mut impl Write,
+        screen_rows: usize,
+    ) -> std::io::Result<()> {
+        let available_rows = if self.protocol == Some(Protocol::Iterm2) {
+            screen_rows.max(1)
+        } else {
+            usize::MAX
+        };
+        self.paint_region(line, out, usize::MAX, available_rows, 1)
+    }
+
     fn paint_region(
         &mut self,
         line: &Line,
@@ -506,10 +538,18 @@ impl Renderer {
         if available_rows == 0 || self.placed.contains(&(image.id, placement_id)) {
             return Ok(());
         }
-        let iterm_rows = if row == usize::MAX {
-            if protocol == Protocol::Iterm2 && placement.offset + 1 != placement.rows {
+        let history = row == usize::MAX;
+        let iterm_rows = if history && protocol == Protocol::Iterm2 {
+            // The first reserved row may already be above the physical screen.
+            // Emit screen-sized bands from their last rows. The logical image
+            // remains a single placement for scrollback reuse.
+            let first = placement.offset / available_rows * available_rows;
+            let count = (placement.rows - first).min(available_rows);
+            if placement.offset + 1 != first + count {
                 return Ok(());
             }
+            count
+        } else if history {
             placement.rows
         } else {
             if protocol == Protocol::Iterm2 && available_rows != 1 {
@@ -572,12 +612,14 @@ impl Renderer {
                     )?;
                     write_iterm(out, &crop.data, crop.bytes, placement.columns, iterm_rows)?;
                 }
-                self.placed.insert((image.id, placement_id));
+                if !history || placement.offset + 1 == placement.rows {
+                    self.placed.insert((image.id, placement_id));
+                }
             }
         }
         // Regular placements remain in the main screen when the alternate
         // screen is entered or the placement cache is reset.
-        if row == usize::MAX || placement_id == 2 {
+        if history || placement_id == 2 {
             self.regular_image_protocol = Some(protocol);
         }
         queue!(out, RestorePosition)
@@ -1037,6 +1079,43 @@ mod tests {
         assert_eq!(visible_rows(&[line(1), line(2), Line::default()]), 2);
         assert_eq!(visible_rows(&[line(0), line(2)]), 1);
         assert_eq!(visible_rows(&[Line::default(), line(0)]), 0);
+    }
+
+    #[test]
+    fn history_keeps_images_whole_and_bounds_iterm_cursor_moves() {
+        let image = fixture();
+        let rows: Vec<_> = (0..5)
+            .map(|offset| Line {
+                image: Some(Placement {
+                    image: image.clone(),
+                    columns: 2,
+                    column: 0,
+                    rows: 5,
+                    offset,
+                }),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(history_boundary(&rows, 3), 0);
+        assert_eq!(history_boundary(&rows, 5), 5);
+
+        let mut renderer = renderer(Protocol::Iterm2);
+        let mut output = Vec::new();
+        for line in &rows {
+            renderer.paint_history(line, &mut output, 3).unwrap();
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("File=inline=1;").count(), 2);
+        assert!(output.contains("height=3;"));
+        assert!(output.contains("height=2;"));
+        assert!(output.contains("\x1b[2A"));
+        assert!(!output.contains("\x1b[4A"));
+
+        let mut repeated = Vec::new();
+        for line in &rows {
+            renderer.paint_history(line, &mut repeated, 3).unwrap();
+        }
+        assert!(repeated.is_empty());
     }
 
     #[test]

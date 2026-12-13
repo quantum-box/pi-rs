@@ -37,6 +37,7 @@ mod codex_auth;
 mod config;
 mod copilot_auth;
 mod extension_ui;
+mod google_ai_ultra_auth;
 mod http_proxy;
 mod image_policy;
 mod interactive;
@@ -396,6 +397,13 @@ struct VerifiedLocalCatalog {
     models: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelChangeMode {
+    Idle,
+    IdleWithFreshCatalog,
+    Live,
+}
+
 impl Cli {
     fn resume_requires_existing(&self) -> bool {
         self.bound_resume_paths(&self.session).is_some()
@@ -493,15 +501,41 @@ impl Cli {
     }
 
     fn llama_chat_model(&self) -> Option<&operation_models::LlamaChatModel> {
-        let endpoint = self.model_endpoint_for(&self.provider, Some(&self.model));
+        self.llama_chat_model_for(&self.provider, &self.model)
+    }
+
+    fn llama_chat_model_for(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<&operation_models::LlamaChatModel> {
         let catalog = self.llama_chat_catalog.as_ref()?;
-        catalog
-            .matches(self, &self.provider, endpoint)
-            .then(|| catalog.models.get(&self.model))
-            .flatten()
+        let endpoint = self.model_endpoint_for(provider, Some(model));
+        if catalog.matches(self, provider, endpoint) {
+            catalog.models.get(model)
+        } else {
+            None
+        }
+    }
+
+    fn uses_llama_chat_router(&self) -> bool {
+        self.provider.id() == "llama.cpp"
+            && self
+                .model_profiles
+                .llama_router(self.model_endpoint_for(&self.provider, Some(&self.model)))
+                .is_some()
     }
 
     async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_llama_chat_catalog(cache_policy).await;
+        }
+    }
+
+    async fn refresh_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
         let Some(provider) = self.model_profiles.provider("llama.cpp") else {
             return;
         };
@@ -511,10 +545,12 @@ impl Cli {
         } else {
             self.endpoint_for(&provider)
         };
-        if self.llama_chat_catalog.as_ref().is_some_and(|catalog| {
-            catalog.matches(self, &provider, endpoint)
-                && (!selected || catalog.models.contains_key(&self.model))
-        }) {
+        if !selected
+            && self
+                .llama_chat_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.matches(self, &provider, endpoint))
+        {
             return;
         }
         let probe = selected && self.allow_model_probes();
@@ -523,6 +559,30 @@ impl Cli {
                 .await
         {
             self.llama_chat_catalog = Some(catalog);
+        }
+    }
+
+    fn load_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_selected_llama_chat_catalog(cache_policy);
+        }
+    }
+
+    fn refresh_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.uses_llama_chat_router() {
+            let mut selected = self.clone();
+            if let Ok(catalog) = model_selection::discover_models(move || async move {
+                selected.refresh_llama_chat_catalog(cache_policy).await;
+                Ok(selected.llama_chat_catalog)
+            }) {
+                self.llama_chat_catalog = catalog;
+            }
         }
     }
 
@@ -633,6 +693,9 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
+        if provider.is_google_ai_ultra() {
+            return self.configured_model_credential(provider, endpoint);
+        }
         self.model_override_token(provider, endpoint)
             .map(model_auth::Credential::Literal)
             .or_else(|| self.configured_model_credential(provider, endpoint))
@@ -652,6 +715,12 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
+        if provider.is_google_ai_ultra() {
+            return (profiles.google_ai_ultra_enabled() && endpoint == provider.default_endpoint())
+                .then(|| self.model_keys.credential(provider, endpoint))
+                .flatten()
+                .cloned();
+        }
         let saved = self.model_keys.credential(provider, endpoint);
         if provider.id() == "llama.cpp"
             && let Some(expected) = profiles.llama_router(endpoint)
@@ -759,6 +828,12 @@ impl Cli {
         Option<model_auth::Credential>,
         model_profiles::RequestHeaders,
     ) {
+        if provider.is_google_ai_ultra() {
+            return (
+                self.configured_model_credential_for_profiles(profiles, provider, endpoint),
+                model_profiles::RequestHeaders::default(),
+            );
+        }
         let inline = self.model_override_token(provider, endpoint);
         let env = inline
             .is_none()
@@ -801,6 +876,23 @@ impl Cli {
             || provider.adapter(),
             |model| self.model_profiles.model_adapter(provider, model),
         );
+        let direct = if provider.is_google_ai_ultra() {
+            self.model_profiles.check_google_ai_ultra_configuration()?;
+            provider.check_google_ai_ultra_route(adapter, endpoint)?;
+            if self.model_override_token(provider, endpoint).is_some() {
+                return Err(Error::Config(
+                    "Google AI Ultra requires account sign-in. Omit the model key override.".into(),
+                ));
+            }
+            if let Some(model) = model.filter(|model| !model.is_empty())
+                && !self.model_profiles.has_model_definition(provider, model)
+            {
+                return Err(Error::Config("unknown Google AI Ultra model".into()));
+            }
+            true
+        } else {
+            direct
+        };
         let (credential, settings) =
             self.model_request_authorization(&self.model_profiles, provider, endpoint, model);
         let client = if model.is_some_and(str::is_empty)
@@ -1090,7 +1182,18 @@ impl Cli {
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
     ) -> Result<()> {
-        let selected = self.prepare_model_change(provider, model, thinking, source)?;
+        self.change_model_in_mode(provider, model, thinking, source, ModelChangeMode::Idle)
+    }
+
+    fn change_model_in_mode(
+        &mut self,
+        provider: Provider,
+        model: String,
+        thinking: Option<String>,
+        source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
+    ) -> Result<()> {
+        let selected = self.prepare_model_change(provider, model, thinking, source, mode)?;
         selected.record_model_selection(&mut selected.open_session()?)?;
         *self = selected;
         Ok(())
@@ -1102,6 +1205,7 @@ impl Cli {
         model: String,
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
@@ -1109,6 +1213,12 @@ impl Cli {
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
+        let cache = operation_models::LlamaCachePolicy::ReadWrite;
+        match mode {
+            ModelChangeMode::Idle => selected.refresh_selected_llama_chat_catalog(cache),
+            ModelChangeMode::IdleWithFreshCatalog => selected.load_selected_llama_chat_catalog(cache),
+            ModelChangeMode::Live => {}
+        }
         if thinking.is_some() {
             selected.thinking = thinking;
         } else {
@@ -1124,15 +1234,18 @@ impl Cli {
             }
             selected.apply_model_thinking_defaults();
         }
-        thinking::adjust(&mut selected);
-        let level = selected.thinking.as_deref().unwrap_or("off");
-        if previous_level != level {
-            selected
-                .selection_events
-                .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
-                    level: level.to_owned(),
-                    previous_level,
-                });
+        // The live worker refreshes router capability on the selected route.
+        if !(mode == ModelChangeMode::Live && selected.uses_llama_chat_router()) {
+            thinking::adjust(&mut selected);
+            let level = selected.thinking.as_deref().unwrap_or("off");
+            if previous_level != level {
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                        level: level.to_owned(),
+                        previous_level,
+                    });
+            }
         }
         if self.provider != selected.provider || self.model != selected.model {
             selected
@@ -1950,7 +2063,7 @@ enum Command {
     },
     /// Sign in with OAuth and save an endpoint-bound credential.
     Login {
-        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic"])]
+        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
         provider: String,
         #[arg(long)]
         device_code: bool,
@@ -1972,7 +2085,7 @@ enum Command {
     },
     /// Remove a saved provider credential.
     Logout {
-        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic"])]
+        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
         provider: String,
     },
     Run {
@@ -2402,6 +2515,17 @@ async fn run_cli(
             .unwrap_or_default();
         let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
         let managed_worker = matches!(args.command, Some(Command::Serve));
+        if !args.model_profiles.google_ai_ultra_enabled()
+            && (args.provider_argument.as_deref().is_some_and(|name| {
+                name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+            }) || (args.model_explicit
+                && args.provider_argument.is_none()
+                && args.model.split_once('/').is_some_and(|(name, _)| {
+                    name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+                })))
+        {
+            return Err(google_ai_ultra_auth::setup_error());
+        }
         if catalog_fallback && !managed_worker {
             if !explicit_endpoint && inline {
                 return Err(Error::Config(
@@ -2973,6 +3097,9 @@ async fn execute(
         }
         args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
             .await;
+        if args.uses_llama_chat_router() {
+            thinking::adjust(&mut args);
+        }
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {
@@ -3014,6 +3141,9 @@ async fn execute(
                     "--enterprise-url requires github-copilot".into(),
                 ));
             }
+            if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                args.model_profiles.check_google_ai_ultra_configuration()?;
+            }
             let login = auth_login::oauth(
                 &args.settings,
                 provider,
@@ -3040,6 +3170,8 @@ async fn execute(
                 xai_auth::logout().await?
             } else if provider == "kimi-coding" {
                 kimi_auth::logout().await?
+            } else if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                model_auth::remove(&Provider::google_ai_ultra())?
             } else if matches!(
                 provider.as_str(),
                 "openrouter" | "anthropic" | "github-copilot" | "openai-codex"

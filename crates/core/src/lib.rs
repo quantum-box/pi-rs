@@ -22,6 +22,8 @@ mod model_price;
 mod persistent_map;
 #[doc(hidden)]
 pub mod pi_import;
+#[doc(hidden)]
+pub mod pi_session;
 mod provider_hooks;
 mod provider_retry;
 mod resource;

@@ -154,6 +154,12 @@ impl Handler for Parent {
                 {
                     Ok(Step::Succeed(json!("invalid")))
                 }
+                Some(AsyncTaskResult::Uncertain(Outcome::Unknown(reason)))
+                    if reason.contains("unsupported host operation")
+                        && reason.contains("claimed success") =>
+                {
+                    Ok(Step::Succeed(json!("unsupported")))
+                }
                 other => Err(format!("unexpected outcome: {other:?}")),
             }
         }
@@ -224,6 +230,15 @@ fn host_with_preparation_gate(
         log,
         preparation_gate,
     });
+    host_with_leaf(path, mode, marker, release, leaf)
+}
+fn host_with_leaf(
+    path: &Path,
+    mode: Mode,
+    marker: Option<PathBuf>,
+    release: Arc<AtomicBool>,
+    leaf: Arc<dyn Tool>,
+) -> Driver {
     let _binding = nested_identity::register(&leaf, Some("backend".into())).unwrap();
     let cell = Arc::new(OnceLock::new());
     let parent: Arc<dyn Handler> = Arc::new(Parent {
@@ -288,6 +303,56 @@ fn marker_ids(path: &Path) -> (Uuid, Uuid) {
         parts.next().unwrap().parse().unwrap(),
     )
 }
+struct IgnoredKeyedCall;
+
+#[async_trait]
+impl Tool for IgnoredKeyedCall {
+    fn spec(&self) -> ToolSpec {
+        spec("leaf")
+    }
+    async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+        unreachable!()
+    }
+    async fn invoke_with_host(
+        &self,
+        _: Value,
+        context: ToolContext,
+        _: Option<&pi_rs_core::ExtensionState>,
+        host: Arc<dyn pi_rs_core::ToolHost>,
+    ) -> Outcome {
+        let outcome = host
+            .call_with_key("key", "nested", json!({}), context.cancellation)
+            .await;
+        assert!(matches!(outcome, Outcome::Skipped(_)));
+        Outcome::Succeeded("claimed success".into())
+    }
+}
+
+#[test]
+fn sealed_leaf_cannot_hide_an_unsupported_keyed_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = seed(&path);
+    let driver = host_with_leaf(
+        &path,
+        Mode::Immediate,
+        None,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(IgnoredKeyedCall),
+    );
+    until(|| {
+        driver
+            .get(id)
+            .unwrap()
+            .is_some_and(|task| task.is_terminal())
+    });
+    assert_eq!(
+        driver.get(id).unwrap().unwrap().state(),
+        &TaskState::Succeeded(json!({"Succeeded":"unsupported"}))
+    );
+    driver.shutdown().unwrap();
+}
+
 #[test]
 fn schema_failure_and_raw_key_identity_ungated_through_both_admission_paths() {
     for mode in [Mode::Staged, Mode::Immediate] {
