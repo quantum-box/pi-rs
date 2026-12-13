@@ -47,6 +47,12 @@ fn terminal_autocomplete_process() {
 }
 
 #[cfg(unix)]
+#[path = "../tests/fixtures/native_libtest.rs"]
+mod native_libtest;
+
+#[cfg(unix)]
+mod terminal_exit_order;
+#[cfg(unix)]
 mod terminal_runner;
 
 #[cfg(unix)]
@@ -74,6 +80,53 @@ fn main() {
             }
             _ => {}
         }
+    }
+
+    if let Ok(scenario) = std::env::var("PI_RS_RUNNER_SCENARIO") {
+        let cases = if scenario == "foreground" {
+            vec![("foreground_reader", native_libtest::foreground_read as fn())]
+        } else if scenario == "registration" {
+            vec![
+                (
+                    "a_registration_failure",
+                    native_libtest::registration_failure as fn(),
+                ),
+                (
+                    "b_registration_success",
+                    native_libtest::registration_success as fn(),
+                ),
+                ("c_queued", native_libtest::queued_case as fn()),
+            ]
+        } else if scenario == "order-reversed" {
+            vec![
+                ("a_failure", native_libtest::ordered_failure as fn()),
+                ("b_success", native_libtest::ordered_success as fn()),
+                ("c_queued", native_libtest::queued_case as fn()),
+            ]
+        } else if scenario == "order" {
+            vec![
+                ("a_success", native_libtest::ordered_success as fn()),
+                ("b_failure", native_libtest::ordered_failure as fn()),
+                ("c_queued", native_libtest::queued_case as fn()),
+            ]
+        } else {
+            vec![
+                ("signal_one", native_libtest::signal_worker as fn()),
+                ("signal_two", native_libtest::signal_worker as fn()),
+            ]
+        };
+        terminal_runner::run(cases);
+        return;
+    }
+    if std::env::var_os(native_libtest::FIXTURE_DIR).is_some() {
+        terminal_runner::run(vec![
+            (
+                "fail_fast_failure",
+                native_libtest::fail_after_worker_starts,
+            ),
+            ("fail_fast_worker", native_libtest::record_completion),
+        ]);
+        return;
     }
 
     let mut cases = terminal::cases();

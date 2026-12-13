@@ -5,6 +5,14 @@ const API_URL = 'https://api.n1.tachy.one/v1/ai/chat/completions';
 const OPERATOR_ID = 'tn_01kxz0ytmhnab5vh53011cwctj';
 const MODEL = 'openai/gpt-6-luna';
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const OPENAI_IMAGE_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/webp']);
+
+export function openAIImageUrl({ mimeType, data }) {
+  if (!OPENAI_IMAGE_TYPES.includes(mimeType) || typeof data !== 'string' || !data) return undefined;
+  // Reject GIF87a and GIF89a headers even if the file was renamed.
+  if (data.startsWith('R0lGODdh') || data.startsWith('R0lGODlh')) return undefined;
+  return `data:${mimeType};base64,${data}`;
+}
 
 async function readStream(response, onDelta) {
   if (!response.body) throw new Error('応答ストリームがありません');
@@ -61,6 +69,10 @@ export function createGatewayFetch({ fetchImpl, getToken, getProvider = () => 't
       throw new Error('Tachyon authentication required');
     }
     const source = await request.clone().json();
+    if (provider !== 'openai' && source.messages.some(message => message.role === 'user_with_images')) {
+      onError('画像の添付は OpenAI 接続で利用できます。');
+      throw new Error('These preview models accept text prompts');
+    }
     if (browser) {
       return new Promise((resolve, reject) => {
         const selectedModel = getBrowserModel();
@@ -86,6 +98,22 @@ export function createGatewayFetch({ fetchImpl, getToken, getProvider = () => 't
       const selectedModel = getOpenAIModel().trim();
       if (!selectedModel) { onError('OpenAI のモデル名を入力してください。'); throw new Error('OpenAI model required'); }
       const messages = source.messages.flatMap(message => {
+        if (message.role === 'user_with_images') {
+          if (typeof message.content !== 'string' || !Array.isArray(message.images) || !message.images.length) {
+            onError('添付画像の形式を確認してください。');
+            throw new Error('Invalid image prompt');
+          }
+          const content = message.content ? [{type:'input_text', text:message.content}] : [];
+          for (const image of message.images) {
+            const image_url = image && openAIImageUrl(image);
+            if (!image_url) {
+              onError('添付画像の形式を確認してください。');
+              throw new Error('Invalid image attachment');
+            }
+            content.push({type:'input_image', image_url, detail:'auto'});
+          }
+          return [{role:'user', content}];
+        }
         if (message.role === 'tool') return [{type:'function_call_output', call_id:message.call_id, output:message.content}];
         if (!['system', 'user', 'assistant'].includes(message.role) || typeof message.content !== 'string') throw new Error('テキスト会話のみ対応しています');
         if (message.role === 'assistant' && message.calls?.length) {
