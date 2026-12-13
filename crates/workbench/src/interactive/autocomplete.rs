@@ -595,10 +595,11 @@ impl DynamicAutocomplete {
         fallback: Option<AutocompleteReply>,
         command: bool,
         file_completion: FileCompletion,
+        delegated_commands: Option<AutocompleteReply>,
     ) -> bool {
         self.invalidate();
         let id = Uuid::new_v4();
-        let mut provider_fallback = fallback.clone();
+        let mut provider_fallback = fallback.clone().or(delegated_commands);
         if command
             && let Some(AutocompleteReply::Suggestions { items, .. }) = &mut provider_fallback
         {
@@ -831,12 +832,26 @@ impl View {
                     fallback.file_completion,
                 )
             });
+        let call = AutocompleteCall::GetSuggestions { draft, force };
+        // A wrapper can delegate to current-line commands even when the editor
+        // has no native slash menu for this line.
+        let delegated_commands = if fallback.is_none()
+            && !force
+            && completion_prefix(&self.editor).is_some_and(|(boundary, line)| {
+                boundary > 0 && self.editor.completion_starts_at_line(boundary) && slash_name(&line)
+            })
+        {
+            self.delegated_fallback(args, &call).map(|(reply, _)| reply)
+        } else {
+            None
+        };
         let sent = self.dynamic_autocomplete.send(
             worker,
-            AutocompleteCall::GetSuggestions { draft, force },
+            call,
             fallback,
             command,
             file_completion,
+            delegated_commands,
         );
         if let Some(pending) = &mut self.dynamic_autocomplete.pending {
             pending.refreshing_file_menu = (refresh || explicit) && refreshing_file_menu;
@@ -986,6 +1001,7 @@ impl View {
                 fallback.clone(),
                 false,
                 file_completion.clone(),
+                None,
             )
         {
             return true;
@@ -1113,7 +1129,10 @@ impl View {
         let override_reply = serde_json::from_value::<AutocompleteReply>(event["reply"].clone())
             .ok()
             .filter(|reply| reply.valid_for(&pending.call));
-        let native = override_reply.is_none() || event["native_fallback"] == true;
+        // A same-input delegation can use the combined provider even when
+        // there is no native editor fallback to restore.
+        let native = override_reply.is_none()
+            || (event["native_fallback"] == true && pending.fallback.is_some());
         let file_source = if native {
             matches!(pending.file_completion, FileCompletion::NativeSuggestions)
                 .then(|| pending.fallback.clone())

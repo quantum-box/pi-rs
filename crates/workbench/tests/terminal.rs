@@ -6026,6 +6026,52 @@ fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_
     }
 }
 
+fn same_input_next_completes_current_line_commands_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='slash-next', extension='theme-extension', triggers=['/']) is True
+    notify('Current-line completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '猫 "unfinished\n/mo':
+        assert not call['force']
+        return {'type':'next'}
+    if call['method'] == 'afterNext':
+        result = call['result']
+        assert result['prefix'] == '/mo'
+        assert result['items'][0]['value'] == 'model'
+        Path(__file__).with_name('slash-next.txt').write_text('model')
+    return None
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Current-line completion ready",
+        );
+        // Paste the first line and partial token, then trigger one natural lookup.
+        write!(master, "\x1b[200~猫 \"unfinished\n/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "<provider/model> — Select a model",
+        );
+        master.write_all(b"\tX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/model X");
+        wait_for_fixture_record(&mut master, root.path(), mode, "slash-next.txt", "model");
+    }
+}
+
 fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -13111,6 +13157,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes,
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
+        same_input_next_completes_current_line_commands_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
         delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes,
