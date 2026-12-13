@@ -5759,8 +5759,10 @@ fixture verified folding, label editing, checkout and terminal restoration.
 active agent profile. It groups resources by package and kind, including
 disabled resources. Typing filters the list by name, package, kind, or path.
 When packages share a resource file, including through symbolic links, the picker
-shows the declaration that wins at startup. The picker uses the configured theme
-in startup resource order and the configured selection keys. Space or
+shows the declaration that wins at startup. Theme edits apply to every path in
+that package that resolves to the selected theme. A disabled top-level theme
+still takes precedence over lower-priority aliases. The picker uses the configured
+theme in startup resource order and the configured selection keys. Space or
 Enter writes an individual package filter immediately. Escape or Ctrl+C closes
 the picker. Upstream uses a fixed minimum list height. The native compact view
 puts the package on each resource row. The selected row carries its package

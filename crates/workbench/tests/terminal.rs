@@ -1698,6 +1698,135 @@ fn package_config_picker_resolves_symlinked_resources_by_real_path() {
     wait_package_config_exit(process, true);
 }
 
+fn package_config_picker_toggles_all_aliases_of_the_selected_theme() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let package = workspace.join("package");
+    let themes = package.join("themes");
+    for directory in [&agent, &workspace.join(".pi"), &themes] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let original = themes.join("a.json");
+    write_package_config_theme(&original, "alias-fixture", "#19324b");
+    std::os::unix::fs::symlink(&original, themes.join("b.json")).unwrap();
+    write_package_config_theme(&themes.join("peer.json"), "alias-fixture", "#385470");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"pi":{"themes":["themes/b.json","themes/a.json","themes/peer.json"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"theme":"alias-fixture","terminal":{"trueColor":true}}"#,
+    )
+    .unwrap();
+    let project = workspace.join(".pi/settings.json");
+    std::fs::write(
+        &project,
+        r#"{"packages":[{"source":"../package","autoload":false,"themes":["+themes/a.json","themes/*.json"]}]}"#,
+    )
+    .unwrap();
+    let patterns = || {
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+        settings["packages"][0]["themes"].clone()
+    };
+
+    let mut command = package_config_command(&workspace, &agent);
+    command.args(["--local", "--approve"]);
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] a.json")
+            && plain.contains("[x] peer.json")
+            && !plain.contains("b.json")
+            && frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b" ").unwrap();
+    let shows_unload = |frame: &str| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [-] b.json")
+            && plain.contains("[x] peer.json")
+            && !plain.contains("a.json")
+    };
+    output_until(&mut master, shows_unload);
+    assert_eq!(
+        patterns(),
+        serde_json::json!(["themes/*.json", "-themes/b.json", "-themes/a.json"])
+    );
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |frame| {
+        shows_unload(frame)
+            && frame.contains("\x1b[38;2;56;84;112m")
+            && !frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| {
+        strip_sgr(frame).contains(">     [+] b.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] b.json") && plain.contains("[x] peer.json")
+    });
+    assert_eq!(patterns(), serde_json::json!(["themes/*.json"]));
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_keeps_disabled_auto_theme_from_loading_through_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let user_themes = agent.join("themes");
+    let workspace = root.path().join("workspace");
+    let project_themes = workspace.join(".pi/themes");
+    let package = root.path().join("package");
+    let package_themes = package.join("themes");
+    for directory in [&user_themes, &project_themes, &package_themes] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let shared = project_themes.join("shared.json");
+    write_package_config_theme(&shared, "auto-alias-fixture", "#19324b");
+    std::os::unix::fs::symlink(&shared, user_themes.join("user-alias.json")).unwrap();
+    std::os::unix::fs::symlink(&shared, package_themes.join("package-alias.json")).unwrap();
+    write_package_config_theme(
+        &package_themes.join("peer.json"),
+        "auto-alias-fixture",
+        "#385470",
+    );
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"pi":{"themes":["themes/package-alias.json","themes/peer.json"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"theme":"auto-alias-fixture","terminal":{"trueColor":true},"packages":["../package"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".pi/settings.json"),
+        r#"{"themes":["-themes/shared.json"]}"#,
+    )
+    .unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let (mut master, _slave, process) =
+        spawn_child_pty_with_initial_settings(command.arg("--approve"));
+    output_until(&mut master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains("[x] peer.json")
+            && frame.contains("\x1b[38;2;56;84;112m")
+            && !frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
 fn package_config_picker_uses_startup_order_for_same_named_themes() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
@@ -12677,6 +12806,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         package_config_picker_clears_override_without_reactivating_duplicate_source,
         package_config_picker_resolves_symlinked_resources_by_real_path,
         package_config_picker_uses_startup_order_for_same_named_themes,
+        package_config_picker_toggles_all_aliases_of_the_selected_theme,
+        package_config_picker_keeps_disabled_auto_theme_from_loading_through_aliases,
         package_config_picker_shows_winning_project_pattern,
         package_config_picker_inherits_a_project_empty_allowlist,
         package_config_picker_identifies_same_names_on_short_terminals,

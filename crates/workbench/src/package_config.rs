@@ -293,8 +293,9 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                     Some(enabled)
                 } else {
                     let filter = override_filter.expect("individual project override");
+                    let targets = override_paths(kind, path, &paths);
                     let patterns = patterns_without_override(
-                        path,
+                        &targets,
                         &package.root,
                         &paths,
                         filter,
@@ -302,7 +303,7 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                     )?;
                     filter
                         .states_with_patterns(
-                            std::slice::from_ref(path),
+                            &targets,
                             &package.root,
                             (!patterns.is_empty()).then_some(patterns.as_slice()),
                         )?
@@ -365,8 +366,9 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                 if !winners.remove(&(item.kind, order, item.path.clone())) {
                     return None;
                 }
-                item.base_enabled =
-                    baseline.unwrap_or_else(|| inherited_vote(&votes[&item.kind], order, &claim));
+                item.base_enabled = baseline.unwrap_or_else(|| {
+                    inherited_vote(&votes[&item.kind], order, &claim, item.kind)
+                });
             }
             Some(item)
         })
@@ -385,11 +387,23 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
 
 // Returning to inherit can expose another project declaration, a global package,
 // or a directly registered file. Use the same first accepted vote as startup.
-fn inherited_vote(claims: &[(usize, ResourceVote)], order: usize, current: &ResourceVote) -> bool {
+fn inherited_vote(
+    claims: &[(usize, ResourceVote)],
+    order: usize,
+    current: &ResourceVote,
+    kind: Kind,
+) -> bool {
     let mut selected = ResourceSelections::default();
     claims
         .iter()
-        .filter(|(other_order, vote)| *other_order != order || vote.path != current.path)
+        .filter(|(other_order, vote)| {
+            let same_path = if kind == Kind::Themes {
+                vote.path_key == current.path_key
+            } else {
+                vote.path == current.path
+            };
+            *other_order != order || !same_path
+        })
         .find(|(_, vote)| selected.insert_vote(vote.clone()) && vote.overlaps(current))
         .is_some_and(|(_, vote)| vote.enabled)
 }
@@ -619,11 +633,14 @@ fn edit_settings(
     }
     let kind = item.kind.key();
     let filter = ResourceFilter::for_package(entry, kind, &item.source)?;
-    let mut patterns = patterns_without_override(&item.path, &item.root, &item.paths, &filter, scope)?;
+    let targets = override_paths(item.kind, &item.path, &item.paths);
+    let mut patterns = patterns_without_override(&targets, &item.root, &item.paths, &filter, scope)?;
     if state != Override::Inherit {
-        let path = resource_pattern(item, &filter)?;
         let prefix = if state == Override::Load { '+' } else { '-' };
-        patterns.push(format!("{prefix}{path}"));
+        for target in &targets {
+            let path = resource_pattern(item, target, &filter)?;
+            patterns.push(format!("{prefix}{path}"));
+        }
     }
     let object = entry.as_object_mut().expect("package object");
     if patterns.is_empty() {
@@ -648,8 +665,22 @@ fn edit_settings(
     Ok(())
 }
 
+// Settings selectors use the manifest spellings. Edit every spelling of the
+// selected theme so a glob cannot give another alias the winning vote.
+fn override_paths(kind: Kind, path: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    if kind != Kind::Themes || paths.is_empty() {
+        return vec![path.to_path_buf()];
+    }
+    let key = resource_paths::path_key(path);
+    paths
+        .iter()
+        .filter(|candidate| resource_paths::path_key(candidate) == key)
+        .cloned()
+        .collect()
+}
+
 fn patterns_without_override(
-    path: &Path,
+    targets: &[PathBuf],
     root: &Path,
     paths: &[PathBuf],
     filter: &ResourceFilter,
@@ -663,10 +694,13 @@ fn patterns_without_override(
                 .any(|pattern| !pattern.starts_with(['!', '+', '-']))
     });
     let mut patterns = Vec::new();
-    for pattern in original.unwrap_or_default() {
-        if !is_individual_pattern(path, root, paths, filter, pattern, scope)? {
-            patterns.push(pattern.clone());
+    'patterns: for pattern in original.unwrap_or_default() {
+        for target in targets {
+            if is_individual_pattern(target, root, paths, filter, pattern, scope)? {
+                continue 'patterns;
+            }
         }
+        patterns.push(pattern.clone());
     }
     if filter.autoload && had_allowlist && patterns.iter().all(|p| p.starts_with(['!', '+', '-'])) {
         patterns.insert(0, EMPTY_ALLOWLIST.into());
@@ -674,18 +708,18 @@ fn patterns_without_override(
     Ok(patterns)
 }
 
-fn resource_pattern(item: &Item, filter: &ResourceFilter) -> Result<String> {
+fn resource_pattern(item: &Item, path: &Path, filter: &ResourceFilter) -> Result<String> {
     let value = |path: &std::ffi::OsStr| {
         path.to_str()
             .map(str::to_owned)
             .ok_or_else(|| Error::Config("Resource path is not valid UTF-8".into()))
     };
     if let Some(directory) = &filter.cargo_directory
-        && let Some(name) = cargo_binary_name(&item.path, directory)
+        && let Some(name) = cargo_binary_name(path, directory)
     {
         return Ok(format!("{CARGO_BINARY_PATTERN}{}", value(name)?));
     }
-    let path = item.path.strip_prefix(&item.root).unwrap_or(&item.path);
+    let path = path.strip_prefix(&item.root).unwrap_or(path);
     let pattern = value(path.as_os_str())?;
     #[cfg(windows)]
     let pattern = pattern.replace('\\', "/");
@@ -848,7 +882,7 @@ mod tests {
             autoload: true,
             cargo_directory: Some(directory.clone()),
         };
-        let selector = resource_pattern(&item, &filter).unwrap();
+        let selector = resource_pattern(&item, &item.path, &filter).unwrap();
         assert_eq!(selector, "cargo-bin:fixture");
         filter.patterns = Some(vec![format!("-{selector}")]);
         let paths = [
@@ -1069,11 +1103,13 @@ mod tests {
             ],
             0,
             &delta,
+            Kind::Themes,
         ));
         assert!(inherited_vote(
             &[(0, delta.clone()), (1, global), (2, other_project)],
             0,
             &delta,
+            Kind::Themes,
         ));
     }
 

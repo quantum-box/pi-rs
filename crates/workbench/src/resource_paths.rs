@@ -1,4 +1,5 @@
 //! Resource discovery keeps user and trusted-project paths in their own scopes.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use pi_rs::{Error, Result};
@@ -240,6 +241,8 @@ pub fn resolve(
         layers.push((project, Vec::new()));
     }
     let mut seen_prompts = Vec::new();
+    // An excluded theme still wins against aliases from lower-priority sources.
+    let mut seen_themes = HashSet::new();
     for (layer_index, (base, entries)) in layers.into_iter().enumerate().rev() {
         let base = base.canonicalize().unwrap_or(base);
         let entries: Vec<_> = entries
@@ -269,6 +272,9 @@ pub fn resolve(
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
             configured.extend(found);
+        }
+        if kind == Kind::Theme {
+            configured.retain(|path| seen_themes.insert(path_key(path)));
         }
         if kind == Kind::Prompt {
             configured.retain(|path| {
@@ -314,7 +320,8 @@ pub fn resolve(
                         return false;
                     }
                 }
-                packages::selected(path, &scope, &overrides)
+                (kind != Kind::Theme || seen_themes.insert(path_key(path)))
+                    && packages::selected(path, &scope, &overrides)
             });
             append(&mut paths, discovered);
         }
@@ -323,7 +330,9 @@ pub fn resolve(
         &mut paths,
         packaged
             .iter()
-            .filter(|path| path.is_file())
+            .filter(|path| {
+                path.is_file() && (kind != Kind::Theme || !seen_themes.contains(&path_key(path)))
+            })
             .cloned()
             .collect(),
     );
