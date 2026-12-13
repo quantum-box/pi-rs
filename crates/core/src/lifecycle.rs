@@ -964,10 +964,18 @@ async fn notify_entry_hooks(
             ),
         }
         let result = {
+            let registration = (matches!(event, LifecycleEvent::SessionStart { .. })
+                && extension.supports_tool_registration_on_start())
+            .then(|| crate::extension::RegistrationScope::new(registry, extension.id()))
+            .flatten();
             let future = platform_time::timeout_at(
                 deadline,
                 crate::sdk::scope_extension_callback(host.callback_scope_owner(), async {
                     let host = crate::sdk::scope_callback_host(host);
+                    let host = registration.as_ref().map_or_else(
+                        || host.clone(),
+                        |registration| registration.host(Some(host.clone())),
+                    );
                     if let Some(scope) = registry.mcp_callback_scope(extension.as_ref()) {
                         extension
                             .lifecycle_with_mcp_registry(
@@ -1180,6 +1188,10 @@ async fn notify_inner_once(
                     if !include(extension.id()) {
                         return Ok(());
                     }
+                    let registration = (matches!(event, LifecycleEvent::SessionStart { .. })
+                        && extension.supports_tool_registration_on_start())
+                    .then(|| crate::extension::RegistrationScope::new(registry, extension.id()))
+                    .flatten();
                     match &host {
                         Some(host) => {
                             let _lifetime;
@@ -1194,6 +1206,10 @@ async fn notify_inner_once(
                                     host.for_extension(extension.id(), lifetime, started, budget)
                                 }
                             };
+                            let scoped = registration.as_ref().map_or_else(
+                                || scoped.clone(),
+                                |registration| registration.host(Some(scoped.clone())),
+                            );
                             if let Some((trigger, metadata)) = &compaction {
                                 extension
                                     .compaction_lifecycle_with_host(
@@ -1236,6 +1252,10 @@ async fn notify_inner_once(
                                 })
                                     as std::sync::Arc<dyn crate::ToolHost>
                             });
+                            let ui_host = match &registration {
+                                Some(registration) => Some(registration.host(ui_host)),
+                                None => ui_host,
+                            };
                             if let Some(scope) = registry.mcp_callback_scope(extension.as_ref()) {
                                 extension
                                     .lifecycle_with_mcp_registry(

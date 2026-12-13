@@ -304,7 +304,7 @@ impl ToolDecisionSnapshot {
                 .iter()
                 .map(|entry| {
                     let name = &entry.spec.name;
-                    let tool = registry.tools.get(name).ok_or_else(|| {
+                    let tool = registry.tool(name).ok_or_else(|| {
                         StrictSchemaError(format!("tool {name:?} is not registered"))
                     })?;
                     Ok((name.clone(), schema_digest(&(&tool.owner, &tool.spec))?))
