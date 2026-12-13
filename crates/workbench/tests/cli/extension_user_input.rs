@@ -173,10 +173,13 @@ async fn rpc_image_input_notifies_once_when_started_or_cancelled() {
     let extension = root.path().join("images.py");
     let gate = root.path().join("start-hook");
     let waiting = gate.with_extension("waiting");
+    image::RgbaImage::from_pixel(2400, 12, image::Rgba([32, 64, 104, 128]))
+        .save(root.path().join("wide.png"))
+        .unwrap();
     std::fs::write(
         &extension,
         r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import base64, json, os, pathlib, sys, time
 request = json.load(sys.stdin)
 kind = request['type']
 result = None
@@ -188,13 +191,12 @@ if kind == 'describe':
 elif kind == 'command_effects':
     label = request['arguments']
     png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC'
-    wide_png = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAECAYAAADvRz3UAAAAFUlEQVR4nGNQcEhoGEjMMOqAgXYAAPtkoAHWGX3PAAAAAElFTkSuQmCC'
     if label.endswith('omit'):
         data = 'iVBORw0KGgo='
     elif label.endswith('unsupported'):
         data = 'bm90IGFuIGltYWdl'
     elif label.endswith('wide'):
-        data = wide_png
+        data = base64.b64encode(gate.with_name('wide.png').read_bytes()).decode()
     else:
         data = png
     content = [{'type':'text','text':label}, {'type':'image','mimeType':'image/png','data':data}]
@@ -223,12 +225,12 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    // Leave the model resize profile unspecified to exercise Pi's default limits.
     std::fs::write(
         root.path().join("models.json"),
         json!({"providers":{"fixture":{
             "api":"openai-completions","baseUrl":endpoint,"apiKey":"fixture",
-            "models":[{"id":"vision","input":["text","image"],
-                       "inputLimits":{"images":{"resize":{"maxWidth":16}}}}]
+            "models":[{"id":"vision","input":["text","image"]}]
         }}})
         .to_string(),
     )
@@ -470,7 +472,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                     .decode(content[1]["data"].as_str().unwrap())
                     .unwrap();
                 let image = image::load_from_memory(&bytes).unwrap();
-                assert_eq!((image.width(), image.height()), (16, 2));
+                assert_eq!((image.width(), image.height()), (2000, 10));
             } else {
                 assert_eq!(content[1]["data"], PNG);
             }

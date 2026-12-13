@@ -412,10 +412,10 @@ pub(super) async fn resize_extension_images(
     text: &mut String,
     images: &mut Vec<pi_rs::ImageContent>,
     profile: Option<ImageResizeProfile>,
+    auto_resize: bool,
 ) -> Result<()> {
-    if let Some(profile) = profile
-        && !images.is_empty()
-    {
+    if auto_resize && !images.is_empty() {
+        let profile = profile.unwrap_or_default();
         let originals = std::mem::take(images);
         let (prepared, hints) = tokio::task::spawn_blocking(move || {
             let mut prepared = Vec::with_capacity(originals.len());
@@ -2322,11 +2322,10 @@ async fn run_worker(
         let operation = pi_rs::with_user_image_preparer(
             move |mut text, mut images, delivery| {
                 let profile = match delivery {
-                    pi_rs::UserImagePreparation::Initial(Some(selection)) if auto_resize => profiles
+                    pi_rs::UserImagePreparation::Initial(Some(selection)) => profiles
                         .provider(&selection.request_provider)
                         .and_then(|provider| profiles.model(&provider, &selection.model))
                         .and_then(|model| model.image_resize()),
-                    pi_rs::UserImagePreparation::Initial(Some(_)) => None,
                     pi_rs::UserImagePreparation::Initial(None) => {
                         image_control.lock().expect("worker control").input_image_profile
                     }
@@ -2339,7 +2338,7 @@ async fn run_worker(
                     }
                 };
                 async move {
-                    resize_extension_images(&mut text, &mut images, profile).await?;
+                    resize_extension_images(&mut text, &mut images, profile, auto_resize).await?;
                     Ok((text, images))
                 }
             },
@@ -5196,6 +5195,23 @@ mod share_context_tests {
 #[cfg(test)]
 mod message_host_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn extension_images_keep_original_data_when_auto_resize_is_disabled() {
+        let original = pi_rs::ImageContent {
+            data: "iVBORw0KGgo=".into(),
+            mime_type: "image/png".into(),
+        };
+        for profile in [None, Some(ImageResizeProfile::default())] {
+            let mut text = "caption".to_owned();
+            let mut images = vec![original.clone()];
+            resize_extension_images(&mut text, &mut images, profile, false)
+                .await
+                .unwrap();
+            assert_eq!(text, "caption");
+            assert_eq!(images.as_slice(), std::slice::from_ref(&original));
+        }
+    }
 
     #[test]
     fn active_extension_input_scope_expires_when_the_agent_settles() {

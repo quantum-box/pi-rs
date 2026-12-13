@@ -6741,7 +6741,9 @@ can resume. The copy is retained in native JSONL and stays outside the
 transcript. Stores without record metadata write a separate recovery record
 before the run marker. That record is enough to resume the same pending run.
 Workbench passes the original images to `before_agent_start` and saves the
-hook results before preparing images using the selected model's resize profile.
+hook results before preparing images. With `images.autoResize` enabled,
+Workbench uses the selected model's resize profile when available and Pi's
+defaults otherwise.
 The saved hook results and prepared input are reused on resume. A later switch
 during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. Cancelling during
@@ -6760,10 +6762,10 @@ agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
 session owner records the queue entries. The queue retains the original
-attachments until delivery, when Workbench prepares them using the selected
-model's resize profile. Like Pi, the worker prepares images once before
-the message-start hook. Switching models during that hook leaves the
-already delivered image unchanged for both the transcript and the request.
+attachments until delivery, when Workbench applies the same image preparation
+rules. Like Pi, the worker prepares images once before the message-start
+hook. Switching models during that hook leaves the already delivered image
+unchanged for both the transcript and the request.
 For terminal input, command lookup
 trims leading and trailing Pi whitespace. An unmatched draft keeps its
 original whitespace, including indentation and spaces within a path. The same
