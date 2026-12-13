@@ -1769,9 +1769,10 @@ normal nested tool authorization and dispatch. Missing members and failed
 connections reject the call. Each wait is bound to the connection attempt
 captured at script startup. Cancellation stops a wait. Reconnect, reload, and
 shutdown discard superseded attempts.
-After the initial connection attempts settle, the terminal reports servers
-that need sign-in once and points to `/mcp`. The manager and the worker's
-next sign-in check can use the challenge.
+After initial discovery settles, the terminal
+reports sign-in requirements from the initial attempts once and points to
+`/mcp`. The MCP manager reports sign-in requirements from reconnects. The
+manager and the worker's next sign-in check can use the challenge.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the

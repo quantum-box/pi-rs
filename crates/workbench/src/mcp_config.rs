@@ -611,7 +611,7 @@ impl BackgroundDiscovery {
         })
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         name: String,
         config: ServerConfig,
         reconnecting: bool,
