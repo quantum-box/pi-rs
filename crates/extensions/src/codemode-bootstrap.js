@@ -65,7 +65,64 @@
     for (const [alias, original] of aliases) {
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
-    globalThis.tools = Object.freeze(tools);
+    const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    // Aliases and namespaces are lookups only. Keep enumeration and 'in'
+    // checks tied to the actual exported members.
+    const members = (target, names, label, prefix) => {
+        const candidates = names.map(name => ({ name, key: comparable(name) }));
+        return new Proxy(Object.freeze(target), {
+            get(object, key, receiver) {
+                if (typeof key !== "string" || key in object || key in Object.prototype ||
+                    key === "then" || key === "toJSON") {
+                    return Reflect.get(object, key, receiver);
+                }
+                const wanted = comparable(key);
+                const matches = candidates.filter(item => item.key === wanted);
+                if (matches.length === 1 && (prefix !== "" || aliases.get(matches[0].name) !== null)) {
+                    return object[matches[0].name];
+                }
+                if (prefix !== undefined) {
+                    const group = namespace(prefix + key);
+                    if (group) return group;
+                }
+                const suggestions = matches.length ? matches : candidates.filter(item =>
+                    wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
+                let message = label + "." + key + " does not exist.";
+                if (suggestions.length) {
+                    message += " Did you mean " + suggestions.slice(0, 5).map(item => label + "." + item.name).join(", ") + "?";
+                } else if (names.length <= 20) {
+                    message += " Available: " + names.join(", ") + ".";
+                }
+                if (prefix !== undefined) message += " await api(" + JSON.stringify(prefix + key) + ") shows the APIs it may mean.";
+                throw new TypeError(message + " Check for a member with " + JSON.stringify(key) + " in " + label + ".");
+            },
+        });
+    };
+    const identifiers = [...aliases.keys()];
+    const groups = new Map();
+    const namespace = prefix => {
+        if (groups.has(prefix)) return groups.get(prefix);
+        const parts = prefix.split("__").map(comparable);
+        const keys = [];
+        const label = "tools." + prefix;
+        const group = () => {
+            throw new TypeError(label + " is a namespace, not a tool: call one of its tools, " +
+                label + "." + keys[0] + "(args). await api(" + JSON.stringify(prefix) + ") shows them.");
+        };
+        for (const name of identifiers) {
+            const segments = name.split("__");
+            if (segments.length <= parts.length || !parts.every((part, i) => part === comparable(segments[i]))) continue;
+            const key = segments.slice(parts.length).join("__");
+            if (keys.includes(key)) continue;
+            keys.push(key);
+            Object.defineProperty(group, key, { value: tools[name], enumerable: true });
+        }
+        if (!keys.length) return undefined;
+        const view = members(group, keys, label, prefix + "__");
+        groups.set(prefix, view);
+        return view;
+    };
+    globalThis.tools = members(tools, identifiers, "tools", "");
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
     globalThis.searchTools = async (...args) => {
         // Normalize public arguments through the same JSON boundary as Pi.
@@ -205,7 +262,7 @@
         if (!reply.ok) throw new Error(reply.error);
         return reply.value;
     };
-    globalThis.models = Object.freeze({
+    const models = {
         getModelsOfType: (...args) => listModels(false, false, ...args),
         getAvailableOfType: (...args) => listModels(true, false, ...args),
         getModelOfType: async (...args) => {
@@ -217,7 +274,8 @@
         },
         classify: (model, context, options) => modelOperation("classify", model, context, options),
         generateImages: (model, context, options) => modelOperation("generateImages", model, context, options),
-    });
+    };
+    globalThis.models = members(models, Object.keys(models), "models");
     const exitToken = Symbol("exit");
     globalThis.exit = () => { throw exitToken; };
     globalThis.__run = async action => {

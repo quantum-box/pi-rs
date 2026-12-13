@@ -4558,6 +4558,117 @@ mod tests {
         assert!(output.contains("$Valid?: $Valid"), "{output}");
     }
 
+    #[test]
+    fn script_member_lookup_allows_unique_spellings_without_changing_discovery() {
+        let reply = run(
+            r#"
+            if (tools.Echo !== tools.echo || tools["E-c.h_O"] !== tools.echo ||
+                models.Classify !== models.classify ||
+                models.get_available_of_type !== models.getAvailableOfType) {
+                throw new Error("expected the existing callable");
+            }
+            if (!("echo" in tools) || "Echo" in tools || "absent" in tools ||
+                tools.toString !== undefined || JSON.stringify(tools) !== "{}" ||
+                (await tools) !== tools || !Object.isFrozen(tools) || !Object.isFrozen(models)) {
+                throw new Error("lookup changed the catalog");
+            }
+            let error;
+            try { void tools.cho; } catch (e) { error = e; }
+            if (!(error instanceof TypeError) ||
+                !error.message.includes("Did you mean tools.echo?") ||
+                !error.message.includes('await api("cho")')) {
+                throw new Error("missing discovery hint: " + error);
+            }
+            return await tools.Echo({text: "matched existing host tool"});
+            "#,
+            None,
+        );
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply
+                    .outcome
+                    .tool_content()
+                    .contains("matched existing host tool"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn script_member_lookup_resolves_namespaces_and_rejects_ambiguous_names() {
+        struct Catalog;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "web-search",
+                    "echo",
+                    "e-cho",
+                    "mcp__docs__list_users",
+                    "mcp__docs__deep__count",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            async fn call(&self, name: &str, arguments: Value) -> Outcome {
+                assert_eq!(name, "web-search");
+                assert_eq!(arguments["query"], "example");
+                Outcome::Succeeded("found".into())
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                const docs = tools.mcp.docs;
+                if (docs !== tools.mcp__docs || tools.MCP.Docs.ListUsers !== tools.mcp__docs__list_users ||
+                    tools.mcp.docs__deep__Count !== docs.deep.count ||
+                    docs.deep.count !== tools.mcp__docs__deep__count || "mcp" in tools ||
+                    Object.keys(docs).sort().join(",") !== "deep__count,list_users" || !Object.isFrozen(docs)) {
+                    throw new Error("wrong namespace members");
+                }
+                for (const [read, hint] of [
+                    [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => docs(), "is a namespace"],
+                    [() => docs.Unknown, 'await api("mcp__docs__Unknown")'],
+                ]) {
+                    let error;
+                    try { read(); } catch (e) { error = e; }
+                    if (!(error instanceof TypeError) || !error.message.includes(hint)) {
+                        throw new Error("expected " + hint + ", got " + error);
+                    }
+                }
+                return await tools.WebSearch({query: "example"});
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Catalog),
+        )
+        .await;
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply.outcome.tool_content().contains("found"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
     #[tokio::test]
     async fn discovery_renders_exact_callable_keys_for_colliding_aliases() {
         struct CollidingTools {
