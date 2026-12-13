@@ -48,6 +48,11 @@ fn codemode_can_call_a_tool_discovered_by_an_earlier_script_in_the_same_turn() {
 }
 
 #[test]
+fn codemode_keeps_embedded_server_names_intact_after_late_discovery() {
+    run_fixture("codemode-embedded-server");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }

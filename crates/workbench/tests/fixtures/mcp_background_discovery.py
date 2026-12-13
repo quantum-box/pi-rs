@@ -232,9 +232,10 @@ def check_codemode_pending(cli, scenario):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         has_docs = scenario != "codemode-unscoped"
-        docs = root / "docs"
+        doc_name = "docs__v2" if scenario == "codemode-embedded-server" else "docs"
+        docs = root / doc_name
         gates = [root / "gated"]
-        configure(root, mode="list", extra_servers=[("docs", "list")] if has_docs else ())
+        configure(root, mode="list", extra_servers=[(doc_name, "list")] if has_docs else ())
         if has_docs:
             gates.append(docs / "gated")
 
@@ -246,7 +247,7 @@ def check_codemode_pending(cli, scenario):
         expected = []
         if has_docs:
             call_tool = scenario == "codemode-named-call"
-            operation = "tools.MCP.Docs.Hello({})" if call_tool else 'api("mcp__docs")'
+            operation = "tools.MCP.Docs.Hello({})" if call_tool else f'api("mcp__{doc_name}")'
             value = "result.content[0].text" if call_tool else "result"
             follow_up.append(("codemode", {"code": f'''
 const pending = {operation};
@@ -255,14 +256,14 @@ const before = await Promise.race([
     api({{query: "hello"}}),
 ]);
 const waiting = before.split("\\n").find(line => line.startsWith("// not searched, still connecting:"));
-if (!waiting?.includes("mcp__docs") || !waiting.includes("mcp__slow")) throw Error(before);
+if (!waiting?.includes("mcp__{doc_name}") || !waiting.includes("mcp__slow")) throw Error(before);
 const [result] = await Promise.all([
     pending,
-    tools.write({{ path: "docs/release", content: "requested from QuickJS" }}),
+    tools.write({{ path: "{doc_name}/release", content: "requested from QuickJS" }}),
 ]);
 return {value};
 '''}))
-            expected.append("late MCP greeting" if call_tool else "mcp__docs__hello")
+            expected.append("late MCP greeting" if call_tool else f"mcp__{doc_name}__hello")
 
             # The named operation has finished installing docs before either
             # later script starts, while slow still has no tools/list response.
@@ -276,6 +277,17 @@ if (!signatures.includes("mcp__docs__hello") || !signatures.includes("still conn
 return "found arrived docs";
 '''}))
                 expected.append("found arrived docs")
+            elif scenario == "codemode-embedded-server":
+                # A server that appeared mid-turn keeps its full namespace.
+                # Its embedded separator must not invent a nested server alias.
+                follow_up.append(("codemode", {"code": '''
+let rejected = false;
+try { await tools.mcp.docs.v2.Hello({}); }
+catch (err) { rejected = err instanceof TypeError; }
+if (!rejected) throw Error("accepted an invented namespace for docs__v2");
+return (await tools.mcp__docs__v2__hello({})).content[0].text;
+'''}))
+                expected.append("late MCP greeting")
             elif scenario == "codemode-next-script":
                 follow_up.append(("codemode", {
                     "code": 'return (await tools.mcp__docs__hello({})).content[0].text;',
@@ -310,11 +322,11 @@ return "found arrived docs";
                     assert not (root / "listed").exists()
                     assert not (root / "called").exists()
                     if has_docs:
-                        assert "docs: connecting" in json.dumps(first["messages"]), first
+                        assert f"{doc_name}: connecting" in json.dumps(first["messages"]), first
                         _, third = requests[2]
                         assert_script_results(third, len(initial), expected)
                         assert (docs / "release").read_text() == "requested from QuickJS"
-                        if scenario in ("codemode-named-call", "codemode-next-script"):
+                        if scenario in ("codemode-named-call", "codemode-next-script", "codemode-embedded-server"):
                             assert (docs / "called").read_text().splitlines() == ["hello"]
                         else:
                             assert not (docs / "called").exists()
@@ -1039,7 +1051,7 @@ if __name__ == "__main__":
             check(cli, "failed")
         elif scenario in (
             "codemode-unscoped", "codemode-named-api", "codemode-named-call",
-            "codemode-next-script", "codemode-arrived",
+            "codemode-next-script", "codemode-arrived", "codemode-embedded-server",
         ):
             check_codemode_pending(cli, scenario)
         elif scenario == "foreground-deadline":
