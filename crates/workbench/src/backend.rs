@@ -1945,10 +1945,16 @@ async fn run_worker(
                         }
                     }
                     pi_rs::Notification::RunEnded { run_id, .. } => {
-                        active
-                            .lock()
-                            .expect("worker control")
-                            .end_model_run(*run_id, rpc_phase.as_deref());
+                        let mut control = active.lock().expect("worker control");
+                        control.end_model_run(*run_id, rpc_phase.as_deref());
+                        if rpc_agent {
+                            // The run and its end hooks have settled. A chained
+                            // trigger must pass prompt preparation again.
+                            control.rpc_prompt_preparing = true;
+                            if shutdown_prompt.is_cancelled() {
+                                cancel.cancel();
+                            }
+                        }
                     }
                     _ => {}
                 }

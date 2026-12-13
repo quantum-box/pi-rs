@@ -933,8 +933,10 @@ during that grace period. A pending input hook can still acknowledge a handled
 prompt. Shutdown cancels preparation before RPC acknowledges a prompt as
 started or emits `agent_start`. RPC delivers the initial text or image message
 after that start, and a delivered message remains in the session if the run is
-later cancelled. On shutdown or stdin EOF the worker cancels unfinished command
-callbacks and drains replies for commands already handed to
+later cancelled. Cancellation during extension state migration also retains a
+started image prompt. A trigger queued by a finishing run stays pending during
+the shutdown grace period. On shutdown or stdin EOF the worker cancels
+unfinished command callbacks and drains replies for commands already handed to
 the journal owner. Both exit paths forward committed usage entries from
 shutdown hooks, including when stdin closes with no input replies outstanding
 or shutdown cancels a pending session switch.

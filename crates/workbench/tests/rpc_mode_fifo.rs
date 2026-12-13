@@ -1669,24 +1669,42 @@ fn command_boundary_fixture(
         &extension,
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
-r = json.load(sys.stdin)
 root = pathlib.Path(os.environ["PI_RS_HOME"])
 hook = (root / "hook").read_text()
 
-def wait_for_release():
-    (root / "hook-started").touch()
+def wait_for_release(name="hook"):
+    (root / (name + "-started")).touch()
     deadline = time.monotonic() + 15
-    while not (root / "release-hook").exists():
+    while not (root / ("release-" + name)).exists():
         if time.monotonic() >= deadline:
             raise RuntimeError("hook gate timed out")
         time.sleep(0.01)
 
+if "--pi-rs-extension-v2" in sys.argv:
+    r = json.loads(sys.stdin.readline())["request"]
+    if r["event"]["type"] == "agent_end" and not (root / "hook-started").exists():
+        wait_for_release()
+        print(json.dumps({"type":"send_message","delivery":"triggerTurn",
+                          "message":{"customType":"boundary","content":"late trigger","display":False}}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {"Ok":None}
+    print(json.dumps({"type":"complete","response":{"Ok":None}}),flush=True)
+    sys.exit()
+
+r = json.load(sys.stdin)
 result = None
 if r["type"] == "describe":
     result = {"id":"boundary","dependencies":[],"commands":["send","ordinary"],"tools":[],
               "command_effects":True,"active_input_commands":["send"],
               "before_agent_start_hook":hook == "before_agent_start",
-              "lifecycle_hook":hook == "agent_end"}
+              "lifecycle_hook":hook in ("agent_end", "shutdown_trigger"),
+              "lifecycle_host_calls":hook == "shutdown_trigger",
+              "input_hook":hook == "shutdown_trigger"}
+elif r["type"] == "input":
+    if r["event"]["text"] == "hold shutdown grace":
+        wait_for_release("steer")
+        result = {"action":"handled"}
+    else:
+        result = {"action":"continue"}
 elif r["type"] == "before_agent_start":
     wait_for_release()
     result = {}
@@ -1877,6 +1895,53 @@ fn rpc_active_command_does_not_execute_during_terminal_agent_end() {
     assert_eq!(rpc.response("shutdown")["success"], true);
     assert!(rpc.child.wait().unwrap().success());
     server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_keeps_a_trigger_from_agent_end_pending() {
+    use pi_rs::Event;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "shutdown_trigger");
+    rpc.send(json!({"type":"prompt","id":"start","message":"finish the model turn"}));
+    assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    wait_for_callback_file(root, "agent_end", "hook-started", Duration::from_secs(20));
+
+    rpc.send(json!({"type":"steer","id":"steer","message":"hold shutdown grace"}));
+    wait_for_callback_file(root, "steer", "steer-started", Duration::from_secs(20));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    // This reply comes from the worker after it processes the shutdown signal.
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+    std::fs::write(root.join("release-hook"), "").unwrap();
+
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["id"], "shutdown", "{event}");
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], false, "{event}");
+            break;
+        }
+    }
+    std::fs::write(root.join("release-steer"), "").unwrap();
+    assert_eq!(rpc.response("steer")["data"]["disposition"], "handled");
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = pi_rs::Session::snapshot(&root.join("session.jsonl")).unwrap();
+    assert!(session.pending_custom_trigger().is_some());
+    assert_eq!(
+        session
+            .records()
+            .iter()
+            .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+            .count(),
+        1
+    );
 }
 
 #[cfg(unix)]
@@ -3013,6 +3078,12 @@ fn shutdown_retains_an_accepted_image_prompt() {
 }
 
 #[cfg(unix)]
+#[test]
+fn abort_during_migration_retains_an_accepted_image_prompt() {
+    shutdown_during_run_hook("migrate", true);
+}
+
+#[cfg(unix)]
 fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3021,7 +3092,7 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let model = loopback_model_with_input(root, &["text", "image"]);
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
-    let accepted = hook == "message_end";
+    let accepted = matches!(hook, "migrate" | "message_end");
     std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
         &script,
@@ -3043,7 +3114,7 @@ result = None
 if request["type"] == "describe":
     result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
               "before_agent_start_hook":gate == "before_agent_start",
-              "lifecycle_hook":gate == "agent_start",
+              "lifecycle_hook":gate in ("agent_start", "migrate"),
               "message_lifecycle_hook":gate == "message_end",
               "input_hook":True}
 elif request["type"] == "input":
@@ -3056,6 +3127,11 @@ elif request["type"] == "before_agent_start":
     wait_for_release("prompt")
     result = {}
 elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start":
+    if gate == "migrate":
+        (root / "agent-start-returning").touch()
+    else:
+        wait_for_release("prompt")
+elif request["type"] == "migrate" and gate == "migrate" and (root / "agent-start-returning").exists():
     wait_for_release("prompt")
 elif request["type"] == "message_lifecycle":
     event = request["event"]
@@ -3105,7 +3181,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     wait_for_callback_file(root, "steer", "steer-entered", Duration::from_secs(20));
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
     if accepted {
-        // Cancel the accepted run explicitly while its message hook is held.
+        // Cancel the accepted run explicitly while its callback is held.
         rpc.send(json!({"type":"abort","id":"abort"}));
     }
     rpc.send(json!({"type":"abort_retry","id":"barrier"}));

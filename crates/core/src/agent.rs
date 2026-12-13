@@ -2602,7 +2602,9 @@ impl<'agent> Agent<'agent> {
                 }
             }
             if let Some((content, images)) = input {
-                if cancel.is_cancelled() {
+                // The host has accepted the image prompt. Cancellation during
+                // migration still leaves its message in the conversation.
+                if images.is_empty() && cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
                 let event = if images.is_empty() {
