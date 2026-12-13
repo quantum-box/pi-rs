@@ -10,12 +10,26 @@ fn rpc_executable_extension_submits_user_input_when_idle_and_active() {
         &extension,
         r#"#!/usr/bin/env python3
 import json, sys
+if '--pi-rs-extension-v2' in sys.argv:
+    frame = json.loads(sys.stdin.readline())
+    request = frame['request']
+    assert request['type'] == 'input'
+    event = request['event']
+    assert event['source'] == 'extension'
+    assert frame['has_usage_records']
+    usage = {'kind':'classifier','provider':'fixture','model':'input-check','note':event['text'],
+             'usage':{'input':2,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':2,
+                      'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}}
+    print(json.dumps({'type':'append_usage','record':usage}), flush=True)
+    assert json.loads(sys.stdin.readline()) == {'Ok':None}
+    print(json.dumps({'type':'complete','response':{'Ok':{'action':'continue'}}}), flush=True)
+    sys.exit(0)
 request = json.load(sys.stdin)
 kind = request['type']
 if kind == 'describe':
     result = {'id':'input-fixture','dependencies':[],'tools':[],
               'commands':['ask','followup'],'command_effects':True,
-              'active_input_commands':['followup']}
+              'active_input_commands':['followup'],'input_hook':True,'input_hook_host_calls':True}
 elif kind == 'command_effects':
     message = {'content':request['arguments']}
     if request['name'] == 'followup' and request['arguments'] != 'missing delivery':
@@ -137,6 +151,15 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         })
         .collect::<Vec<_>>();
     assert_eq!(submitted, ["same input", "queued by extension"]);
+    let notes = snapshot
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            pi_rs::Event::UsageRecorded { record } => record.note.as_deref(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(notes, ["same input", "queued by extension"]);
 }
 
 #[tokio::test]
