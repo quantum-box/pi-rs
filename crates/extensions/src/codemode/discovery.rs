@@ -123,6 +123,7 @@ impl Discovery {
         &self,
         name: &str,
         owner: &str,
+        flat: bool,
         args: Value,
         cancellation: CancellationToken,
     ) -> pi_rs_core::Outcome {
@@ -138,7 +139,9 @@ impl Discovery {
         let Some(&handle) = owners.iter().find(|ns| ns.name == owner) else {
             return pi_rs_core::Outcome::Skipped("unknown pending tool namespace".into());
         };
-        let handle = if owners.len() > 1 {
+        // A dotted access has already chosen an owner. A leading underscore
+        // in the member must not become part of a neighboring server name.
+        let handle = if flat && owners.len() > 1 {
             match self.flat_owner(name, &owners, &cancellation).await {
                 Ok(handle) => handle,
                 Err(error) => return pi_rs_core::Outcome::Skipped(error),
@@ -165,7 +168,14 @@ impl Discovery {
             if allow_tool && self.documents.iter().any(|d| d.tool.name == name) {
                 return;
             }
-            match self.namespace(name) {
+            // describeTool asks for a tool even if a server has exactly
+            // the same name. Only namespace selectors can consume that name.
+            let target = if op == "tool" {
+                Namespace::Unknown
+            } else {
+                self.namespace(name)
+            };
+            match target {
                 Namespace::One(target) => {
                     indices.extend(
                         self.pending
@@ -464,6 +474,7 @@ mod tests {
 
         fn member(ns: &PendingToolNamespace) -> &'static str {
             match ns.name.as_str() {
+                "mcp__ready" => "v2",
                 "mcp__docs" => "v2__up_date",
                 "mcp__docs__v2" => "update",
                 _ => "lookup",
@@ -706,6 +717,43 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|n| n == "mcp__stalled")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dotted_member_keeps_its_selected_pending_owner() {
+        let host = Late::with_servers(&["search", "search_", "stalled"]);
+        host.run(
+            r#"
+            if (await tools.mcp.search._lookup({id:1}) !== "arrived") throw Error("dotted");
+            if (await tools.mcp__search___lookup({id:2}) !== "arrived") throw Error("flat");
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                ("mcp__search".into(), "_lookup".into(), json!({"id":1})),
+                ("mcp__search_".into(), "lookup".into(), json!({"id":2})),
+            ]
+        );
+        assert_eq!(host.waits.lock().unwrap()[0], "mcp__search");
+    }
+
+    #[tokio::test]
+    async fn describe_tool_resolves_a_pending_member_named_like_a_namespace() {
+        let host = Late::with_servers(&["ready", "ready__v2", "stalled"]);
+        host.run(
+            r#"
+            const key = "mcp__ready__v2";
+            if ((await describeNamespace(key))?.name !== key) throw Error("namespace");
+            if ((await describeTool(key))?.name !== key) throw Error("tool");
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__ready__v2", "mcp__ready"]
         );
     }
 

@@ -59,12 +59,12 @@
     const pendingByLength = [...pending].sort((a, b) => b.length - a.length);
     const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
     const embeddedServers = new Set();
-    const invoke = async (name, args, owner = null) => {
-        const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner));
+    const invoke = async (name, args, owner = null, flat = false) => {
+        const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner, flat));
         if (!result.ok) throw new Error(result.error);
         return result.value;
     };
-    const pendingTool = (owner, member) => {
+    const pendingTool = (owner, member, flat = false) => {
         // A path below an embedded server cannot fall back to the shorter
         // pending owner. A flat key can select the full server name instead.
         if (embeddedServers.size && member.includes("__")) {
@@ -80,7 +80,7 @@
         }
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
-        const call = (args = {}) => invoke(owner + "__" + member, args, owner);
+        const call = (args = {}) => invoke(owner + "__" + member, args, owner, flat);
         delete call.name;
         delete call.length;
         return new Proxy(Object.freeze(call), {
@@ -115,7 +115,7 @@
                 if (prefix === "" && pending.size) {
                     const owner = pendingByLength.find(name => key.startsWith(name + "__"));
                     if (owner && key.length > owner.length + 2) {
-                        return pendingTool(owner, key.slice(owner.length + 2));
+                        return pendingTool(owner, key.slice(owner.length + 2), true);
                     }
                 }
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);

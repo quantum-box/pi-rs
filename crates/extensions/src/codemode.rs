@@ -1157,7 +1157,7 @@ fn install_globals(
     globals.set(
         "__call_tool",
         Func::from(Async(
-            move |name: String, arguments: String, owner: Option<String>| {
+            move |name: String, arguments: String, owner: Option<String>, flat: bool| {
                 let host = host.clone();
                 let catalog = catalog.clone();
                 let output = tool_output.clone();
@@ -1192,7 +1192,13 @@ fn install_globals(
                             let outcome = match owner {
                                 Some(owner) => {
                                     catalog
-                                        .call_pending(&name, &owner, parsed, cancellation.clone())
+                                        .call_pending(
+                                            &name,
+                                            &owner,
+                                            flat,
+                                            parsed,
+                                            cancellation.clone(),
+                                        )
                                         .await
                                 }
                                 None => {
