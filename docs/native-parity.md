@@ -3843,7 +3843,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 Explicit skill, prompt, theme and executable-extension paths accept glob and
 brace patterns. Matching directories contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
-with exact paths and exclusion overrides. CLI selections still load when their
+with exact paths and exclusion overrides. Configured theme paths resolve dot
+components before following symlinks. Overrides match the resulting alias path,
+and theme precedence uses the real path. CLI selections still load when their
 automatic discovery is disabled.
 
 A CLI fixture combines a relative workspace, `--project`, explicit skill and

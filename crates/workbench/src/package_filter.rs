@@ -11,7 +11,7 @@ use crate::package_pattern::comparable_path;
 
 /// The location compared across installed generations of one package.
 #[doc(hidden)]
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResourceLocation {
     WithinPackage(PathBuf),
     BuiltExecutable(std::ffi::OsString),

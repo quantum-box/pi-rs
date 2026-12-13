@@ -60,7 +60,7 @@ pub(super) fn project_protection_roots(
             {
                 continue;
             }
-            let path = absolute(project, entry);
+            let path = configured_path(project, entry, kind);
             let path = if kind == Kind::Skill {
                 normalize_resource_path(&path)
             } else {
@@ -270,7 +270,7 @@ pub fn resolve(
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
-            let path = absolute(&base, entry);
+            let path = configured_path(&base, entry, kind);
             if !skill_file_is_markdown(kind, &path, warnings) {
                 continue;
             }
@@ -467,6 +467,17 @@ fn absolute(base: &Path, value: &str) -> PathBuf {
         join_resource_path(base, &path)
     }
 }
+fn configured_path(base: &Path, entry: &str, kind: Kind) -> PathBuf {
+    let path = absolute(base, entry);
+    // Resolve dot components before following symlinks. Preserve patterns
+    // before `..` so a missing glob cannot become a different selection.
+    if kind == Kind::Theme && !pattern_before_parent(Path::new(entry)) {
+        normalize_resource_path(&path)
+    } else {
+        path
+    }
+}
+
 fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
     // `PathBuf::push` normalizes `..` on Windows verbatim bases. Keep glob
     // components intact until the pattern has been expanded.

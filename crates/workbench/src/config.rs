@@ -2649,6 +2649,45 @@ mod tests {
         assert!(error.contains("settings.json") && error.contains("prompts"));
     }
 
+    #[test]
+    fn configured_theme_exclusions_resolve_parent_components_lexically() {
+        use super::super::resource_paths::{self, Kind};
+        use clap::Parser;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let project = workspace.path().join(".pi");
+        std::fs::create_dir_all(project.join("custom/sub")).unwrap();
+        let target = project.join("custom/z.json");
+        std::fs::write(&target, "{}").unwrap();
+        let target = target.canonicalize().unwrap();
+
+        let mut args = super::super::Cli::try_parse_from(["pi"]).unwrap();
+        args.workspace = workspace.path().to_path_buf();
+        args.trusted = true;
+        args.settings = Settings {
+            resource_layers: vec![(project, json!({}))],
+            ..Settings::default()
+        };
+        let mut warnings = Vec::new();
+        for entry in ["custom/sub/../z.json", "custom/missing/../z*.json"] {
+            args.settings.resource_layers[0].1 = json!({"themes": [entry]});
+            let enabled =
+                resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+            assert_eq!(enabled.as_slice(), std::slice::from_ref(&target), "{entry}");
+
+            args.settings.resource_layers[0].1 = json!({"themes": [entry, "-custom/z.json"]});
+            let disabled =
+                resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+            assert!(disabled.is_empty(), "{entry}: {disabled:?}");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        args.settings.resource_layers[0].1 = json!({"themes": ["custom/missing-*/../z.json"]});
+        let unmatched =
+            resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+        assert!(unmatched.is_empty(), "{unmatched:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn configured_theme_exclusions_use_alias_spelling() {
@@ -2666,6 +2705,10 @@ mod tests {
         let target = project.join("themes/z.json");
         std::fs::write(&target, "{}").unwrap();
         symlink("z.json", project.join("themes/a.json")).unwrap();
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        std::fs::write(outside.join("a.json"), "{}").unwrap();
+        symlink(outside.join("nested"), project.join("themes/sub")).unwrap();
         symlink(&target, user.join("themes/user-alias.json")).unwrap();
         let package_alias = directory.path().join("package-alias.json");
         symlink(&target, &package_alias).unwrap();
@@ -2680,7 +2723,7 @@ mod tests {
             ..Settings::default()
         };
         let mut warnings = Vec::new();
-        for entry in ["themes/a.json", "themes/a*.json"] {
+        for entry in ["themes/a.json", "themes/a*.json", "themes/sub/../a.json"] {
             args.settings.resource_layers[1].1 = json!({"themes": [entry, "-themes/z.json"]});
             let enabled =
                 resource_paths::resolve(&args, Kind::Theme, packaged, &[], &mut warnings).unwrap();
