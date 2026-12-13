@@ -3769,6 +3769,15 @@ impl<'a> TaskDocuments<'a> {
         Ok(child.task.clone())
     }
 
+    pub(crate) fn code_mode_child_identity(
+        &self,
+        key: &str,
+        child: uuid::Uuid,
+    ) -> Result<crate::task_tool::Identity, String> {
+        crate::keyed_child::tool_identity_for_child(self.store, self.task.id(), key, child)
+            .map_err(|error| error.to_string())
+    }
+
     /// Probe an immediately admitted child while it can still change. The
     /// caller must pin a terminal result with `get_owned_child` before using it.
     pub(crate) fn owned_child_has_settled(&self, id: uuid::Uuid) -> Result<bool, String> {

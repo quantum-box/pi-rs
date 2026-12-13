@@ -229,6 +229,23 @@ pub(crate) fn bound_tool_identity(
     Ok(Some(serde_json::from_str(&record.identity.tool)?))
 }
 
+/// The admitted tool's result format, read by the exact parent, key, and child.
+pub(crate) fn tool_identity_for_child(
+    store: &Store,
+    parent: Uuid,
+    key: &str,
+    child: Uuid,
+) -> Result<crate::task_tool::Identity, Error> {
+    let entry = store
+        .get(&record_key(parent, key))?
+        .ok_or(Error::InvalidStoredChild)?;
+    let record: Record = serde_json::from_slice(&entry.value)?;
+    if record.child != child || !record.identity.task_tool {
+        return Err(Error::InvalidStoredChild);
+    }
+    Ok(serde_json::from_str(&record.identity.tool)?)
+}
+
 /// Child IDs supplied on duplicate requests are candidates, not identity. The
 /// original ID wins. A successful return is linearized against parent closure.
 pub(crate) fn admit(

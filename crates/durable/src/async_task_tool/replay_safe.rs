@@ -1263,6 +1263,7 @@ impl DurableTaskHost for Host<'_, '_> {
                     )
                     .map_err(|error| error.to_string())?;
                 let call = self.record_immediate_child(id)?;
+                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
                 Ok(NamespacedChild::Started { name, call })
             }
             NamespacedToolResolution::Pending {
@@ -1418,18 +1419,28 @@ impl DurableTaskHost for Host<'_, '_> {
                 _ => return Err("invalid unsafe child terminal state".into()),
             }));
         }
-        Ok(match child.0.result(&self.task, &mut docs)? {
-            None => None,
-            Some(NestedTaskResult::Succeeded(value))
-                if immediate
+        let result = child.0.result(&self.task, &mut docs)?;
+        let generic = if matches!(result, Some(NestedTaskResult::Succeeded(_))) {
+            if let Some(key) = child.0.admission_key() {
+                !docs
+                    .code_mode_child_identity(key, child.task_id())?
+                    .is_checkpointable()
+            } else {
+                immediate
                     && task.kind().is_some_and(|kind| {
                         self.children.values().any(|child| {
                             child
                                 .identity()
                                 .is_some_and(|id| id.kind == kind && !id.is_checkpointable())
                         })
-                    }) =>
-            {
+                    })
+            }
+        } else {
+            false
+        };
+        Ok(match result {
+            None => None,
+            Some(NestedTaskResult::Succeeded(value)) if generic => {
                 Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
                     value
                         .as_str()
