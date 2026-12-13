@@ -2102,11 +2102,15 @@ async fn run_worker(
                     {
                         return Err(Error::Config("empty user input".into()));
                     }
-                    // Let an input hook acknowledge a handled prompt, but never
-                    // turn its late continuation into a new run after shutdown.
-                    if cancel.is_cancelled() || (rpc_agent && shutdown_prompt.is_cancelled()) {
-                        return Err(Error::Cancelled);
-                    }
+                    let ensure_prompt_can_start = || {
+                        if cancel.is_cancelled() || (rpc_agent && shutdown_prompt.is_cancelled()) {
+                            return Err(Error::Cancelled);
+                        }
+                        Ok(())
+                    };
+                    // Let an input hook acknowledge a handled prompt before
+                    // rejecting a continuation after shutdown.
+                    ensure_prompt_can_start()?;
                     agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
                     if !images.is_empty() {
@@ -2123,6 +2127,8 @@ async fn run_worker(
                         observer(pi_rs::Notification::Committed(
                             session.records().last().expect("appended user input"),
                         ));
+                        // Shutdown may arrive while the image message hooks are pending.
+                        ensure_prompt_can_start()?;
                     }
                     let answer = Box::pin(agent.run_correlated_with_start(
                         session,

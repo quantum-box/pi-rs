@@ -2994,6 +2994,103 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn shutdown_prevents_image_prompt_message_end_from_starting_a_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = loopback_model(root);
+    let script = root.join("hook.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
+              "message_lifecycle_hook":True}
+elif request["type"] == "message_lifecycle":
+    event = request["event"]
+    if event["type"] == "message_end" and event["message"]["role"] == "user_with_images":
+        root = pathlib.Path(os.environ["PI_RS_HOME"])
+        (root / "hook-entered").touch()
+        deadline = time.monotonic() + 20
+        while not (root / "hook-release").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("message_end hook was not released")
+            time.sleep(0.01)
+        (root / "hook-finished").touch()
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut rpc = Rpc::start_with_args(
+        root,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--extension",
+            script.to_str().unwrap(),
+        ],
+    );
+    // Synthetic 1x1 RGB PNG.
+    let image = json!({
+        "type":"image",
+        "mimeType":"image/png",
+        "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"
+    });
+    rpc.send(json!({
+        "type":"prompt","id":"prompt","message":"pause in message_end","images":[image]
+    }));
+    wait_for_callback_file(
+        root,
+        "message_end hook",
+        "hook-entered",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    // The worker reads abort_retry after the controller handles shutdown.
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    let next_response = || loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] == "response" {
+            break event;
+        }
+    };
+    let barrier = next_response();
+    assert_eq!(barrier["id"], "barrier", "{barrier}");
+    assert_eq!(barrier["success"], true, "{barrier}");
+    std::fs::write(root.join("hook-release"), "").unwrap();
+
+    let prompt = next_response();
+    assert_eq!(prompt["id"], "prompt", "{prompt}");
+    assert_eq!(prompt["success"], false, "{prompt}");
+    assert!(
+        prompt["error"].as_str().unwrap().contains("cancel"),
+        "{prompt}"
+    );
+    assert!(root.join("hook-finished").exists());
+
+    let shutdown = next_response();
+    assert_eq!(shutdown["id"], "shutdown", "{shutdown}");
+    assert_eq!(shutdown["success"], true, "{shutdown}");
+    assert!(rpc.child.wait().unwrap().success());
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
     use std::net::TcpListener;
