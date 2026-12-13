@@ -1729,6 +1729,9 @@ server and remote tool for the life of the runtime, including across catalog
 updates, withdrawal and reconnection. A resource or prompt helper and a
 server tool with the same spelling have separate reservations.
 The registered script namespace keeps the full normalized server name.
+Codemode uses that owner for `api`, `describeNamespace`, and scoped
+`searchTools` calls. A server named `docs__v2` stays separate from a
+`v2__search` tool on `docs`, even when the names share a prefix.
 [Pi MCP tool ownership](https://github.com/earendil-works/pi/blob/db59616a6ff116e36e8d43dd711b887f04769428/packages/coding-agent/src/extensions/mcp/index.ts#L412-L451).
 [Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 
@@ -1759,7 +1762,9 @@ For agent runs, MCP servers connect in the background and enable their
 discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
-a prompt will run the model, after command dispatch and input hooks.
+a prompt will run the model, after command dispatch and input hooks. Catalog
+rechecks before the first model request share that deadline. When it expires,
+the model uses the last available catalog.
 The MCP manager is available during startup. Late tools appear on subsequent
 requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share

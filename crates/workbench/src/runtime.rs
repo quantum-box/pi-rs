@@ -1371,6 +1371,7 @@ struct McpStartups {
     pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
     first_model_deadline: Option<tokio::time::Instant>,
+    first_model_refreshed: bool,
     published_tool_names: McpToolNameOwners,
 }
 
@@ -1808,7 +1809,12 @@ impl LiveMcpCatalog {
 #[async_trait::async_trait]
 impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     async fn refresh(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
-        self.reconcile(current, false).await
+        let update = self.reconcile(current, false).await?;
+        let mut startups = self.startups.lock().expect("MCP startups");
+        if startups.first_model_deadline.is_some() {
+            startups.first_model_refreshed = true;
+        }
+        Ok(update)
     }
 
     async fn refresh_for_dispatch(
@@ -1946,6 +1952,12 @@ impl LiveMcpCatalog {
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
+        let first_refresh_deadline = {
+            let startups = self.startups.lock().expect("MCP startups");
+            startups
+                .first_model_deadline
+                .filter(|_| !startups.first_model_refreshed)
+        };
         loop {
             let registrations = current.registered_mcp_servers();
             let declarations = mcp_config::effective_registered_configs(
@@ -1968,12 +1980,17 @@ impl LiveMcpCatalog {
                 .iter()
                 .filter(|server| !server.is_retired())
             {
-                let refreshed = server
-                    .refresh_if_changed()
-                    .await?
-                    .map(Arc::new)
-                    .unwrap_or_else(|| server.clone());
-                servers.push(refreshed);
+                // Before the first model request, polling shares the discovery deadline.
+                // A server that already connected can still supply its published catalog.
+                let refresh = server.refresh_if_changed();
+                let refreshed = match first_refresh_deadline {
+                    Some(deadline) if deadline <= tokio::time::Instant::now() => None,
+                    Some(deadline) => tokio::time::timeout_at(deadline, refresh)
+                        .await
+                        .unwrap_or(Ok(None))?,
+                    None => refresh.await?,
+                };
+                servers.push(refreshed.map(Arc::new).unwrap_or_else(|| server.clone()));
             }
 
             let connecting = {

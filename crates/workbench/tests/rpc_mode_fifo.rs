@@ -1667,7 +1667,13 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
 
     // Direct exposure makes the first prompt wait for initial discovery.
     // Without list-change subscriptions, each later boundary refreshes the catalog.
-    for (gate, pipelined_shutdown) in [(2, false), (3, false), (4, false), (4, true)] {
+    for (gate, pipelined_shutdown, startup_deadline) in [
+        (2, false, false),
+        (3, false, false),
+        (4, false, false),
+        (4, true, false),
+        (2, false, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let model = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1690,10 +1696,24 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         let posts = Arc::new(AtomicUsize::new(0));
         let model_posts = posts.clone();
         let resume = gate == 3;
-        let model_thread = (gate == 4 || resume).then(|| std::thread::spawn(move || {
+        let completes = resume || startup_deadline;
+        let model_thread = (gate == 4 || completes).then(|| std::thread::spawn(move || {
             let (socket, input) = read_loopback_request(&model);
             assert_eq!(input["reasoning_effort"], if resume { "high" } else { "low" });
-            if resume {
+            if completes {
+                let expected = if resume {
+                    "mcp__fixture__updated"
+                } else {
+                    "mcp__fixture__sample"
+                };
+                assert!(
+                    input["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == expected),
+                    "missing MCP tool {expected} from model request: {input}"
+                );
                 write_loopback_response(socket, "200 OK", "text/event-stream", concat!(
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"updated\"},\"finish_reason\":null}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1729,7 +1749,12 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
                                 break;
                             }
                         }
-                        json!({"tools":[{"name":"sample","description":"Example","inputSchema":{"type":"object"}}]})
+                        let name = if lists == gate && resume {
+                            "updated"
+                        } else {
+                            "sample"
+                        };
+                        json!({"tools":[{"name":name,"description":"Example","inputSchema":{"type":"object"}}]})
                     }
                     _ => {
                         write_loopback_response(socket, "202 Accepted", "application/json", "");
@@ -1749,7 +1774,8 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         });
         let session = dir.path().join("session.jsonl");
         #[cfg(unix)]
-        let extension = (gate == 2).then(|| mcp_selection_usage_hook(dir.path()));
+        let extension =
+            (gate <= 3 && !startup_deadline).then(|| mcp_selection_usage_hook(dir.path()));
         #[cfg(not(unix))]
         let extension: Option<std::path::PathBuf> = None;
         let mut args = vec![
@@ -1766,6 +1792,9 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             "--session",
             session.to_str().unwrap(),
         ];
+        if startup_deadline {
+            args.extend(["--model-timeout-secs", "2"]);
+        }
         if let Some(extension) = &extension {
             args.extend([
                 "--tool-timeout-secs",
@@ -1796,14 +1825,22 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             // An unrelated write is already queued when the selection hook asks to record usage.
             rpc.send(json!({"type":"set_session_name","id":"rename","name":"wait for MCP"}));
         }
-        rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        if !startup_deadline {
+            rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        }
         if pipelined_shutdown {
             rpc.send(json!({"type":"shutdown","id":"shutdown"}));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait_limit = if startup_deadline {
+            Duration::from_millis(3500)
+        } else {
+            Duration::from_secs(5)
+        };
+        let deadline = Instant::now() + wait_limit;
         let mut thinking = false;
         let mut saved = false;
         let mut usage_appended = false;
+        let mut answered = false;
         let mut check_usage = extension.is_some();
         let result = loop {
             let event = match rpc
@@ -1823,19 +1860,33 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
                 assert_eq!(event["success"], true, "{event}");
                 assert!(saved, "selection acknowledged before it was recorded");
                 thinking = true;
-                if resume {
-                    release.send(()).unwrap();
-                } else if !pipelined_shutdown && extension.is_none() {
-                    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                if extension.is_none() {
+                    if resume {
+                        release.send(()).unwrap();
+                    } else if !pipelined_shutdown {
+                        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                    }
                 }
             }
+            if event["id"] == "prompt" && completes {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "started", "{event}");
+            }
+            answered |= event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["message"]["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|block| block["text"] == "updated"));
             if check_usage {
                 assert_ne!(event["type"], "extension_error", "{event}");
                 assert_ne!(
                     event["id"], "rename",
                     "rename overtook MCP discovery: {event}"
                 );
-                assert_ne!(event["id"], "prompt", "prompt left MCP discovery: {event}");
+                if !resume {
+                    assert_ne!(event["id"], "prompt", "prompt left MCP discovery: {event}");
+                }
+                assert_ne!(event["type"], "agent_settled", "{event}");
                 usage_appended |= event["type"] == "entry_appended"
                     && event["entry"]["type"] == "usage"
                     && event["entry"]["note"] == "thinking during MCP discovery";
@@ -1856,16 +1907,21 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
                     );
                     assert_eq!(thinking_mcp_usage_count(&journal), 1);
                     check_usage = false;
-                    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                    if resume {
+                        release.send(()).unwrap();
+                    } else {
+                        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                    }
                 }
             }
-            if resume && event["type"] == "agent_settled" {
-                assert!(thinking, "{event}");
+            if completes && event["type"] == "agent_settled" {
+                assert!(thinking || startup_deadline, "{event}");
+                assert!(answered, "prompt settled without the model answer: {event}");
                 assert_eq!(event["aborted"], false, "{event}");
                 rpc.send(json!({"type":"shutdown","id":"shutdown"}));
             }
             if event["type"] == "response" && event["id"] == "shutdown" {
-                assert!(thinking, "shutdown overtook selection");
+                assert!(thinking || startup_deadline, "shutdown overtook selection");
                 assert!(!check_usage, "shutdown overtook the usage acknowledgement");
                 assert_eq!(event["success"], true, "{event}");
                 break Ok(());
@@ -1884,10 +1940,13 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         let journal = pi_rs::Session::snapshot(&session).unwrap();
         assert_eq!(
             journal.model_selection().unwrap().1.as_deref(),
-            Some("high")
+            Some(if startup_deadline { "low" } else { "high" })
         );
         if extension.is_some() {
             assert_eq!(thinking_mcp_usage_count(&journal), 1);
+            if resume {
+                assert_eq!(journal.name(), Some("wait for MCP"));
+            }
         }
     }
 }

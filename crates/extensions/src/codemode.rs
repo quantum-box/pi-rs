@@ -987,7 +987,7 @@ async fn evaluate(
 }
 fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
-    documents: Arc<Vec<SearchDocument>>,
+    mut documents: Arc<Vec<SearchDocument>>,
     host: Arc<dyn ToolHost>,
     store: Value,
     sink: Arc<Mutex<Output>>,
@@ -997,6 +997,13 @@ fn install_globals(
     let output_schemas = Arc::new(host.script_output_schemas());
     let globals = ctx.globals();
     let namespaces = host.script_tool_namespaces();
+    if !namespaces.is_empty() {
+        for doc in Arc::make_mut(&mut documents) {
+            if let Some(owner) = namespaces.get(&doc.tool.name) {
+                doc.namespace.clone_from(owner);
+            }
+        }
+    }
     let catalogue: Vec<_> = documents
         .iter()
         .map(|document| {
@@ -1190,7 +1197,7 @@ fn install_globals(
         // The cast saturates for values larger than usize; ranking takes at most the catalogue size.
         let limit = limit as usize;
         let wanted = namespace.as_deref().map(normalize_namespace);
-        let documents: Vec<_> = searchable.iter().filter(|document| wanted.as_ref().is_none_or(|wanted| tool_namespace(&document.tool.name) == *wanted)).cloned().collect();
+        let documents: Vec<_> = searchable.iter().filter(|document| wanted.as_ref().is_none_or(|wanted| document.namespace == *wanted)).cloned().collect();
         let matches: Vec<_> = rank(&query, &documents, limit).into_iter().map(|(index, _)| json!({"name":documents[index].tool.name,"description":documents[index].tool.description})).collect();
         serde_json::to_string(&matches).unwrap()
     }))?;
@@ -1273,8 +1280,10 @@ fn tool_value(outcome: Outcome) -> Value {
     }
 }
 fn tool_namespace(name: &str) -> String {
-    if name.starts_with("mcp__") {
-        normalize_namespace(name)
+    // Hosts without registration metadata provide only a flat tool name.
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let server = rest.split_once("__").map_or(rest, |(server, _)| server);
+        format!("mcp__{}", server.replace('-', "_"))
     } else {
         "builtin".into()
     }
@@ -1285,7 +1294,7 @@ fn normalize_namespace(name: &str) -> String {
         return "builtin".into();
     }
     let name = name.strip_prefix("mcp__").unwrap_or(&name);
-    format!("mcp__{}", name.split("__").next().unwrap_or(name))
+    format!("mcp__{name}")
 }
 fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
     let mut groups = BTreeMap::<String, Vec<(usize, usize)>>::new();
@@ -4815,6 +4824,20 @@ mod tests {
         }
         .invoke_transaction(
             json!({ "code": r#"
+                const v2 = await describeNamespace("mcp__docs__v2");
+                if (v2?.name !== "mcp__docs__v2" ||
+                    v2.tools.map(tool => tool.name).sort().join(",") !== "mcp__docs__v2__search,mcp__docs__v2__update")
+                    throw new Error("wrong namespace membership " + JSON.stringify(v2));
+                const parent = await describeNamespace("docs");
+                if (!parent.tools.some(tool => tool.name === "mcp__docs__v2__up_date") ||
+                    parent.tools.some(tool => tool.name === "mcp__docs__v2__search"))
+                    throw new Error("nested tool ownership was inferred from its name");
+                const hits = await searchTools("search", {namespace: "docs__v2"});
+                if (hits.length !== 1 || hits[0].name !== "mcp__docs__v2__search" ||
+                    (await searchTools("search", {namespace: "mcp__docs"})).some(tool => tool.name === hits[0].name))
+                    throw new Error("search crossed namespaces " + JSON.stringify(hits));
+                if (await describeNamespace("docs__missing") !== undefined)
+                    throw new Error("missing namespace resolved to its parent");
                 for (const read of [
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,

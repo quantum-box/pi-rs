@@ -69,7 +69,9 @@ pub use lifecycle::{
     notify_with_outcome as notify_extension_lifecycle_with_outcome,
     notify_with_usage as notify_extension_lifecycle_with_usage,
 };
-pub use live_model::{LiveModelControl, LiveModelSelection, observed_request_thinking};
+pub use live_model::{
+    CatalogUsageRoute, LiveModelControl, LiveModelSelection, observed_request_thinking,
+};
 pub use mcp_registration::{
     McpRegistryHost, McpServerDeclaration, RegisteredMcpServer, is_mcp_input_schema_declarable,
 };

@@ -2226,7 +2226,7 @@ impl Agent<'_> {
         while next_request_index < self.limits.model_requests {
             let request_index = next_request_index;
             next_request_index += 1;
-            let update = session.wait_with_live_model(observer, async { tokio::select! {
+            let update = session.wait_for_tool_catalog(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
                 update = async {

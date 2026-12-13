@@ -348,12 +348,19 @@ struct LiveModelRun {
 }
 
 impl LiveModelRun {
-    fn new(args: &Cli, rpc: bool, session_id: Uuid) -> Self {
+    fn new(
+        args: &Cli,
+        rpc: bool,
+        session_id: Uuid,
+        selection_hooks: Option<&RpcSelectionHooks>,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             session_id,
             args: args.clone(),
-            control: pi_rs::LiveModelControl::default(),
+            control: selection_hooks.map_or_else(pi_rs::LiveModelControl::default, |hooks| {
+                pi_rs::LiveModelControl::with_catalog_usage(hooks.catalog_usage.clone())
+            }),
             rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
             latest: None,
         }
@@ -1757,7 +1764,14 @@ async fn run_worker(
             }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
-            .then(|| LiveModelRun::new(&args, rpc_agent, session_id));
+            .then(|| {
+                LiveModelRun::new(
+                    &args,
+                    rpc_agent,
+                    session_id,
+                    rpc_selection_hooks.filter(|_| rpc_agent),
+                )
+            });
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -1846,7 +1860,6 @@ async fn run_worker(
                     }
                     let agent = prepare_worker_run(
                         &mut runtime, &args, ui.as_ref(), &cancel, session, &snapshot,
-                        rpc_selection_hooks.filter(|_| rpc_agent),
                     ).await?;
                     *render_registry.lock().expect("tool renderer registry") = agent.registry.clone();
                     agent_preflight = rpc_agent;
@@ -1991,7 +2004,6 @@ async fn run_worker(
                     }
                     let agent = prepare_worker_run(
                         &mut runtime, &args, ui.as_ref(), &cancel, session, &snapshot,
-                        rpc_selection_hooks.filter(|_| rpc_agent),
                     ).await?;
                     *render_registry.lock().expect("tool renderer registry") = agent.registry.clone();
                     if queued_only
@@ -2079,7 +2091,6 @@ async fn run_worker(
                     };
                     let agent = prepare_worker_run(
                         &mut runtime, &args, ui.as_ref(), &cancel, session, &snapshot,
-                        rpc_selection_hooks.filter(|_| rpc_agent),
                     ).await?;
                     *render_registry.lock().expect("tool renderer registry") = agent.registry.clone();
                     let run_id = Uuid::new_v4();
@@ -2472,19 +2483,12 @@ async fn prepare_worker_run<'a>(
     cancel: &CancellationToken,
     session: &mut Session,
     snapshot: &Mutex<SessionSnapshot>,
-    selection_hooks: Option<&RpcSelectionHooks>,
 ) -> Result<pi_rs::Agent<'a>> {
     let preparation = prepare_worker_mcp(runtime, args, ui, cancel, true);
     let mut observe = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
-    if let Some(hooks) = selection_hooks {
-        hooks
-            .wait_for_mcp(session, &mut observe, preparation)
-            .await?;
-    } else {
-        session
-            .wait_with_live_model(&mut observe, preparation)
-            .await?;
-    }
+    session
+        .wait_for_tool_catalog(&mut observe, preparation)
+        .await?;
     snapshot.lock().expect("session snapshot").share_base = Some(Arc::new(runtime.share_base()));
     Ok(runtime.agent(args, session))
 }
@@ -3756,7 +3760,7 @@ struct RpcSelectionNotification {
 #[derive(Clone)]
 struct RpcSelectionHooks {
     notifications: mpsc::UnboundedSender<Option<RpcSelectionNotification>>,
-    mcp_usage: Arc<Mutex<Option<mpsc::UnboundedSender<AgentInput>>>>,
+    catalog_usage: pi_rs::CatalogUsageRoute,
 }
 
 impl RpcSelectionHooks {
@@ -3767,8 +3771,8 @@ impl RpcSelectionHooks {
         trace: bool,
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let (notifications, mut receiver) = mpsc::unbounded_channel();
-        let mcp_usage = Arc::new(Mutex::new(None::<mpsc::UnboundedSender<AgentInput>>));
-        let task_mcp_usage = mcp_usage.clone();
+        let catalog_usage = pi_rs::CatalogUsageRoute::default();
+        let task_catalog_usage = catalog_usage.clone();
         let task = tokio::spawn(async move {
             while let Some(Some(RpcSelectionNotification {
                 event,
@@ -3780,7 +3784,7 @@ impl RpcSelectionHooks {
                 let model = matches!(event, LifecycleEvent::ModelSelect { .. });
                 let mut observer = |event: pi_rs::Notification<'_>| observe(event, trace);
                 let inputs = &inputs;
-                let mcp_usage = &task_mcp_usage;
+                let catalog_usage = &task_catalog_usage;
                 let notify = pi_rs::notify_extension_lifecycle_with_usage(
                     &registry,
                     event,
@@ -3795,18 +3799,13 @@ impl RpcSelectionHooks {
                             &scope,
                             None,
                             |input| async move {
-                                {
-                                    let route = mcp_usage.lock().expect("MCP selection usage");
-                                    if let Some(sender) = route.as_ref() {
-                                        return sender
-                                            .send(input)
-                                            .map_err(|_| "session is closed".to_owned());
-                                    }
+                                if let Some(input) = catalog_usage.route(input) {
+                                    inputs
+                                        .send(input)
+                                        .await
+                                        .map_err(|_| "session is closed".to_owned())?;
                                 }
-                                inputs
-                                    .send(input)
-                                    .await
-                                    .map_err(|_| "session is closed".to_owned())
+                                Ok(())
                             },
                         )
                         .await
@@ -3833,41 +3832,10 @@ impl RpcSelectionHooks {
         (
             Self {
                 notifications,
-                mcp_usage,
+                catalog_usage,
             },
             task,
         )
-    }
-
-    async fn wait_for_mcp(
-        &self,
-        session: &mut Session,
-        observe: &mut (dyn FnMut(pi_rs::Notification<'_>) + Send),
-        preparation: impl std::future::Future<Output = Result<()>>,
-    ) -> Result<()> {
-        // The worker owns the journal here. Only selection-hook usage can
-        // bypass the ordinary input queue while MCP discovery is pending.
-        let (sender, mut usage) = mpsc::unbounded_channel();
-        *self.mcp_usage.lock().expect("MCP selection usage") = Some(sender);
-        tokio::pin!(preparation);
-        let mut result = loop {
-            tokio::select! {
-                biased;
-                Some(input) = usage.recv() => {
-                    if let Err(error) = input.apply(session, observe) {
-                        break Err(error);
-                    }
-                }
-                result = session.wait_with_live_model(observe, &mut preparation) => break result,
-            }
-        };
-        // Routing and sending share this lock. Once cleared, every request
-        // accepted on the temporary channel is already available to drain.
-        *self.mcp_usage.lock().expect("MCP selection usage") = None;
-        while let Ok(input) = usage.try_recv() {
-            result = result.and(input.apply(session, observe));
-        }
-        result
     }
 
     fn enqueue(
