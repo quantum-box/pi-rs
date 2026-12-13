@@ -1238,11 +1238,21 @@ mod tests {
         });
         std::fs::write(&path, subscription.to_string()).unwrap();
         snapshot.refresh_keys(&path, &mut keys).await;
-        assert_eq!(keys.available_model_ids(&provider, endpoint).unwrap(), ["fixture-model"]);
+        assert_eq!(
+            keys.available_model_ids(&provider, endpoint).unwrap(),
+            ["fixture-model"]
+        );
 
-        std::fs::write(&path, r#"{"github-copilot":{"type":"api_key","key":"fixture"}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"github-copilot":{"type":"api_key","key":"fixture"}}"#,
+        )
+        .unwrap();
         snapshot.refresh_keys(&path, &mut keys).await;
-        assert!(matches!(keys.credential(&provider, endpoint), Some(Credential::Literal(_))));
+        assert!(matches!(
+            keys.credential(&provider, endpoint),
+            Some(Credential::Literal(_))
+        ));
         assert!(keys.available_model_ids(&provider, endpoint).is_none());
 
         std::fs::write(&path, "{}").unwrap();
@@ -1260,12 +1270,15 @@ mod tests {
         let provider = Provider::named("github-copilot").unwrap();
         let snapshot = CopilotListingSnapshot::default();
         let mut keys = Keys::default();
-        let saved = |model: &str| json!({
-            "github-copilot": {
-                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
-                "expires": 1, "availableModelIds": [model]
-            }
-        }).to_string();
+        let saved = |model: &str| {
+            json!({
+                "github-copilot": {
+                    "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                    "expires": 1, "availableModelIds": [model]
+                }
+            })
+            .to_string()
+        };
         std::fs::write(&path, saved("before")).unwrap();
         snapshot.refresh_keys(&path, &mut keys).await;
         let original = std::fs::metadata(dir.path()).unwrap().permissions();
@@ -1273,7 +1286,11 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         snapshot.refresh_keys(&path, &mut keys).await;
         std::fs::set_permissions(dir.path(), original).unwrap();
-        assert_eq!(keys.available_model_ids(&provider, provider.default_endpoint()).unwrap(), ["after"]);
+        assert_eq!(
+            keys.available_model_ids(&provider, provider.default_endpoint())
+                .unwrap(),
+            ["after"]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1293,18 +1310,23 @@ mod tests {
         let mut keys = Keys::default();
         std::fs::write(&path, "{}").unwrap();
 
-        // Pause another listing between its read and publication. This
-        // subscriber cannot publish out of order or wait a second time.
+        // The first listing takes 75 ms to publish. Waiting on the file
+        // lock afterwards must consume only the remainder of the 100 ms.
+        let held = super::super::auth_lock::acquire_async(&path).await.unwrap();
         let reader = snapshot.reader.lock().await;
-        *snapshot.current.lock().unwrap() = Some(saved);
         let start = tokio::time::Instant::now();
-        subscriber.refresh_keys(&path, &mut keys).await;
+        tokio::join!(subscriber.refresh_keys(&path, &mut keys), async {
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            *snapshot.current.lock().unwrap() = Some(saved);
+            drop(reader);
+        });
         assert!((100..=101).contains(&start.elapsed().as_millis()));
         assert_eq!(
             keys.available_model_ids(&provider, endpoint).unwrap(),
             ["last-readable"]
         );
-        drop(reader);
+        held.check().unwrap();
+        drop(held);
         subscriber.refresh_keys(&path, &mut keys).await;
         assert!(keys.credential(&provider, endpoint).is_none());
     }
