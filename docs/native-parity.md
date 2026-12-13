@@ -1759,9 +1759,10 @@ wait, using the query after extension changes.
 Earlier calls settle before this wait, and following calls run after the
 discovery call. The call uses the catalog available when it starts. Upstream Codemode can wait
 for individual namespaces inside a script. Reconnect, reload, and shutdown
-discard superseded attempts. After the initial connection attempts settle,
-the terminal reports servers that need sign-in once and points to `/mcp`.
-The manager and the worker's next sign-in check can use the challenge.
+discard superseded attempts. After initial discovery settles, the terminal
+reports sign-in requirements from the initial attempts once and points to
+`/mcp`. The MCP manager reports sign-in requirements from reconnects. The
+manager and the worker's next sign-in check can use the challenge.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the

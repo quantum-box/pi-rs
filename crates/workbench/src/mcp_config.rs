@@ -610,7 +610,7 @@ impl BackgroundDiscovery {
         })
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         config: ServerConfig,
         reconnecting: bool,
         connect: impl std::future::Future<Output = Result<McpExtension>> + Send + 'static,

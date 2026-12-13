@@ -310,6 +310,89 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
 }
 
 #[tokio::test(start_paused = true)]
+async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failures() {
+    use mcp_config::BackgroundDiscovery;
+    use pi_rs::Error;
+
+    let config: pi_rs_workbench::mcp::ServerConfig =
+        serde_json::from_value(json!({"command":"fixture-not-spawned"})).unwrap();
+    let sign_in_required = || Error::AuthorizationRequired {
+        message: "fixture sign-in requirement".into(),
+        challenge: None,
+    };
+    for publish_reconnect in [false, true] {
+        let args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+        let catalog = Arc::new(LiveMcpCatalog {
+            args,
+            builtin_tool_search: false,
+            resources: Default::default(),
+            configured_namespaces: Default::default(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                servers: Vec::new(),
+                declarations: Default::default(),
+                installed_ids: Default::default(),
+            }),
+            startups: Default::default(),
+            allow_background: true,
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        });
+        let first = BackgroundDiscovery::spawn(config.clone(), false, async {
+            Err(Error::Config("fixture connection failure".into()))
+        });
+        let first_ready = first.readiness();
+        let (finish_initial, initial_gate) = tokio::sync::oneshot::channel();
+        {
+            let mut startups = catalog.startups.lock().unwrap();
+            startups.pending.insert("retrying".into(), first);
+            startups.pending.insert(
+                "initial".into(),
+                BackgroundDiscovery::spawn(config.clone(), false, async move {
+                    initial_gate.await.unwrap();
+                    Err(sign_in_required())
+                }),
+            );
+        }
+        let notice = catalog.startup_auth_notice();
+        first_ready.await;
+        {
+            let mut startups = catalog.startups.lock().unwrap();
+            assert!(startups.take_ready(|_, _, result| result).is_empty());
+            assert_eq!(startups.status("retrying"), Some("failed"));
+        }
+
+        catalog.stop_startup("retrying");
+        let retry = BackgroundDiscovery::spawn(config.clone(), true, async move {
+            Err(sign_in_required())
+        });
+        let retry_ready = retry.readiness();
+        catalog
+            .startups
+            .lock()
+            .unwrap()
+            .pending
+            .insert("retrying".into(), retry);
+        retry_ready.await;
+        if publish_reconnect {
+            let mut startups = catalog.startups.lock().unwrap();
+            assert!(startups.take_ready(|_, _, result| result).is_empty());
+            assert_eq!(startups.status("retrying"), Some("needs sign-in"));
+        }
+        finish_initial.send(()).unwrap();
+
+        let message = tokio::time::timeout(Duration::from_secs(1), notice)
+            .await
+            .unwrap();
+        assert_eq!(
+            message.as_deref(),
+            Some("MCP servers need attention:\n  initial: needs sign-in\nRun /mcp to fix."),
+            "reconnect result published: {publish_reconnect}",
+        );
+        catalog.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
     use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, SessionBuilder};
 

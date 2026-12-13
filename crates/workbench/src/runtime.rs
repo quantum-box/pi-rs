@@ -449,43 +449,7 @@ impl Runtime {
     pub(super) fn mcp_startup_auth_notice(
         &self,
     ) -> impl std::future::Future<Output = Option<String>> + Send + use<> {
-        let catalog = self.catalog.clone();
-        let (names, ready) = {
-            let startups = catalog.startups.lock().expect("MCP startups");
-            let names = startups
-                .pending
-                .keys()
-                .chain(startups.failed.keys())
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            let ready = startups
-                .pending
-                .values()
-                .map(mcp_config::BackgroundDiscovery::readiness)
-                .collect::<Vec<_>>();
-            (names, ready)
-        };
-        async move {
-            futures_util::future::join_all(ready).await;
-            let startups = catalog.startups.lock().expect("MCP startups");
-            let needs_sign_in = names
-                .into_iter()
-                .filter(|name| {
-                    startups.failed.get(name).is_some_and(|failure| failure.sign_in.is_some())
-                        || matches!(
-                            startups.pending.get(name).and_then(mcp_config::BackgroundDiscovery::result),
-                            Some(Err(error)) if matches!(error.as_ref(), pi_rs::Error::AuthorizationRequired { .. })
-                        )
-                })
-                .map(|name| format!("  {name}: needs sign-in"))
-                .collect::<Vec<_>>();
-            (!needs_sign_in.is_empty()).then(|| {
-                format!(
-                    "MCP servers need attention:\n{}\nRun /mcp to fix.",
-                    needs_sign_in.join("\n")
-                )
-            })
-        }
+        self.catalog.startup_auth_notice()
     }
 
     pub async fn mcp_status(&mut self, args: &Cli) -> Result<()> {
@@ -819,7 +783,7 @@ impl Runtime {
             Ok(server) => Arc::new(server),
             Err(error) => {
                 check_config()?;
-                let failure = FailedMcpStartup::new(name, config, &error);
+                let failure = FailedMcpStartup::new(name, config, &error, true);
                 if let Some(pending) = &failure.sign_in {
                     self.mcp_auth_required.insert(name.into(), pending.clone());
                 } else {
@@ -1399,13 +1363,19 @@ struct McpStartups {
 }
 
 struct FailedMcpStartup {
+    reconnecting: bool,
     exposure: mcp_config::StartupExposure,
     sign_in: Option<mcp_config::PendingSignIn>,
     diagnostic: Option<&'static str>,
 }
 
 impl FailedMcpStartup {
-    fn new(name: &str, config: &pi_rs_workbench::mcp::ServerConfig, error: &pi_rs::Error) -> Self {
+    fn new(
+        name: &str,
+        config: &pi_rs_workbench::mcp::ServerConfig,
+        error: &pi_rs::Error,
+        reconnecting: bool,
+    ) -> Self {
         let sign_in = match error {
             pi_rs::Error::AuthorizationRequired { challenge, .. } => {
                 Some(mcp_config::PendingSignIn {
@@ -1417,6 +1387,7 @@ impl FailedMcpStartup {
             _ => None,
         };
         Self {
+            reconnecting,
             diagnostic: sign_in
                 .is_none()
                 .then(|| mcp_config::startup_diagnostic(name, error)),
@@ -1499,7 +1470,8 @@ impl McpStartups {
             match finish(&name, &attempt, result) {
                 Ok(server) => connected.push(server),
                 Err(error) => {
-                    let failure = FailedMcpStartup::new(&name, &attempt.config, &error);
+                    let failure =
+                        FailedMcpStartup::new(&name, &attempt.config, &error, attempt.reconnecting);
                     self.failed.insert(name, failure);
                 }
             }
@@ -1575,6 +1547,53 @@ impl LiveMcpCatalog {
 
     fn startup_rows(&self) -> Vec<McpStartupRow> {
         self.startups.lock().expect("MCP startups").rows()
+    }
+
+    fn startup_auth_notice(
+        self: &Arc<Self>,
+    ) -> impl std::future::Future<Output = Option<String>> + Send + use<> {
+        let catalog = self.clone();
+        let (names, ready) = {
+            let startups = catalog.startups.lock().expect("MCP startups");
+            let names = startups
+                .pending
+                .keys()
+                .chain(startups.failed.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            let ready = startups
+                .pending
+                .values()
+                .map(mcp_config::BackgroundDiscovery::readiness)
+                .collect::<Vec<_>>();
+            (names, ready)
+        };
+        async move {
+            futures_util::future::join_all(ready).await;
+            let startups = catalog.startups.lock().expect("MCP startups");
+            // A manager reconnect can replace a startup by name while other servers
+            // are still connecting. Its sign-in requirement belongs to the manager.
+            let needs_sign_in = names
+                .into_iter()
+                .filter(|name| {
+                    startups.failed.get(name).is_some_and(|failure| {
+                        !failure.reconnecting && failure.sign_in.is_some()
+                    }) || matches!(
+                        startups.pending.get(name)
+                            .filter(|attempt| !attempt.reconnecting)
+                            .and_then(mcp_config::BackgroundDiscovery::result),
+                        Some(Err(error)) if matches!(error.as_ref(), pi_rs::Error::AuthorizationRequired { .. })
+                    )
+                })
+                .map(|name| format!("  {name}: needs sign-in"))
+                .collect::<Vec<_>>();
+            (!needs_sign_in.is_empty()).then(|| {
+                format!(
+                    "MCP servers need attention:\n{}\nRun /mcp to fix.",
+                    needs_sign_in.join("\n")
+                )
+            })
+        }
     }
 
     fn next_startup(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
@@ -2321,6 +2340,7 @@ async fn configure_after(
                     (
                         pending.name.clone(),
                         FailedMcpStartup {
+                            reconnecting: false,
                             exposure: mcp_config::StartupExposure::from_config(&pending.config),
                             sign_in: Some(pending.clone()),
                             diagnostic: None,
