@@ -44,7 +44,12 @@ impl Model for Provider {
         metadata: &pi_rs_core::ModelMetadata,
     ) -> Result<()> {
         if self.id == "summary" {
-            assert_eq!(metadata.resolved_model.as_deref(), Some("summary"));
+            let resolved = metadata
+                .resolved_model
+                .as_ref()
+                .expect("routed summary identity");
+            assert_eq!(resolved.provider, PHYSICAL_PROVIDER);
+            assert_eq!(resolved.model, "summary");
             self.summary_settlements.lock().unwrap().push(id);
         }
         if metadata.finish_reason.as_deref() == Some("pi-rs:context-overflow") {
