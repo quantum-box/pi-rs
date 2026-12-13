@@ -10694,6 +10694,40 @@ pub(crate) fn resumable_retry_run(session: &Session) -> Option<Uuid> {
     pending_scheduled_retry(session).map(|retry| retry.run_id)
 }
 
+fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSet<u64> {
+    let Some(checkpoint) = threshold_abort_checkpoint(branch, run_id) else {
+        return HashSet::new();
+    };
+    let before_abort = &branch[..branch.partition_point(|record| record.id < checkpoint.id)];
+    // Routed summaries have a durable request callback boundary even when the
+    // summary itself was retried. Stop at the most recent callback or run.
+    let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
+        record.run_id == Some(run_id)
+            && matches!(
+                record.event,
+                Event::RequestCallbackStarted { .. } | Event::Run { .. } | Event::Checkout { .. }
+            )
+    }) else {
+        return HashSet::new();
+    };
+    if !matches!(&callback.event, Event::RequestCallbackStarted { purpose, .. }
+        if purpose == request_purpose_name(RequestPurpose::Summary))
+    {
+        return HashSet::new();
+    }
+    before_abort[index + 1..]
+        .iter()
+        .filter(|record| {
+            record.run_id == Some(run_id)
+                && matches!(
+                    record.event,
+                    Event::ModelRequested { .. } | Event::ModelFinished { .. }
+                )
+        })
+        .map(|record| record.id)
+        .collect()
+}
+
 fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
     let branch = session.branch();
     let latest_run = branch
@@ -10708,6 +10742,7 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
         return None;
     };
     let run_id = latest_run.run_id?;
+    let summary_records = aborted_threshold_summary_records(&branch, run_id);
     let (index, marker) =
         branch
             .iter()
@@ -10718,9 +10753,10 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
                     state: RunState::Running,
                     ..
                 } if record.run_id == Some(run_id) => false,
+                Event::ModelRequested { .. } | Event::ModelFinished { .. } => {
+                    !summary_records.contains(&record.id)
+                }
                 Event::Run { .. }
-                | Event::ModelRequested { .. }
-                | Event::ModelFinished { .. }
                 | Event::Assistant { .. }
                 | Event::User { .. }
                 | Event::UserWithImages { .. }
@@ -10737,6 +10773,7 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
         .iter()
         .any(|record| {
             record.run_id == Some(run_id)
+                && !summary_records.contains(&record.id)
                 && matches!(
                     record.event,
                     Event::Run {

@@ -24,6 +24,7 @@ enum Response {
     RetryWithPartial,
     Overflow,
     Length(u64),
+    SummaryUntilAborted,
 }
 
 struct Provider {
@@ -82,6 +83,16 @@ impl Model for Provider {
                 ])));
             }
             Response::Overflow => return Err(Error::Model("prompt is too long".into())),
+            Response::SummaryUntilAborted => {
+                use futures_util::StreamExt as _;
+
+                return Ok(Box::pin(
+                    futures_util::stream::once(async {
+                        Ok(ModelEvent::Text("summary started".into()))
+                    })
+                    .chain(futures_util::stream::pending()),
+                ));
+            }
             Response::Length(output_tokens) => {
                 assert_eq!(request.max_output_tokens, 16);
                 return Ok(Box::pin(futures_util::stream::iter([
@@ -865,6 +876,162 @@ async fn reopen_restores_output_budget_only_for_validated_scheduled_attempts() {
     let mut reopened = h.builder().limits(limits).open(&path).unwrap();
     assert_eq!(reopened.resume().await.unwrap(), "fallback");
     assert_eq!(*h.seen.lock().unwrap(), ["plan", "fast", "fast"]);
+}
+
+#[tokio::test]
+async fn reopen_keeps_retry_output_budget_after_aborted_threshold_compaction() {
+    assert_reopened_retry_after_aborted_threshold_compaction(64, false, 32).await;
+}
+
+#[tokio::test]
+async fn reopen_keeps_retry_attempt_after_aborted_threshold_compaction() {
+    assert_reopened_retry_after_aborted_threshold_compaction(192, true, 64).await;
+}
+
+async fn assert_reopened_retry_after_aborted_threshold_compaction(
+    output_tokens_per_run: u32,
+    fail_after_reopen: bool,
+    expected_allowance: u32,
+) {
+    use pi_rs_core::{CompactionTokens, Limits, Notification, RetryEvent, UsageReport};
+
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        model_requests: 4,
+        output_tokens_per_request: 64,
+        output_tokens_per_run,
+        compaction_tokens: Some(CompactionTokens {
+            keep_recent_tokens: Some(1),
+            reserve_tokens: Some(2_000),
+        }),
+        ..Default::default()
+    };
+    let retry = RetrySettings {
+        enabled: true,
+        max_retries: 1,
+        base_delay_ms: 1,
+        max_agent_delay_ms: 60_000,
+    };
+    let mut session = h
+        .builder_with_fast_window(2_000)
+        .limits(limits.clone())
+        .in_memory()
+        .unwrap();
+    Harness::select(&mut session).await;
+    let controls = session.controls();
+    controls.set_retry_settings(retry).unwrap();
+    h.plan
+        .responses
+        .lock()
+        .unwrap()
+        .extend([Response::Say("first"), Response::Retry]);
+    h.summary
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Response::SummaryUntilAborted);
+    h.fast
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Response::Say("uninterrupted"));
+    session.prompt("old context ".repeat(100)).await.unwrap();
+    assert_eq!(
+        session
+            .prompt_with_observer("fallback after failure", &mut |event| {
+                if matches!(event, Notification::Text("summary started")) {
+                    controls.abort_compaction();
+                }
+            })
+            .await
+            .unwrap(),
+        "uninterrupted"
+    );
+
+    // Reopen immediately after the optional skip was committed, before
+    // the fallback response was dispatched.
+    let records = session.journal().unwrap().records().to_vec();
+    let cutoff = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:threshold-compaction-aborted-v1")
+        })
+        .unwrap();
+    let run_id = records[cutoff].run_id.unwrap();
+    let summary_id = h.summary.summary_settlements.lock().unwrap()[0];
+    assert!(records[..cutoff].iter().any(|record| {
+        record.run_id == Some(run_id)
+            && matches!(record.event, Event::ModelFinished {
+                request_id, usage: UsageReport::Unconfirmed,
+                failure: Some(ModelFailure::Cancelled), ..
+            } if request_id == summary_id)
+    }));
+    let path = dir.path().join("interrupted.jsonl");
+    pi_rs_core::Session::from_records(records[..=cutoff].to_vec())
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+    let mut reopened = h
+        .builder_with_fast_window(2_000)
+        .limits(limits)
+        .open(&path)
+        .unwrap();
+    reopened.controls().set_retry_settings(retry).unwrap();
+    if fail_after_reopen {
+        // The request and output caps would permit another retry. Only
+        // restoring attempt 1 prevents it when the fallback fails.
+        h.fast
+            .responses
+            .lock()
+            .unwrap()
+            .extend([Response::Retry, Response::Say("unexpected retry")]);
+    } else {
+        h.fast
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("resumed"));
+    }
+    let mut attempts = Vec::new();
+    let result = reopened
+        .run(None, run_id, &mut |event| {
+            if let Notification::Retry(RetryEvent::Start { attempt, .. }) = event {
+                attempts.push(attempt);
+            }
+        })
+        .await;
+    if fail_after_reopen {
+        assert!(matches!(result, Err(Error::RetryableModel(message)) if message == "overloaded"));
+    } else {
+        assert_eq!(result.unwrap(), "resumed");
+    }
+    assert_eq!(attempts, [1]);
+
+    // The retry releases the plan failure's allowance. The cancelled
+    // summary keeps its own charge and is already settled.
+    let journal = reopened.journal().unwrap();
+    let requests: Vec<_> = journal.records()[cutoff + 1..]
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::ModelRequested {
+                model,
+                max_output_tokens,
+                ..
+            } => Some((record.run_id, model.as_str(), *max_output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, [(Some(run_id), "fast", expected_allowance)]);
+    assert_eq!(*h.summary.summary_settlements.lock().unwrap(), [summary_id]);
+    assert_eq!(
+        *h.seen.lock().unwrap(),
+        ["plan", "plan", "summary", "fast", "fast"]
+    );
+    assert!(!journal.records().iter().any(|record| {
+        record.run_id == Some(run_id) && matches!(record.event, Event::Compacted { .. })
+    }));
 }
 
 #[tokio::test]
