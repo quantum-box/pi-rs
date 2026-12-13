@@ -1045,6 +1045,29 @@ retain the details supplied by the tool.
 - Compare each remaining surface against the pinned reference before marking
   that row complete. Existing core acceptance is recorded in [acceptance.md](acceptance.md).
 
+### Terminal test runner
+
+The Unix PTY harness follows the selected Rust toolchain's libtest CLI for
+`--fail-fast`. Rust 1.89.0 rejects the unknown flag. Toolchains that register it
+require `-Z unstable-options`, which stable libtest permits when
+`RUSTC_BOOTSTRAP` is set to a valid Unicode value. The harness probes host
+libtest during the build, with host compiler settings during a cross build.
+
+On macOS, kqueue records fixture process exit order. Linux uses pidfd and
+epoll when the kernel and execution environment allow them. The runner orders
+completed cases by their wrapper timestamps when all have one. Otherwise it
+uses the observed exit order when available and falls back to reporting
+untimed exits before timestamped completions. Cases remain in the runner's
+process group. A case receiving an individual signal pauses until the runner
+cleans up its descendants, then exits with the original signal.
+
+### Native SDK tool inventory
+
+Hosts can query model-facing names, nested-call names and declared script output
+schemas separately. The [SDK inventory notes](sdk-tool-inventory.md) describe
+the native exposure rules and the distinction between the configured registry
+and a per-request refresh. The scheduler uses the same registry schema query.
+
 ### Native SDK tool renderers
 
 Rust embedding hosts can resolve call and result renderers for owned,
@@ -2296,10 +2319,13 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. Live overflow stops at
-the first image row, whose placement follows the existing image path.
-Resizing during a live turn with a picker or dialog open rebuilds committed
-history and the modal. Live transcript rows resume when the modal closes.
+Matching rows are retained when the turn completes. A complete image can
+move to scrollback with following live text. A partially visible image uses
+the active crop until all of its reserved rows leave the visible body.
+iTerm2 history output uses screen-sized bands for images taller than the
+terminal. This path was checked with synthetic placement commands and crops.
+Resizing during a live turn rebuilds the transcript and composites any
+picker or dialog over the visible body. Popup rows do not enter scrollback.
 The fullscreen default remains available. Both
 modes passed the same PTY sequence for project trust, quoted prompt expansion,
 model/thinking selection, settings, tools, exports and terminal restoration.
@@ -3220,7 +3246,17 @@ Interactive `/export <path>.jsonl` writes the complete native journal, including
 messages and other records on branches that are not currently selected. It is
 not an upstream Pi branch-only JSONL export; review the entire file before
 sharing it. Selected-branch content can itself include sensitive information.
-Core and SDK JSONL exports also publish complete native journals.
+The Core and SDK `export_jsonl` methods also publish complete native journals.
+`AgentSession::export_branch_jsonl()` and the browser SDK's
+`export_branch_jsonl()` return the committed selected branch as Pi v3 JSONL.
+They reuse the native share entry projection, retain imported Pi IDs and leave
+the destination to the host. Legacy image sidecars are combined with their
+user messages on the selected branch. When a private extension-state checkpoint
+is the compaction boundary, the export advances the boundary to the first
+emitted entry in the retained history, or to the compaction itself when none
+precede it. The export retains recorded summary billing and infers legacy
+model summary billing only from a matching completion on the selected branch.
+[Pi branch serializer](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/session-export.ts#L8-L44).
 
 `--export <input> [output]` exports native or imported Pi sessions to HTML and
 exits. The default destination is `pi-session-<input-basename>.html` in the
@@ -3434,11 +3470,55 @@ opening a session. RPC restoration shares the CLI's model/scope selection logic.
 ### Session selector checkpoint
 
 The resume selector supports renaming with Ctrl+R, deletion with Ctrl+D and an
-explicit confirmation, and recent/fuzzy ordering with Ctrl+S. Session-specific
-keybinding overrides apply inside the selector. Active and managed sessions
-are protected from deletion. Renaming the active session updates its title.
-Editor Ctrl+D behavior remains separate from selector controls. Threaded
-parent/child grouping remains open.
+explicit confirmation, and threaded, recent and fuzzy ordering with Ctrl+S.
+Session-specific keybinding overrides apply inside the selector. Active and
+managed sessions are protected from deletion. Renaming the active session
+updates its title. Editor Ctrl+D behavior remains separate from selector
+controls. See the [threaded resume selector](#threaded-resume-selector-checkpoint)
+for parent and child ordering.
+
+### Terminal editor and picker key parity
+
+The default editor bindings accept Shift+Backspace and Shift+Delete as
+character-deletion aliases. They apply to the draft and single-line inputs.
+Tree search uses the backward alias. User overrides replace the defaults for
+the corresponding action.
+[Pi editor defaults](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/tui/src/keybindings.ts#L116-L123)
+· [Pi tree search](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/tree-selector.ts#L1078-L1083)
+
+In `/resume`, Up and Down stop at the list boundaries. The search field
+supports editing at the cursor, paste and undo. Cursor movement leaves the
+highlighted session in place. A changed, nonblank query highlights the best
+match. Session actions retain precedence over editing shortcuts, including
+Ctrl+D opening the selected session's deletion confirmation. In a short
+terminal the picker keeps the search field, caret and selected row visible.
+The regular screen reserves those rows before placing above-editor widgets.
+The reservation also keeps the deletion prompt and rename field visible as
+focus moves away from the list. The picker omits the count and key hints
+as needed.
+[Pi session picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/session-selector.ts#L589-L665)
+
+With configured scoped models, `/model` starts with that ordered list. The
+effective Tab binding switches between scoped and all models while preserving
+the query and caret. The accent color marks the active scope. This switches
+the visible list without changing the scope used for model cycling, its
+thinking overrides, or saved settings. If a typed search has no matches
+in scope, Tab preserves the query and shows matching rows from the full
+catalog. Saving a new default there adds it to the enabled models.
+A qualified native model query supplied to the slash command can
+open the all-model list when its provider has a match there and none in
+scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
+clamps the selected row to the restored list. Ctrl+C on an empty query closes
+the picker. If model discovery fails, the picker uses the running scope and
+any cached catalog. In a short terminal the search field, caret and selected
+row take precedence over error feedback and key hints. Confirming or saving a
+row uses its exact provider and model ID, including tags that resemble
+thinking levels.
+[Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)
+· [Pi row confirmation](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L410-L428)
+· [Pi model scope toggle](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L96-L112)
+· [Pi model scope styling and selection](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L253-L281)
+· [Pi scoped model search](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/scoped-models-selector.ts#L391-L400)
 
 ### Native reload checkpoint
 
@@ -5219,12 +5299,12 @@ exposure.
 ### SDK queued input inspection
 
 Pi exposes the pending steering and follow-up text and each queue's delivery
-mode. The owned Rust SDK exposes `AgentSession::queued_inputs` and
-`AgentSession::queue_mode` for a host to inspect the active branch. The input
-snapshot preserves queue IDs, kinds and images, including after reopening a
-session. It reflects committed journal state. Input still in the SDK control
-channel appears once committed, and a journal in use returns the same busy error
-as other synchronous snapshots.
+mode. The Rust SDK exposes `AgentSession::queue_snapshot` and
+`SessionControl::queue_snapshot`, returning the selected branch's committed
+IDs, kinds, text and images alongside both queue modes. A cloned control reads
+the snapshot during a model response or an extension callback, even while the
+owner holds the journal. Inputs waiting in the control channel appear when
+committed. The individual owned queue accessors also remain available.
 
 Clearing through idle `AgentSession::clear_queued_inputs` or active
 `SessionControl::clear_queued_inputs` publishes `SessionEvent::QueueUpdated`
@@ -5609,7 +5689,11 @@ Model cycling leaves the current selection intact for lists with fewer than
 two choices. If the current model is outside the list, forward and backward
 cycling start from the first slot, as in Pi.
 
-The Rust SDK also supports standalone thinking changes on the active
+The Rust SDK exposes the active branch's effective level with
+`AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
+It checks the session's exact registered client binding before reporting the
+selection and uses `off` when the branch has no explicit level.
+The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
 binding and emits only the thinking selection hook. Native journals preserve a
@@ -5750,11 +5834,25 @@ startup without a remote catalog and model listing against local Ollama.
 
 The tree's copy binding copies the full selected text and keeps the tree open.
 Shell entries copy their command, and structured tool results copy their text
-blocks. Selecting the current head is a no-op. The fork picker opens on the
-most recent user message and reports when the branch contains none. A PTY
-fixture exercised full Unicode clipboard text and the fork preselection.
+blocks. Selecting the current head is a no-op. A PTY fixture exercised full
+Unicode clipboard text.
+
+The fork picker lists original nonempty user text from all journal branches
+in journal order and preselects the last entry. Empty and image-only inputs
+are omitted from the picker.
+Selecting an entry forks immediately before it and restores its original text
+and images in the editor. Explicit numeric `/fork` IDs can still select native
+user records, including image-only inputs. Imported picker entries use the
+journal ID of the source entry.
 
 ### Branch summary checkpoint
+
+Pi exposes `abortBranchSummary()` for the tree preparation hook and branch
+summarization. Native hosts can use `SessionControl::abort_branch_summary()`
+while the owned session navigates the tree. It targets preparation up to the
+commit boundary. The SDK reports cancellation as `Error::Cancelled` and
+retains the selected branch and any extension writes already committed.
+[Upstream cancellation and navigation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L4269-L4396)
 
 Selecting a different tree position offers checkout without a summary, model
 summarization, or summarization with custom instructions. The
@@ -6064,11 +6162,8 @@ models can declare their levels through `thinkingLevelMap`.
 
 The Rust Google adapter also accepts a caller-supplied bearer access token
 through `Google::new(base_url, token)?.with_interactions(true)?` for Pi's
-`interactions:createPerUserQuota` route. Google approves OAuth clients per
-application, so this slice leaves the Ultra catalog, account sign-in,
-token refresh, and plan-specific quota reset reporting outside Workbench.
-Both auth routes were exercised against loopback with synthetic credentials.
-Google account access, entitlement, and live model behavior remain unverified.
+`interactions:createPerUserQuota` route. Both auth routes were exercised
+against loopback with synthetic credentials.
 
 Requests use `store: false` and replay text, image inputs, local function
 calls and results, and thought signatures scoped to the same model and
@@ -6082,6 +6177,54 @@ fall back to text and local calls without signed Interactions steps.
 [Pi Interactions source](https://github.com/earendil-works/pi/blob/e456b5e5da54effd788ba16e93c68b6835f8879a/packages/ai/src/api/google-interactions.ts)
 · [Google Interactions overview](https://aistudio.google.com/docs/interactions-overview)
 · [Google streaming guide](https://aistudio.google.com/docs/streaming)
+
+### Google AI Ultra plan
+
+Workbench opts in when `PI_GOOGLE_AI_ULTRA_CLIENT_ID` and
+`PI_GOOGLE_AI_ULTRA_CLIENT_SECRET` point to its own Google-approved Desktop
+OAuth client. Use `pi auth login google-ai-ultra` or `/login google-ai-ultra`.
+The catalog matches Pi's Gemini 4 Hydrogen, Neon and Carbon and Gemini 3.5
+Flash-Lite. Hydrogen is the provider default. Select the plan explicitly with
+`--provider google-ai-ultra` or choose one of its models in the model picker.
+The app configuration variables follow Workbench's usual environment
+inheritance for local child processes.
+
+The browser flow uses a loopback callback, PKCE, state, and an OpenID Connect
+nonce. Google binds the refresh token to a DPoP key generated at sign-in.
+Workbench saves the credential in its private `auth.json` and refreshes it
+before expiry. A client ID change requires signing in again. For a remote
+terminal, use `pi auth login google-ai-ultra --no-browser` and paste the full
+redirect URL. The prompt masks the redirect to keep the authorization code
+out of terminal scrollback. `pi auth logout google-ai-ultra` removes the local
+credential.
+
+Model requests use the app's `app/version` User-Agent and send the access
+token directly to Google's per-user quota endpoint. Workbench reserves these
+credentials for that route. Configure a separate Gemini API key for paid usage.
+Short per-minute throttles follow the HTTP retry policy. An exhausted monthly
+allowance or unavailable model ends the request. When Google provides a reset
+interval, the error includes it.
+
+Native Rust SDK hosts can enable the `google` feature and use
+`pi_rs::google::oauth::GoogleAiUltraClient` with their approved client ID and
+secret. Bind `127.0.0.1` on an ephemeral port with the `/oauth2callback` path,
+start the login, open its authorization URL in the system browser, and pass
+the final callback URL to `finish`. Store the resulting credential privately.
+Under the credential store's lock, reload the credential, check
+`matches_credential`, and check `needs_refresh`. When refresh is due, call
+`refresh` and save the result atomically before using the new access token.
+Create the model adapter with `Google::new_ai_ultra(credential.access(),
+"your-approved-app/1.0")`. `pi_rs::google::ai_ultra_models()` exposes the fixed
+catalog without a network request.
+
+Google's published pilot runs through January 9, 2027 and lists approved apps,
+including Earendil's Pi. Using pi-rs with real accounts requires separate
+approval for the app and a personal Google Account with an eligible Ultra
+subscription. Google applies the Gemini API Unpaid Services terms to these
+requests. Live Google eligibility and inference require an approved test app
+and account. [Google pilot guide](https://aistudio.google.com/docs/google-ai-plan-in-other-apps)
+· [Google Desktop OAuth and DPoP](https://developers.google.com/identity/protocols/oauth2/native-app)
+· [Pi provider](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/ai/src/providers/google-ai-ultra.ts)
 
 ### Interactive MCP sign-in checkpoint
 
@@ -7244,9 +7387,31 @@ context and output settings taking precedence. The output allowance fits the
 space remaining after the prompt. When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
-Live refreshes read the shared cache and keep new metadata in memory.
-Offline selection uses the credential-scoped cache. Interactive router
-management and template-based thinking discovery remain separate.
+Live refreshes and asynchronous model lists keep new metadata in memory.
+Explicit CLI discovery and idle model selection can update the shared cache.
+Loaded chat models, including models that also output decisions, get a bounded
+same-router `GET /props?model=…&autoload=false` probe. A chat template containing
+`enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
+`preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
+decision-only models skip this probe. Sleeping chat models retain a previously
+observed capability for the same router, credential, and model. Native discovery
+caps the template probe batch at two seconds and still publishes available
+model metadata when a probe fails or exceeds the time limit. Read-only
+refreshes retain the last known
+capability in memory for the same router, resolved credential, and model, with
+the matching shared snapshot as a fallback. If the model list request fails,
+the matching in-memory catalog remains available. A newer matching shared
+snapshot takes precedence. A successful plain-template probe clears thinking
+support. Writable refreshes reconcile failures with the latest
+matching snapshot at publication, preserving concurrent successful observations.
+Worker configuration, thinking level queries and idle model selection refresh
+known models, so a loaded model can gain thinking support after starting in
+sleep. During a live TUI switch, the worker applies the requested level after
+refreshing the selected router and reports the effective level back to the TUI.
+Routine
+refreshes keep the result in memory. Offline selection uses the
+credential-scoped cache without probing.
+Interactive router management remains separate.
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and
@@ -7756,6 +7921,11 @@ completion and leave the draft in the editor. Tab inserts the selected
 completion, and Escape keeps the original draft.
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
+Both regular and fullscreen autocomplete list every upstream built-in slash
+command alongside the native commands, with descriptions and inline argument
+hints. Built-in command metadata takes precedence over a same-named prompt
+template. Native command-name matching uses prefixes.
+[Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 
 ### Model image delivery setting
@@ -8449,6 +8619,20 @@ label through `TreeNavigationOptions`. The same options reach the
 pre-navigation extension hook. Branch-local input extension state and
 model selection are restored after navigation. Subscribers receive the
 committed records, and `SessionControl::abort` cancels a pending summary.
+
+`AgentSession::subscribe_branch_summary_retry` exposes the branch-summary
+retry phases on a bounded SDK stream. A scheduled retry emits `Scheduled`
+with the attempt, maximum attempts, delay and error. `AttemptStarted` marks
+the end of backoff and the start of retry preparation. Every sequence ends
+with one `Finished`, including preparation errors, cancellation and dropped
+navigation futures. Branch summaries that schedule no retry publish no phases.
+The generic retry notifications and the compaction stream keep their
+existing scope. `abort_branch_summary()` or `abort_retry()` during backoff
+ends the sequence before another request or branch transition.
+Serialized events match Pi's three `summarization_retry_*` payloads,
+including `source: "branchSummary"` only when a retry attempt starts.
+[Pi retry callbacks](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994) ·
+[Pi branch-summary wiring](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4311-L4323)
 
 ### Session lifecycle extension checkpoint
 
