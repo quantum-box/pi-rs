@@ -1,6 +1,8 @@
 fn run_fixture(scenario: &str) {
     let interpreter = if cfg!(windows) { "python" } else { "python3" };
     let output = std::process::Command::new(interpreter)
+        // The CLI emits UTF-8 over pipes even when Windows uses another code page.
+        .args(["-X", "utf8"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/mcp_background_discovery.py"

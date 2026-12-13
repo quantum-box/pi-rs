@@ -243,7 +243,8 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 ("read", {"path": "independent.txt"}),
             ],
         }.get(scenario, [])
-        with model_fixture(root, calls, wait_for_stdio=scenario == "shutdown") as model:
+        wait_for_stdio = scenario in ("shutdown", "ordered-search")
+        with model_fixture(root, calls, wait_for_stdio=wait_for_stdio) as model:
             endpoint, requests, first_request, first_reply, second_request = model
             args = command(cli, root, endpoint) + ["--no-session"]
             if scenario == "search" and exposure != "deferred":
@@ -260,7 +261,11 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 stderr=subprocess.PIPE, text=True,
             )
             try:
-                wait_for(root / "gated", 10)
+                # In JSON mode the CLI may fill a Windows pipe before discovery.
+                # Let communicate drain it now. The model waits for the gate
+                # before returning the write/search/write calls in this case.
+                if scenario != "ordered-search":
+                    wait_for(root / "gated", 10)
                 shutdown_deadline = None
                 if scenario == "foreground":
                     assert not first_request.wait(0.25), requests
@@ -319,6 +324,7 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                             assert "query must not be empty" in results["call-0"], results
                         assert "independent tool result" in results["call-1"], results
                     elif scenario == "ordered-search":
+                        assert (root / "gated").exists()
                         assert_ordered_tools(stdout)
                         results = [m for m in second["messages"] if m["role"] == "tool"]
                         assert [m["tool_call_id"] for m in results] == ["call-0", "call-1", "call-2"], results
