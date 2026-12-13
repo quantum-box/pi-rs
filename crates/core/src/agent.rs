@@ -774,13 +774,7 @@ impl<'agent> Agent<'agent> {
 
     pub(crate) fn can_resume_overflow_recovery(&self, session: &Session, run_id: Uuid) -> bool {
         let branch = session.branch();
-        let epoch = overflow_recovery_epoch(&branch, run_id);
-        // A saved length reply can be pending before any compaction hook starts.
-        let unstarted_length_recovery = last_overflow_recovery_marker(epoch, run_id).is_none()
-            && pending_reply_on_branch(&branch, run_id).is_some_and(|(_, metadata, _, _)| {
-                metadata.finish_reason.as_deref() == Some("length")
-            });
-        unstarted_length_recovery
+        unstarted_length_recovery(&branch, run_id)
             || OVERFLOW_MARKERS.iter().any(|marker| {
                 self.saved_overflow_summary(session, run_id, marker)
                     .is_some()
@@ -898,6 +892,14 @@ impl<'agent> Agent<'agent> {
         self.limits
             .compaction_tokens
             .unwrap_or_else(|| session.auto_compaction_control().token_settings())
+    }
+
+    fn overflow_recovery_retention(&self, session: &Session) -> Result<RetentionPlan> {
+        configured_retention(
+            session,
+            self.compaction_tokens(session).keep_recent_tokens,
+            1,
+        )
     }
 
     /// A fresh prompt appends a user message. Resume starts from the existing branch.
@@ -1244,19 +1246,34 @@ impl<'agent> Agent<'agent> {
             .any(|record| record.run_id == Some(run_id));
         if recorded {
             let branch = session.branch();
+            let latest_run = branch.iter().rev().find_map(|record| match record.event {
+                Event::Run { state, .. } => Some((record.run_id?, state)),
+                _ => None,
+            });
             let invalid = input.is_some()
                 || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
-                || (branch.iter().rev().find_map(|record| match record.event {
-                    Event::Run { .. } => record.run_id,
-                    _ => None,
-                }) != Some(run_id)
+                || (latest_run.map(|(id, _)| id) != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
                 if let Some(return_to) = handoff {
                     finish_tree_handoff(session, followups, return_to, observer, run_events)?;
                 }
                 return Err(Error::DuplicateRun(run_id));
+            }
+            if run_events.is_some()
+                && handoff.is_none()
+                && pending_boundary.is_none()
+                && pending_preflight.is_none()
+                && latest_run == Some((run_id, RunState::Failed))
+                && session.auto_compaction_control().enabled()
+                && unstarted_length_recovery(&branch, run_id)
+            {
+                // Return a persistent prefix error before restarting and settling the run again.
+                let retention = self.overflow_recovery_retention(session)?;
+                if has_summary_prefix(session, retention.boundary) {
+                    retention.prepare_summary(session)?;
+                }
             }
         }
         let branch_model = handoff
@@ -2910,12 +2927,9 @@ impl<'agent> Agent<'agent> {
                         "interrupted overflow summary requires reconciliation".into(),
                     ));
                 }
-                let retention = configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )?;
-                let prefix = retention.prepare_summary(session)?;
+                let prefix = active
+                    .overflow_recovery_retention(session)?
+                    .prepare_summary(session)?;
                 if !recovery.started {
                     let mut entry = serde_json::json!({"requestId": recovery.request_id});
                     if length_recovery.is_some() {
@@ -8612,6 +8626,14 @@ pub(crate) fn resolved_overflow_recovery(session: &Session, run_id: Uuid) -> Opt
     } else {
         Ok(())
     })
+}
+
+// A saved length reply can be pending before any compaction hook starts.
+fn unstarted_length_recovery(branch: &[&Record], run_id: Uuid) -> bool {
+    let epoch = overflow_recovery_epoch(branch, run_id);
+    last_overflow_recovery_marker(epoch, run_id).is_none()
+        && pending_reply_on_branch(branch, run_id)
+            .is_some_and(|(_, metadata, _, _)| metadata.finish_reason.as_deref() == Some("length"))
 }
 
 fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usize> {

@@ -1102,6 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_resume_revalidates_corrupt_import_after_length_stop() {
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct LengthModel;
 
@@ -1126,12 +1127,28 @@ mod tests {
             }
         }
 
-        struct UnexpectedCompactionHook;
+        struct RecoveryHooks(Arc<AtomicUsize>);
 
         #[async_trait::async_trait]
-        impl pi_rs::Extension for UnexpectedCompactionHook {
+        impl pi_rs::Extension for RecoveryHooks {
             fn id(&self) -> &str {
-                "unexpected-compaction"
+                "length-recovery-hooks"
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                event: &pi_rs::LifecycleEvent,
+                _: Option<&pi_rs::ExtensionState>,
+                _: Arc<dyn pi_rs::ToolHost>,
+            ) -> pi_rs::ExtensionResult<()> {
+                if matches!(event, pi_rs::LifecycleEvent::AgentSettled { .. }) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
             }
 
             fn handles_before_summary_compaction(&self) -> bool {
@@ -1148,9 +1165,10 @@ mod tests {
             }
         }
 
+        let settled_hooks = Arc::new(AtomicUsize::new(0));
         let build = |journal| {
             pi_rs::SessionBuilder::new(Arc::new(LengthModel), "fixture")
-                .extension(Arc::new(UnexpectedCompactionHook))
+                .extension(Arc::new(RecoveryHooks(settled_hooks.clone())))
                 .unwrap()
                 .limits(pi_rs::Limits {
                     context_window: Some(100_000),
@@ -1168,6 +1186,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("after-length.jsonl");
         let mut sdk = build(corrupt_conversion_count());
+        let mut settlements = sdk.subscribe_run_settlement();
         let initial_error = sdk.prompt("next").await.unwrap_err();
         let (run_id, before_resume) = {
             let journal = sdk.journal().unwrap();
@@ -1181,12 +1200,25 @@ mod tests {
                 .expect("the length reply was recorded")
                 .run_id
                 .unwrap();
+            assert!(journal.records().iter().any(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(record.event, Event::Run { state: pi_rs::RunState::Failed, .. })
+            }));
             journal.export_jsonl(&path).unwrap();
             (run_id, journal.records().len())
         };
+        let settlement = settlements.try_recv().unwrap();
+        assert_eq!(settlement.run_id, run_id);
+        assert!(!settlement.aborted);
+        assert_eq!(settled_hooks.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            settlements.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         drop(sdk);
 
         let mut reopened = build(read(&path).unwrap());
+        let mut settlements = reopened.subscribe_run_settlement();
         let resume_error = reopened.resume().await.unwrap_err();
         for error in [initial_error, resume_error] {
             assert!(
@@ -1195,12 +1227,14 @@ mod tests {
                 "{error:?}"
             );
         }
+        assert_eq!(settled_hooks.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            settlements.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         let journal = reopened.journal().unwrap();
         let records = journal.records();
-        assert!(records[before_resume..].iter().any(|record| {
-            record.run_id == Some(run_id)
-                && matches!(record.event, Event::Run { state: pi_rs::RunState::Running, .. })
-        }));
+        assert_eq!(records.len(), before_resume);
         assert_eq!(
             records
                 .iter()
