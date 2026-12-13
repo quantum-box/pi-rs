@@ -76,6 +76,9 @@
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
+                if (prefix !== undefined && key.includes("___")) {
+                    throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
                 // A mixed spelling such as tools.mcp.docs_v2__Search
                 // must select the server before looking up the leaf.
                 const split = prefix === undefined ? -1 : key.lastIndexOf("__");
@@ -85,7 +88,8 @@
                 }
                 const wanted = comparable(key);
                 const matches = split === -1 ? candidates.filter(item => item.key === wanted) : [];
-                if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
+                if (matches.length === 1 && (prefix === undefined ||
+                    (!exactOnly.has(comparable(prefix + key)) && aliases.get(prefix + matches[0].name) !== null))) {
                     return object[matches[0].name];
                 }
                 if (prefix !== undefined) {
@@ -106,7 +110,23 @@
             },
         });
     };
-    const identifiers = [...aliases.keys()];
+    // A run of three underscores can end the server name or start the
+    // tool name. Only the original flat key tells us which host to call.
+    // Reserve every affected prefix so fuzzy lookups cannot fall through
+    // to a different server, even if that server has an exact member.
+    const exactOnly = new Set();
+    const identifiers = [];
+    for (const name of aliases.keys()) {
+        const boundary = name.indexOf("___");
+        if (boundary === -1) {
+            identifiers.push(name);
+            continue;
+        }
+        for (let i = boundary; i !== -1; i = name.indexOf("__", i + 2)) {
+            exactOnly.add(comparable(name.slice(0, i)));
+        }
+        exactOnly.add(comparable(name));
+    }
     const paths = identifiers.map(name => name.split("__"));
     const groups = new Map();
     const namespace = requested => {
@@ -119,6 +139,9 @@
             const nested = candidates.filter(path => path.length > i + 1);
             candidates = nested.filter(path => path[i] === part);
             if (candidates.length) continue;
+            if (exactOnly.has(comparable(parts.slice(0, i + 1).join("__")))) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
             const wanted = comparable(part);
             candidates = nested.filter(path => comparable(path[i]) === wanted);
             if (!candidates.length) return undefined;

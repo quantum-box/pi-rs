@@ -4614,6 +4614,9 @@ mod tests {
                     "mcp__docs_v2__search",
                     "mcp__docsv2__search",
                     "mcp__docsv2__unique",
+                    "mcp__wiki__list",
+                    "mcp__wiki___search",
+                    "mcp__wiki____edit",
                     "mcp__name__list_users",
                     "mcp__length__list_users",
                 ]
@@ -4627,7 +4630,10 @@ mod tests {
             }
 
             async fn call(&self, name: &str, arguments: Value) -> Outcome {
-                if matches!(name, "mcp__docs_v2__search" | "mcp__docsv2__search") {
+                if matches!(
+                    name,
+                    "mcp__docs_v2__search" | "mcp__docsv2__search" | "mcp__wiki___search"
+                ) {
                     return Outcome::Succeeded(name.into());
                 }
                 assert_eq!(name, "web-search");
@@ -4657,6 +4663,10 @@ mod tests {
                 ]) {
                     if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
                 }
+                if (await tools.mcp__wiki___search() !== "mcp__wiki___search" ||
+                    tools.mcp.wiki.list !== tools.mcp__wiki__list) {
+                    throw new Error("exact name lost next to an ambiguous separator");
+                }
                 for (const server of ["docs_v2", "docsv2"]) {
                     const expected = "mcp__" + server + "__search";
                     if (await tools.MCP[server + "__Search"]() !== expected ||
@@ -4666,6 +4676,11 @@ mod tests {
                 }
                 for (const [read, hint] of [
                     [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.wiki__Search, "does not exist"],
+                    [() => tools.mcp__wiki__Search, "does not exist"],
+                    [() => tools.mcp.wiki.search, "does not exist"],
+                    [() => tools.mcp.wiki_.list, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki__Edit, "does not exist"],
                     [() => tools.mcp.docs_v2__Unique, "does not exist"],
                     [() => tools.mcp__docs_v2__Unique, "does not exist"],
                     [() => tools.mcp.DocsV2__Unique, "Ambiguous namespace"],
