@@ -36,9 +36,12 @@
         };
         const value = new Proxy(target, {
             get(object, key, receiver) {
-                if (typeof key !== "string" || ignored(key) || Reflect.has(object, key))
+                if (typeof key !== "string" || ignored(key))
                     return Reflect.get(object, key, receiver);
-                return lookup(path + "__" + key);
+                const own = Reflect.getOwnPropertyDescriptor(object, key);
+                if (own && !own.configurable)
+                    return Reflect.get(object, key, receiver);
+                return lookup(path + "__" + key) ?? Reflect.get(object, key, receiver);
             },
         });
         cache.set(path, value);
