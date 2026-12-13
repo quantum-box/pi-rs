@@ -1,8 +1,9 @@
 //! Shared local runtime construction for print, RPC and terminal sessions.
 use super::{Cli, DEFAULT_SYSTEM_PROMPT, mcp_config, output, resources};
 use pi_rs::{
-    Agent, CancellationToken, Extension, ExtensionUi, Limits, ProjectResources, Registry, Result,
-    Session, UiRequest, UiResponse,
+    Agent, CancellationToken, Extension, ExtensionResult, ExtensionUi, Limits,
+    PendingToolNamespace, ProjectResources, Registry, ResolvedToolNamespace, Result, Session,
+    UiRequest, UiResponse,
 };
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
@@ -1293,6 +1294,7 @@ struct McpStartups {
 }
 
 struct FailedMcpStartup {
+    namespace: PendingToolNamespace,
     exposure: mcp_config::StartupExposure,
     sign_in: Option<mcp_config::PendingSignIn>,
 }
@@ -1352,9 +1354,19 @@ impl McpStartups {
     }
 
     fn take_ready(&mut self) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
+        self.take_ready_matching(None)
+    }
+
+    fn take_ready_matching(
+        &mut self,
+        namespace: Option<&PendingToolNamespace>,
+    ) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
         let ready = self
             .pending
             .iter()
+            .filter(|(_, attempt)| {
+                namespace.is_none_or(|namespace| attempt.namespace == *namespace)
+            })
             .filter_map(|(name, attempt)| attempt.result().map(|result| (name.clone(), result)))
             .collect::<Vec<_>>();
         let mut connected = Vec::new();
@@ -1376,6 +1388,7 @@ impl McpStartups {
                     self.failed.insert(
                         name,
                         FailedMcpStartup {
+                            namespace: attempt.namespace,
                             exposure: mcp_config::StartupExposure::from_config(&attempt.config),
                             sign_in,
                         },
@@ -1521,7 +1534,24 @@ impl LiveMcpCatalog {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
         self.retire_changed_servers(&previous, &self.declared_configs(current));
-        let mut ready = self.take_ready_startups();
+        self.publish_ready_startups(current, &previous, None)
+    }
+
+    // The caller holds the refresh mutex. This only adopts completed attempts.
+    fn publish_ready_startups(
+        &self,
+        current: &Registry,
+        previous: &McpCatalogState,
+        namespace: Option<&PendingToolNamespace>,
+    ) -> Result<Option<pi_rs::RegistryUpdate>> {
+        let mut ready = PendingMcpConnections {
+            catalog: self,
+            servers: self
+                .startups
+                .lock()
+                .expect("MCP startups")
+                .take_ready_matching(namespace),
+        };
         if ready.servers.is_empty() {
             return Ok(None);
         }
@@ -1531,7 +1561,7 @@ impl LiveMcpCatalog {
             .filter(|server| !server.is_retired())
             .cloned()
             .collect();
-        let prepared = self.prepare_refresh(current, &previous, servers, &ready.servers)?;
+        let prepared = self.prepare_refresh(current, previous, servers, &ready.servers)?;
         ready.retain_unadopted(&prepared.servers);
         report_mcp_demotions(&previous.servers, &prepared.servers);
         let mut state = self.state.lock().expect("MCP catalog");
@@ -1610,8 +1640,142 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         self.refresh_dispatch(current, false).await
     }
 
+    fn pending_tool_namespaces(
+        &self,
+        current: &Registry,
+        caller: &str,
+    ) -> Vec<PendingToolNamespace> {
+        if caller != "codemode" || !current.tool_resolves_pending_namespaces(caller) {
+            return Vec::new();
+        }
+        let previous = self.snapshot();
+        let declarations = self.declared_configs(current);
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .pending
+            .iter()
+            .filter(|(name, attempt)| {
+                let exposure = mcp_config::StartupExposure::from_config(&attempt.config);
+                (exposure.codemode || exposure.deferred)
+                    && previous
+                        .declarations
+                        .get(*name)
+                        .is_none_or(|old| declarations.get(*name) == Some(old))
+            })
+            .map(|(_, attempt)| attempt.namespace.clone())
+            .collect()
+    }
+
+    fn ready_tool_namespace(
+        &self,
+        current: &Registry,
+        namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
+        let server = self
+            .current_servers(current)
+            .into_iter()
+            .find(|server| server.startup_namespace() == Some(namespace));
+        if let Some(server) = server {
+            let mut registry = current.clone();
+            // Late tools are added to this child registry for programmatic use.
+            registry
+                .set_active_tools(
+                    current
+                        .active_tool_specs()
+                        .into_iter()
+                        .map(|tool| tool.name),
+                )
+                .map_err(|error| error.to_string())?;
+            registry
+                .register(server.clone())
+                .map_err(|error| error.to_string())?;
+            let selection = super::tool_selection::Selection::new(&self.args)
+                .map_err(|error| error.to_string())?;
+            registry.retain_tools(|tool| {
+                current.has_tool(&tool.name) || selection.callable(&tool.name)
+            });
+            return Ok(Some(ResolvedToolNamespace {
+                registry,
+                extension_id: server.id().to_owned(),
+            }));
+        }
+        if let Some(failure) = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .failed
+            .values()
+            .find(|failure| failure.namespace == *namespace)
+        {
+            let status = if failure.sign_in.is_some() {
+                "needs a sign-in"
+            } else {
+                "failed to connect"
+            };
+            return Err(format!("{} {status}", namespace.name));
+        }
+        Ok(None)
+    }
+
+    async fn wait_for_tool_namespace(
+        &self,
+        current: &Registry,
+        namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<ResolvedToolNamespace> {
+        if let Some(resolved) = self.ready_tool_namespace(current, namespace)? {
+            return Ok(resolved);
+        }
+        let readiness = {
+            let previous = self.snapshot();
+            let declarations = self.declared_configs(current);
+            let startups = self.startups.lock().expect("MCP startups");
+            startups
+                .pending
+                .iter()
+                .find(|(name, attempt)| {
+                    attempt.namespace == *namespace
+                        && previous
+                            .declarations
+                            .get(*name)
+                            .is_none_or(|old| declarations.get(*name) == Some(old))
+                })
+                .map(|(_, attempt)| attempt.readiness())
+        };
+        if let Some(readiness) = readiness {
+            readiness.await;
+        }
+        let _refresh = self.refresh.lock().await;
+        let previous = self.snapshot();
+        // Recheck ownership under the publication lock. A different attempt
+        // with the same spelling must never be adopted for this script.
+        let declarations = self.declared_configs(current);
+        let publish = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .pending
+            .iter()
+            .any(|(name, attempt)| {
+                attempt.namespace == *namespace
+                    && previous
+                        .declarations
+                        .get(name)
+                        .is_none_or(|old| declarations.get(name) == Some(old))
+            });
+        if publish {
+            self.publish_ready_startups(current, &previous, Some(namespace))
+                .map_err(|error| error.to_string())?;
+        }
+        self.ready_tool_namespace(current, namespace)?
+            .ok_or_else(|| format!("{} is no longer available for this attempt", namespace.name))
+    }
+
     async fn wait_for_calls(&self, current: &Registry, calls: &[&str], budget: Duration) {
-        if self.needs_catalog(current, calls) {
+        if calls.iter().any(|name| {
+            self.needs_catalog(current, &[*name])
+                && (*name != "codemode" || !current.tool_resolves_pending_namespaces(name))
+        }) {
             self.wait_for_startups(current, budget.min(mcp_config::STARTUP_WAIT_LIMIT))
                 .await;
         }
@@ -2474,8 +2638,19 @@ fn select_tools(
                 connection.server_name, connection.description
             ));
         }
+        let show_pending_namespaces = visible_tools.iter().any(|tool| tool.name == "codemode")
+            && registry.tool_resolves_pending_namespaces("codemode");
         for row in startup {
             servers.push_str(&format!("\n- {}: {}", row.name, row.status));
+            if show_pending_namespaces
+                && row.status == "connecting"
+                && (row.exposure.codemode || row.exposure.deferred)
+            {
+                let namespace = pi_rs_workbench::mcp::tool_namespace(&row.name);
+                servers.push_str(&format!(
+                    " (`{namespace}`: `api({namespace:?})` or a Codemode call by name waits for this server)"
+                ));
+            }
         }
         sections.push(("mcp_servers".into(), servers));
     }

@@ -22,9 +22,10 @@ use crate::journal::{conversation_entries, ensure_settled};
 use crate::{
     AgentInput, CancellationToken, Compaction, Decision, EnrichedModelEvent, Error, Event,
     ExtensionStates, InputKind, Invocation, Message, Model, ModelEvent, ModelFailure,
-    ModelMetadata, ModelRequest, OperationState, Outcome, QueuedMessage, Record, RecordedReply,
-    Registry, RequestPurpose, Result, RunState, Session, ToolContext, ToolExecution, ToolHost,
-    ToolReply, ToolSpec, Usage, UsageReport,
+    ModelMetadata, ModelRequest, OperationState, Outcome, PendingToolNamespace, QueuedMessage,
+    Record, RecordedReply, Registry, RequestPurpose, ResolvedToolNamespace, Result, RunState,
+    ScriptToolCatalog, Session, ToolContext, ToolExecution, ToolHost, ToolReply, ToolSpec, Usage,
+    UsageReport,
 };
 
 /// A command callback failure is separate from host and session failures.
@@ -8073,7 +8074,9 @@ struct DispatchScope<'a> {
     call_count: Arc<AtomicUsize>,
 }
 type ReplySnapshot = Arc<std::sync::Mutex<Option<Outcome>>>;
+type NestedReply = (oneshot::Receiver<Outcome>, ReplySnapshot);
 struct NestedRequest {
+    registry: Option<Arc<Registry>>,
     name: String,
     arguments: serde_json::Value,
     parent_operation: Uuid,
@@ -8521,6 +8524,7 @@ struct NestedHost {
     classifier: Option<Arc<dyn crate::Classifier>>,
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
+    pending_tools: Option<Arc<PendingToolScope>>,
     specs: Arc<Vec<ToolSpec>>,
     script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
     parent_operation: Uuid,
@@ -8529,6 +8533,83 @@ struct NestedHost {
     call_count: Arc<AtomicUsize>,
     progress: Option<ProgressReporter>,
 }
+struct PendingToolScope {
+    registry: Arc<Registry>,
+    namespaces: Vec<PendingToolNamespace>,
+}
+
+impl PendingToolScope {
+    fn for_caller(registry: Arc<Registry>, caller: &str) -> Option<Arc<Self>> {
+        let namespaces = registry
+            .refresher()?
+            .pending_tool_namespaces(&registry, caller);
+        (!namespaces.is_empty()).then(|| {
+            Arc::new(Self {
+                registry,
+                namespaces,
+            })
+        })
+    }
+
+    fn members<'a>(
+        &'a self,
+        namespace: &'a PendingToolNamespace,
+        resolved: &'a ResolvedToolNamespace,
+    ) -> impl Iterator<Item = (&'a str, &'a RegisteredTool)> {
+        let prefix = format!("{}__", namespace.name);
+        resolved.registry.tools.values().filter_map(move |tool| {
+            let name = tool.spec.name.as_str();
+            let member = name.strip_prefix(&prefix)?;
+            (tool.owner == resolved.extension_id && !self.registry.has_tool(name))
+                .then_some((member, tool.as_ref()))
+        })
+    }
+
+    fn catalog(
+        &self,
+        namespace: &PendingToolNamespace,
+        resolved: &ResolvedToolNamespace,
+    ) -> ScriptToolCatalog {
+        let mut catalog = ScriptToolCatalog::default();
+        for (_, tool) in self.members(namespace, resolved) {
+            catalog.tools.push(tool.spec.clone());
+            if let Some(schema) = tool.tool.script_output_schema() {
+                catalog
+                    .output_schemas
+                    .insert(tool.spec.name.clone(), schema);
+            }
+        }
+        catalog
+    }
+
+    async fn wait(
+        &self,
+        namespace: &PendingToolNamespace,
+        parent: &CancellationToken,
+        cancellation: &CancellationToken,
+    ) -> crate::ExtensionResult<ResolvedToolNamespace> {
+        let refresher = self
+            .registry
+            .refresher()
+            .expect("pending namespace refresher");
+        tokio::select! {
+            biased;
+            _ = parent.cancelled() => Err("cancelled while waiting for tools".into()),
+            _ = cancellation.cancelled() => Err("cancelled while waiting for tools".into()),
+            result = platform_time::timeout(
+                Duration::from_secs(60),
+                refresher.wait_for_tool_namespace(&self.registry, namespace),
+            ) => result.unwrap_or_else(|_| Err(format!("{} is still connecting after a minute", namespace.name))),
+        }
+    }
+}
+
+fn comparable_tool_member(name: &str) -> impl Iterator<Item = u8> + '_ {
+    name.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase())
+}
+
 #[derive(Clone)]
 struct ProgressReporter {
     operation_id: Uuid,
@@ -8656,6 +8737,78 @@ enum TurnProgress {
     Event(Uuid, Box<crate::LifecycleEvent>),
     Flush(oneshot::Sender<()>),
 }
+impl NestedHost {
+    fn pending_scope(
+        &self,
+        namespace: &PendingToolNamespace,
+    ) -> crate::ExtensionResult<&PendingToolScope> {
+        self.pending_tools
+            .as_deref()
+            .filter(|pending| pending.namespaces.contains(namespace))
+            .ok_or_else(|| format!("{} was not pending for this script", namespace.name))
+    }
+
+    fn admit(&self, arguments: Option<&serde_json::Value>) -> Option<&'static str> {
+        if self.depth >= 8 || self.call_count.fetch_add(1, Ordering::Relaxed) >= 4096 {
+            Some("nested tool execution limit reached")
+        } else if arguments.is_none_or(|arguments| arguments.to_string().len() > 1024 * 1024) {
+            Some("nested tool arguments exceed size limit")
+        } else {
+            None
+        }
+    }
+
+    fn request(
+        &self,
+        name: String,
+        arguments: serde_json::Value,
+        registry: Option<Arc<Registry>>,
+    ) -> (NestedRequest, NestedReply) {
+        let (reply, result) = oneshot::channel();
+        let snapshot = Arc::new(Mutex::new(None));
+        (
+            NestedRequest {
+                registry,
+                name,
+                arguments,
+                parent_operation: self.parent_operation,
+                cancellation: self.cancellation.clone(),
+                depth: self.depth + 1,
+                call_count: self.call_count.clone(),
+                reply,
+                snapshot: snapshot.clone(),
+            },
+            (result, snapshot),
+        )
+    }
+
+    async fn dispatch_requests(
+        &self,
+        requests: Vec<NestedRequest>,
+        results: Vec<NestedReply>,
+    ) -> Vec<Outcome> {
+        if !requests.is_empty() {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return results.into_iter().map(|_| Outcome::Skipped("cancelled before nested dispatch".into())).collect(),
+                sent = self.requests.send(requests) => if sent.is_err() {
+                    return results.into_iter().map(|_| Outcome::Skipped("parent tool has finished".into())).collect();
+                }
+            }
+        }
+        futures_util::future::join_all(results.into_iter().map(|(result, snapshot)| async move {
+            tokio::select! {
+                biased;
+                result = result => result.unwrap_or_else(|_| snapshot.lock().expect("nested reply snapshot").clone()
+                    .unwrap_or_else(|| Outcome::Unknown("nested tool response was lost".into()))),
+                _ = self.cancellation.cancelled() => snapshot.lock().expect("nested reply snapshot").clone()
+                    .unwrap_or_else(|| Outcome::Unknown("cancelled while awaiting nested tool result".into())),
+            }
+        }))
+        .await
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for NestedHost {
     async fn classify(
@@ -8732,6 +8885,101 @@ impl ToolHost for NestedHost {
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
         self.script_output_schemas.as_ref().clone()
     }
+    fn pending_tool_namespaces(&self) -> Vec<PendingToolNamespace> {
+        self.pending_tools
+            .as_ref()
+            .map_or_else(Vec::new, |pending| pending.namespaces.clone())
+    }
+    fn ready_tool_namespace(
+        &self,
+        namespace: &PendingToolNamespace,
+    ) -> crate::ExtensionResult<Option<ScriptToolCatalog>> {
+        let scope = self.pending_scope(namespace)?;
+        let refresher = scope
+            .registry
+            .refresher()
+            .expect("pending namespace refresher");
+        Ok(refresher
+            .ready_tool_namespace(&scope.registry, namespace)?
+            .map(|resolved| scope.catalog(namespace, &resolved)))
+    }
+    async fn wait_for_tool_namespace(
+        &self,
+        namespace: &PendingToolNamespace,
+        cancellation: CancellationToken,
+    ) -> crate::ExtensionResult<ScriptToolCatalog> {
+        let scope = self.pending_scope(namespace)?;
+        let resolved = scope
+            .wait(namespace, &self.cancellation, &cancellation)
+            .await?;
+        Ok(scope.catalog(namespace, &resolved))
+    }
+    async fn call_pending_tool(
+        &self,
+        namespace: &PendingToolNamespace,
+        member: &str,
+        arguments: serde_json::Value,
+        cancellation: CancellationToken,
+    ) -> Outcome {
+        if let Some(error) = self.admit(Some(&arguments)) {
+            return Outcome::Skipped(error.into());
+        }
+        if member.is_empty() {
+            return Outcome::Skipped("invalid pending tool member".into());
+        }
+        let resolved = async {
+            let scope = self.pending_scope(namespace)?;
+            let resolved = scope
+                .wait(namespace, &self.cancellation, &cancellation)
+                .await?;
+            let exact = scope
+                .members(namespace, &resolved)
+                .find(|(candidate, _)| *candidate == member);
+            let tool = if let Some((_, exact)) = exact {
+                exact
+            } else {
+                let mut aliases = scope
+                    .members(namespace, &resolved)
+                    .filter(|(candidate, _)| {
+                        comparable_tool_member(candidate).eq(comparable_tool_member(member))
+                    });
+                let tool = aliases.next();
+                if aliases.next().is_some() {
+                    return Err(format!("ambiguous tool {}__{member}", namespace.name));
+                }
+                tool.map(|(_, tool)| tool).ok_or_else(|| {
+                    format!("{} has no callable tool named {member}", namespace.name)
+                })?
+            };
+            let name = tool.spec.name.clone();
+            Ok::<_, String>((name, resolved.registry))
+        }
+        .await;
+        let (name, registry) = match resolved {
+            Ok(value) => value,
+            Err(error) => return Outcome::Skipped(error),
+        };
+        if self.cancellation.is_cancelled() || cancellation.is_cancelled() {
+            return Outcome::Skipped("cancelled before nested dispatch".into());
+        }
+        let scoped = Self {
+            cancellation: cancellation.child_token(),
+            ..self.clone()
+        };
+        let _cancel_on_drop = scoped.cancellation.clone().drop_guard();
+        let (request, reply) = scoped.request(name, arguments, Some(Arc::new(registry)));
+        let dispatch = scoped.dispatch_requests(vec![request], vec![reply]);
+        tokio::pin!(dispatch);
+        let mut outcomes = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => {
+                scoped.cancellation.cancel();
+                dispatch.await
+            }
+            outcomes = &mut dispatch => outcomes,
+        };
+        outcomes.remove(0)
+    }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
     }
@@ -8801,54 +9049,18 @@ impl ToolHost for NestedHost {
         let mut requests = Vec::new();
         let mut results = Vec::new();
         for (name, arguments) in calls {
-            let error =
-                if self.depth >= 8 || self.call_count.fetch_add(1, Ordering::Relaxed) >= 4096 {
-                    Some("nested tool execution limit reached")
-                } else if arguments
-                    .as_ref()
-                    .is_none_or(|arguments| arguments.to_string().len() > 1024 * 1024)
-                {
-                    Some("nested tool arguments exceed size limit")
-                } else {
-                    None
-                };
-            let (reply, result) = oneshot::channel();
-            let snapshot = Arc::new(std::sync::Mutex::new(None));
-            if let Some(error) = error {
+            if let Some(error) = self.admit(arguments.as_ref()) {
+                let (reply, result) = oneshot::channel();
                 let _ = reply.send(Outcome::Skipped(error.into()));
+                results.push((result, Arc::new(Mutex::new(None))));
             } else {
-                requests.push(NestedRequest {
-                    name,
-                    arguments: arguments.expect("validated nested arguments"),
-                    parent_operation: self.parent_operation,
-                    cancellation: self.cancellation.clone(),
-                    depth: self.depth + 1,
-                    call_count: self.call_count.clone(),
-                    reply,
-                    snapshot: snapshot.clone(),
-                });
-            }
-            results.push((result, snapshot));
-        }
-        if !requests.is_empty() {
-            tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return results.into_iter().map(|_| Outcome::Skipped("cancelled before nested dispatch".into())).collect(),
-                sent = self.requests.send(requests) => if sent.is_err() {
-                    return results.into_iter().map(|_| Outcome::Skipped("parent tool has finished".into())).collect();
-                }
+                let (request, result) =
+                    self.request(name, arguments.expect("validated nested arguments"), None);
+                requests.push(request);
+                results.push(result);
             }
         }
-        futures_util::future::join_all(results.into_iter().map(|(result, snapshot)| async move {
-            tokio::select! {
-                biased;
-                result = result => result.unwrap_or_else(|_| snapshot.lock().expect("nested reply snapshot").clone()
-                    .unwrap_or_else(|| Outcome::Unknown("nested tool response was lost".into()))),
-                _ = self.cancellation.cancelled() => snapshot.lock().expect("nested reply snapshot").clone()
-                    .unwrap_or_else(|| Outcome::Unknown("cancelled while awaiting nested tool result".into())),
-            }
-        }))
-        .await
+        self.dispatch_requests(requests, results).await
     }
 }
 
@@ -14740,12 +14952,133 @@ mod nested_host_tests {
         assert_eq!(host.0.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pending_nested_calls_wait_outside_the_queue_and_share_call_limits() {
+        struct Waiting {
+            namespace: PendingToolNamespace,
+            waits: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RegistryRefresher for Waiting {
+            async fn refresh(&self, _: &Registry) -> Result<Option<crate::RegistryUpdate>> {
+                Ok(None)
+            }
+
+            fn pending_tool_namespaces(&self, _: &Registry, _: &str) -> Vec<PendingToolNamespace> {
+                vec![self.namespace.clone()]
+            }
+
+            async fn wait_for_tool_namespace(
+                &self,
+                _: &Registry,
+                namespace: &PendingToolNamespace,
+            ) -> crate::ExtensionResult<ResolvedToolNamespace> {
+                assert_eq!(*namespace, self.namespace);
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let namespace = PendingToolNamespace::new("mcp__slow".into(), vec![]);
+        let refresher = Arc::new(Waiting {
+            namespace: namespace.clone(),
+            waits: AtomicUsize::new(0),
+        });
+        let mut registry = Registry::default();
+        registry.set_refresher(refresher.clone());
+        let (requests, mut incoming) = mpsc::channel(1);
+        let parent = CancellationToken::new();
+        let invocation = CancellationToken::new();
+        let host = NestedHost {
+            pending_tools: PendingToolScope::for_caller(Arc::new(registry), "codemode"),
+            classifier: None,
+            ui: None,
+            progress: None,
+            requests,
+            specs: Arc::default(),
+            script_output_schemas: Arc::default(),
+            parent_operation: Uuid::new_v4(),
+            cancellation: parent.clone(),
+            depth: 0,
+            call_count: Arc::new(AtomicUsize::new(4093)),
+        };
+
+        let pending = host.call_pending_tool(
+            &namespace,
+            "work",
+            serde_json::json!({}),
+            invocation.clone(),
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(incoming.try_recv().is_err());
+
+        let (ready, ()) = tokio::join!(host.call("ready", serde_json::json!({})), async {
+            let request = incoming.recv().await.unwrap().remove(0);
+            assert_eq!(request.name, "ready");
+            assert!(request.registry.is_none());
+            request
+                .reply
+                .send(Outcome::Succeeded("ready".into()))
+                .unwrap();
+        });
+        assert_eq!(ready, Outcome::Succeeded("ready".into()));
+
+        invocation.cancel();
+        assert!(matches!(pending.await, Outcome::Skipped(error) if error.contains("cancelled")));
+        assert!(!parent.is_cancelled());
+        assert!(incoming.try_recv().is_err());
+
+        let outcome = host
+            .call_pending_tool(&namespace, "work", serde_json::json!({}), parent.clone())
+            .await;
+        assert!(matches!(outcome, Outcome::Skipped(error) if error.contains("still connecting")));
+        let outcome = host
+            .call_pending_tool(&namespace, "work", serde_json::json!({}), parent.clone())
+            .await;
+        assert_eq!(
+            outcome,
+            Outcome::Skipped("nested tool execution limit reached".into())
+        );
+        assert_eq!(refresher.waits.load(Ordering::SeqCst), 2);
+
+        let deep = NestedHost {
+            depth: 8,
+            call_count: Arc::default(),
+            ..host.clone()
+        };
+        assert_eq!(
+            deep.call_pending_tool(&namespace, "work", serde_json::json!({}), parent.clone())
+                .await,
+            Outcome::Skipped("nested tool execution limit reached".into())
+        );
+        let fresh = NestedHost {
+            call_count: Arc::default(),
+            ..host.clone()
+        };
+        assert_eq!(
+            fresh
+                .call_pending_tool(
+                    &namespace,
+                    "work",
+                    serde_json::json!("x".repeat(1024 * 1024)),
+                    parent
+                )
+                .await,
+            Outcome::Skipped("nested tool arguments exceed size limit".into())
+        );
+        assert_eq!(refresher.waits.load(Ordering::SeqCst), 2);
+        assert!(incoming.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn invocation_cancellation_reaches_queued_write_behind_active_call() {
         let (requests, mut incoming) = mpsc::channel(4);
         let parent = CancellationToken::new();
         let invocation = parent.child_token();
         let host = Arc::new(NestedHost {
+            pending_tools: None,
             classifier: None,
             ui: None,
             progress: None,
@@ -14795,6 +15128,7 @@ mod nested_host_tests {
         let (requests, mut incoming) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         let host = NestedHost {
+            pending_tools: None,
             classifier: None,
             ui: None,
             progress: None,
@@ -14832,6 +15166,7 @@ mod nested_host_tests {
     async fn batch_retains_invalid_argument_positions_without_dispatching_them() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            pending_tools: None,
             classifier: None,
             ui: None,
             progress: None,
@@ -14868,6 +15203,7 @@ mod nested_host_tests {
     async fn prevalidated_oversized_calls_preserve_order_and_consume_call_budget() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            pending_tools: None,
             classifier: None,
             ui: None,
             progress: None,

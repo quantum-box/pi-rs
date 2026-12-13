@@ -582,6 +582,7 @@ impl StartupExposure {
 pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Error>>;
 
 pub(super) struct BackgroundDiscovery {
+    pub namespace: pi_rs::PendingToolNamespace,
     pub config: ServerConfig,
     exposure_override: Option<String>,
     foreground_deadline: tokio::time::Instant,
@@ -593,6 +594,11 @@ impl BackgroundDiscovery {
     fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
         let (sender, outcome) = tokio::sync::watch::channel(None);
         let task_config = config.clone();
+        let namespace = pi_rs::PendingToolNamespace::new(
+            pi_rs_workbench::mcp::tool_namespace(&name),
+            vec![name.clone()],
+        );
+        let task_namespace = namespace.clone();
         let task = tokio::spawn(async move {
             let result = connect(&args, &name, &task_config).await;
             if let Err(error) = &result
@@ -600,9 +606,14 @@ impl BackgroundDiscovery {
             {
                 eprintln!("MCP {name}: {error}");
             }
-            sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+            sender.send_replace(Some(
+                result
+                    .map(|server| Arc::new(server.with_startup_namespace(task_namespace)))
+                    .map_err(Arc::new),
+            ));
         });
         Self {
+            namespace,
             config,
             exposure_override: None,
             foreground_deadline: tokio::time::Instant::now() + STARTUP_WAIT_LIMIT,

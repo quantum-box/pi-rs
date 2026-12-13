@@ -278,7 +278,7 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
         let mut registry = Registry::default();
         registry.register(Arc::new(Owner)).unwrap();
         register(&mut registry, pending_url, "codemode");
-        let mut registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(!registry.has_tool("mcp__sample__pending"));
         initializing.await.unwrap();
         assert_eq!(
@@ -286,17 +286,38 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
             Some("connecting")
         );
 
-        register(&mut registry, ready_url, "direct");
+        let obsolete = catalog.startups.lock().unwrap().pending["sample"]
+            .namespace
+            .clone();
+        let mut replacement = registry.clone();
+        register(&mut replacement, ready_url, "direct");
+        let (wait, ()) = tokio::join!(
+            catalog.wait_for_tool_namespace(&registry, &obsolete),
+            async {
+                assert!(
+                    catalog
+                        .refresh_for_dispatch(&replacement)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(catalog.startup_rows().is_empty());
+            },
+        );
+        assert!(wait.err().unwrap().contains("no longer available"));
+
+        let updated = catalog
+            .refresh(&replacement)
+            .await
+            .unwrap()
+            .unwrap()
+            .registry;
         assert!(
             catalog
-                .refresh_for_dispatch(&registry)
-                .await
+                .ready_tool_namespace(&updated, &obsolete)
                 .unwrap()
                 .is_none()
         );
-        assert!(catalog.startup_rows().is_empty());
-
-        let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(!updated.has_tool("mcp__sample__pending"));
         assert!(updated.has_tool("mcp__sample__replacement"));
         catalog.close().await;
@@ -304,6 +325,328 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
     let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
     stalled_peer.abort();
     ready_peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() {
+    use pi_rs::{
+        Decision, ExtensionState, LifecycleEvent, Message, ModelEvent, ModelRequest, ModelStream,
+        Outcome, RegistryRefresher as _, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost,
+        ToolSpec,
+    };
+    use serde_json::Value;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    const REMOTE: &str = "mcp__slow_docs__shared";
+
+    #[derive(Default)]
+    struct Fixture {
+        release: Arc<Notify>,
+        lifecycle: Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for Fixture {
+        fn id(&self) -> &str {
+            "codemode"
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![
+                Arc::new(Script(Some(self.release.clone()))),
+                Arc::new(Script(None)),
+            ]
+        }
+        async fn tool_call(
+            &self,
+            name: &str,
+            args: &mut Value,
+            _: &ToolContext,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<Decision> {
+            if name == REMOTE {
+                if args["deny"] == true {
+                    return Ok(Decision::Deny("fixture denial".into()));
+                }
+                args["allowed"] = json!("hook");
+            }
+            Ok(Decision::Allow)
+        }
+        fn handles_tool_result(&self) -> bool {
+            true
+        }
+        async fn tool_result(
+            &self,
+            call: &ToolCall,
+            outcome: &Outcome,
+            _: &ToolContext,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<Option<Outcome>> {
+            if call.name == REMOTE && !outcome.is_error() {
+                assert!(outcome.tool_content().contains("hook"));
+                return Ok(Some(Outcome::Succeeded("transformed".into())));
+            }
+            Ok(None)
+        }
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+        fn handles_tool_execution_lifecycle(&self) -> bool {
+            true
+        }
+        async fn lifecycle(
+            &self,
+            event: &LifecycleEvent,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<()> {
+            match event {
+                LifecycleEvent::ToolExecutionStart {
+                    tool_name,
+                    parent_tool_call_id,
+                    ..
+                } if tool_name == REMOTE && parent_tool_call_id.is_some() => {
+                    assert_eq!(parent_tool_call_id.as_deref(), Some("script"));
+                    self.lifecycle.lock().unwrap().push("start");
+                }
+                LifecycleEvent::ToolExecutionEnd {
+                    tool_name,
+                    parent_tool_call_id,
+                    ..
+                } if tool_name == REMOTE && parent_tool_call_id.is_some() => {
+                    assert_eq!(parent_tool_call_id.as_deref(), Some("script"));
+                    self.lifecycle.lock().unwrap().push("end");
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct Script(Option<Arc<Notify>>);
+
+    #[async_trait::async_trait]
+    impl Tool for Script {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: if self.0.is_some() {
+                    "codemode"
+                } else {
+                    "ready"
+                }
+                .into(),
+                description: "Fixture tool".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+        fn reaches_tools(&self) -> bool {
+            self.0.is_some()
+        }
+        fn resolves_pending_tool_namespaces(&self) -> bool {
+            self.0.is_some()
+        }
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("ready".into())
+        }
+        async fn invoke_with_host(
+            &self,
+            args: Value,
+            context: ToolContext,
+            state: Option<&ExtensionState>,
+            host: Arc<dyn ToolHost>,
+        ) -> Outcome {
+            let Some(release) = &self.0 else {
+                return self.invoke_with_state(args, context, state).await;
+            };
+            let namespaces = host.pending_tool_namespaces();
+            assert_eq!(namespaces.len(), 2);
+            let target = namespaces
+                .iter()
+                .find(|namespace| namespace.name == "mcp__slow_docs")
+                .unwrap();
+            assert_eq!(target.aliases, ["slow-docs"]);
+            let blocked = namespaces
+                .iter()
+                .find(|namespace| namespace.name == "mcp__blocked")
+                .unwrap();
+            assert!(host.ready_tool_namespace(target).unwrap().is_none());
+            let (catalog, result, ()) = tokio::join!(
+                host.wait_for_tool_namespace(target, context.cancellation.clone()),
+                host.call_pending_tool(target, "SHARED", json!({}), context.cancellation.clone()),
+                async {
+                    assert_eq!(
+                        host.call("ready", json!({})).await,
+                        Outcome::Succeeded("ready".into())
+                    );
+                    assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+                    release.notify_one();
+                },
+            );
+            let catalog = catalog.unwrap();
+            assert_eq!(
+                catalog
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                [REMOTE]
+            );
+            assert!(catalog.output_schemas.contains_key(REMOTE));
+            assert_eq!(result, Outcome::Succeeded("transformed".into()));
+            assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+            let denied = host
+                .call_pending_tool(
+                    target,
+                    "shared",
+                    json!({"deny":true}),
+                    context.cancellation.clone(),
+                )
+                .await;
+            assert!(matches!(denied, Outcome::Skipped(reason) if reason == "fixture denial"));
+            let hidden = host
+                .call_pending_tool(target, "gone", json!({}), context.cancellation)
+                .await;
+            assert!(
+                matches!(hidden, Outcome::Skipped(reason) if reason.contains("no callable tool"))
+            );
+            Outcome::Succeeded("checked".into())
+        }
+    }
+
+    struct FixtureModel;
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            assert!(request.tools.iter().any(|tool| tool.name == "codemode"));
+            assert!(!request.tools.iter().any(|tool| tool.name == REMOTE));
+            let mut events = Vec::new();
+            let calls = if request.messages.iter().any(|message| {
+                matches!(
+                    message, Message::Tool { call_id, content, is_error: false, .. }
+                        if call_id == "script" && content == "checked"
+                )
+            }) {
+                assert!(request.messages.iter().any(|message| matches!(
+                    message, Message::Tool { call_id, content, is_error: true, .. }
+                        if call_id == "guessed" && content.contains("not registered or advertised")
+                )));
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                [("script", "codemode"), ("guessed", REMOTE)]
+                    .map(|(id, name)| ToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    })
+                    .to_vec()
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!("http://{}/gone", target.local_addr().unwrap());
+    let blocked_url = format!("http://{}/blocked", blocked.local_addr().unwrap());
+    let fixture = Arc::new(Fixture::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let peer = tokio::spawn({
+        let release = fixture.release.clone();
+        let requests = requests.clone();
+        async move {
+            release.notified().await;
+            let changes = Arc::new(FixtureChanges::default());
+            while let Ok((socket, _)) = target.accept().await {
+                let _ = reply_to_mcp(socket, requests.clone(), changes.clone()).await;
+            }
+        }
+    });
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args =
+        Cli::try_parse_from(["pi", "--offline", "--no-trust", "--tools", "+codemode"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(fixture.clone()).unwrap();
+        for (name, url) in [("slow-docs", target_url), ("blocked", blocked_url)] {
+            registry
+                .register_mcp_server(
+                    "codemode",
+                    pi_rs::McpServerDeclaration {
+                        name: name.into(),
+                        config: json!({
+                            "url": url, "oauth": false, "exposure": "codemode",
+                            "toolExposure":{"gone":"hidden"}
+                        }),
+                    },
+                )
+                .unwrap();
+        }
+        let initial = catalog.refresh(&registry).await.unwrap().unwrap();
+        let blocked_namespace = catalog
+            .pending_tool_namespaces(&initial.registry, "codemode")
+            .into_iter()
+            .find(|namespace| namespace.name == "mcp__blocked")
+            .unwrap();
+        let mut registry = initial.registry;
+        registry.set_refresher(catalog.clone());
+        let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+            .registry(registry.clone())
+            .system_prompt(initial.system_prompt.unwrap())
+            .in_memory()
+            .unwrap();
+        assert_eq!(
+            session.prompt("Check late MCP tools").await.unwrap(),
+            "done"
+        );
+        assert_eq!(
+            *fixture.lifecycle.lock().unwrap(),
+            ["start", "end", "start", "end"]
+        );
+        assert_eq!(*requests.lock().unwrap(), ["/gone", "/gone:call"]);
+        let update = catalog.refresh(&registry).await.unwrap().unwrap();
+        assert!(update.registry.has_tool(REMOTE));
+        assert!(!update.registry.has_tool("mcp__slow_docs__gone"));
+        assert!(
+            !update
+                .registry
+                .active_tool_specs()
+                .iter()
+                .any(|tool| tool.name == REMOTE)
+        );
+
+        // The existing disable path removes and aborts this still-pending attempt.
+        catalog.stop_startup("blocked");
+        let error = catalog
+            .wait_for_tool_namespace(&registry, &blocked_namespace)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("no longer available"));
+        drop(blocked);
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
+    peer.abort();
     result.unwrap();
 }
 

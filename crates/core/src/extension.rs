@@ -548,6 +548,31 @@ pub enum ToolExecution {
     ExternalJob,
 }
 
+/// A specific discovery attempt that can add tools during a script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingToolNamespace {
+    pub name: String,
+    pub aliases: Vec<String>,
+    attempt: Uuid,
+}
+
+impl PendingToolNamespace {
+    pub fn new(name: String, aliases: Vec<String>) -> Self {
+        Self {
+            name,
+            aliases,
+            attempt: Uuid::new_v4(),
+        }
+    }
+}
+
+/// The callable declarations published for one namespace.
+#[derive(Clone, Debug, Default)]
+pub struct ScriptToolCatalog {
+    pub tools: Vec<ToolSpec>,
+    pub output_schemas: BTreeMap<String, Arc<Value>>,
+}
+
 /// Mediates nested tool calls through the same journal and policies as model calls.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -568,6 +593,37 @@ pub trait ToolHost: Send + Sync {
     /// Result schemas for callable tools that declare their programmatic output.
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
         BTreeMap::new()
+    }
+    /// Discovery attempts available to this script, captured at its start.
+    fn pending_tool_namespaces(&self) -> Vec<PendingToolNamespace> {
+        Vec::new()
+    }
+    /// Read an attempt's published tools without waiting. An empty catalog is
+    /// a settled namespace with no callable tools.
+    fn ready_tool_namespace(
+        &self,
+        _namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ScriptToolCatalog>> {
+        Ok(None)
+    }
+    /// Wait for the named attempt and return its published declarations.
+    async fn wait_for_tool_namespace(
+        &self,
+        _namespace: &PendingToolNamespace,
+        _cancellation: CancellationToken,
+    ) -> ExtensionResult<ScriptToolCatalog> {
+        Err("pending tool namespaces are unavailable".into())
+    }
+    /// Wait for the named attempt and dispatch a member through the normal
+    /// nested tool path. The member excludes the namespace and its separator.
+    async fn call_pending_tool(
+        &self,
+        _namespace: &PendingToolNamespace,
+        _member: &str,
+        _arguments: Value,
+        _cancellation: CancellationToken,
+    ) -> Outcome {
+        Outcome::Skipped("pending tool namespaces are unavailable".into())
     }
     fn supports_progress(&self) -> bool {
         false
@@ -752,6 +808,11 @@ pub trait Tool: Send + Sync {
     fn is_mcp_tool(&self) -> bool {
         false
     }
+    /// Whether this tool resolves pending namespaces through its ToolHost.
+    fn resolves_pending_tool_namespaces(&self) -> bool {
+        false
+    }
+
     /// Whether this tool can reach other registered tools.
     fn reaches_tools(&self) -> bool {
         false
@@ -2401,10 +2462,40 @@ pub struct RegistryUpdate {
     pub system_prompt: Option<String>,
 }
 
+/// A published namespace projected onto the caller's registry.
+pub struct ResolvedToolNamespace {
+    pub registry: Registry,
+    pub extension_id: String,
+}
+
 /// Refresh runtime tool definitions at model-request boundaries.
 #[async_trait::async_trait]
 pub trait RegistryRefresher: Send + Sync {
     async fn refresh(&self, current: &Registry) -> Result<Option<RegistryUpdate>>;
+
+    fn pending_tool_namespaces(
+        &self,
+        _current: &Registry,
+        _caller: &str,
+    ) -> Vec<PendingToolNamespace> {
+        Vec::new()
+    }
+
+    fn ready_tool_namespace(
+        &self,
+        _current: &Registry,
+        _namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
+        Ok(None)
+    }
+
+    async fn wait_for_tool_namespace(
+        &self,
+        _current: &Registry,
+        _namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<ResolvedToolNamespace> {
+        Err("pending tool namespaces are unavailable".into())
+    }
 
     /// Refresh before executing calls from a model reply.
     /// A host can retire obsolete tools while preserving the request's tool identities.
@@ -3610,6 +3701,10 @@ impl Registry {
         }
     }
 
+    pub(crate) fn refresher(&self) -> Option<&Arc<dyn RegistryRefresher>> {
+        self.refresher.as_ref()
+    }
+
     pub(crate) async fn wait_for_dispatch(&self, calls: &[&str], budget: Duration) {
         if let Some(refresher) = &self.refresher {
             refresher.wait_for_calls(self, calls, budget).await;
@@ -3822,6 +3917,13 @@ impl Registry {
         self.tools
             .get(name)
             .is_some_and(|tool| tool.tool.reaches_tools())
+    }
+
+    /// Whether the registered tool opts into namespace-by-namespace discovery.
+    pub fn tool_resolves_pending_namespaces(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.tool.resolves_pending_tool_namespaces())
     }
 
     pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {

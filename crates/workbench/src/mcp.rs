@@ -591,6 +591,7 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
 
 pub struct McpExtension {
     id: String,
+    startup_namespace: Option<pi_rs::PendingToolNamespace>,
     tools: Vec<Arc<dyn Tool>>,
     server_tool_names: Vec<String>,
     deferred: BTreeSet<String>,
@@ -947,7 +948,12 @@ impl McpExtension {
     /// Reload definitions while keeping the established transport and remote state.
     pub async fn refresh(&self) -> Result<Self> {
         drop(self.connection.active_service().await?);
-        Self::discover(self.connection.clone(), self.exposure.clone()).await
+        Self::discover(self.connection.clone(), self.exposure.clone())
+            .await
+            .map(|mut server| {
+                server.startup_namespace = self.startup_namespace.clone();
+                server
+            })
     }
 
     /// Keep a notified catalog between turns and poll when notifications are unavailable.
@@ -968,16 +974,32 @@ impl McpExtension {
         drop(service);
         Self::discover(self.connection.clone(), self.exposure.clone())
             .await
-            .map(Some)
+            .map(|mut server| {
+                server.startup_namespace = self.startup_namespace.clone();
+                Some(server)
+            })
     }
 
     /// Rebuild the local declarations from the last catalog without restarting the server.
     pub fn with_exposure(&self, exposure: String) -> Self {
-        Self::from_catalog(
+        let mut server = Self::from_catalog(
             self.connection.clone(),
             self.catalog.clone(),
             Some(exposure),
-        )
+        );
+        server.startup_namespace = self.startup_namespace.clone();
+        server
+    }
+
+    #[doc(hidden)]
+    pub fn with_startup_namespace(mut self, namespace: pi_rs::PendingToolNamespace) -> Self {
+        self.startup_namespace = Some(namespace);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn startup_namespace(&self) -> Option<&pi_rs::PendingToolNamespace> {
+        self.startup_namespace.as_ref()
     }
 
     async fn discover(connection: Arc<Connection>, exposure: Option<String>) -> Result<Self> {
@@ -1036,7 +1058,7 @@ impl McpExtension {
             .iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        let prefix = format!("mcp__{}__", normalize(&name));
+        let prefix = format!("{}__", tool_namespace(&name));
         let mut counts = BTreeMap::<String, usize>::new();
         for definition in &catalog.definitions {
             *counts.entry(normalize(&definition.name)).or_default() += 1;
@@ -1198,6 +1220,7 @@ impl McpExtension {
         .to_owned();
         Self {
             id: format!("mcp-{}", normalize(&name)),
+            startup_namespace: None,
             tools,
             server_tool_names,
             deferred,
@@ -2458,6 +2481,11 @@ fn wrap_process(process: tokio::process::Command) -> process_wrap::tokio::Comman
     wrapped.wrap(process_wrap::tokio::JobObject);
     wrapped.wrap(process_wrap::tokio::KillOnDrop);
     wrapped
+}
+
+#[doc(hidden)]
+pub fn tool_namespace(server: &str) -> String {
+    format!("mcp__{}", normalize(server))
 }
 
 fn normalize(name: &str) -> String {

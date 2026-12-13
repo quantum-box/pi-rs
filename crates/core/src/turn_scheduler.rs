@@ -2207,6 +2207,7 @@ impl Agent<'_> {
 // The scheduler owns all operation metadata for one model tool turn. Tool futures
 // send events back; only this loop is allowed to mutate the journal or state.
 struct TurnCall {
+    registry: Option<Arc<Registry>>,
     invocation: Invocation,
     parent: Option<String>,
     lane: Option<Uuid>,
@@ -2434,6 +2435,9 @@ impl Agent<'_> {
         let mut lanes = HashMap::<Option<Uuid>, TurnLane>::new();
         let mut snapshots = HashMap::<Uuid, ReplySnapshot>::new();
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
+        let dispatch_registry = Arc::new(self.registry.clone());
+        let call_registry =
+            |call: &TurnCall| call.registry.as_ref().unwrap_or(&dispatch_registry).clone();
         let all_tools: HashSet<String> = self.registry.tools.keys().cloned().collect();
         let specs = Arc::new(self.registry.tool_specs());
         let script_output_schemas = Arc::new(self.registry.script_output_schemas());
@@ -2443,6 +2447,7 @@ impl Agent<'_> {
             let index = calls.len();
             positions.insert(invocation.operation_id, index);
             calls.push(TurnCall {
+                registry: None,
                 invocation: invocation.clone(),
                 parent: None,
                 lane: None,
@@ -2594,10 +2599,12 @@ impl Agent<'_> {
                     if !parallel {
                         writes.insert(index);
                     }
-                    let registry = self.registry.clone();
+                    let registry = call_registry(&calls[index]);
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
                         advertised.clone()
+                    } else if calls[index].registry.is_some() {
+                        HashSet::from([calls[index].invocation.call.name.clone()])
                     } else {
                         all_tools.clone()
                     };
@@ -2807,7 +2814,7 @@ impl Agent<'_> {
                 };
                 let mut reply = *reply;
                 let argument_rejected = calls[index].argument_rejected;
-                let registry = self.registry.clone();
+                let registry = call_registry(&calls[index]);
                 let snapshot = states.clone();
                 let invocation = calls[index].invocation.clone();
                 let cancel = calls[index].cancellation.clone();
@@ -2889,7 +2896,10 @@ impl Agent<'_> {
                         let index = calls.len();
                         positions.insert(invocation.operation_id, index);
                         snapshots.insert(invocation.operation_id, request.snapshot);
-                        calls.push(TurnCall { parallel: self.registry.tools.get(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
+                        let registry = request.registry;
+                        let registered = registry.as_deref().unwrap_or(self.registry);
+                        let parallel = registered.tools.get(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead);
+                        calls.push(TurnCall { registry, parallel, polled: false, argument_rejected: false, invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
                         lanes.entry(lane).or_default().calls.push_back(index);
                         group_indices.push(index);
                     }
@@ -2910,7 +2920,7 @@ impl Agent<'_> {
                         match normalized {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
                             Ok(normalized) => {
-                                let registry = self.registry.clone(); let snapshot = states.clone();
+                                let registry = call_registry(&calls[index]); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
                                 let future = async move {
@@ -2970,7 +2980,7 @@ impl Agent<'_> {
                                 let (updates, mut progress_input) = mpsc::channel::<TurnProgress>(32);
                                 let (finish_progress, mut finish_signal) = oneshot::channel();
                                 let progress_output = progress_output.clone();
-                                let progress_registry = self.registry.clone();
+                                let progress_registry = call_registry(&calls[index]);
                                 let progress_states = states.clone();
                                 let bounded_progress_hooks = matches!(&prepared, TurnPreparation::Ready { tool, .. } if tool.tool.bounds_progress_hooks());
                                 let progress_timeout = self.limits.model_timeout;
@@ -3034,7 +3044,14 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let registry = call_registry(&calls[index]);
+                                let (specs, script_output_schemas) = if calls[index].registry.is_some() {
+                                    (Arc::new(registry.tool_specs()), Arc::new(registry.script_output_schemas()))
+                                } else {
+                                    (specs.clone(), script_output_schemas.clone())
+                                };
+                                let pending_tools = PendingToolScope::for_caller(registry, &calls[index].invocation.call.name);
+                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), pending_tools, specs, script_output_schemas, parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;
@@ -3080,20 +3097,28 @@ impl Agent<'_> {
                     TurnEvent::Transformed(index, reply, duration, errors, replaced) => {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
                         let allow_event_metadata = !calls[index].argument_rejected && !replaced;
-                        let finished = reply.and_then(|reply| self.finish_tool(session, &calls[index].invocation, reply, states, observer, Some(&snapshots), allow_event_metadata, duration));
+                        let registry = call_registry(&calls[index]);
+                        let dispatcher = Agent {
+                            registry: &registry,
+                            model: self.model,
+                            model_name: self.model_name,
+                            system_prompt: self.system_prompt,
+                            limits: self.limits.clone(),
+                        };
+                        let finished = reply.and_then(|reply| dispatcher.finish_tool(session, &calls[index].invocation, reply, states, observer, Some(&snapshots), allow_event_metadata, duration));
                         let outcome = session.operations().into_iter().find_map(|(invocation,state)| if invocation.operation_id == calls[index].invocation.operation_id { if let OperationState::Finished(outcome) = state { Some(outcome) } else { None } } else { None }).unwrap_or_else(|| Outcome::Unknown("tool produced no durable result".into()));
                         if matches!(&finished, Err(Error::PendingOperation(_)))
                             && let Outcome::Pending { reference } = &outcome
                             && !calls[index].polled
-                            && self.registry.tools.get(&calls[index].invocation.call.name).is_some_and(|tool| tool.tool.can_poll())
+                            && registry.tools.get(&calls[index].invocation.call.name).is_some_and(|tool| tool.tool.can_poll())
                         {
-                            let registry = self.registry.clone(); let snapshot = states.clone();
+                            let snapshot = states.clone();
                             let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone();
                             let timeout = self.limits.tool_timeout; let model_timeout = self.limits.model_timeout; let reference = reference.clone();
                             let parent = calls[index].parent.clone();
                             let pending_outcome = outcome.clone();
                             let hook_host = lifecycle_host.clone();
-                            let recorded = turn_poll_snapshot(session, self.registry, &invocation);
+                            let recorded = turn_poll_snapshot(session, &registry, &invocation);
                             calls[index].phase = TurnPhase::Polling;
                             calls[index].polled = true;
                             let future = async move {
@@ -3116,7 +3141,7 @@ impl Agent<'_> {
                         }
                         if let Err(error) = finished { record_turn_error(&mut first_error, &mut error_origin, index, error); }
                         calls[index].phase = TurnPhase::Notifying;
-                        let registry = self.registry.clone(); let snapshot = states.clone(); let timeout = self.limits.model_timeout;
+                        let snapshot = states.clone(); let timeout = self.limits.model_timeout;
                         let invocation = calls[index].invocation.clone(); let parent = calls[index].parent.clone();
                         let notify_end = observe_tools && !calls[index].polled;
                         let hook_host = lifecycle_host.clone();
@@ -3144,7 +3169,7 @@ impl Agent<'_> {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension,event,message }); }
                         match result {
                             Ok((tool, args)) => {
-                                let registry = self.registry.clone(); let snapshot = states.clone();
+                                let registry = call_registry(&calls[index]); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
                                 let future = async move {
