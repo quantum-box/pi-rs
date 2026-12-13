@@ -445,6 +445,11 @@ struct CostTier {
 struct Configured {
     id: String,
     name: Option<String>,
+    // Router discovery attaches presentation metadata at runtime.
+    #[serde(skip_deserializing)]
+    rank: Option<f64>,
+    #[serde(skip_deserializing)]
+    label: Option<String>,
     api: Option<Api>,
     base_url: Option<String>,
     input: Option<Vec<String>>,
@@ -877,11 +882,14 @@ pub(super) fn official_base(provider: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn plain_http_loopback(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
 fn endpoints(value: &str, route: &str) -> Result<(Url, Url)> {
     let mut base =
         Url::parse(value).map_err(|_| Error::Config("invalid operation model baseUrl".into()))?;
-    let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !(base.scheme() == "https" || (base.scheme() == "http" && loopback))
+    if !(base.scheme() == "https" || plain_http_loopback(&base))
         || base.host_str().is_none()
         || !base.username().is_empty()
         || base.password().is_some()
@@ -1035,6 +1043,12 @@ impl Entry {
             "input": self.model.input.clone().unwrap_or_else(|| vec!["text".into()]),
             "cost": self.model.cost,
         });
+        if let Some(rank) = self.model.rank {
+            value["rank"] = json!(rank);
+        }
+        if let Some(label) = &self.model.label {
+            value["label"] = json!(label);
+        }
         if let Some(window) = self.model.context_window {
             value["contextWindow"] = json!(window);
         }
@@ -1290,17 +1304,28 @@ impl Operations {
     }
 
     fn http_client(args: &Cli, allow_retry: bool) -> Result<reqwest::Client> {
+        Self::route_http_client(&args.settings, args.model_timeout_secs, allow_retry, false)
+    }
+
+    fn route_http_client(
+        settings: &super::config::Settings,
+        timeout_secs: u64,
+        allow_retry: bool,
+        direct: bool,
+    ) -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(args.model_timeout_secs));
+            .timeout(Duration::from_secs(timeout_secs));
         if !allow_retry {
             builder = builder.retry(reqwest::retry::never());
         }
-        for proxy in super::http_proxy::configured(&args.settings)? {
-            builder = builder.proxy(proxy);
+        if !direct {
+            for proxy in super::http_proxy::configured(settings)? {
+                builder = builder.proxy(proxy);
+            }
         }
-        if let Some(timeout) = args.settings.http_idle_timeout() {
+        if let Some(timeout) = settings.http_idle_timeout() {
             builder = builder.read_timeout(timeout);
         }
         builder
@@ -1327,7 +1352,17 @@ impl Operations {
             None => None,
         };
         let cache = super::config::agent_dir().join("llama-classifier-models.json");
-        let client = (!self.args.offline).then(|| self.current_http().client);
+        let client = if self.args.offline {
+            None
+        } else {
+            let http = self.current_http();
+            if plain_http_loopback(&root) {
+                Self::route_http_client(&http.settings, self.args.model_timeout_secs, true, true)
+                    .ok()
+            } else {
+                Some(http.client)
+            }
+        };
         let discovered =
             llama_discovery::catalogue(client.as_ref(), &root, key.as_deref(), cache).await;
         let configured = &mut self.args.model_profiles.operations_mut().0;
@@ -1341,6 +1376,156 @@ impl Operations {
             }
         }
     }
+}
+
+pub(super) fn configured_llama_chat_router(
+    keys: &Keys,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<(Url, Option<Credential>)> {
+    llama_discovery::configured_server(keys, env)
+}
+
+pub(super) fn llama_chat_base(root: &Url) -> Url {
+    llama_cpp::endpoint(root, "v1")
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+struct LlamaTemplateThinking {
+    // Keep the existing cache field so older snapshots retain their binary observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_efforts: Option<LlamaThinkingEfforts>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(super) struct LlamaThinkingEfforts {
+    levels: Vec<String>,
+    off_none: bool,
+}
+
+impl LlamaThinkingEfforts {
+    pub(super) fn active_effort<'a>(&self, level: Option<&'a str>) -> Option<&'a str> {
+        level.filter(|level| self.levels.iter().any(|active| active == level))
+    }
+
+    pub(super) fn off_effort(&self) -> Option<&'static str> {
+        self.off_none.then_some("none")
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct LlamaChatModel {
+    pub context_window: u32,
+    pub images: bool,
+    thinking: LlamaTemplateThinking,
+    pub rank: Option<u8>,
+    pub label: Option<String>,
+}
+
+impl LlamaChatModel {
+    pub(super) fn reasoning(&self) -> bool {
+        self.thinking.template_reasoning.unwrap_or(false)
+    }
+
+    pub(super) fn thinking_efforts(&self) -> Option<&LlamaThinkingEfforts> {
+        self.thinking.template_efforts.as_ref()
+    }
+
+    pub(super) fn thinking_levels(&self) -> Vec<String> {
+        let mut levels = vec!["off".into()];
+        if let Some(efforts) = self.thinking_efforts() {
+            levels.extend(efforts.levels.iter().cloned());
+        } else if self.reasoning() {
+            levels.push("medium".into());
+        }
+        levels
+    }
+}
+
+pub(super) struct LlamaChatCatalog {
+    endpoint: String,
+    credential: Option<Credential>,
+    scope: Option<String>,
+    cache_revision: Option<llama_discovery::CacheRevision>,
+    pub models: indexmap::IndexMap<String, LlamaChatModel>,
+}
+
+impl LlamaChatCatalog {
+    pub(super) fn matches(&self, args: &Cli, provider: &super::Provider, endpoint: &str) -> bool {
+        provider.id() == "llama.cpp"
+            && endpoint == self.endpoint
+            && args.model_profiles.llama_router(endpoint).is_some()
+            && args.model_credential_for(provider, endpoint) == self.credential
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LlamaCachePolicy {
+    ReadWrite,
+    ReadOnly,
+}
+
+pub(super) async fn llama_chat_models(
+    args: &Cli,
+    provider: &super::Provider,
+    endpoint: &str,
+    probe: bool,
+    cache_policy: LlamaCachePolicy,
+) -> Option<Arc<LlamaChatCatalog>> {
+    if provider.id() != "llama.cpp" {
+        return None;
+    }
+    let root = args.model_profiles.llama_router(endpoint)?;
+    let live = probe && !args.offline;
+    let credential = args.model_credential_for(provider, endpoint);
+    let token = match &credential {
+        Some(credential) if live => {
+            match tokio::time::timeout(Duration::from_secs(2), credential.resolve()).await {
+                Ok(Ok(token)) => Some(Some(token)),
+                _ => None,
+            }
+        }
+        Some(credential) => credential.literal().map(|token| Some(token.to_owned())),
+        None => Some(None),
+    };
+    let (scope, cache_revision, models) = if let Some(token) = token {
+        let client = live
+            .then(|| {
+                Operations::route_http_client(
+                    &args.settings,
+                    args.model_timeout_secs,
+                    false,
+                    plain_http_loopback(root),
+                )
+                .ok()
+            })
+            .flatten();
+        let cache = super::config::agent_dir().join("llama-classifier-models.json");
+        let previous = args
+            .llama_chat_catalog
+            .as_ref()
+            .filter(|catalog| catalog.matches(args, provider, endpoint))
+            .cloned();
+        llama_discovery::chat_catalogue(
+            client.as_ref(),
+            root,
+            token.as_deref(),
+            cache,
+            cache_policy,
+            previous,
+        )
+        .await
+    } else {
+        Default::default()
+    };
+    Some(Arc::new(LlamaChatCatalog {
+        endpoint: endpoint.to_owned(),
+        credential,
+        scope,
+        cache_revision,
+        models,
+    }))
 }
 
 fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
@@ -1362,6 +1547,8 @@ fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
             model: Configured {
                 id: id.into(),
                 name: Some(name.into()),
+                rank: None,
+                label: None,
                 api: Some(api),
                 base_url: None,
                 input: Some(input.to_vec()),
@@ -1828,6 +2015,15 @@ impl Operations {
             settings,
             ..
         } = self.current_http();
+        let client = if plain_http_loopback(&entry.endpoint)
+            && entry
+                .router_credential(keys, |name| std::env::var(name).ok())
+                .is_some()
+        {
+            Self::route_http_client(&settings, self.args.model_timeout_secs, true, true)?
+        } else {
+            client
+        };
         let (payload, image_opt_in) = match entry.api {
             Api::LlamaCppClassifier => {
                 let questions = llama_cpp::prepare(context)?;
@@ -2069,7 +2265,8 @@ mod tests {
             "llama.cpp": {
                 "models": [
                     {"id":"chat","type":"classifier","api":"llama-cpp-classify",
-                     "baseUrl":"https://router.example/prefix/v1/v1"},
+                     "baseUrl":"https://router.example/prefix/v1/v1",
+                     "rank":"legacy extra", "label":{"en":"old metadata"}},
                     {"id":"decisions","type":"classifier","api":"typesafe-system-one",
                      "baseUrl":"https://router.example/prefix/v1/v1"},
                     {"id":"other-path","type":"classifier","api":"llama-cpp-classify",
@@ -2091,6 +2288,9 @@ mod tests {
             .iter()
             .filter(|entry| entry.provider == "llama.cpp")
         {
+            let descriptor = entry.descriptor();
+            assert!(descriptor.get("rank").is_none());
+            assert!(descriptor.get("label").is_none());
             let credential = entry.credential_with_env(&keys, env);
             match entry.model.id.as_str() {
                 "chat" | "decisions" => {

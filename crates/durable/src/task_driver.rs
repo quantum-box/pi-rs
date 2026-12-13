@@ -1075,6 +1075,19 @@ impl WorkerEvent {
 #[cfg(test)]
 type BeforeExecuteHook = Box<dyn FnOnce(&task_scheduler::DetachedInvocation) + Send>;
 #[cfg(test)]
+type RegistryAdmissionProbe = (
+    Box<dyn FnOnce() + Send>,
+    Box<dyn FnOnce(usize, bool) + Send>,
+);
+#[cfg(test)]
+fn registry_admission_probes()
+-> &'static Mutex<std::collections::HashMap<usize, RegistryAdmissionProbe>> {
+    static PROBES: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<usize, RegistryAdmissionProbe>>,
+    > = std::sync::OnceLock::new();
+    PROBES.get_or_init(Default::default)
+}
+#[cfg(test)]
 fn before_execute_hooks() -> &'static Mutex<std::collections::HashMap<Uuid, BeforeExecuteHook>> {
     static HOOKS: std::sync::OnceLock<Mutex<std::collections::HashMap<Uuid, BeforeExecuteHook>>> =
         std::sync::OnceLock::new();
@@ -1603,6 +1616,25 @@ impl Shared {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_empty();
+            #[cfg(test)]
+            let registry_probe = if self
+                .registry_replacing
+                .load(std::sync::atomic::Ordering::Acquire)
+                && !graph_pending
+                && active < WORKERS
+            {
+                registry_admission_probes()
+                    .lock()
+                    .unwrap()
+                    .remove(&(Arc::as_ptr(&self.owner) as usize))
+            } else {
+                None
+            };
+            #[cfg(test)]
+            let registry_probe_after = registry_probe.map(|(before, after)| {
+                before();
+                after
+            });
             if !stopped_now
                 && (!self
                     .registry_replacing
@@ -1746,6 +1778,10 @@ impl Shared {
                                 .load(std::sync::atomic::Ordering::Acquire) => {}
                     Err(error) => fail_cleanup(self, error.to_string()),
                 }
+            }
+            #[cfg(test)]
+            if let Some(after) = registry_probe_after {
+                after(active, graph_pending);
             }
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let stopping = state.stop;
@@ -4135,7 +4171,123 @@ mod tests {
     }
 
     #[test]
-    fn replacement_drains_pool_before_starting_more_handlers() {
+    fn replacement_blocks_ready_work_when_worker_slots_are_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = release.clone();
+        let old_second = second_tx.clone();
+        let mut registry = task_scheduler::Registry::default();
+        registry.register("work", false, move |task: &Task| {
+            if task.id() == Uuid::from_u128(2) {
+                old_second.send("old").unwrap();
+            } else {
+                first_tx.send(()).unwrap();
+                let (lock, wake) = &*gate;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = wake.wait(ready).unwrap();
+                }
+            }
+            Ok(task_scheduler::Step::Succeed(json!(null)))
+        });
+        let scheduler = task_scheduler::Scheduler::open(dir.path().join("db"), registry).unwrap();
+        let make_task = |id| {
+            Task::new(
+                Uuid::from_u128(id),
+                TaskOwner::Conversation(Uuid::from_u128(id + 10)),
+                Checkpoint {
+                    phase: "start".into(),
+                    data: json!({}),
+                },
+                3,
+            )
+            .unwrap()
+            .registered("work".into(), false)
+        };
+        scheduler.submit(&make_task(1)).unwrap();
+        let driver = Arc::new(Driver::start(scheduler));
+        first_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let replacing = driver.clone();
+        let replacement = thread::spawn(move || {
+            let mut registry = task_scheduler::Registry::default();
+            registry.register("work", false, move |_: &Task| {
+                second_tx.send("new").unwrap();
+                Ok(task_scheduler::Step::Succeed(json!(null)))
+            });
+            replacing.replace_registry(registry)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !driver
+            .shared
+            .registry_replacing
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let (before_tx, before_rx) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        let (after_tx, after_rx) = mpsc::channel();
+        registry_admission_probes().lock().unwrap().insert(
+            Arc::as_ptr(&driver.shared.owner) as usize,
+            (
+                Box::new(move || {
+                    before_tx.send(()).unwrap();
+                    continue_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }),
+                Box::new(move |active, pending| {
+                    after_tx.send((active, pending)).unwrap();
+                }),
+            ),
+        );
+        driver.shared.notify_work();
+        before_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        driver
+            .shared
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(&make_task(2))
+            .unwrap();
+        continue_tx.send(()).unwrap();
+        let (active, graph_pending) = after_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let state = TaskStore::new(driver.shared.owner.store())
+            .load(Uuid::from_u128(2))
+            .unwrap()
+            .unwrap()
+            .task
+            .state()
+            .clone();
+        let ran_before_release = second_rx.try_recv().ok();
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        replacement.join().unwrap().unwrap();
+        if ran_before_release.is_none() {
+            second_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        Arc::try_unwrap(driver).ok().unwrap().shutdown().unwrap();
+        assert_eq!(active, 1, "new work was reserved while replacement waited");
+        assert!(
+            !graph_pending,
+            "test must not depend on pending graph settlement"
+        );
+        assert!(
+            matches!(state, TaskState::Ready),
+            "unexpected task state: {state:?}"
+        );
+        assert!(
+            ran_before_release.is_none(),
+            "new handler ran before replacement"
+        );
+    }
+
+    #[test]
+    fn replacement_waits_for_live_handlers_and_applies_to_later_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (fifth_tx, fifth_rx) = mpsc::channel();
@@ -4196,12 +4348,40 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::yield_now();
         }
+        // All four old handlers are still blocked, so replacement cannot
+        // complete and the fifth task cannot have entered the worker pool.
+        assert!(!replacement.is_finished());
+        assert!(fifth_rx.try_recv().is_err());
         {
             let (lock, wake) = &*release;
             *lock.lock().unwrap() = true;
             wake.notify_all();
         }
         replacement.join().unwrap().unwrap();
+        // While graph settlement is pending, independent roots may still be
+        // admitted with the old registry. The fifth task may therefore have
+        // crossed either side of the replacement boundary.
+        let fifth = fifth_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(fifth, "old" | "new"));
+        let later = Task::new(
+            Uuid::from_u128(6),
+            TaskOwner::Conversation(Uuid::from_u128(16)),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!({}),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("work".into(), false);
+        driver
+            .shared
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(&later)
+            .unwrap();
+        driver.shared.notify_work();
         assert_eq!(
             fifth_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             "new"

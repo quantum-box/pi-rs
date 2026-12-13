@@ -275,12 +275,15 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     if !has_handlers && !attempted_compaction {
         return Ok(());
     }
-    let (base_prompt, _) = crate::journal::resolve_system_context(
+    let (mut base_prompt, _) = crate::journal::resolve_system_context(
         &session.branch(),
         agent.system_prompt,
         Vec::new(),
         agent.registry.host_system_prompt.as_deref(),
     );
+    if let Some(text) = agent.model_prompt_section(agent.model_name) {
+        base_prompt.set_model_section(text);
+    }
     let mut event = BeforeAgentStartEvent {
         trigger,
         system_prompt: base_prompt.render(),
@@ -2055,6 +2058,441 @@ mod tests {
             }
         );
         assert_eq!(requests[1][0], Message::System { content: prompt });
+    }
+
+    struct Identified(Capture, bool);
+
+    #[async_trait::async_trait]
+    impl Model for Identified {
+        fn system_prompt_identity(&self, model: &str) -> Option<crate::SystemPromptIdentity> {
+            Some(crate::SystemPromptIdentity {
+                name: if model == "selected" {
+                    model
+                } else {
+                    "Name </model> & more"
+                }
+                .into(),
+                provider: "provider<&".into(),
+            })
+        }
+
+        fn supports_mid_conversation_system_messages(&self, _: &str) -> bool {
+            self.1
+        }
+
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            self.0.stream(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_leaves_opaque_sdk_system_prompt_verbatim() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let host_prompt = "host instructions\n\n<model>host text</model>";
+        let mut session = SessionBuilder::new(
+            Arc::new(Identified(Capture(captured.clone()), false)),
+            "fixture",
+        )
+        .system_prompt(host_prompt)
+        .in_memory()
+        .unwrap();
+        session.prompt("question").await.unwrap();
+
+        assert_eq!(
+            captured.lock().unwrap()[0][0],
+            Message::System {
+                content: host_prompt.into(),
+            }
+        );
+    }
+
+    fn tools_only_import() -> Session {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .append(Event::SystemCheckpoint {
+                content: String::new(),
+                sections: Vec::new(),
+                tools_added: vec![crate::ToolSpec {
+                    name: "read".into(),
+                    description: "Read a file".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+                tools_removed: Vec::new(),
+            })
+            .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_distinguishes_append_and_replacement_on_empty_import() {
+        const TEXT: &str = "\n\nGuide the next request.\n ";
+
+        struct EmptySystemEdit {
+            append: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for EmptySystemEdit {
+            fn id(&self) -> &str {
+                "empty-system-edit"
+            }
+
+            async fn before_request(
+                &self,
+                request: &mut crate::ContextRequest<'_>,
+                _: crate::RequestPurpose,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                if self.append {
+                    assert!(request.append_system_content(TEXT));
+                } else {
+                    *request.system_content_mut().unwrap() = TEXT.to_owned();
+                }
+                Ok(crate::ContextChange::Changed)
+            }
+        }
+
+        for append in [true, false] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let model = Identified(Capture(captured.clone()), false);
+            let mut registry = Registry::default();
+            let prompt = registry.compose_system_prompt("native fallback".into(), Vec::new());
+            registry
+                .register(Arc::new(EmptySystemEdit { append }))
+                .unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "selected",
+                registry: &registry,
+                system_prompt: &prompt,
+                limits: crate::Limits::default(),
+            };
+            let mut session = tools_only_import();
+            let (_sender, mut followups) = mpsc::channel::<String>(1);
+            agent
+                .run(
+                    &mut session,
+                    Some("question".into()),
+                    &mut followups,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            let expected = if append {
+                format!(
+                    "<model>\nYou are powered by the model selected (provider: provider&lt;&amp;).\n</model>{TEXT}"
+                )
+            } else {
+                TEXT.to_owned()
+            };
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                crate::journal::system_messages(&requests[0]).collect::<Vec<_>>(),
+                [expected]
+            );
+            assert_eq!(
+                crate::journal::model_prompt_checkpoints(&session.branch()).count(),
+                usize::from(append)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_replays_late_append_on_empty_import() {
+        const GUIDANCE: &str = "\n\nLate guidance.\n ";
+        const PRUNED: &str = "Earlier user note to prune.";
+        const REPLACEMENT: &str = "Replacement instructions.";
+        const MODEL: &str = "<model>\nYou are powered by the model selected (provider: provider&lt;&amp;).\n</model>";
+
+        struct LateSystemEdit;
+
+        #[async_trait::async_trait]
+        impl Extension for LateSystemEdit {
+            fn id(&self) -> &str {
+                "late-system-edit"
+            }
+
+            fn handles_context_with_system(&self) -> bool {
+                true
+            }
+
+            async fn context_with_system(
+                &self,
+                messages: &mut crate::ContextMessages<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                let input = messages.iter().rev().find_map(|message| match message {
+                    Message::User { content } => Some(content.as_str()),
+                    _ => None,
+                });
+                match input {
+                    Some("append") => {
+                        messages.retain(|message| {
+                            !matches!(message, Message::User { content } if content == PRUNED)
+                        });
+                        assert!(messages.append_system_content(GUIDANCE));
+                    }
+                    Some("replace") => {
+                        *messages.system_content_mut().unwrap() = REPLACEMENT.to_owned();
+                        assert!(messages.append_system_content(GUIDANCE));
+                    }
+                    _ => return Ok(crate::ContextChange::Unchanged),
+                }
+                Ok(crate::ContextChange::Changed)
+            }
+        }
+
+        let update = format!("Updated system prompt section \"model\":\n\n{MODEL}");
+        for inline in [false, true] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let model = Identified(Capture(captured.clone()), inline);
+            let mut registry = Registry::default();
+            let prompt = registry.compose_system_prompt("native fallback".into(), Vec::new());
+            registry.register(Arc::new(LateSystemEdit)).unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "selected",
+                registry: &registry,
+                system_prompt: &prompt,
+                limits: crate::Limits::default(),
+            };
+            let mut session = tools_only_import();
+            session
+                .append(Event::User {
+                    content: PRUNED.to_owned(),
+                    input_id: None,
+                })
+                .unwrap();
+            let (_sender, mut followups) = mpsc::channel::<String>(1);
+            let cancel = CancellationToken::new();
+            agent
+                .run(
+                    &mut session,
+                    Some("append".to_owned()),
+                    &mut followups,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            let mut reopened = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(
+                crate::journal::model_prompt_checkpoints(&reopened.branch())
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>(),
+                [MODEL]
+            );
+            agent
+                .run(
+                    &mut reopened,
+                    Some("reopen".to_owned()),
+                    &mut followups,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+
+            let mut replaced = tools_only_import();
+            agent
+                .run(
+                    &mut replaced,
+                    Some("replace".to_owned()),
+                    &mut followups,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::journal::model_prompt_checkpoints(&replaced.branch()).count(),
+                0
+            );
+
+            let requests = captured.lock().unwrap();
+            let systems = |index: usize| {
+                crate::journal::system_messages(&requests[index]).collect::<Vec<_>>()
+            };
+            assert!(
+                requests[0].iter().all(
+                    |message| !matches!(message, Message::User { content } if content == PRUNED)
+                )
+            );
+            let replacement = format!("{REPLACEMENT}{GUIDANCE}");
+            if inline {
+                assert_eq!(systems(0), [GUIDANCE, update.as_str()]);
+                assert_eq!(systems(1), ["", update.as_str()]);
+                let replay = &requests[1];
+                assert!(matches!(&replay[1], Message::User { content } if content == PRUNED));
+                assert!(matches!(&replay[2], Message::User { content } if content == "append"));
+                assert!(matches!(&replay[3], Message::System { content } if content == &update));
+                assert!(
+                    matches!(replay.last(), Some(Message::User { content }) if content == "reopen")
+                );
+                assert_eq!(systems(2), [replacement.as_str(), update.as_str()]);
+            } else {
+                assert_eq!(systems(0), [format!("{MODEL}{GUIDANCE}")]);
+                assert_eq!(systems(1), [MODEL]);
+                assert_eq!(systems(2), [format!("{replacement}\n\n{update}")]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_model_prompt_follows_request_rewrites_and_preserves_extension_overrides() {
+        struct Rewrite;
+        #[async_trait::async_trait]
+        impl Extension for Rewrite {
+            fn id(&self) -> &str {
+                "rewrite"
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                true
+            }
+
+            async fn before_agent_start_with_prompt_options(
+                &self,
+                event: &BeforeAgentStartEvent,
+                options: &BeforeAgentStartPromptOptions,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<BeforeAgentStartPromptResult> {
+                assert_eq!(
+                    options.sections["model"],
+                    "You are powered by the model selected (provider: provider&lt;&amp;)."
+                );
+                let AgentStartTrigger::User { prompt, .. } = &event.trigger else {
+                    unreachable!();
+                };
+                let mut result = BeforeAgentStartPromptResult::default();
+                match prompt.as_str() {
+                    "force" => result.result.system_prompt = Some("<model>verbatim</model>".into()),
+                    "section" => {
+                        result
+                            .system_prompt_options
+                            .sections
+                            .insert("model".into(), Some("extension supplied identity".into()));
+                    }
+                    _ => {}
+                }
+                Ok(result)
+            }
+
+            async fn before_request(
+                &self,
+                request: &mut crate::ContextRequest<'_>,
+                _: crate::RequestPurpose,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                const MCP_INSTRUCTIONS: &str =
+                    "\n\nMCP server example: Use the configured repository.";
+                match request.messages.last() {
+                    Some(Message::User { content }) if content == "replace" => {
+                        request
+                            .messages
+                            .retain(|message| !matches!(message, Message::System { .. }));
+                        request.messages.insert(
+                            0,
+                            Message::System {
+                                content: "explicit request prompt".into(),
+                            },
+                        );
+                    }
+                    _ => request
+                        .system_content_mut()
+                        .unwrap()
+                        .push_str(MCP_INSTRUCTIONS),
+                }
+                request.model = if matches!(
+                    request.messages.last(),
+                    Some(Message::User { content }) if content == "switch"
+                ) {
+                    "new-id"
+                } else {
+                    "id<'"
+                }
+                .into();
+                Ok(crate::ContextChange::Changed)
+            }
+
+            fn handles_context_with_system(&self) -> bool {
+                true
+            }
+
+            async fn context_with_system(
+                &self,
+                messages: &mut crate::ContextMessages<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::ContextChange> {
+                if crate::journal::system_messages(messages)
+                    .any(|content| content.contains("id: new-id"))
+                {
+                    messages
+                        .system_content_mut()
+                        .unwrap()
+                        .push_str("\n\nLate guidance.");
+                    return Ok(crate::ContextChange::Changed);
+                }
+                Ok(crate::ContextChange::Unchanged)
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let model = Identified(Capture(captured.clone()), false);
+        let mut registry = Registry::default();
+        let prompt = registry
+            .compose_system_prompt("native".into(), vec![("cwd".into(), "/fixture".into())]);
+        registry.register(Arc::new(Rewrite)).unwrap();
+        let agent = Agent {
+            model: &model,
+            model_name: "selected",
+            registry: &registry,
+            system_prompt: &prompt,
+            limits: crate::Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        for input in [
+            "rewrite", "section", "force", "rewrite", "switch", "replace",
+        ] {
+            let (_sender, mut followups) = mpsc::channel::<String>(1);
+            agent
+                .run(
+                    &mut session,
+                    Some(input.into()),
+                    &mut followups,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+        }
+        let requests = captured.lock().unwrap();
+        let leading_prompt = |index: usize| match &requests[index][0] {
+            Message::System { content } => content.as_str(),
+            _ => panic!("missing system prompt"),
+        };
+        let escaped = "native\n\n<model>\nYou are powered by the model Name &lt;/model&gt; &amp; more (id: id&lt;&apos;, provider: provider&lt;&amp;).\n</model>\n\n<cwd>\n/fixture\n</cwd>";
+        let appended = format!("{escaped}\n\nMCP server example: Use the configured repository.");
+        assert_eq!(leading_prompt(0), appended);
+        assert!(leading_prompt(1).contains("<model>\nextension supplied identity\n</model>"));
+        assert_eq!(leading_prompt(1).matches("<model>").count(), 1);
+        assert_eq!(leading_prompt(2), "<model>verbatim</model>");
+        assert_eq!(leading_prompt(3), appended);
+        assert_eq!(
+            leading_prompt(4),
+            appended.replace("id&lt;&apos;", "new-id") + "\n\nLate guidance."
+        );
+        assert_eq!(crate::journal::system_messages(&requests[4]).count(), 1);
+        assert_eq!(leading_prompt(5), "explicit request prompt");
+        assert_eq!(crate::journal::system_messages(&requests[5]).count(), 1);
+        let branch = session.branch();
+        let checkpoints: Vec<_> = crate::journal::model_prompt_checkpoints(&branch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(checkpoints.len(), 2);
+        assert!(checkpoints[1].contains("id: new-id"));
+        assert!(!checkpoints[1].contains("guidance"));
     }
 
     #[tokio::test]
