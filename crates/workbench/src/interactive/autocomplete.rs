@@ -11,7 +11,10 @@ use pi_rs::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Cli, Editor, Picker, View, Worker, builtin_candidates, catalog_candidates};
+use super::{
+    BUILTIN_SLASH_COMPLETIONS, Cli, Editor, Picker, TuiMode, View, Worker, builtin_candidates,
+    catalog_candidates,
+};
 use crate::ui::editor::{completion_quotes, completion_separator};
 
 fn token_separator(ch: char) -> bool {
@@ -365,32 +368,28 @@ fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
     (units == 0).then_some(line.len())
 }
 
-#[derive(Clone, Copy)]
 enum SlashCompletion {
     None,
     Commands,
-    Candidates,
-}
-
-fn multi_component_absolute_name(value: &str) -> Option<&str> {
-    value.strip_prefix('/').filter(|name| name.contains('/'))
+    Catalog(BTreeSet<String>),
+    // Combined-provider results carry bare command names or literal values.
+    BareCommands,
 }
 
 impl SlashCompletion {
-    fn is_command(self, value: &str, nested_commands: &BTreeSet<String>) -> bool {
+    fn is_command(&self, value: &str) -> bool {
         match self {
             Self::None => false,
             Self::Commands => true,
-            // Catalogs can contain absolute paths alongside command names.
-            Self::Candidates => multi_component_absolute_name(value)
-                .is_none_or(|name| nested_commands.contains(name)),
+            Self::Catalog(commands) => commands.contains(value),
+            Self::BareCommands => !value.starts_with('/'),
         }
     }
 
     /// Pi's provider supplies bare command names because apply inserts the slash.
-    fn for_provider(self, items: &mut [UiAutocompleteItem], nested_commands: &BTreeSet<String>) {
+    fn for_provider(&self, items: &mut [UiAutocompleteItem]) {
         for item in items {
-            if !self.is_command(&item.value, nested_commands) {
+            if !self.is_command(&item.value) {
                 continue;
             }
             if let Some(name) = item.value.strip_prefix('/') {
@@ -453,7 +452,8 @@ fn combined_edit_within(
     let item_closes_quote = item.value.ends_with('"');
     let end = (draft.cursor + usize::from(quoted && item_closes_quote && after.starts_with('"')))
         .min(visible.end);
-    let slash = multi_component_absolute_name(&item.value).is_none()
+    // A provider-supplied absolute value already includes its leading slash.
+    let slash = !item.value.starts_with('/')
         && prefix
             .strip_prefix('/')
             .is_some_and(|name| before_prefix.chars().all(pi_whitespace) && !name.contains('/'));
@@ -478,7 +478,7 @@ fn combined_edit_within(
 
 #[derive(Default)]
 pub(super) struct DynamicAutocomplete {
-    pub(super) nested_commands: BTreeSet<String>,
+    pub(super) extension_commands: BTreeSet<String>,
     providers: Vec<AutocompleteCallback>,
     pending: Option<Pending>,
     cancelled: Option<Uuid>,
@@ -600,7 +600,7 @@ impl DynamicAutocomplete {
     pub(super) fn submits_command(&self, value: &str) -> bool {
         self.menu
             .as_ref()
-            .is_some_and(|menu| menu.slash.is_command(value, &self.nested_commands))
+            .is_some_and(|menu| menu.slash.is_command(value))
     }
 
     pub(super) fn defer_submit(&mut self, key: KeyEvent) -> bool {
@@ -630,7 +630,7 @@ impl DynamicAutocomplete {
         let id = Uuid::new_v4();
         let mut provider_fallback = fallback.clone().or(delegated_commands);
         if let Some(AutocompleteReply::Suggestions { items, .. }) = &mut provider_fallback {
-            slash.for_provider(items, &self.nested_commands);
+            slash.for_provider(items);
         }
 
         if worker
@@ -883,6 +883,33 @@ impl View {
         sent
     }
 
+    fn catalog_command(&self, args: &Cli, value: &str) -> bool {
+        let Some(name) = value.strip_prefix('/') else {
+            return false;
+        };
+        self.dynamic_autocomplete.extension_commands.contains(name)
+            || self.resources.prompts.contains_key(name)
+            || name
+                .strip_prefix("skill:")
+                .is_some_and(|skill| self.resources.skills.contains_key(skill))
+            || BUILTIN_SLASH_COMPLETIONS
+                .iter()
+                .any(|(command, _)| *command == value)
+            // These terminal commands are accepted without a built-in completion row.
+            || matches!(
+                name,
+                "exit"
+                    | "context-edit"
+                    | "context-delete"
+                    | "label"
+                    | "mcp"
+                    | "settings-json"
+                    | "prompts"
+                    | "skills"
+            )
+            || name == "radius" && args.tui_mode != Some(TuiMode::Regular)
+    }
+
     fn suggestion_fallback(
         &self,
         args: &Cli,
@@ -903,7 +930,14 @@ impl View {
             let prefix = draft_text[range].to_owned();
             return Some(SuggestionFallback {
                 slash: if slash && prefix.starts_with('/') {
-                    SlashCompletion::Candidates
+                    // A slash catalog can mix command names with literal paths.
+                    SlashCompletion::Catalog(
+                        items
+                            .iter()
+                            .filter(|item| self.catalog_command(args, &item.value))
+                            .map(|item| item.value.clone())
+                            .collect(),
+                    )
                 } else {
                     SlashCompletion::None
                 },
@@ -994,10 +1028,7 @@ impl View {
         }
         let mut provider_item = item.clone();
         if matches!(application, DefaultApplication::Native(_)) {
-            slash.for_provider(
-                std::slice::from_mut(&mut provider_item),
-                &self.dynamic_autocomplete.nested_commands,
-            );
+            slash.for_provider(std::slice::from_mut(&mut provider_item));
         }
         let (fallback, file_completion) = match literal_prefix_range(&draft, &prefix) {
             Some(range) if at_file => {
@@ -1095,9 +1126,7 @@ impl View {
                 };
                 let mut fallback = self.suggestion_fallback(args, editor, text, *force, true)?;
                 if let AutocompleteReply::Suggestions { items, .. } = &mut fallback.reply {
-                    fallback
-                        .slash
-                        .for_provider(items, &self.dynamic_autocomplete.nested_commands);
+                    fallback.slash.for_provider(items);
                 }
                 Some((
                     fallback.reply,
@@ -1205,7 +1234,7 @@ impl View {
                 let slash = if native {
                     pending.slash
                 } else if prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor]) {
-                    SlashCompletion::Candidates
+                    SlashCompletion::BareCommands
                 } else {
                     SlashCompletion::None
                 };
@@ -1216,6 +1245,7 @@ impl View {
                         || vec![false; items.len()],
                         |(_, native)| native_file_rows(&items, native),
                     );
+                let focus_completion = !native || matches!(slash, SlashCompletion::None);
                 self.dynamic_autocomplete.menu = Some(Menu {
                     draft,
                     prefix: prefix.clone(),
@@ -1236,7 +1266,7 @@ impl View {
                         args.settings.autocomplete_max_visible(),
                         &native_rows,
                     );
-                    if !native || matches!(slash, SlashCompletion::None) {
+                    if focus_completion {
                         picker.focus_completion(&prefix);
                     }
                     self.picker = Some(picker);

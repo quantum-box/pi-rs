@@ -8175,8 +8175,8 @@ pub(super) async fn run(
                     dirty |= view.receive_transcript_extension_render(value);
                     continue;
                 }
-                if value["type"] == "autocomplete_nested_commands" {
-                    view.dynamic_autocomplete.nested_commands =
+                if value["type"] == "autocomplete_extension_commands" {
+                    view.dynamic_autocomplete.extension_commands =
                         serde_json::from_value(value["names"].take()).unwrap_or_default();
                     continue;
                 }
@@ -13528,6 +13528,44 @@ fn catalog_candidates(
     None
 }
 
+const BUILTIN_SLASH_COMPLETIONS: &[(&str, &str)] = &[
+    ("/settings", "Open the settings menu"),
+    ("/model", "<provider/model> — Select a model"),
+    ("/tree", "Navigate and switch session branches"),
+    ("/thinking", "<level> — Select a thinking level"),
+    ("/scoped-models", "Choose models for Ctrl+P cycling"),
+    ("/export", "Export the session as HTML or JSONL"),
+    ("/import", "Import a Pi JSONL session"),
+    ("/share", "Share the session through Radius or GitHub Gist"),
+    ("/bug", "<description> — Report an issue with pi-rs"),
+    ("/copy", "Copy the last assistant message"),
+    ("/name", "Set the session display name"),
+    ("/session", "Show session details and statistics"),
+    ("/changelog", "Show changes in recent releases"),
+    ("/hotkeys", "Show keyboard shortcuts"),
+    ("/fork", "Fork from an earlier user message"),
+    ("/clone", "Duplicate the session at the current position"),
+    ("/trust", "Save a project trust decision"),
+    ("/login", "<provider> — Configure provider authentication"),
+    ("/logout", "Remove saved provider authentication"),
+    ("/new", "Start a new session"),
+    ("/compact", "Compact the current conversation"),
+    ("/resume", "Resume another session"),
+    ("/reload", "Reload keybindings, resources, and extensions"),
+    ("/quit", "Exit pi-rs"),
+    ("/llama", "Manage llama.cpp router models"),
+    ("/help", "Show common commands and controls"),
+    ("/checkout", "Switch to a session entry"),
+    ("/extensions", "List loaded extensions"),
+    ("/extension", "Run an extension command"),
+    ("/notes", "Read or edit session notes"),
+    ("/todo", "Show or update the task list"),
+    ("/plan", "Start, accept, or discard a plan"),
+    ("/review", "Start a review"),
+    ("/theme", "Select a terminal theme"),
+    ("/debug", "Show diagnostic information"),
+];
+
 fn builtin_candidates(
     args: &Cli,
     editor: &Editor,
@@ -13555,46 +13593,11 @@ fn builtin_candidates(
     let word = &prefix[start_in_prefix..];
     let start = boundary + start_in_prefix;
     let mut candidates = if command {
-        [
-            ("/settings", "Open the settings menu"),
-            ("/model", "<provider/model> — Select a model"),
-            ("/tree", "Navigate and switch session branches"),
-            ("/thinking", "<level> — Select a thinking level"),
-            ("/scoped-models", "Choose models for Ctrl+P cycling"),
-            ("/export", "Export the session as HTML or JSONL"),
-            ("/import", "Import a Pi JSONL session"),
-            ("/share", "Share the session through Radius or GitHub Gist"),
-            ("/bug", "<description> — Report an issue with pi-rs"),
-            ("/copy", "Copy the last assistant message"),
-            ("/name", "Set the session display name"),
-            ("/session", "Show session details and statistics"),
-            ("/changelog", "Show changes in recent releases"),
-            ("/hotkeys", "Show keyboard shortcuts"),
-            ("/fork", "Fork from an earlier user message"),
-            ("/clone", "Duplicate the session at the current position"),
-            ("/trust", "Save a project trust decision"),
-            ("/login", "<provider> — Configure provider authentication"),
-            ("/logout", "Remove saved provider authentication"),
-            ("/new", "Start a new session"),
-            ("/compact", "Compact the current conversation"),
-            ("/resume", "Resume another session"),
-            ("/reload", "Reload keybindings, resources, and extensions"),
-            ("/quit", "Exit pi-rs"),
-            ("/llama", "Manage llama.cpp router models"),
-            ("/help", "Show common commands and controls"),
-            ("/checkout", "Switch to a session entry"),
-            ("/extensions", "List loaded extensions"),
-            ("/extension", "Run an extension command"),
-            ("/notes", "Read or edit session notes"),
-            ("/todo", "Show or update the task list"),
-            ("/plan", "Start, accept, or discard a plan"),
-            ("/review", "Start a review"),
-            ("/theme", "Select a terminal theme"),
-            ("/debug", "Show diagnostic information"),
-        ]
-        .into_iter()
-        .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
-        .collect::<Vec<_>>()
+        BUILTIN_SLASH_COMPLETIONS
+            .iter()
+            .copied()
+            .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
+            .collect::<Vec<_>>()
     } else {
         let at_file = word.starts_with('@');
         let file_word = word.strip_prefix('@').unwrap_or(word);

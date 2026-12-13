@@ -1330,16 +1330,15 @@ async fn run_worker(
     }
     super::startup_ready(&mut ready);
     if args.terminal_managed_worker {
-        // Slash catalogs can also offer literal paths. Only the worker knows
-        // which multi-component names are registered commands.
+        // Slash catalogs can also offer literal paths. The worker owns the
+        // inventory of registered extension commands.
         let names: Vec<_> = runtime
             .registry
             .registered_commands()
             .into_iter()
             .map(|command| command.invocation_name)
-            .filter(|name| name.contains('/'))
             .collect();
-        output(json!({"type":"autocomplete_nested_commands","names":names}));
+        output(json!({"type":"autocomplete_extension_commands","names":names}));
     }
     notify_session_lifecycle(
         &args,

@@ -6761,7 +6761,7 @@ def autocomplete(request):
     }
 }
 
-fn same_input_next_preserves_a_single_catalog_slash_in_both_modes() {
+fn slash_catalog_next_and_force_delegate_keep_one_slash_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_ui_extension(
@@ -6770,7 +6770,7 @@ fn same_input_next_preserves_a_single_catalog_slash_in_both_modes() {
             r#"
 if event['type'] == 'session_start':
     assert ui('setAutocompleteProvider', key='slash-catalog', provider={
-        'trigger':'/', 'items':[{'value':'/my-command', 'label':'Catalog command'}]
+        'trigger':'/', 'items':[{'value':'/model', 'label':'Catalog model'}]
     }) is None
     assert ui('setAutocompleteCallback', key='slash-next', extension='theme-extension', triggers=['/']) is True
     notify('Current-line completion ready')
@@ -6779,14 +6779,23 @@ if event['type'] == 'session_start':
 def autocomplete(request):
     from pathlib import Path
     call = request['call']
-    if call['method'] == 'getSuggestions' and call['draft']['text'] == '猫 "unfinished\n/my':
-        assert not call['force']
-        return {'type':'next'}
+    if call['method'] == 'getSuggestions':
+        if call['draft']['text'] == '/mo':
+            assert not call['force']
+            return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+        if call['draft']['text'] == '猫 "unfinished\n/mo':
+            assert not call['force']
+            return {'type':'next'}
+    if call['method'] == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '/mo'
+        assert result['items'] == [{'value':'/model', 'label':'Catalog model'}]
+        Path(__file__).with_name('slash-force.txt').write_text(result['items'][0]['value'])
     if call['method'] == 'afterNext':
         result = call['result']
-        assert result['prefix'] == '/my'
-        assert result['items'][0]['value'] == 'my-command'
-        Path(__file__).with_name('slash-next.txt').write_text('my-command')
+        assert result['prefix'] == '/mo'
+        assert result['items'] == [{'value':'model', 'label':'Catalog model'}]
+        Path(__file__).with_name('slash-next.txt').write_text(result['items'][0]['value'])
     return None
 "#,
         );
@@ -6796,22 +6805,27 @@ def autocomplete(request):
             mode,
             "Current-line completion ready",
         );
-        // Paste the first line and partial token, then trigger one natural lookup.
-        write!(master, "\x1b[200~猫 \"unfinished\n/m\x1b[201~y").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog command");
+        // Force changes only the lower lookup. Its catalog value is already complete.
+        master.write_all(b"\x1b[200~/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
         master.write_all(b"\tX").unwrap();
         output_until(&mut master, |text| {
             let text = completion_terminal_text(text);
-            assert!(!text.contains("//my-command X"));
-            text.contains("/my-command X")
+            assert!(!text.contains("//model"));
+            text.contains("/modelX")
         });
-        wait_for_fixture_record(
-            &mut master,
-            root.path(),
-            mode,
-            "slash-next.txt",
-            "my-command",
-        );
+        wait_for_fixture_record(&mut master, root.path(), mode, "slash-force.txt", "/model");
+
+        // Paste the first line and partial token, then trigger one natural lookup.
+        write!(master, "\x15\x1b[200~猫 \"unfinished\n/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//model"));
+            text.contains("/model X")
+        });
+        wait_for_fixture_record(&mut master, root.path(), mode, "slash-next.txt", "model");
     }
 }
 
@@ -6829,8 +6843,8 @@ if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
     reply = None
     if request['type'] == 'describe':
-        reply = {'id':'slash-catalog','dependencies':[],'commands':['nested/status'],'tools':[],
-                 'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,
+        reply = {'id':'slash-catalog','dependencies':[],'commands':['nested/status','fixture.command'],
+                 'tools':[],'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,
                  'autocomplete_hook':True,'command_effects':True}
     elif request['type'] == 'autocomplete':
         call = request['call']
@@ -6838,18 +6852,26 @@ if '--pi-rs-extension-v1' in sys.argv:
             reply = {'type':'next'}
         if call['method'] == 'afterNext' and call['result'] and call['call']['method'] == 'getSuggestions':
             prefix = call['result']['prefix']
-            if prefix in ('/tm', '/tmp'):
+            paths = {
+                '/rep': ('/report.txt', 'Catalog root report'),
+                '/repo': ('/report.txt', 'Catalog root report'),
+                '/rea': ('/readme', 'Catalog readme'),
+                '/tm': ('/tmp/report.txt', 'Catalog report'),
+                '/tmp': ('/tmp/report.txt', 'Catalog report'),
+            }
+            if prefix in paths:
+                value, label = paths[prefix]
                 row = call['result']['items'][0]
-                assert row == {'value':'/tmp/report.txt','label':'Catalog report'}
-                if prefix == '/tmp':
-                    row['label'] = 'Returned report'
+                assert row == {'value':value,'label':label}
+                if prefix in ('/repo', '/tmp'):
+                    row['label'] = 'Returned ' + label
                     reply = call['result']
         if call['method'] == 'applyCompletion':
             Path(__file__).with_name('selected-value').write_text(call['item']['value'])
     elif request['type'] == 'command_effects':
-        assert request['name'] == 'nested/status'
+        assert request['name'] in ('nested/status', 'fixture.command')
         reply = {'actions':[{'type':'message','message':{
-            'customType':'slash-catalog','content':'Registered slash command ran','display':True
+            'customType':'slash-catalog','content':'Ran ' + request['name'],'display':True
         }}]}
     print(json.dumps({'version':1,'response':{'Ok':reply}}))
     sys.exit(0)
@@ -6861,8 +6883,11 @@ def ui(method, **fields):
 event = json.loads(sys.stdin.readline())['request']['event']
 if event['type'] == 'session_start':
     assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/report.txt', 'label':'Catalog root report'},
+        {'value':'/readme', 'label':'Catalog readme'},
         {'value':'/tmp/report.txt', 'label':'Catalog report'},
         {'value':'/nested/status', 'label':'Catalog command'},
+        {'value':'/fixture.command', 'label':'Catalog dotted command'},
     ]}) is None
     assert ui('setAutocompleteCallback', key='next', extension='slash-catalog', triggers=['/']) is True
     assert ui('notify', message='Slash catalog ready') is None
@@ -6870,23 +6895,47 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
 "#,
         );
         wait_for_fixture_frame(&mut master, root.path(), mode, "Slash catalog ready");
-        for (input, label, confirm, suffix) in [
+        for (input, label, confirm, path, suffix) in [
+            (
+                b"/re\x1b[201~p".as_slice(),
+                "Catalog root report",
+                b"\rE".as_slice(),
+                "/report.txt",
+                "E",
+            ),
+            (
+                b"/rep\x1b[201~o".as_slice(),
+                "Returned Catalog root report",
+                b"\x1b\rF".as_slice(),
+                "/report.txt",
+                "F",
+            ),
+            (
+                b"/re\x1b[201~a".as_slice(),
+                "Catalog readme",
+                b"\rR".as_slice(),
+                "/readme",
+                "R",
+            ),
             (
                 b"/t\x1b[201~m".as_slice(),
                 "Catalog report",
                 b"\rE".as_slice(),
+                "/tmp/report.txt",
                 "E",
             ),
             (
                 b"/tm\x1b[201~p".as_slice(),
-                "Returned report",
+                "Returned Catalog report",
                 b"\x1b\rF".as_slice(),
+                "/tmp/report.txt",
                 "F",
             ),
             (
                 b"/t\x1b[201~m".as_slice(),
                 "Catalog report",
                 b"\tT".as_slice(),
+                "/tmp/report.txt",
                 "T",
             ),
         ] {
@@ -6894,37 +6943,29 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
             master.write_all(input).unwrap();
             wait_for_fixture_frame(&mut master, root.path(), mode, label);
             master.write_all(confirm).unwrap();
-            wait_for_fixture_frame(
-                &mut master,
-                root.path(),
-                mode,
-                &format!("/tmp/report.txt{suffix}"),
-            );
-            wait_for_fixture_record(
-                &mut master,
-                root.path(),
-                mode,
-                "selected-value",
-                "/tmp/report.txt",
-            );
+            wait_for_fixture_frame(&mut master, root.path(), mode, &format!("{path}{suffix}"));
+            wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", path);
         }
 
-        master.write_all(b"\x15\x1b[200~/n\x1b[201~e").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog command");
-        master.write_all(b"\r").unwrap();
-        wait_for_fixture_frame(
-            &mut master,
-            root.path(),
-            mode,
-            "Registered slash command ran",
-        );
-        wait_for_fixture_record(
-            &mut master,
-            root.path(),
-            mode,
-            "selected-value",
-            "nested/status",
-        );
+        for (input, label, name) in [
+            (
+                b"/n\x1b[201~e".as_slice(),
+                "Catalog command",
+                "nested/status",
+            ),
+            (
+                b"/f\x1b[201~i".as_slice(),
+                "Catalog dotted command",
+                "fixture.command",
+            ),
+        ] {
+            master.write_all(b"\x15\x1b[200~").unwrap();
+            master.write_all(input).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
+            master.write_all(b"\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, &format!("Ran {name}"));
+            wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", name);
+        }
     }
 }
 
@@ -14083,7 +14124,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
         same_input_next_completes_current_line_commands_in_both_modes,
-        same_input_next_preserves_a_single_catalog_slash_in_both_modes,
+        slash_catalog_next_and_force_delegate_keep_one_slash_in_both_modes,
         slash_catalog_next_keeps_absolute_paths_editable_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
