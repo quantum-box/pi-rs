@@ -4761,6 +4761,8 @@ mod tests {
                     "mcp__docs__v2__up_date",
                     "mcp__docs__v2__update",
                     "mcp__docs__deep__count",
+                    "mcp__docs__v2_preview__run",
+                    "mcp__docsv2__preview",
                     "mcp__docs__v2__search",
                     "mcp__lab__info",
                     "mcp___lab__info",
@@ -4782,6 +4784,8 @@ mod tests {
                     ("mcp__docs__v2__up_date", "mcp__docs"),
                     ("mcp__docs__v2__update", "mcp__docs__v2"),
                     ("mcp__docs__deep__count", "mcp__docs"),
+                    ("mcp__docs__v2_preview__run", "mcp__docs"),
+                    ("mcp__docsv2__preview", "mcp__docsv2"),
                     ("mcp__docs__v2__search", "mcp__docs__v2"),
                     ("mcp__lab__info", "mcp__lab"),
                     ("mcp___lab__info", "mcp___lab"),
@@ -4820,6 +4824,8 @@ mod tests {
                     await tools.mcp__docs__v2__up_date() !== "mcp__docs__v2__up_date" ||
                     await tools.mcp__docs__v2__update() !== "mcp__docs__v2__update" ||
                     await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||
+                    await tools.mcp.docs__V2Preview.Run() !== "mcp__docs__v2_preview__run" ||
+                    await tools.mcp.docsv2.Preview() !== "mcp__docsv2__preview" ||
                     await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
                     await tools.mcp.lab.Info() !== "mcp__lab__info" ||
                     await tools.mcp___lab__info() !== "mcp___lab__info" ||
