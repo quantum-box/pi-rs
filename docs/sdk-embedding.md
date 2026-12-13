@@ -380,6 +380,30 @@ workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
 
+## Switch sessions with extension hooks
+
+On an idle `AgentSession`, call `new_session_with_hooks(builder, destination)`
+to start a fresh session, or `switch_session_with_hooks(builder, path)` to
+resume an existing native journal. For a new session, pass `None` for
+in-memory storage or `Some(path)` for an unused journal path. The host chooses
+the path and supplies the new session's model clients, extensions and UI in
+the `SessionBuilder`.
+
+The current session receives `session_before_switch` before any destination
+journal I/O. An extension veto returns `Error::Cancelled` and leaves the
+current session active. Destination preparation errors also leave it active.
+After the replacement is installed, the SDK shuts down the source and
+starts the destination with the corresponding `new` or `resume` lifecycle
+reason. Errors or cancellation during that final step leave the replacement
+installed. A subsequent `start().await` or operation that starts the session
+can finish pending startup.
+
+After replacement, take new controls and event subscriptions from the
+`AgentSession`. A Tauri host that keeps a cloned control outside its session
+mutex can rebind it when the session changes. Keep the builder and path
+selection in the Rust backend so the host retains control of credentials
+and journal access.
+
 ## Fork picker
 
 Call `AgentSession::fork_messages()` to get the original text of user messages
