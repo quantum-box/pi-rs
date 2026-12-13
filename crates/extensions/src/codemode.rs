@@ -996,9 +996,16 @@ fn install_globals(
 ) -> rquickjs::Result<()> {
     let output_schemas = Arc::new(host.script_output_schemas());
     let globals = ctx.globals();
+    let namespaces = host.script_tool_namespaces();
     let catalogue: Vec<_> = documents
         .iter()
-        .map(|document| json!({"name":document.tool.name,"description":document.tool.description}))
+        .map(|document| {
+            json!({
+                "name": document.tool.name,
+                "description": document.tool.description,
+                "namespace": namespaces.get(&document.tool.name),
+            })
+        })
         .collect();
     globals.set(
         "__catalog",
@@ -4607,6 +4614,7 @@ mod tests {
             fn tools(&self) -> Vec<ToolSpec> {
                 [
                     "web-search",
+                    "web__status",
                     "echo",
                     "e-cho",
                     "mcp__docs__list_users",
@@ -4669,6 +4677,7 @@ mod tests {
                     if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
                 }
                 if (tools.mcp.lab.info !== tools.mcp__lab__info ||
+                    tools.mcp.lab.Info !== tools.mcp__lab__info ||
                     tools.mcp.lab.info === tools.mcp___lab__info ||
                     tools.Web__Search !== tools.WebSearch || tools.Web___Search !== tools.WebSearch) {
                     throw new Error("wrong delimiter handling");
@@ -4727,6 +4736,97 @@ mod tests {
         assert!(
             matches!(reply.outcome, Outcome::Structured { .. })
                 && reply.outcome.tool_content().contains("found"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn script_member_lookup_respects_registered_servers_and_flat_collisions() {
+        struct Registered;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Registered {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "web-search",
+                    "web__search",
+                    "mcp__docs__list",
+                    "mcp__docs__deep__count",
+                    "mcp__docs__v2__search",
+                    "mcp__lab__info",
+                    "mcp___lab__info",
+                    "mcp__lab___list",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                [
+                    ("mcp__docs__list", "mcp__docs"),
+                    ("mcp__docs__deep__count", "mcp__docs"),
+                    ("mcp__docs__v2__search", "mcp__docs__v2"),
+                    ("mcp__lab__info", "mcp__lab"),
+                    ("mcp___lab__info", "mcp___lab"),
+                    ("mcp__lab___list", "mcp__lab_"),
+                ]
+                .into_iter()
+                .map(|(name, owner)| (name.into(), owner.into()))
+                .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                for (const read of [
+                    () => tools.Web__Search, () => tools.WebSearch,
+                    () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
+                    () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
+                    () => tools.mcp.Lab.Info,
+                ]) {
+                    let error;
+                    try { read(); } catch (e) { error = e; }
+                    if (!(error instanceof TypeError)) throw new Error("unexpected route: " + read);
+                }
+                if (await tools["web-search"]() !== "web-search" ||
+                    await tools.web__search() !== "web__search" ||
+                    await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||
+                    await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
+                    await tools.mcp.lab.Info() !== "mcp__lab__info" ||
+                    await tools.mcp___lab__info() !== "mcp___lab__info" ||
+                    await tools.mcp__lab___list() !== "mcp__lab___list") {
+                    throw new Error("routed to a different server");
+                }
+                return "correct destination";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Registered),
+        )
+        .await;
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply.outcome.tool_content().contains("correct destination"),
             "{:?}",
             reply.outcome
         );

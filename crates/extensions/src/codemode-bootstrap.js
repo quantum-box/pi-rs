@@ -51,6 +51,7 @@
     };
     const tools = Object.create(null);
     const aliases = new Map();
+    const registered = new Map();
     for (const tool of __catalog) {
         const call = async (args = {}) => {
             const result = JSON.parse(await __call_tool(tool.name, JSON.stringify(args)));
@@ -59,6 +60,7 @@
         };
         tools[tool.name] = call;
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
+        if (tool.namespace) registered.set(alias, tool.namespace);
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
@@ -77,22 +79,25 @@
                     return Reflect.get(object, key, receiver);
                 }
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
-                // A mixed spelling such as tools.mcp.docs_v2__Search
-                // must select the server before looking up the leaf.
+                const wanted = comparable(key);
+                const matches = candidates.filter(item => item.key === wanted);
                 const split = prefix === undefined ? -1 : key.lastIndexOf("__");
-                if (split !== -1 && !key.includes("___")) {
+                // A flat tool such as web-search may be spelled Web__Search.
+                // Resolve that spelling before traversing a coincidental web
+                // namespace, but never choose between two matching tools.
+                const flat = matches.some(item => !item.name.includes("__"));
+                if (flat && split !== -1 && matches.length > 1) {
+                    throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if (!flat && split !== -1 && !key.includes("___")) {
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
-                const wanted = comparable(key);
                 if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
-                // With no such namespace, Web__Search is still a spelling of
-                // web-search. Do not fall back to a different nested path.
-                const matches = candidates.filter(item =>
-                    item.key === wanted && (split === -1 || !item.name.includes("__")));
-                if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
+                if ((flat || split === -1) && matches.length === 1 &&
+                    (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     return object[matches[0].name];
                 }
                 if (prefix !== undefined && key.includes("___")) {
@@ -124,6 +129,18 @@
     const identifiers = [];
     const namespaces = new Set();
     for (const name of aliases.keys()) {
+        // A server name is one registered identifier. Do not turn a
+        // separator inside it into a child of an unrelated server.
+        const owner = registered.get(name);
+        if (owner?.startsWith("mcp__")) {
+            const server = owner.slice(5);
+            if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
+                exactOnly.add(comparable(name));
+                exactOnly.add("mcp__" + comparable(name.slice(5)));
+                exactOnly.add("mcp__" + comparable(server));
+                continue;
+            }
+        }
         const boundary = name.indexOf("___");
         if (boundary === -1) {
             identifiers.push(name);
@@ -141,6 +158,9 @@
             if (parent.length + part.length >= boundary && !(i === 0 && name.startsWith("mcp__"))) {
                 exactOnly.add(parent + comparable(part));
             }
+            // Stop at the first ambiguous boundary. An _lab sibling
+            // cannot reserve members under an exactly selected lab.
+            if (parent.length > boundary) break;
             parent += part + "__";
         }
     }

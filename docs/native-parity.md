@@ -2820,7 +2820,12 @@ underscore alias even when Pi would use the first registration. Three or
 more adjacent underscores can hide the boundary between server and tool.
 Use the exact flat key from `ALL_TOOLS` for such names. For example,
 `tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
-does not guess whether `wiki_` or `wiki` owns it. An exact namespace also
+does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
+also carry the server name, so a server named `docs__v2` is never exposed
+as a child of `docs`. Use the exact flat key for a server with an embedded
+`__` or a leading or trailing underscore. A unique flat alias such as
+`Web__Search` still resolves to `web-search` alongside `web__status`, but
+requires an exact name if `web__search` also exists. An exact namespace also
 takes precedence over a loosely matching tool here. For example,
 `tools.mcp.changes.update.preview()` stays under `update` even when
 `up_date` is callable in the same group.
