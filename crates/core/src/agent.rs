@@ -847,8 +847,10 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
     observer(event);
 }
 
+type InitialInput = (String, Vec<crate::ImageContent>);
+
 struct DriveStart {
-    input: Option<(Uuid, String)>,
+    input: Option<InitialInput>,
     force_request: bool,
     settled_previous_pass: bool,
     in_process_continuation: bool,
@@ -1175,6 +1177,34 @@ impl Agent<'_> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut AgentObserver<'_>,
     ) -> Result<String> {
+        self.run_correlated_with_prompt_start(
+            session,
+            run_id,
+            input.map(|text| (text, Vec::new())),
+            followups,
+            cancel,
+            &mut |run_id| {
+                on_started(run_id);
+                Ok(())
+            },
+            observer,
+        )
+        .await
+    }
+
+    /// Prepare a text or multimodal prompt, then ask the host to accept the start
+    /// before delivering the message to the conversation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_prompt_start<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
             session,
@@ -1204,10 +1234,10 @@ impl Agent<'_> {
         self.run_correlated_inner(
             session,
             run_id,
-            input,
+            input.map(|text| (text, Vec::new())),
             followups,
             cancel,
-            &mut |_| {},
+            &mut |_| Ok(()),
             &mut adapter,
             Some(sink),
         )
@@ -1227,10 +1257,10 @@ impl Agent<'_> {
         self.run_correlated_inner(
             session,
             run_id,
-            input,
+            input.map(|text| (text, Vec::new())),
             followups,
             cancel,
-            &mut |_| {},
+            &mut |_| Ok(()),
             &mut adapter,
             None,
         )
@@ -1242,15 +1272,22 @@ impl Agent<'_> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<String>,
+        input: Option<InitialInput>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
-        on_started: &mut (dyn FnMut(Uuid) + Send),
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
-        if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
-            return Err(Error::Config("empty user input".into()));
+        if let Some((text, images)) = &input {
+            if images.is_empty() {
+                if text.trim().is_empty() {
+                    return Err(Error::Config("empty user input".into()));
+                }
+            } else {
+                ensure_settled(session.operations())?;
+                Session::user_input_event(text.clone(), images.clone(), Some(run_id))?;
+            }
         }
         if session
             .pending_extension_boundary_run()
@@ -1514,10 +1551,10 @@ impl Agent<'_> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<String>,
+        input: Option<InitialInput>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
-        on_started: &mut (dyn FnMut(Uuid) + Send),
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
@@ -1550,23 +1587,39 @@ impl Agent<'_> {
         let accepted = branch.iter().any(
             |record| matches!(record.event, Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. } if id == run_id),
         );
-        let pending_initial = if accepted {
-            None
+        let initial = input.as_ref().map(|(text, _)| text.clone());
+        let mut effective_input = if input.is_some() || accepted {
+            input
+        } else if let Some(text) = branch.iter().find_map(|record| match &record.event {
+            Event::Run { initial, .. } if record.run_id == Some(run_id) => initial.clone(),
+            _ => None,
+        }) {
+            Some((
+                text,
+                crate::before_agent_start::initial_images(&branch, run_id)?,
+            ))
         } else {
-            branch.iter().find_map(|record| match &record.event {
-                Event::Run { initial, .. } if record.run_id == Some(run_id) => initial.clone(),
-                _ => None,
-            })
+            None
         };
-        let mut effective_input = input
-            .clone()
-            .or(pending_initial)
-            .map(|content| (run_id, content));
+        if initial.is_some()
+            && let Some((_, images)) = &effective_input
+            && !images.is_empty()
+        {
+            // Save the images for preflight recovery without adding a conversation message.
+            commit(
+                session,
+                Event::SourceEntry {
+                    format: crate::before_agent_start::INITIAL_IMAGES_FORMAT.into(),
+                    entry: serde_json::to_value(images)?,
+                },
+                observer,
+            )?;
+        }
         commit(
             session,
             Event::Run {
                 state: RunState::Running,
-                initial: input,
+                initial,
             },
             observer,
         )?;
@@ -1584,7 +1637,7 @@ impl Agent<'_> {
                 run_id,
                 effective_input
                     .as_ref()
-                    .map(|(_, content)| content.as_str()),
+                    .map(|(text, images)| (text.as_str(), images.as_slice())),
                 followups,
                 cancel,
                 observer,
@@ -1653,13 +1706,15 @@ impl Agent<'_> {
                 start
             };
 
+            let start = if in_process_continuation {
+                start
+            } else {
+                start.and_then(|()| on_started(run_id))
+            };
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
             let mut result = match start {
                 Ok(()) => {
-                    if !in_process_continuation {
-                        on_started(run_id);
-                    }
                     let mut retry_observer = |event: Notification<'_>| {
                         match &event {
                             Notification::Retry(crate::RetryEvent::Start { attempt, .. }) => {
@@ -2436,13 +2491,21 @@ impl Agent<'_> {
                     )?;
                 }
             }
-            if let Some((id, content)) = input {
+            if let Some((content, images)) = input {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let event = Event::User {
-                    content,
-                    input_id: Some(id),
+                let event = if images.is_empty() {
+                    Event::User {
+                        content,
+                        input_id: Some(run_id),
+                    }
+                } else {
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id: Some(run_id),
+                    }
                 };
                 let event = self.edit_input_event(session, event, observer).await;
                 commit(session, event, observer)?;

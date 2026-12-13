@@ -369,6 +369,7 @@ impl LiveModelRun {
 struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
+    rpc_prompt_preparing: bool,
     agent_input_scope: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
@@ -1760,7 +1761,10 @@ async fn run_worker(
         };
         let rpc_agent = prompt_response.is_some()
             || (args.mode == Some(super::OutputMode::Rpc)
-                && matches!(&request, Request::TriggerCustom { .. }));
+                && matches!(
+                    &request,
+                    Request::TriggerCustom { .. } | Request::Prompt { queued_only: true, .. }
+                ));
         let mut started = !rpc_agent;
         let mut agent_preflight = false;
         let mut compact_result = serde_json::Value::Null;
@@ -1843,13 +1847,28 @@ async fn run_worker(
             let session = run_session.insert(args.open_session()?);
             let command_scope = extension_input_enabled
                 .then(|| session.active_extension_command_scope(cancel.clone()));
-            let mark_command_run_started = |id: Uuid| {
-                if let Some(phase) = &rpc_phase {
-                    let control = active.lock().expect("worker control");
-                    if let Some(run) = control.model_run.as_ref().filter(|run| run.id == id) {
-                        phase.mark_model_run_started(run.generation);
-                    }
+            let begin_prompt_preparation = || {
+                let mut control = active.lock().expect("worker control");
+                if cancel.is_cancelled() || (rpc_agent && shutdown_prompt.is_cancelled()) {
+                    return Err(Error::Cancelled);
                 }
+                control.rpc_prompt_preparing = rpc_agent;
+                Ok(())
+            };
+            let mark_command_run_started = |id: Uuid| {
+                let mut control = active.lock().expect("worker control");
+                // Serialize accepting the start with shutdown. Once accepted,
+                // the operation follows the normal worker shutdown path.
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                control.rpc_prompt_preparing = false;
+                if let Some(phase) = &rpc_phase
+                    && let Some(run) = control.model_run.as_ref().filter(|run| run.id == id)
+                {
+                    phase.mark_model_run_started(run.generation);
+                }
+                Ok(())
             };
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
             session.set_retry_control(runtime.retry.clone());
@@ -1946,18 +1965,20 @@ async fn run_worker(
                         return Err(Error::Session("run is no longer pending".into()));
                     }
                     agent_preflight = rpc_agent;
-                    let answer = Box::pin(agent.run_correlated_with_start(
+                    begin_prompt_preparation()?;
+                    let answer = Box::pin(agent.run_correlated_with_prompt_start(
                         session,
                         run_id,
                         None,
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            mark_command_run_started(run_id);
+                            mark_command_run_started(run_id)?;
                             if rpc_agent && !started {
                                 started = true;
                                 output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
+                            Ok(())
                         },
                         &mut |event| match event {
                             pi_rs::AgentEvent::Notification(event) => observer(event),
@@ -1987,12 +2008,15 @@ async fn run_worker(
                             "resume the pending run preflight before submitting a prompt".into(),
                         ));
                     }
-                    if queued_only
-                        && !agent
+                    if queued_only {
+                        agent_preflight = rpc_agent;
+                        begin_prompt_preparation()?;
+                        if !agent
                             .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
                             .await?
-                    {
-                        return Ok(());
+                        {
+                            return Ok(());
+                        }
                     }
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
@@ -2102,23 +2126,17 @@ async fn run_worker(
                     {
                         return Err(Error::Config("empty user input".into()));
                     }
-                    let ensure_prompt_can_start = || {
-                        if cancel.is_cancelled() || (rpc_agent && shutdown_prompt.is_cancelled()) {
-                            return Err(Error::Cancelled);
-                        }
-                        Ok(())
-                    };
                     // Let an input hook acknowledge a handled prompt before
                     // rejecting a continuation after shutdown.
-                    ensure_prompt_can_start()?;
+                    begin_prompt_preparation()?;
                     agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
-                    if !images.is_empty() {
+                    if !rpc_agent && !images.is_empty() {
                         agent
                             .append_prompt_with_images(
                                 session,
                                 content.take().unwrap_or_default(),
-                                images,
+                                std::mem::take(&mut images),
                                 run_id,
                                 &cancel,
                                 &mut observer,
@@ -2127,17 +2145,20 @@ async fn run_worker(
                         observer(pi_rs::Notification::Committed(
                             session.records().last().expect("appended user input"),
                         ));
-                        // Shutdown may arrive while the image message hooks are pending.
-                        ensure_prompt_can_start()?;
                     }
-                    let answer = Box::pin(agent.run_correlated_with_start(
+                    let input = if images.is_empty() {
+                        content.map(|text| (text, images))
+                    } else {
+                        Some((content.unwrap_or_default(), images))
+                    };
+                    let answer = Box::pin(agent.run_correlated_with_prompt_start(
                         session,
                         run_id,
-                        content,
+                        input,
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            mark_command_run_started(run_id);
+                            mark_command_run_started(run_id)?;
                             if rpc_agent && !started {
                                 if let Some(id) = prompt_response.take() {
                                     control_response(
@@ -2149,6 +2170,7 @@ async fn run_worker(
                                 started = true;
                                 output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
+                            Ok(())
                         },
                         &mut |event| match event {
                             pi_rs::AgentEvent::Notification(event) => observer(event),
@@ -2448,6 +2470,7 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.rpc_prompt_preparing = false;
             state.set_agent_input_active(false);
             state.rpc_operation = None;
             state.clear_model_run(rpc_phase.as_deref());
@@ -3651,7 +3674,15 @@ fn read_requests(
                         rpc_phase.as_ref().map(|phase| phase.snapshot().0),
                     );
                 }
-                Request::StopPromptPreparation => shutdown_prompt.cancel(),
+                Request::StopPromptPreparation => {
+                    let state = active.lock().expect("worker control");
+                    shutdown_prompt.cancel();
+                    if state.rpc_prompt_preparing
+                        && let Some(cancel) = &state.token
+                    {
+                        cancel.cancel();
+                    }
+                }
                 Request::Shutdown {
                     force,
                     reason,

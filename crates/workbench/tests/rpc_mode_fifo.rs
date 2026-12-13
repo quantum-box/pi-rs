@@ -2996,99 +2996,191 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
 #[cfg(unix)]
 #[test]
-fn shutdown_prevents_image_prompt_message_end_from_starting_a_run() {
+fn shutdown_rejects_text_and_image_prompts_during_startup_hooks() {
+    shutdown_during_run_hook("before_agent_start", false);
+    shutdown_during_run_hook("before_agent_start", true);
+    shutdown_during_run_hook("agent_start", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_retains_an_accepted_image_prompt() {
+    shutdown_during_run_hook("message_end", true);
+}
+
+#[cfg(unix)]
+fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let model = loopback_model(root);
     let script = root.join("hook.py");
+    let journal = root.join("session.jsonl");
+    let accepted = hook == "message_end";
+    std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
         &script,
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 request = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+gate = (root / "gate").read_text()
+
+def wait_for_release(name):
+    (root / (name + "-entered")).touch()
+    deadline = time.monotonic() + 20
+    while not (root / "release").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(name + " hook was not released")
+        time.sleep(0.01)
+
 result = None
 if request["type"] == "describe":
     result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
-              "message_lifecycle_hook":True}
+              "before_agent_start_hook":gate == "before_agent_start",
+              "lifecycle_hook":gate == "agent_start",
+              "message_lifecycle_hook":gate == "message_end",
+              "input_hook":True}
+elif request["type"] == "input":
+    if request["event"]["text"] == "hold shutdown grace":
+        wait_for_release("steer")
+        result = {"action":"handled"}
+    else:
+        result = {"action":"continue"}
+elif request["type"] == "before_agent_start":
+    wait_for_release("prompt")
+    result = {}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start":
+    wait_for_release("prompt")
 elif request["type"] == "message_lifecycle":
     event = request["event"]
     if event["type"] == "message_end" and event["message"]["role"] == "user_with_images":
-        root = pathlib.Path(os.environ["PI_RS_HOME"])
-        (root / "hook-entered").touch()
-        deadline = time.monotonic() + 20
-        while not (root / "hook-release").exists():
-            if time.monotonic() >= deadline:
-                raise RuntimeError("message_end hook was not released")
-            time.sleep(0.01)
-        (root / "hook-finished").touch()
+        wait_for_release("prompt")
 print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut rpc = Rpc::start_with_args(
+    let args = [
+        "--offline",
+        "--no-skills",
+        "--provider",
+        "fixture",
+        "--model",
+        "fixture-model",
+        "--session",
+        journal.to_str().unwrap(),
+    ];
+    let mut rpc = Rpc::start_inner(
         root,
-        &[
-            "--offline",
-            "--no-skills",
-            "--provider",
-            "fixture",
-            "--model",
-            "fixture-model",
-            "--extension",
-            script.to_str().unwrap(),
-        ],
+        false,
+        &[&args[..], &["--extension", script.to_str().unwrap()]].concat(),
     );
-    // Synthetic 1x1 RGB PNG.
-    let image = json!({
-        "type":"image",
-        "mimeType":"image/png",
-        "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"
-    });
-    rpc.send(json!({
-        "type":"prompt","id":"prompt","message":"pause in message_end","images":[image]
-    }));
-    wait_for_callback_file(
-        root,
-        "message_end hook",
-        "hook-entered",
-        Duration::from_secs(20),
-    );
+    let mut prompt = json!({"type":"prompt","id":"prompt","message":"gated prompt"});
+    if with_image {
+        // Synthetic 1x1 RGB PNG.
+        prompt["images"] = json!([{
+            "type":"image",
+            "mimeType":"image/png",
+            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"
+        }]);
+    }
+    rpc.send(prompt);
+    wait_for_callback_file(root, hook, "prompt-entered", Duration::from_secs(20));
+    if accepted {
+        let started = rpc.response("prompt");
+        assert_eq!(started["data"]["disposition"], "started", "{started}");
+        let event = rpc.next();
+        assert_eq!(event["type"], "agent_start", "{event}");
+    }
+
+    // Keep a separate input response pending so shutdown stays in its grace
+    // period while the worker processes the barrier and the gated callbacks.
+    rpc.send(json!({"type":"steer","id":"steer","message":"hold shutdown grace"}));
+    wait_for_callback_file(root, "steer", "steer-entered", Duration::from_secs(20));
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    // The worker reads abort_retry after the controller handles shutdown.
+    if accepted {
+        // Cancel the accepted run explicitly while its message hook is held.
+        rpc.send(json!({"type":"abort","id":"abort"}));
+    }
     rpc.send(json!({"type":"abort_retry","id":"barrier"}));
-    let next_response = || loop {
+    let mut prompt_seen = accepted;
+    let mut steer_seen = false;
+    let mut abort_seen = !accepted;
+    loop {
         let event = rpc.next();
         assert_ne!(event["type"], "agent_start", "{event}");
-        if event["type"] == "response" {
-            break event;
+        if event["type"] != "response" {
+            continue;
         }
-    };
-    let barrier = next_response();
-    assert_eq!(barrier["id"], "barrier", "{barrier}");
-    assert_eq!(barrier["success"], true, "{barrier}");
-    std::fs::write(root.join("hook-release"), "").unwrap();
-
-    let prompt = next_response();
-    assert_eq!(prompt["id"], "prompt", "{prompt}");
-    assert_eq!(prompt["success"], false, "{prompt}");
-    assert!(
-        prompt["error"].as_str().unwrap().contains("cancel"),
-        "{prompt}"
-    );
-    assert!(root.join("hook-finished").exists());
-
-    let shutdown = next_response();
-    assert_eq!(shutdown["id"], "shutdown", "{shutdown}");
-    assert_eq!(shutdown["success"], true, "{shutdown}");
+        match event["id"].as_str() {
+            Some("barrier") => {
+                assert_eq!(event["success"], true, "{event}");
+                std::fs::write(root.join("release"), "").unwrap();
+            }
+            Some("prompt") => {
+                assert!(!prompt_seen, "{event}");
+                assert_eq!(event["success"], false, "{event}");
+                assert!(
+                    event["error"].as_str().unwrap().contains("cancel"),
+                    "{event}"
+                );
+                prompt_seen = true;
+            }
+            Some("steer") => {
+                assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                steer_seen = true;
+            }
+            Some("abort") => {
+                assert_eq!(event["success"], true, "{event}");
+                abort_seen = true;
+            }
+            Some("shutdown") => {
+                assert!(prompt_seen && steer_seen && abort_seen, "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            _ => panic!("unexpected response during shutdown: {event}"),
+        }
+    }
     assert!(rpc.child.wait().unwrap().success());
     model.set_nonblocking(true).unwrap();
     assert_eq!(
         model.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    model.set_nonblocking(false).unwrap();
+
+    let (send_request, requests) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (socket, request) = read_loopback_request(&model);
+        send_request.send(request).unwrap();
+        write_loopback_response(
+            socket,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        );
+    });
+    let mut resumed = Rpc::start_inner(root, false, &args);
+    resumed.send(json!({"type":"prompt","id":"next","message":"next prompt"}));
+    let started = resumed.response("next");
+    assert_eq!(started["data"]["disposition"], "started", "{started}");
+    let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("next prompt"), "{request}");
+    assert_eq!(messages.contains("gated prompt"), accepted, "{request}");
+    assert_eq!(messages.contains("image_url"), accepted, "{request}");
+    while resumed.next()["type"] != "agent_settled" {}
+    resumed.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(resumed.response("shutdown")["success"], true);
+    assert!(resumed.child.wait().unwrap().success());
+    server.join().unwrap();
 }
 
 #[test]
