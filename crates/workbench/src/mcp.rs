@@ -4116,15 +4116,16 @@ for line in sys.stdin:
 
     #[test]
     fn long_names_cannot_displace_existing_short_aliases() {
-        let legacy = format!("{}_-_-----_--_--_--", "_".repeat(28));
-        let other = "_".repeat(45);
-        let long = format!("{}long00006493", "-".repeat(45));
+        // The prefix takes 11 bytes, leaving 44 for the stem and 9 for the hash.
+        let legacy = format!("{}---___-__-__-____", "_".repeat(27));
+        let other = "_".repeat(44);
+        let long = format!("{}long00036668", "-".repeat(44));
         let definitions = [&long, &legacy, &other].map(|name| {
             serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
         });
         let previous = mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
         let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
-        let alias = format!("mcp__docs__{other}_cbc5aac6");
+        let alias = format!("mcp__docs__{other}_2b8d5986");
         assert_eq!(previous[legacy.as_str()], alias);
         assert_eq!(shortened_mcp_tool_name("docs", &long, |_| false), alias);
         assert_eq!(names[legacy.as_str()], alias);
