@@ -1153,7 +1153,7 @@ async fn run_worker(
         runtime
             .registry
             .set_authorized_tool_preview(Arc::new(runtime::EditPreview::new(
-                args.workspace.clone(),
+                runtime.coding_workspace.clone(),
                 frames.clone(),
             )));
     }

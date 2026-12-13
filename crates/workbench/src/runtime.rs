@@ -19,6 +19,7 @@ pub struct Runtime {
     pub(super) provider: super::image_policy::WorkbenchModel,
     operation_models: Option<super::operation_models::Operations>,
     pub registry: Registry,
+    pub(super) coding_workspace: std::path::PathBuf,
     pub extension_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(super) loaded_extension_packages: Vec<super::packages::ExtensionPackage>,
     shell: ShellConfig,
@@ -2156,12 +2157,12 @@ async fn configure_after(
         registry.register(Arc::new(Tools::new(&args.workspace, order_config)?))?;
         let shell = shell_config(args);
         let read_image_model = ReadImageModel::default();
-        registry.register(Arc::new(
-            CodingTools::local(&args.workspace)?
-                .with_shell_config(shell.clone())
-                .with_image_resize(args.settings.resize_model_images())
-                .with_read_image_model(read_image_model.clone()),
-        ))?;
+        let coding_tools = CodingTools::local(&args.workspace)?
+            .with_shell_config(shell.clone())
+            .with_image_resize(args.settings.resize_model_images())
+            .with_read_image_model(read_image_model.clone());
+        let coding_workspace = coding_tools.workspace_root().to_owned();
+        registry.register(Arc::new(coding_tools))?;
         let extra = mcp_config::discover_registered(
             args,
             &registry.registered_mcp_servers(),
@@ -2248,6 +2249,7 @@ async fn configure_after(
             operation_models,
             read_image_model,
             registry,
+            coding_workspace,
             extension_sources,
             loaded_extension_packages,
             shell,

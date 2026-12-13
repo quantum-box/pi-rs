@@ -140,6 +140,12 @@ impl CodingTools {
         tools.unrestricted = true;
         Ok(tools)
     }
+
+    /// The canonical workspace used for local path resolution.
+    pub fn workspace_root(&self) -> &Path {
+        &self.root
+    }
+
     /// Replace model-facing read operations in the unrestricted local Pi profile.
     /// A remote backend controls its own access policy; scoped profiles cannot use it
     /// because local canonicalization cannot establish remote symlink boundaries.
@@ -1901,6 +1907,7 @@ fn validate_text_file(metadata: std::fs::Metadata, unrestricted: bool) -> Result
 }
 
 /// Compute the local edit's display diff using a read-only file handle.
+/// Use the canonical workspace captured by the local coding tools at startup.
 /// Incomplete arguments have no preview.
 pub fn preview_local_edit(
     root: &Path,
@@ -1909,8 +1916,13 @@ pub fn preview_local_edit(
     let display = args["path"].as_str().filter(|path| !path.is_empty())?;
     let args = crate::text_edit::prepare_arguments(args.clone()).ok()?;
     let preview = || {
-        let requested = crate::coding_paths::normalize(display)?;
-        let path = crate::coding_paths::resolve(root, &requested);
+        let tool = CodingTool {
+            root: root.to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let path = tool.edit_path(display)?;
         let access_error = |error: std::io::Error| {
             #[cfg(unix)]
             let mapped = unix_edit_access_error(error, display);
@@ -3149,6 +3161,23 @@ impl CodingTool {
         self.canonical_path(&self.input_path(&self.root, value)?)
     }
 
+    fn edit_path(&self, display_path: &str) -> Result<PathBuf> {
+        self.path(display_path).map_err(|error| match error {
+            #[cfg(unix)]
+            Error::Io(cause) if self.unrestricted => unix_edit_access_error(cause, display_path),
+            #[cfg(windows)]
+            Error::Io(cause) if self.unrestricted => windows_edit_access_error(cause, display_path),
+            Error::Io(ref cause)
+                if self.unrestricted && cause.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Error::Config(format!(
+                    "Could not edit file: {display_path}. Error code: ENOENT."
+                ))
+            }
+            error => error,
+        })
+    }
+
     fn input_path(&self, root: &Path, value: &str) -> Result<PathBuf> {
         let input = crate::coding_paths::normalize(value)?;
         if !self.unrestricted
@@ -3616,20 +3645,7 @@ impl CodingTool {
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let display_path = string(args, "path")?;
-        let path = self.path(display_path).map_err(|error| match error {
-            #[cfg(unix)]
-            Error::Io(cause) if self.unrestricted => unix_edit_access_error(cause, display_path),
-            #[cfg(windows)]
-            Error::Io(cause) if self.unrestricted => windows_edit_access_error(cause, display_path),
-            Error::Io(ref cause)
-                if self.unrestricted && cause.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Error::Config(format!(
-                    "Could not edit file: {display_path}. Error code: ENOENT."
-                ))
-            }
-            error => error,
-        })?;
+        let path = self.edit_path(display_path)?;
         let _lock = mutation_lock(&path, cancellation)?;
         check_mutation_cancelled(cancellation)?;
         #[cfg(unix)]

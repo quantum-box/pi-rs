@@ -11844,6 +11844,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         invalid_utf8_edit_preview_error_is_shown_once,
         regular_edit_preview_reaches_scrollback_under_settings,
         edits_finish_under_the_fullscreen_model_picker,
+        edit_preview_and_execution_resolve_parent_from_relative_workspace,
         edit_preview_heading_follows_the_authorized_path,
         edit_preview_custom_renderers_use_authorized_arguments,
         edit_preview_error_is_shown_once_with_a_result_only_renderer,
@@ -12715,6 +12716,65 @@ text("nested edit finished");"#;
         });
         server.join().unwrap();
     }
+}
+
+fn edit_preview_and_execution_resolve_parent_from_relative_workspace() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let target = root.path().join("sample.txt");
+    let decoy = workspace.join("sample.txt");
+    std::fs::write(&target, "old\nparent context\n").unwrap();
+    std::fs::write(&decoy, "old\nworkspace context\n").unwrap();
+
+    // Suppress the final diff so the context check identifies the preview's file.
+    let extension = edit_preview_extension(&workspace);
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"../sample.txt","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .args([
+            "--workspace",
+            ".",
+            "--no-session",
+            "--tui-mode",
+            "fullscreen",
+            "--extension",
+        ])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the parent file\r").unwrap();
+
+    output_until(&mut master, |text| {
+        let previewed_parent = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("+1 new") {
+                return false;
+            }
+            assert!(plain.contains("parent context"), "{plain}");
+            assert!(!plain.contains("workspace context"), "{plain}");
+            true
+        });
+        previewed_parent
+            && completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("Fixture edit committed") && plain.contains("Edit fixture finished")
+            })
+    });
+    assert_eq!(
+        std::fs::read_to_string(target).unwrap(),
+        "new\nparent context\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(decoy).unwrap(),
+        "old\nworkspace context\n"
+    );
+    server.join().unwrap();
 }
 
 fn edit_preview_heading_follows_the_authorized_path() {
