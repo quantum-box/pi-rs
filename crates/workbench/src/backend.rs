@@ -462,6 +462,37 @@ impl SessionSnapshot {
         }
     }
 
+    fn transcript_render_record(
+        &self,
+        record_id: u64,
+        messages: &pi_rs::CustomMessageRenderers,
+        entries: &pi_rs::CustomEntryRenderers,
+    ) -> Option<TranscriptRenderRecord> {
+        let index = self
+            .records
+            .binary_search_by_key(&record_id, |record| record.id)
+            .ok()?;
+        let record = &self.records[index];
+        match &record.event {
+            pi_rs::Event::CustomMessage { message }
+            | pi_rs::Event::CustomMessageDelivered { message, .. }
+                if message.display && messages.contains(&message.custom_type) =>
+            {
+                Some(TranscriptRenderRecord::Message {
+                    message: message.clone(),
+                    timestamp: record.timestamp.clone(),
+                })
+            }
+            pi_rs::Event::CustomEntry { entry } if entries.contains(&entry.custom_type) => {
+                Some(TranscriptRenderRecord::Entry(pi_rs::CustomEntryRecord {
+                    id: record_id,
+                    entry: entry.clone(),
+                }))
+            }
+            _ => None,
+        }
+    }
+
     fn tool_render_records(&self, records: ToolRenderRecords) -> [Option<Arc<pi_rs::Record>>; 3] {
         let get = |id| {
             self.share_records
@@ -2786,7 +2817,10 @@ async fn render_tool_response(
 }
 
 enum TranscriptRenderRecord {
-    Message(pi_rs::CustomMessage),
+    Message {
+        message: pi_rs::CustomMessage,
+        timestamp: Option<String>,
+    },
     Entry(pi_rs::CustomEntryRecord),
 }
 
@@ -2799,7 +2833,15 @@ impl TranscriptRenderRecord {
     ) -> Option<pi_rs::RenderedExtensionContent> {
         let deadline = std::time::Duration::from_secs(1);
         match self {
-            Self::Message(message) => messages.render(&message, options, deadline).await,
+            Self::Message { message, timestamp } => {
+                let context = pi_rs::CustomMessageRenderContext {
+                    options,
+                    timestamp: timestamp.as_deref(),
+                };
+                messages
+                    .render_with_context(&message, &context, deadline)
+                    .await
+            }
             Self::Entry(entry) => {
                 let entry_options = pi_rs::CustomEntryRenderOptions {
                     expanded: options.expanded,
@@ -3142,31 +3184,10 @@ fn read_requests(
                         );
                         continue;
                     }
-                    let record = {
-                        let snapshot = snapshot.lock().expect("session snapshot");
-                        snapshot
-                            .records
-                            .binary_search_by_key(&record_id, |record| record.id)
-                            .ok()
-                            .and_then(|index| match &snapshot.records[index].event {
-                                pi_rs::Event::CustomMessage { message }
-                                | pi_rs::Event::CustomMessageDelivered { message, .. }
-                                    if message.display
-                                        && message_renderers.contains(&message.custom_type) =>
-                                {
-                                    Some(TranscriptRenderRecord::Message(message.clone()))
-                                }
-                                pi_rs::Event::CustomEntry { entry }
-                                    if entry_renderers.contains(&entry.custom_type) =>
-                                {
-                                    Some(TranscriptRenderRecord::Entry(pi_rs::CustomEntryRecord {
-                                        id: record_id,
-                                        entry: entry.clone(),
-                                    }))
-                                }
-                                _ => None,
-                            })
-                    };
+                    let record = snapshot
+                        .lock()
+                        .expect("session snapshot")
+                        .transcript_render_record(record_id, &message_renderers, &entry_renderers);
                     match (record, render_slots.clone().try_acquire_owned()) {
                         (Some(record), Ok(slot)) => {
                             let messages = message_renderers.clone();
@@ -3963,6 +3984,120 @@ fn initialize_queue_modes_from_settings(
 mod share_context_tests {
     use super::*;
     use pi_rs::{Event, MemoryStore, Message, ModelRequest, Notification, Registry, Session};
+
+    #[tokio::test]
+    async fn custom_message_renderer_uses_displayed_record_timestamp_live_and_on_reopen() {
+        struct TimestampRenderer;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Extension for TimestampRenderer {
+            fn id(&self) -> &str {
+                "timestamp-renderer"
+            }
+
+            fn custom_message_renderer_types(&self) -> Vec<&str> {
+                vec!["notice"]
+            }
+
+            async fn render_custom_message_with_context(
+                &self,
+                _message: &pi_rs::CustomMessage,
+                context: &pi_rs::CustomMessageRenderContext<'_>,
+            ) -> pi_rs::ExtensionResult<Option<pi_rs::RenderedCustomMessage>> {
+                Ok(Some(pi_rs::RenderedCustomMessage {
+                    lines: vec![vec![pi_rs::UiComponentSpan {
+                        text: context.timestamp.unwrap_or("no timestamp").into(),
+                        ..Default::default()
+                    }]],
+                    padding: context.options.output_pad,
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(TimestampRenderer)).unwrap();
+        let messages = registry.custom_message_renderers();
+        let entries = registry.custom_entry_renderers();
+        let options = pi_rs::CustomMessageRenderOptions {
+            output_pad: 2,
+            ..Default::default()
+        };
+        let session = Session::with_store(MemoryStore::default()).unwrap();
+        let mut live = SessionSnapshot::from_session(&session, false);
+        let version = session.records()[0].version;
+        let message = pi_rs::CustomMessage {
+            custom_type: "notice".into(),
+            content: pi_rs::ContextContent::Text("same content".into()),
+            display: true,
+            details: None,
+        };
+        let delivery_id = Uuid::new_v4();
+        let immediate = "2026-11-21T00:00:01Z";
+        let delivered = "2026-11-21T00:00:03Z";
+        for (id, timestamp, event) in [
+            (
+                2,
+                Some(immediate),
+                Event::CustomMessage {
+                    message: message.clone(),
+                },
+            ),
+            (
+                3,
+                Some("2026-11-21T00:00:02Z"),
+                Event::CustomMessageQueued {
+                    input: pi_rs::QueuedCustomMessage {
+                        id: delivery_id,
+                        delivery: pi_rs::CustomMessageDelivery::AfterTurn,
+                        message: message.clone(),
+                    },
+                },
+            ),
+            (
+                4,
+                Some(delivered),
+                Event::CustomMessageDelivered {
+                    id: delivery_id,
+                    message: message.clone(),
+                },
+            ),
+            (5, None, Event::CustomMessage { message }),
+        ] {
+            let _ = live.record(&pi_rs::Record {
+                id,
+                timestamp: timestamp.map(str::to_owned),
+                run_id: None,
+                version,
+                parent: Some(id - 1),
+                event,
+            });
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        Session::from_records(live.records.clone())
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        let reopened = SessionSnapshot::from_session(&Session::snapshot(path).unwrap(), false);
+
+        for snapshot in [&live, &reopened] {
+            assert!(
+                snapshot
+                    .transcript_render_record(3, &messages, &entries)
+                    .is_none()
+            );
+            for (id, expected) in [(2, immediate), (4, delivered), (5, "no timestamp")] {
+                let record = snapshot
+                    .transcript_render_record(id, &messages, &entries)
+                    .unwrap();
+                let rendered = record.render(&messages, &entries, &options).await.unwrap();
+                assert_eq!(rendered.lines[0][0].text, expected);
+                assert_eq!(rendered.padding, 2);
+            }
+        }
+    }
 
     #[test]
     fn tool_renderer_uses_committed_call_details_and_checks_operation_identity() {

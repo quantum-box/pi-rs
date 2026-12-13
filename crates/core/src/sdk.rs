@@ -2730,6 +2730,8 @@ pub struct SessionBuilder {
     tool_timeout_explicit: bool,
     branch_models: std::collections::BTreeMap<String, Arc<dyn Model>>,
     provider_models: std::collections::BTreeMap<(String, String), Arc<dyn Model>>,
+    virtual_model_catalog: Option<crate::ModelCatalog>,
+    virtual_model_thinking: Option<Arc<crate::virtual_model::ThinkingResolver>>,
     historical_model_resolver: Option<Arc<dyn HistoricalModelResolver>>,
     cycled_model_resolver: Option<Arc<CycledModelResolver>>,
 }
@@ -2745,6 +2747,8 @@ impl SessionBuilder {
             tool_timeout_explicit: false,
             branch_models: Default::default(),
             provider_models: Default::default(),
+            virtual_model_catalog: None,
+            virtual_model_thinking: None,
             historical_model_resolver: None,
             cycled_model_resolver: None,
         }
@@ -2809,6 +2813,23 @@ impl SessionBuilder {
         Ok(self)
     }
 
+    /// Authorize exact physical targets for virtual model routing. Catalog builders
+    /// already install their catalog when creating this session builder.
+    pub fn virtual_model_catalog(mut self, catalog: crate::ModelCatalog) -> Self {
+        self.virtual_model_catalog = Some(catalog);
+        self
+    }
+
+    /// Bind optional per-request thinking levels to host-owned physical clients.
+    /// Called only for exact identities authorized by the virtual model catalog.
+    pub fn virtual_model_thinking_resolver(
+        mut self,
+        resolve: impl Fn(&str, &str, &str) -> Result<Option<Arc<dyn Model>>> + Send + Sync + 'static,
+    ) -> Self {
+        self.virtual_model_thinking = Some(Arc::new(resolve));
+        self
+    }
+
     /// Opt in to host-controlled restoration or fallback for unavailable,
     /// provider-qualified historical models during construction and branch transitions.
     pub fn historical_model_resolver(mut self, resolver: Arc<dyn HistoricalModelResolver>) -> Self {
@@ -2868,6 +2889,9 @@ impl SessionBuilder {
         if self.model_name.trim().is_empty() {
             return Err(Error::Config("model name is empty".into()));
         }
+        self.registry.virtual_models.catalog = self.virtual_model_catalog;
+        self.registry.virtual_models.thinking = self.virtual_model_thinking;
+        self.registry.virtual_models.validate_catalog()?;
         let extension_registration_scope = Arc::new(());
         let reservation = self
             .registry
@@ -3533,6 +3557,22 @@ impl AgentSession {
     pub fn get_last_assistant_text(&self) -> Result<Option<String>> {
         Ok(self.journal()?.last_assistant_text())
     }
+    /// Read the recorded model of the latest successful assistant response on the active branch.
+    ///
+    /// Failed and cancelled responses are skipped. The latest successful response
+    /// returns `None` if its matching completion or resolved model is absent.
+    /// Compaction and context omissions affect which responses are visible.
+    /// Returns an error if the session is closed, its journal is busy, or it is
+    /// restoring a branch. This makes no provider calls.
+    pub fn last_response_model(&self) -> Result<Option<crate::ResolvedModelIdentity>> {
+        self.ensure_open()?;
+        let journal = self.journal()?;
+        if journal.pending_tree_trigger_handoff().is_some() {
+            return Err(Error::Session("session is restoring a branch".into()));
+        }
+        Ok(journal.last_response_model().cloned())
+    }
+
     /// List fork choices in journal order across all branches.
     ///
     /// Each choice contains original user text and the entry ID to pass to
@@ -3569,7 +3609,7 @@ impl AgentSession {
     /// Resolve the configured or provider-reported context window within the model timeout.
     pub async fn context_usage(&self) -> Result<Option<crate::ContextUsage>> {
         self.ensure_open()?;
-        let (name, model) = {
+        let (name, model, limits) = {
             let journal = self.session.lock().await;
             if let Some((provider, name, _)) = journal.model_identity_at(journal.head()) {
                 let model = selected_branch_client(
@@ -3582,12 +3622,35 @@ impl AgentSession {
                 .ok_or_else(|| {
                     Error::Config(format!("session branch requires registered model {name}"))
                 })?;
-                (name, model)
+                let mut limits = self.limits.clone();
+                if provider
+                    .as_deref()
+                    .is_some_and(|p| self.registry.virtual_models.get(p, &name).is_some())
+                    && let Some(target) =
+                        crate::virtual_model::latest_response(&journal, &journal.branch())
+                {
+                    self.registry
+                        .virtual_models
+                        .apply_limits(&target, &mut limits);
+                    if limits.context_window.is_none()
+                        && let Ok(client) = self.registry.virtual_models.resolve(&target)
+                    {
+                        (target.model.model, client, limits)
+                    } else {
+                        (name, model, limits)
+                    }
+                } else {
+                    (name, model, limits)
+                }
             } else {
-                (self.model_name.clone(), self.model.clone())
+                (
+                    self.model_name.clone(),
+                    self.model.clone(),
+                    self.limits.clone(),
+                )
             }
         };
-        let window = match self.limits.context_window {
+        let window = match limits.context_window {
             Some(window) => Some(window),
             None => platform_time::timeout(self.limits.model_timeout, model.context_window(&name))
                 .await
@@ -3665,6 +3728,8 @@ impl AgentSession {
         self.registry.tool_renderers()
     }
     /// Snapshot configured custom-message renderers for the host presentation.
+    /// Use [`CustomMessageRenderers::render_with_context`](crate::CustomMessageRenderers::render_with_context)
+    /// to supply the timestamp from the displayed journal record.
     pub fn custom_message_renderers(&self) -> crate::CustomMessageRenderers {
         self.registry.custom_message_renderers()
     }
@@ -3898,6 +3963,47 @@ impl AgentSession {
         Ok(selection.and_then(|(_, _, level)| level))
     }
 
+    /// List the native extension models available to this session.
+    pub fn virtual_models(&self) -> impl Iterator<Item = &crate::VirtualModelInfo> {
+        self.registry.virtual_models.list()
+    }
+
+    /// Select a virtual identity and its branch-local thinking level.
+    pub async fn select_virtual_model(
+        &mut self,
+        provider: &str,
+        id: &str,
+        thinking: Option<&str>,
+    ) -> Result<()> {
+        let model = self
+            .registry
+            .virtual_models
+            .get(provider, id)
+            .ok_or_else(|| {
+                Error::Config(format!("virtual model {provider}/{id} is not registered"))
+            })?
+            .clone();
+        let levels = &model.info.thinking_levels;
+        let thinking = thinking.unwrap_or_else(|| levels.first().map_or("off", String::as_str));
+        if !(levels.iter().any(|level| level == thinking) || levels.is_empty() && thinking == "off")
+        {
+            return Err(Error::Config(format!(
+                "unsupported thinking level for {provider}/{id}"
+            )));
+        }
+        self.select_model_with_hooks(
+            ModelSelection {
+                client: model.clone(),
+                provider: Some(provider.into()),
+                name: id.into(),
+                thinking: Some(thinking.into()),
+            },
+            serde_json::json!({"provider": provider, "id": id, "name": model.info.name, "api": "pi-virtual"}),
+            None,
+            crate::ModelSelectSource::Set,
+        ).await
+    }
+
     /// Supply a client for a historical model name in this session.
     pub fn register_branch_model(
         &self,
@@ -4001,7 +4107,19 @@ impl AgentSession {
                 || committed_thinking_level(journal),
                 |(_, level)| level.clone(),
             );
-        let revoked_binding = if let (Some(provider), Some(thinking)) = (provider, thinking) {
+        let virtual_model =
+            provider.and_then(|provider| self.registry.virtual_models.get(provider, name));
+        let revoked_binding = if let Some(model) = virtual_model {
+            let virtual_client: Arc<dyn Model> = model.clone();
+            if !Arc::ptr_eq(client, &virtual_client) {
+                return Err(Error::Config(format!(
+                    "duplicate model {}/{name}",
+                    model.info.provider
+                )));
+            }
+            journal.select_provider_model(provider, name, thinking.as_deref())?;
+            None
+        } else if let (Some(provider), Some(thinking)) = (provider, thinking) {
             let exact = CycledModelSelection {
                 id: Uuid::new_v4(),
                 provider: provider.into(),
@@ -4645,6 +4763,24 @@ impl AgentSession {
 
         let mut registry = update.registry.clone();
         registry.prepare_session_reload(&self.registry);
+        registry.virtual_models.validate_catalog()?;
+        for model in registry.virtual_models.list() {
+            if self
+                .registry
+                .virtual_models
+                .get(&model.provider, &model.id)
+                .is_none()
+                && self
+                    .registry
+                    .provider_branch_config(self.session_id, &model.provider, &model.id)
+                    .is_some()
+            {
+                return Err(Error::Config(format!(
+                    "duplicate model {}/{}",
+                    model.provider, model.id
+                )));
+            }
+        }
         if update.system_prompt.is_none() {
             registry.host_system_prompt = self.registry.host_system_prompt.clone();
         }
@@ -4670,6 +4806,18 @@ impl AgentSession {
         retire_extension_claims(&retired[first_removed..]);
         let registry = Arc::new(registry);
         let old_registry = std::mem::replace(&mut self.registry, registry.clone());
+        if let Some(provider) = &self.model_provider
+            && old_registry
+                .virtual_models
+                .get(provider, &self.model_name)
+                .is_some()
+        {
+            if let Some(model) = registry.virtual_models.get(provider, &self.model_name) {
+                self.model = model.clone();
+            } else {
+                self.model_identity_resolved = false;
+            }
+        }
         if let Some(prompt) = &update.system_prompt {
             self.system_prompt = prompt.clone();
         }
@@ -4864,6 +5012,23 @@ impl AgentSession {
             .map_err(|_| Error::Session("session journal is in use".into()))?;
         let mut registry = self.registry.as_ref().clone();
         registry.register_session_extension(extension.clone())?;
+        for model in registry.virtual_models.list() {
+            if self
+                .registry
+                .virtual_models
+                .get(&model.provider, &model.id)
+                .is_none()
+                && self
+                    .registry
+                    .provider_branch_config(self.session_id, &model.provider, &model.id)
+                    .is_some()
+            {
+                return Err(Error::Config(format!(
+                    "duplicate model {}/{}",
+                    model.provider, model.id
+                )));
+            }
+        }
         let instances = std::slice::from_ref(&extension);
         if self.exclusive_extensions {
             claim_exclusive_extensions(&[], instances, &self.extension_registration_scope)?;
@@ -6150,9 +6315,13 @@ impl AgentSession {
             return Err(error);
         }
         if recovery.as_ref().is_some_and(|(_, model, _)| {
-            model
-                .as_ref()
-                .is_some_and(|model| model != &self.model_name)
+            model.as_ref().is_some_and(|model| {
+                model.name != self.model_name
+                    || model
+                        .provider
+                        .as_ref()
+                        .is_some_and(|provider| self.model_provider.as_ref() != Some(provider))
+            })
         }) {
             return Err(Error::Session(
                 "pending compaction recovery requires its original model".into(),
@@ -6251,7 +6420,28 @@ impl AgentSession {
         )
         .await
     }
-    async fn run_input_with_events(
+    // Keep the SDK run future's construction out of prompt and resume polling frames.
+    #[inline(never)]
+    fn run_input_with_events<'run>(
+        &'run mut self,
+        input: Option<String>,
+        images: Option<Vec<crate::ImageContent>>,
+        run_id: Uuid,
+        input_source: Option<InputSource>,
+        already_started: bool,
+        observer: &'run mut crate::AgentObserver<'run>,
+    ) -> impl std::future::Future<Output = Result<String>> + use<'run> {
+        Box::pin(self.run_input_with_events_inner(
+            input,
+            images,
+            run_id,
+            input_source,
+            already_started,
+            observer,
+        ))
+    }
+
+    async fn run_input_with_events_inner(
         &mut self,
         mut input: Option<String>,
         mut images: Option<Vec<crate::ImageContent>>,
@@ -15209,6 +15399,268 @@ mod tests {
                     usage: None,
                 }),
             ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_last_response_model_tracks_failures_checkout_and_reopen() {
+        struct ResponseModel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Model for ResponseModel {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                assert_eq!(request.model, "selected");
+                let index = self.0.fetch_add(1, Ordering::SeqCst);
+                let name = ["first", "failed", "cancelled", "second", "sibling"][index];
+                let terminal = match index {
+                    1 => Err(Error::Model("fixture failure".into())),
+                    2 => Err(Error::Cancelled),
+                    _ => Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                };
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Metadata(crate::ModelMetadata {
+                        resolved_model: Some(response_identity(name)),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Text(name.into())),
+                    terminal,
+                ])))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("responses.jsonl");
+        let model = Arc::new(ResponseModel(AtomicUsize::new(0)));
+        let mut session = SessionBuilder::new(model.clone(), "selected")
+            .open(&path)
+            .unwrap();
+        assert_eq!(session.last_response_model().unwrap(), None);
+        session.prompt("first").await.unwrap();
+        let first = session.journal().unwrap().head();
+        assert_response_model(&session, "first");
+
+        assert!(session.prompt("failure").await.is_err());
+        assert_response_model(&session, "first");
+        assert!(matches!(
+            session.prompt("cancel").await,
+            Err(Error::Cancelled)
+        ));
+        assert_response_model(&session, "first");
+
+        session.prompt("second").await.unwrap();
+        let second = session.journal().unwrap().head();
+        assert_response_model(&session, "second");
+        session.checkout(first).unwrap();
+        assert_response_model(&session, "first");
+        session.prompt("sibling").await.unwrap();
+        assert_response_model(&session, "sibling");
+        session.checkout(second).unwrap();
+
+        session.close().await.unwrap();
+        assert!(
+            matches!(session.last_response_model(), Err(Error::Config(message)) if message == "session is closed")
+        );
+        drop(session);
+
+        let reopened = SessionBuilder::new(model.clone(), "selected")
+            .open(&path)
+            .unwrap();
+        assert_response_model(&reopened, "second");
+        assert_eq!(reopened.model_name(), "selected");
+        let journal = reopened.journal().unwrap();
+        assert!(
+            matches!(reopened.last_response_model(), Err(Error::Session(message)) if message == "session journal is in use")
+        );
+        drop(journal);
+        assert_eq!(model.0.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn sdk_last_response_model_requires_a_matching_prior_completion() {
+        use crate::{Event, ModelFailure, ModelMetadata, UsageReport};
+
+        let session = SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "selected")
+            .in_memory()
+            .unwrap();
+        let completion = |request_id, model: Option<&str>, failure| Event::ModelFinished {
+            request_id,
+            metadata: ModelMetadata {
+                finish_reason: Some("length".into()),
+                resolved_model: model.map(response_identity),
+                replay_identity: Some(response_identity("replay")),
+                ..Default::default()
+            },
+            usage: UsageReport::Unconfirmed,
+            failure,
+            partial: String::new(),
+            reply: None,
+        };
+        let assistant = |request_id| Event::Assistant {
+            content: String::new(),
+            invocations: vec![],
+            usage: None,
+            request_id,
+        };
+        let mut journal = session.journal().unwrap();
+        let first = Uuid::new_v4();
+        journal
+            .append(completion(first, Some("first"), None))
+            .unwrap();
+        journal
+            .append(completion(Uuid::new_v4(), Some("unmatched"), None))
+            .unwrap();
+        journal.append(assistant(Some(first))).unwrap();
+        for failure in [ModelFailure::Failed, ModelFailure::Cancelled] {
+            let id = Uuid::new_v4();
+            journal
+                .append(completion(id, Some("failed"), Some(failure)))
+                .unwrap();
+            journal.append(assistant(Some(id))).unwrap();
+        }
+        drop(journal);
+        assert_response_model(&session, "first");
+
+        let no_metadata = Uuid::new_v4();
+        session
+            .journal()
+            .unwrap()
+            .append(completion(no_metadata, None, None))
+            .unwrap();
+        for id in [Some(no_metadata), Some(Uuid::new_v4()), None] {
+            let mut journal = session.journal().unwrap();
+            let reply = journal.append(assistant(id)).unwrap().id;
+            if let Some(id) = id.filter(|id| *id != no_metadata) {
+                journal
+                    .append(completion(id, Some("too-late"), None))
+                    .unwrap();
+            }
+            drop(journal);
+            assert_eq!(session.last_response_model().unwrap(), None);
+            session
+                .journal()
+                .unwrap()
+                .edit_context(reply, None)
+                .unwrap();
+            assert_response_model(&session, "first");
+        }
+
+        session
+            .journal()
+            .unwrap()
+            .append(Event::Compacted {
+                summary: "no responses retained".into(),
+                system_prompt: None,
+                retain_from: None,
+                tokens_before: None,
+                states: Default::default(),
+                usage: None,
+                usage_metadata: None,
+            })
+            .unwrap();
+        assert_eq!(session.last_response_model().unwrap(), None);
+
+        let mut journal = session.journal().unwrap();
+        let return_to = journal.head();
+        journal
+            .append(Event::TreeTriggerHandoff {
+                run_id: Uuid::new_v4(),
+                return_to,
+            })
+            .unwrap();
+        drop(journal);
+        assert!(
+            matches!(session.last_response_model(), Err(Error::Session(message)) if message == "session is restoring a branch")
+        );
+    }
+
+    #[test]
+    fn sdk_last_response_model_does_not_reuse_a_completion() {
+        use crate::{Event, ModelMetadata, UsageReport};
+
+        let id = Uuid::new_v4();
+        let request = || Event::ModelRequested {
+            model: "selected".into(),
+            messages: 1,
+            tools: 0,
+            max_output_tokens: 1,
+            request_id: Some(id),
+            context_head: None,
+            context_sha256: None,
+            context_transformed: None,
+            context_configuration_sha256: None,
+            tool_decision: None,
+        };
+        let finish = |model| Event::ModelFinished {
+            request_id: id,
+            metadata: ModelMetadata {
+                resolved_model: Some(response_identity(model)),
+                ..Default::default()
+            },
+            usage: UsageReport::Unconfirmed,
+            failure: None,
+            partial: String::new(),
+            reply: None,
+        };
+        let assistant = || Event::Assistant {
+            content: "response".into(),
+            invocations: vec![],
+            usage: None,
+            request_id: Some(id),
+        };
+
+        for run_id in [Some(Uuid::new_v4()), None] {
+            let session = SessionBuilder::new(Arc::new(EchoModel(AtomicUsize::new(0))), "selected")
+                .in_memory()
+                .unwrap();
+            let mut journal = session.journal().unwrap();
+            journal.set_run_id(run_id);
+            journal.append(request()).unwrap();
+            journal.append(finish("first")).unwrap();
+            journal.append(assistant()).unwrap();
+            assert_eq!(
+                journal.last_response_model(),
+                Some(&response_identity("first"))
+            );
+
+            journal.append(request()).unwrap();
+            journal.append(assistant()).unwrap();
+            assert_eq!(journal.last_response_model(), None);
+
+            // Even a completion with no assistant must expire at a new request for this ID.
+            journal.append(request()).unwrap();
+            journal.append(finish("unconsumed")).unwrap();
+            journal.append(request()).unwrap();
+            journal.append(assistant()).unwrap();
+            assert_eq!(journal.last_response_model(), None);
+
+            journal.append(request()).unwrap();
+            journal.append(finish("new")).unwrap();
+            let reply = journal.append(assistant()).unwrap().id;
+            assert_eq!(
+                journal.last_response_model(),
+                Some(&response_identity("new"))
+            );
+
+            journal.edit_context(reply, None).unwrap();
+            journal.append(assistant()).unwrap();
+            drop(journal);
+            assert_eq!(session.last_response_model().unwrap(), None);
+        }
+    }
+
+    fn assert_response_model(session: &AgentSession, name: &str) {
+        assert_eq!(
+            session.last_response_model().unwrap(),
+            Some(response_identity(name))
+        );
+    }
+
+    fn response_identity(model: &str) -> crate::ResolvedModelIdentity {
+        crate::ResolvedModelIdentity {
+            provider: "fixture-provider".into(),
+            model: model.into(),
         }
     }
 
