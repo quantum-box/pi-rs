@@ -7491,6 +7491,12 @@ impl Harness {
                 return Err(Error::Invalid("invalid selective run scope".into()));
             }
         }
+        // Older withdrawals could settle the last selected input without
+        // releasing its scope. A pending abort will settle its own scope.
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if !state.abort_requested {
+            clear_exhausted_selective_run(state);
+        }
         if let Phase::ToolFinished { operation_id, .. } = &state.phase {
             let key = format!("runtime/tool-result-pending/{}/{}", state.id, operation_id);
             state.pending_tool_result = self
@@ -8326,6 +8332,10 @@ impl Harness {
                             .iter()
                             .any(|s| s.id == *id && s.status == Status::Queued)
                     });
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    if base.selective_run.is_some() && latest.selective_run.is_none() {
+                        clear_exhausted_selective_run(&mut state);
+                    }
                     if base.abort_requested
                         && !state.abort_requested
                         && matches!(state.phase, Phase::Idle | Phase::FailedIdle)
@@ -19638,7 +19648,9 @@ impl Harness {
                     Status::Queued => {
                         item.status = Status::Unanswered {
                             reason: "aborted".into(),
-                        }
+                        };
+                        #[cfg(feature = "experimental-compaction-deferred")]
+                        clear_exhausted_selective_run(&mut c);
                     }
                     Status::Running => return Ok(WithdrawResult::AlreadyPlaced),
                     _ => return Ok(WithdrawResult::Settled),
@@ -19696,6 +19708,8 @@ impl Harness {
             if withdrawn.is_empty() {
                 return Ok(withdrawn);
             }
+            #[cfg(feature = "experimental-compaction-deferred")]
+            clear_exhausted_selective_run(&mut state);
             let merge = self.merge_admissions;
             self.merge_admissions = false;
             let result = self.save(&state, Expected::Version(version));
@@ -31895,6 +31909,24 @@ fn summary_progress_only(base: &Conversation, latest: &Conversation) -> Result<b
 fn admission_only(base: &Conversation, latest: &Conversation) -> Result<bool, Error> {
     let mut old = serde_json::to_value(base)?;
     let mut new = serde_json::to_value(latest)?;
+    // A withdrawal can retire the scope while an after-run hook is in flight.
+    // Still check the individual submission transitions below.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    if base.selective_run.as_ref().is_some_and(|scope| {
+        latest.selective_run.is_none()
+            && selective_scope_exhausted(latest, scope)
+            && latest
+                .selective_protected_held
+                .iter()
+                .eq(base.selective_protected_held.union(&latest.held_inputs))
+    }) {
+        old.as_object_mut().and_then(|v| v.remove("selective_run"));
+        for state in [&mut old, &mut new] {
+            state
+                .as_object_mut()
+                .and_then(|v| v.remove("selective_protected_held"));
+        }
+    }
     old.as_object_mut()
         .and_then(|v| v.remove("submission_notifications"));
     new.as_object_mut()
@@ -32481,14 +32513,34 @@ fn finish_answer(c: &mut Conversation, answer: String) {
     }
     c.phase = Phase::Idle;
     #[cfg(feature = "experimental-compaction-deferred")]
-    if c.selective_run.as_ref().is_some_and(|scope| {
-        !c.submissions
-            .iter()
-            .any(|s| s.status == Status::Queued && scope.ids.contains(&s.id))
-    }) {
+    if c.selective_run
+        .as_ref()
+        .is_some_and(|scope| selective_scope_exhausted(c, scope))
+    {
         c.selective_run = None;
     }
 }
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn selective_scope_exhausted(c: &Conversation, scope: &SelectiveRunScope) -> bool {
+    c.active.is_none()
+        && !c.submissions.iter().any(|s| {
+            matches!(s.status, Status::Queued | Status::Running) && scope.ids.contains(&s.id)
+        })
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn clear_exhausted_selective_run(c: &mut Conversation) {
+    if c.selective_run
+        .as_ref()
+        .is_some_and(|scope| selective_scope_exhausted(c, scope))
+    {
+        // As at an answer boundary, protect older held inputs from automatic
+        // successor runs.
+        park_selective_run(c);
+    }
+}
+
 fn clear_ordinary_held_inputs(c: &mut Conversation) {
     #[cfg(feature = "experimental-compaction-deferred")]
     c.held_inputs.retain(|id| {
@@ -32847,6 +32899,278 @@ mod scheduler_tests {
             ids: vec![selected],
         });
         (c, held_steer, held_follow, selected)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn add_selected_follow_up(c: &mut Conversation) -> Uuid {
+        let scope = c.selective_run.as_mut().unwrap();
+        let mut input = c
+            .submissions
+            .iter()
+            .find(|s| s.id == scope.ids[0])
+            .unwrap()
+            .clone();
+        let id = Uuid::new_v4();
+        input.id = id;
+        input.content = "second selected".into();
+        c.submissions.push(input);
+        c.input_modes.insert(id, InputMode::FollowUp);
+        scope.ids.push(id);
+        id
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn persist_selective_fixture(h: &mut Harness, mut c: Conversation) -> Uuid {
+        let id = h.create_conversation(config()).unwrap();
+        let (_, version) = h.load(id).unwrap();
+        c.id = id;
+        h.save(&c, Expected::Version(version)).unwrap();
+        id
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn assert_selective_scope_retired_on_disk(h: &Harness, id: Uuid) {
+        let entry = h.owner.store().get(&Harness::key(id)).unwrap().unwrap();
+        let c: Conversation = serde_json::from_slice(&entry.value).unwrap();
+        assert!(c.selective_run.is_none());
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn clearing_unplaced_selective_queue_allows_continue_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        let second = add_selected_follow_up(&mut c);
+        let id = persist_selective_fixture(&mut h, c);
+
+        let withdrawn = h.clear_input_queue(id).unwrap();
+        assert_eq!(
+            withdrawn
+                .iter()
+                .map(|input| input.submission.id)
+                .collect::<Vec<_>>(),
+            [steer, follow, selected, second]
+        );
+        assert_selective_scope_retired_on_disk(&h, id);
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(!c.has_runnable_input());
+        assert!(c.held_inputs.is_empty());
+        assert!(c.submissions.iter().all(|s| {
+            matches!(&s.status, Status::Unanswered { reason } if reason == "aborted")
+        }));
+        assert!(h.clear_input_queue(id).unwrap().is_empty());
+        h.submit_continue(id, None).unwrap();
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn withdrawing_all_selected_inputs_resumes_ordinary_work_but_keeps_older_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = placement_model();
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        let second = add_selected_follow_up(&mut c);
+        let id = persist_selective_fixture(&mut h, c);
+        let ordinary = h.submit(id, None, "ordinary queued".into()).unwrap();
+
+        assert_eq!(
+            h.withdraw_submission(id, selected).unwrap(),
+            WithdrawResult::Aborted
+        );
+        assert!(matches!(
+            h.submit_continue(id, None),
+            Err(Error::Admission(AdmissionError::Busy))
+        ));
+        let c = h.conversation(id).unwrap();
+        assert!(c.selective_run.is_some());
+        assert_eq!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == second)
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+
+        assert_eq!(
+            h.withdraw_submission(id, second).unwrap(),
+            WithdrawResult::Aborted
+        );
+        assert_selective_scope_retired_on_disk(&h, id);
+        drop(h);
+
+        model.release.add_permits(1);
+        let mut h = Harness::open_paused(&path, options(model)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), h.resume(&CancellationToken::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(matches!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == ordinary)
+                .unwrap()
+                .status,
+            Status::Done { .. }
+        ));
+        for id in [selected, second] {
+            assert!(matches!(
+                &c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Unanswered { reason } if reason == "aborted"
+            ));
+        }
+        for id in [steer, follow] {
+            assert_eq!(
+                c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Queued
+            );
+            assert!(c.held_inputs.contains(&id));
+            assert!(c.selective_protected_held.contains(&id));
+        }
+        let users: Vec<_> = c
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["ordinary queued"]);
+        assert!(!c.has_runnable_input());
+        h.submit_continue(id, None).unwrap();
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn reopening_an_exhausted_legacy_scope_releases_it_and_protects_held_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        c.submissions
+            .iter_mut()
+            .find(|s| s.id == selected)
+            .unwrap()
+            .status = Status::Unanswered {
+            reason: "aborted".into(),
+        };
+        let id = persist_selective_fixture(&mut h, c);
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(c.selective_run.is_none());
+        assert_eq!(c.selective_protected_held, BTreeSet::from([steer, follow]));
+        assert!(!c.has_runnable_input());
+        h.submit_continue(id, None).unwrap();
+        assert_selective_scope_retired_on_disk(&h, id);
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn withdrawing_the_selective_queue_keeps_an_already_running_input_scoped() {
+        for clear in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+            let (mut c, _, _, running) = selective_fixture();
+            c.provider_adapter = Some("test/auto-block".into());
+            c.queue_modes.follow_up_mode = QueueMode::OneAtATime;
+            let queued = add_selected_follow_up(&mut c);
+            assert!(place_queued(&mut c, true));
+            c.phase = Phase::ModelReady { turns: 0 };
+            let id = persist_selective_fixture(&mut h, c);
+            if clear {
+                let withdrawn = h.clear_input_queue(id).unwrap();
+                assert!(withdrawn.iter().any(|input| input.submission.id == queued));
+                assert!(withdrawn.iter().all(|input| input.submission.id != running));
+            } else {
+                assert_eq!(
+                    h.withdraw_submission(id, queued).unwrap(),
+                    WithdrawResult::Aborted
+                );
+            }
+            assert_eq!(
+                h.withdraw_submission(id, running).unwrap(),
+                WithdrawResult::AlreadyPlaced
+            );
+            drop(h);
+
+            let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+            let c = h.conversation(id).unwrap();
+            assert!(c.selective_run.is_some());
+            assert_eq!(c.running_submission().unwrap().id, running);
+            assert!(matches!(
+                h.submit_continue(id, None),
+                Err(Error::Admission(AdmissionError::Busy))
+            ));
+            let adapter = Arc::new(AutoBlockAdapter {
+                calls: 0.into(),
+                overflow: false,
+                requests: Default::default(),
+            });
+            h.install_provider_adapter(adapter.clone()).unwrap();
+            let authority = h.deferred_compaction_authority(id, |_| Ok(())).unwrap();
+            h.arm_foreground_compaction_inputs(authority).unwrap();
+            h.resume(&CancellationToken::new()).await.unwrap();
+
+            assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+            let c = h.conversation(id).unwrap();
+            assert!(matches!(
+                c.submissions
+                    .iter()
+                    .find(|s| s.id == running)
+                    .unwrap()
+                    .status,
+                Status::Done { .. }
+            ));
+            assert!(matches!(
+                &c.submissions.iter().find(|s| s.id == queued).unwrap().status,
+                Status::Unanswered { reason } if reason == "aborted"
+            ));
+            assert!(c.selective_run.is_none());
+        }
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn final_selective_withdrawal_merges_into_an_in_flight_after_run_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (mut c, steer, follow, _) = selective_fixture();
+        c.queue_modes.follow_up_mode = QueueMode::OneAtATime;
+        let queued = add_selected_follow_up(&mut c);
+        assert!(place_queued(&mut c, true));
+        finish_answer(&mut c, "selected answer".into());
+        c.phase = Phase::AfterRun {
+            answer: "selected answer".into(),
+            operation_id: Uuid::new_v4(),
+        };
+        let id = persist_selective_fixture(&mut h, c);
+        let mut worker = h.worker();
+        let (mut next, version) = worker.load(id).unwrap();
+        assert_eq!(
+            h.withdraw_submission(id, queued).unwrap(),
+            WithdrawResult::Aborted
+        );
+
+        next.phase = Phase::Idle;
+        worker.save(&next, Expected::Version(version)).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert_selective_scope_retired_on_disk(&h, id);
+        assert_eq!(c.selective_protected_held, BTreeSet::from([steer, follow]));
+        assert!(matches!(
+            &c.submissions.iter().find(|s| s.id == queued).unwrap().status,
+            Status::Unanswered { reason } if reason == "aborted"
+        ));
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
