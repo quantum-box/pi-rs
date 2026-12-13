@@ -1,5 +1,6 @@
 //! Terminal presentation over the same journaled CLI used by automation.
 mod autocomplete;
+mod llama;
 mod radius_intro;
 
 use std::cell::{Cell, RefCell};
@@ -743,6 +744,7 @@ impl RegularState {
 }
 
 enum LocalEditor {
+    LlamaHubInput { search: bool },
     Setting(String),
     BranchSummary(u64),
     ProviderKey(super::Provider),
@@ -1720,6 +1722,7 @@ struct View {
     session_name: Option<String>,
     resources: super::resources::Resources,
     model_list: Option<ModelDiscovery>,
+    llama: llama::Manager,
     remote_task: Option<RemoteTask>,
     pending_share: Option<PendingShare>,
     available_models: Vec<String>,
@@ -6538,7 +6541,7 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
     outcome.tool_content()
 }
 
-const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
+const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
 fn slash(
@@ -6850,6 +6853,7 @@ fn slash(
                 }
             }
         }
+        "/llama" => view.llama.open(args, &mut view.picker),
         "/scoped-models" => {
             view.reload_model_profiles(args)?;
             if let Some(warning) = args.model_profiles.warning() {
@@ -8051,6 +8055,7 @@ pub(super) async fn run(
                 }
             }
         }
+        dirty |= view.llama.poll(&mut view.picker);
         if (view.picker.is_none()
             || view
                 .picker
@@ -9191,6 +9196,9 @@ pub(super) async fn run(
                     match dialog.input(key, &keys) {
                         Some(pi_rs::UiResponse::Text(text)) => {
                             let result = match &mut editor {
+                                LocalEditor::LlamaHubInput { search } => {
+                                    view.llama.submit_input(&args, &mut view.picker, &text, *search)
+                                }
                                 LocalEditor::Setting(name) => serde_json::from_str(&text)
                                     .map_err(Error::from)
                                     .and_then(|value| {
@@ -9361,6 +9369,9 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Cancel => {
+                            if llama::cancel(&mut view, &picker) {
+                                continue;
+                            }
                             if picker.title == BUG_REPORT_PICKER_TITLE {
                                 view.append("Bug report cancelled");
                                 continue;
@@ -9495,6 +9506,36 @@ pub(super) async fn run(
                         }
                         Input::Select(selection) => {
                             view.tree_confirmation = None;
+                            match selection {
+                                Selection::LlamaDownloadInput | Selection::LlamaSearch => {
+                                    view.picker = Some(picker);
+                                    llama::edit(
+                                        &mut view,
+                                        matches!(selection, Selection::LlamaSearch),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                Selection::LlamaSearchResult(id) => {
+                                    view.picker = Some(picker);
+                                    llama::edit(&mut view, false, Some(id));
+                                    continue;
+                                }
+                                Selection::LlamaStopDownload => {
+                                    view.llama.confirm_stop(&mut view.picker, picker);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            if let Selection::LlamaStatus {
+                                id,
+                                action: Some(action),
+                                ..
+                            } = selection
+                            {
+                                view.llama.confirm(&mut view.picker, picker, action, id);
+                                continue;
+                            }
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
                             let submits_command = if picker.is_extension_completion() {
@@ -10109,7 +10150,7 @@ pub(super) async fn run(
                             || (input.starts_with('/')
                                 && matches!(
                                     input.split_whitespace().next(),
-                                    Some("/model" | "/thinking")
+                                    Some("/model" | "/thinking" | "/llama")
                                 )
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
@@ -12417,6 +12458,27 @@ fn select(
             }
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
+        Selection::LlamaStatus {
+            id, status, source, ..
+        } => {
+            let mut description = format!("{id} · {status}");
+            if let Some(source) = source {
+                description.push_str(" · ");
+                description.push_str(&source);
+            }
+            view.append(&description);
+        }
+        Selection::RefreshLlamaStatus => view.llama.start(args, &mut view.picker, None),
+        Selection::ConfirmLlamaChange { action, id } => {
+            view.llama.start(args, &mut view.picker, Some((action, id)));
+        }
+        Selection::CancelLlamaChange => view.llama.back(&mut view.picker),
+        Selection::ConfirmLlamaDownload(id) => view.llama.download(args, &mut view.picker, id),
+        Selection::ConfirmLlamaStopDownload => view.llama.stop_download(&mut view.picker),
+        Selection::LlamaDownloadInput
+        | Selection::LlamaSearch
+        | Selection::LlamaSearchResult(_)
+        | Selection::LlamaStopDownload => {}
         Selection::RenameSession(path, name) => {
             let path = args.canonical_resume_path(path);
             let mut session = open_picker_session(args, &path)?;
@@ -13590,6 +13652,7 @@ fn builtin_candidates(
             ("/resume", "Resume another session"),
             ("/reload", "Reload keybindings, resources, and extensions"),
             ("/quit", "Exit pi-rs"),
+            ("/llama", "Manage llama.cpp router models"),
             ("/help", "Show common commands and controls"),
             ("/checkout", "Switch to a session entry"),
             ("/extensions", "List loaded extensions"),
