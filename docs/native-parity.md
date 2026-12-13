@@ -2345,9 +2345,18 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. A complete image can
-move to scrollback with following live text. A partially visible image uses
-the active crop until all of its reserved rows leave the visible body.
+Matching rows are retained when the turn completes. The bounded Markdown
+fallback preserves blank runs from a top-level paragraph to the next visible
+block, including gaps with repeated or unused reference definitions and
+comment-only blocks. The fallback uses the comment ranges from the render
+parser, so long comments and gaps around display math preserve their spacing
+without reparsing the gaps. An indented comment immediately following
+paragraph text retains its line break in both paths.
+After the render deadline, those gaps keep their blank rows and display math
+uses its original source, including delimiters.
+A complete image can move to scrollback with following live text. A partially
+visible image uses the active crop until all of its reserved rows leave the
+visible body.
 iTerm2 history output uses screen-sized bands for images taller than the
 terminal. This path was checked with synthetic placement commands and crops.
 Resizing during a live turn rebuilds the transcript and composites any
@@ -2497,6 +2506,37 @@ ASCII or UTF-8 host input, and remains stricter than Node 22 for the mixed
 non-ASCII case. Valid Unicode host normalization still applies. Backends enforce access controls and search semantics,
 including matching, ignore rules, and ordering. A set is an `Extension` and can
 be registered directly with `Registry`; overlapping sets have duplicate tool names.
+
+### SDK virtual models
+
+Native extensions declare virtual models with `Extension::virtual_models`.
+Rust hosts list them through `AgentSession::virtual_models` and commit a
+provider-qualified selection and thinking level with
+`AgentSession::select_virtual_model`. The selected identity remains visible
+through tool continuations, retries, compaction, checkout, forks, and native
+reopen. Each agent request routes to a physical identity. The completion records
+that physical model and context checks use its capacity.
+
+The router receives the request reason, model-visible messages, the selected
+thinking level, the previous physical reply, retry information, and its JSON
+state on the current branch. A successful routing decision can update that
+state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+custom entries, so checkout restores older state and forks inherit only their
+ancestor state. Compaction and branch summaries route as direct requests and
+skip router state. A summary supplied by an extension requires no routing.
+When reopening interrupted compaction with extensions, the SDK settles
+recorded usage on the physical client before reporting that the existing
+extension reconciliation policy applies.
+
+A virtual declaration contains display metadata and a Rust router. The route
+names an exact physical model from the host's `ModelCatalog`; a host can
+also supply a resolver for per-request thinking levels. Opaque client
+construction and credentials remain entirely host-owned. The Rust entry
+points are available to embedded hosts using `AgentSession`, including a
+host-built Tauri session. The browser JavaScript facade and terminal model
+picker expose their existing host-specific catalog APIs.
+[Pi virtual model example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/jev-router.ts)
+[Pi virtual model regression tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/test/suite/virtual-models.test.ts)
 
 ### Persistent runtime checkpoint
 
