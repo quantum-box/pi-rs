@@ -1345,10 +1345,8 @@ impl<'agent> Agent<'agent> {
                         observer(event);
                     };
                     let ui_events = crate::ui_prompt::RunEvents::default();
-                    // The turn driver retains the provider and tool futures. Store it
-                    // on the heap to keep browser resume within the WASM stack.
                     let result = ui_events
-                        .scope(Box::pin(self.drive(
+                        .scope(self.drive(
                             session,
                             run_id,
                             DriveStart {
@@ -1364,7 +1362,7 @@ impl<'agent> Agent<'agent> {
                             cancel,
                             &mut retry_observer,
                             tool_call_sink,
-                        )))
+                        ))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
                     result
@@ -1960,8 +1958,32 @@ impl<'agent> Agent<'agent> {
         Ok(requested)
     }
 
+    // Construct the large turn future outside the caller's polling frame.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn drive<T: Into<AgentInput> + Send>(
+    fn drive<'run, T: Into<AgentInput> + Send + 'run>(
+        &'run self,
+        session: &'run mut Session,
+        run_id: Uuid,
+        start: DriveStart,
+        followups: &'run mut mpsc::Receiver<T>,
+        cancel: &'run CancellationToken,
+        observer: &'run mut Observer<'run>,
+        tool_call_sink: Option<&'run crate::sdk::ModelToolCallSink>,
+    ) -> impl std::future::Future<Output = Result<String>> + use<'run, 'agent, T> {
+        Box::pin(self.drive_inner(
+            session,
+            run_id,
+            start,
+            followups,
+            cancel,
+            observer,
+            tool_call_sink,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -4419,8 +4441,32 @@ impl<'agent> Agent<'agent> {
         })
     }
 
+    // Construct the response future outside the turn driver's polling frame.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn reply<T: Into<AgentInput> + Send>(
+    fn reply<'run, T: Into<AgentInput> + Send + 'run>(
+        &'run self,
+        session: &'run mut Session,
+        attempt: PreparedAttempt<'run>,
+        retain_reply: bool,
+        cancel: &'run CancellationToken,
+        observer: &'run mut Observer<'run>,
+        inputs: Option<&'run mut mpsc::Receiver<T>>,
+        tool_call_sink: Option<&'run crate::sdk::ModelToolCallSink>,
+    ) -> impl std::future::Future<Output = Result<ReplyAttempt>> + use<'run, 'agent, T> {
+        Box::pin(self.reply_inner(
+            session,
+            attempt,
+            retain_reply,
+            cancel,
+            observer,
+            inputs,
+            tool_call_sink,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reply_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         attempt: PreparedAttempt<'_>,
@@ -4558,7 +4604,7 @@ impl<'agent> Agent<'agent> {
             .flatten();
         let mut input_failed = false;
         let live_model = session.live_model.clone();
-        let collect = async {
+        let collect = Box::pin(async {
             macro_rules! notify_content {
                 ($event:expr) => {
                     with_assistant_content_request(retain_reply.then_some(request_id), || {
@@ -4959,7 +5005,7 @@ impl<'agent> Agent<'agent> {
                 }
             }
             Err(Error::Model("stream ended before completion".into()))
-        };
+        });
         let mut result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -6690,10 +6736,9 @@ impl<'agent> Agent<'agent> {
             if let Some(plan) = route {
                 prepared.set_route(plan);
             }
-            let attempt = match Box::pin(
-                self.reply::<AgentInput>(session, prepared, false, cancel, observer, None, None),
-            )
-            .await
+            let attempt = match self
+                .reply::<AgentInput>(session, prepared, false, cancel, observer, None, None)
+                .await
             {
                 Ok(attempt) => attempt.outcome,
                 Err(error) => break Err(error),
