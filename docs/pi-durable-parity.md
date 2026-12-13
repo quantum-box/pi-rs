@@ -392,7 +392,9 @@ adapter or deferred batch still requires its matching route.
 Use `durable_compact_with_retry` to start a foreground operation,
 `durable_defer_compaction_input` to queue input for it and
 `durable_get_deferred_compaction_status` to check its status.
-`durable_compaction_end` can also carry `deferredInputs`.
+`durable_compaction_end` can also carry `deferredInputs`. It precedes the
+start of the deferred turn. A failure of that turn does not change an
+applied compaction into a failed one.
 Use `durable_list_detached_compaction_batches` and
 `durable_get_detached_compaction_input` to inspect detached inputs.
 Withdrawing the last selected input clears the selection once none is

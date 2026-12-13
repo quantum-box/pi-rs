@@ -450,7 +450,12 @@ fn publish_compaction_end(
     if !settled && !worker_stopped {
         return Ok(());
     }
-    let error = failure.or((!settled).then_some("compaction worker stopped before settlement"));
+    // Applying a summary can start the deferred turn in the same commit.
+    // A later worker failure belongs to that turn, even on the very first poll.
+    let error = match status {
+        Some(pi_rs_durable::runtime::ManualCompactionStatus::Applied) => None,
+        _ => failure.or((!settled).then_some("compaction worker stopped before settlement")),
+    };
     let event = json!({"type":"durable_compaction_end", "operationId":operation,
         "status":status, "error":error});
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -2222,7 +2227,7 @@ mod compaction_publication_tests {
             &mut tracked,
             &state,
             true,
-            None,
+            Some("the deferred turn failed to prepare its provider"),
             |frame| {
                 frames.push(frame.clone());
                 Ok(())
