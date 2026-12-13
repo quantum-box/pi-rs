@@ -332,6 +332,7 @@ impl Conversation {
                     self.fork_pending = false;
                     if event["success"] == true {
                         self.tree = None;
+                        self.clear_foreground_context(view);
                         self.copy_request = None;
                         view.picker = None;
                         view.clear_streaming_markdown_cache();
@@ -400,6 +401,7 @@ impl Conversation {
                         {
                             view.clear_streaming_markdown_cache();
                             if view.session_name.is_some() {
+                                self.clear_foreground_context(view);
                                 self.copy_request = None;
                             }
                             view.session_name = Some(session.to_owned());
@@ -684,6 +686,16 @@ impl Conversation {
         }
         send(json!({"type":"clear_queue", "includeContent":true}))?;
         send(json!({"type":"abort"}))
+    }
+
+    fn clear_foreground_context(&mut self, view: &mut View) {
+        self.foreground_children.clear();
+        if self.foreground_choices.take().is_some() {
+            view.picker = None;
+        }
+        if let Some(viewer) = self.foreground_viewer.take() {
+            view.dialogs.retain(|dialog| dialog.id != viewer.dialog);
+        }
     }
 
     fn choose_foreground(&mut self, view: &mut View) {
@@ -2656,6 +2668,66 @@ for line in sys.stdin:
         assert_eq!(lines[0][0].text, "Tool");
         assert_eq!(lines[1][0].text, "checkpoint saved");
         assert_eq!(lines[1][0].color.as_deref(), Some("toolOutput"));
+    }
+
+    #[test]
+    fn foreground_view_stays_after_failed_fork_and_is_cleared_on_success() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        view.editor.replace("parent draft".into());
+        let source = Uuid::new_v4();
+        let fork = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_foreground_subagents","conversationIds":[child]}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_state","success":true,
+                "data":{"sessionId":source}}),
+        );
+        assert_eq!(conversation.foreground_children, [child]);
+        conversation.open_foreground_view(&mut view, child);
+        let dialog = conversation.foreground_viewer.as_ref().unwrap().dialog;
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":false,"error":"fixture refused the fork"}),
+        );
+        assert_eq!(conversation.foreground_children, [child]);
+        assert!(view.dialogs.iter().any(|entry| entry.id == dialog));
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":true,
+                "data":{"sessionId":fork,"messages":[]}}),
+        );
+        assert!(conversation.foreground_children.is_empty());
+        assert!(conversation.foreground_viewer.is_none());
+        assert!(view.dialogs.iter().all(|entry| entry.id != dialog));
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_foreground_subagent","id":request["id"],
+                "success":true,"data":{"conversationId":child,"live":"old output"}}),
+        );
+        conversation
+            .refresh_foreground_view(|_| panic!("old child was polled after the fork"))
+            .unwrap();
+        assert_eq!(view.editor.text, "parent draft");
     }
 
     #[test]
