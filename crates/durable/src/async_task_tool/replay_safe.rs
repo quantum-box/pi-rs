@@ -523,6 +523,12 @@ struct ParkCheckpoint {
     park_attempt: Option<uuid::Uuid>,
 }
 
+fn parked_task_woke(task: &Task) -> bool {
+    task.ended_children().is_some()
+        || (task.replay_safe()
+            && (task.registry_wake().is_some() || task.code_mode_submission_woke()))
+}
+
 pub(crate) fn park_cancel_provenance_checks(
     store: &durable_store::Store,
     task: &Task,
@@ -531,7 +537,7 @@ pub(crate) fn park_cancel_provenance_checks(
     if !task.replay_safe() {
         return super::unsafe_park_proof::cancel_checks(store, task, graph_version);
     }
-    if task.ended_children().is_some() || task.registry_wake().is_some() {
+    if parked_task_woke(task) {
         return Err("park epoch was already woken".into());
     }
     let parked: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
@@ -587,7 +593,7 @@ pub(crate) fn park_cancel_provenance_checks(
         }
         if later.attempt_id() != Some(attempt)
             && later.checkpoint() == task.checkpoint()
-            && (later.ended_children().is_some() || later.registry_wake().is_some())
+            && parked_task_woke(&later)
         {
             return Err("park epoch has a woken execution intent".into());
         }
@@ -1232,7 +1238,29 @@ impl DurableTaskHost for Host<'_, '_> {
         request: super::ForegroundSubagentRequest,
     ) -> Result<crate::owned_subagent::Admission, String> {
         self.admission
-            .admit_checkpointable_subagent(request, self.cancellation)
+            .admit_checkpointable_subagent(request, false, self.cancellation)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn start_code_mode_foreground(
+        &self,
+        request: super::ForegroundSubagentRequest,
+    ) -> Result<crate::owned_subagent::CodeModeForegroundCall, String> {
+        self.admission
+            .admit_checkpointable_subagent(request, true, self.cancellation)
+            .and_then(|admission| crate::owned_subagent::CodeModeForegroundCall::new(&admission))
+            .map_err(|error| error.to_string())
+    }
+
+    async fn code_mode_foreground_result(
+        &self,
+        child: &crate::owned_subagent::CodeModeForegroundCall,
+    ) -> Result<Option<Outcome>, String> {
+        if self.cancellation.is_cancelled() {
+            return Err("Code Mode foreground result requires a live parent".into());
+        }
+        child
+            .outcome(self.admission.owner_store(), &self.task)
             .map_err(|error| error.to_string())
     }
 
@@ -1464,6 +1492,34 @@ impl DurableTaskHost for Host<'_, '_> {
             .child_wait_snapshot(&ids)
     }
 
+    async fn code_mode_work_snapshot(
+        &self,
+        calls: &[super::CodeModeChild],
+    ) -> Result<(Option<usize>, bool), String> {
+        if self.cancellation.is_cancelled() {
+            return Err("Code Mode wait requires a live parent".into());
+        }
+        let targets = calls
+            .iter()
+            .map(|call| match call {
+                super::CodeModeChild::Task(call) if call.belongs_to(self.task.id()) => {
+                    Ok(crate::task_store::CodeModeWaitTarget::Task(call.task_id()))
+                }
+                super::CodeModeChild::Task(_) => {
+                    Err("Code Mode wait requires its direct children".into())
+                }
+                super::CodeModeChild::Foreground(call) => call
+                    .signal_key(self.admission.owner_store(), &self.task)
+                    .map(crate::task_store::CodeModeWaitTarget::Submission)
+                    .map_err(|error| error.to_string()),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        crate::task_store::TaskStore::new(self.admission.owner_store())
+            .code_mode_work_snapshot(&self.task, &targets)
+            .map(|(ready, may_park)| (ready.first().copied(), may_park))
+            .map_err(|error| error.to_string())
+    }
+
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
         let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
         if !child.0.belongs_to(self.task.id()) {
@@ -1691,6 +1747,44 @@ impl Host<'_, '_> {
         } else {
             Ok(WaitFor::TasksAny(children))
         }
+    }
+
+    fn code_mode_work_wait(
+        &self,
+        calls: &[super::CodeModeChild],
+        registry: Option<(uuid::Uuid, i64)>,
+    ) -> Result<WaitFor, String> {
+        use super::CodeModeChild;
+        let mut children = Vec::new();
+        let mut submissions = Vec::new();
+        for call in calls {
+            match call {
+                CodeModeChild::Task(call) => children.push(call.clone()),
+                CodeModeChild::Foreground(call) => {
+                    let key = call
+                        .signal_key(self.admission.owner_store(), &self.task)
+                        .map_err(|error| error.to_string())?;
+                    if !submissions.contains(&key) {
+                        submissions.push(key);
+                    }
+                }
+            }
+        }
+        let children = if children.is_empty() {
+            Vec::new()
+        } else {
+            self.validate_wait(&children)?
+        };
+        let until_millis = self
+            .admission
+            .code_mode_start(self.cancellation, None)?
+            .deadline_millis()?;
+        Ok(WaitFor::CodeModeWork {
+            children,
+            submissions,
+            registry,
+            until_millis,
+        })
     }
 
     fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
@@ -3839,10 +3933,7 @@ impl Handler for Executor {
                     Some(stored.arguments),
                 )
             }
-            "replay-safe-async-wait"
-                if task.ended_children().is_some()
-                    || (self.replay_safe && task.registry_wake().is_some()) =>
-            {
+            "replay-safe-async-wait" if parked_task_woke(task) => {
                 let stored: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
                     .map_err(|_| "invalid durable checkpoint")?;
                 if !matches!(stored.version, 1 | 2)
@@ -4035,6 +4126,9 @@ impl Handler for Executor {
                         observed,
                         until_millis,
                     } => host.code_mode_wait(calls, Some((*observed, *until_millis)))?,
+                    DurableWait::CodeModeWork { calls, registry } => {
+                        host.code_mode_work_wait(calls, *registry)?
+                    }
                     DurableWait::RegistryChange {
                         observed,
                         until_millis,

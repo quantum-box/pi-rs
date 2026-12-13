@@ -101,6 +101,10 @@ pub struct CodeModeDelivery {
 pub enum CodeModeDeliveryResult {
     /// Keep the owned child handle and reread its authenticated outcome.
     Tool(AsyncTaskCall),
+    /// Keep the owned submission receipt reference for deterministic replay.
+    Foreground(crate::owned_subagent::CodeModeForegroundCall),
+    /// A foreground call failed before an owned submission was admitted.
+    ForegroundRejected(String),
     /// No task was admitted for an unavailable namespace member. The script
     /// still observes a recorded result at this delivery position.
     NamespaceUnavailable(String),

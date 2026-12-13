@@ -78,14 +78,24 @@ macro_rules! declare_task_schema {
                 registry_until_millis: i64,
                 until_millis: Option<i64>,
             },
+            /// A script can wait for both task tools and owned conversation submissions.
+            /// Submission receipts remain available for replay after waking.
+            CodeModeWork {
+                children: Vec<Uuid>,
+                submissions: Vec<$signal_key>,
+                registry: Option<(Uuid, i64)>,
+                until_millis: Option<i64>,
+            },
             /// Wait for all direct children; a failure cancels the other listed subtrees.
             TasksFailFast(Vec<Uuid>),
         }
 
-        /// Durable wake reason for a typed sleep.
+        /// Durable wake reason for a typed wait.
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         pub enum TypedWake {
             Signal($signal_key),
+            /// A Code Mode submission receipt stays unconsumed for replay.
+            Submission($signal_key),
             Expired,
             Time,
         }

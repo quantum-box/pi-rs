@@ -55,6 +55,91 @@ pub struct InitialSubmission {
     pub notify: Option<SubmissionNotify>,
 }
 
+/// Small, authenticated handle saved in a Code Mode delivery. The reservation
+/// retains the request, configuration and submission notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeModeForegroundCall {
+    key: String,
+    child: Uuid,
+    submission: Uuid,
+}
+
+fn code_mode_notification_key(key: &str) -> String {
+    format!("pi-rs.code-mode.foreground/{key}")
+}
+
+impl CodeModeForegroundCall {
+    pub(crate) fn new(admission: &Admission) -> Result<Self, Error> {
+        Ok(Self {
+            key: admission.key.clone(),
+            child: admission.child,
+            submission: admission.submission.as_ref().ok_or_else(invalid)?.id,
+        })
+    }
+
+    pub(crate) fn signal_key(
+        &self,
+        store: &durable_store::Store,
+        parent: &Task,
+    ) -> Result<task_store::SignalKey, Error> {
+        let row = store
+            .get(&reservation_key(parent.id(), &self.key))?
+            .ok_or_else(invalid)?;
+        let stored: StoredAdmission = serde_json::from_slice(&row.value)?;
+        let admission = stored.admission;
+        let submission = admission.submission.ok_or_else(invalid)?;
+        let notify = submission.notify.ok_or_else(invalid)?;
+        if !stored.checkpointable_dispatch
+            || admission.task != parent.id()
+            || &admission.task_owner != parent.owner()
+            || admission.key != self.key
+            || admission.child != self.child
+            || admission.mode != Mode::Foreground
+            || submission.id != self.submission
+            || notify.task_id != parent.id()
+            || notify.key != code_mode_notification_key(&self.key)
+        {
+            return Err(invalid());
+        }
+        crate::runtime::submission_settled_signal()
+            .key(notify.key)
+            .map_err(|error| Error::Invalid(error.to_string()))
+    }
+
+    pub(crate) fn outcome(
+        &self,
+        store: &durable_store::Store,
+        parent: &Task,
+    ) -> Result<Option<pi_rs_core::Outcome>, Error> {
+        use pi_rs_core::Outcome;
+        let key = self.signal_key(store, parent)?;
+        let token = crate::runtime::submission_settled_signal();
+        let Some(receipt) = task_store::TaskStore::new(store)
+            .read_typed_signal(parent.id(), &token, key.key())
+            .map_err(crate::task_scheduler::Error::from)?
+        else {
+            return Ok(None);
+        };
+        if receipt["id"] != serde_json::json!(self.submission)
+            || receipt["conversationId"] != serde_json::json!(self.child)
+            || receipt["type"] != "input"
+        {
+            return Err(invalid());
+        }
+        match receipt["status"].as_str() {
+            Some("done") => Ok(Some(Outcome::SucceededWithDetails {
+                output: receipt["answer"].as_str().ok_or_else(invalid)?.into(),
+                details: serde_json::json!({"conversationId": self.child}),
+            })),
+            Some("unanswered") => {
+                let reason = receipt["reason"].as_str().ok_or_else(invalid)?;
+                Ok(Some(Outcome::Failed(reason.into())))
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -735,11 +820,16 @@ impl Harness {
         &mut self,
         parent: &Task,
         request: crate::async_task_tool::ForegroundSubagentRequest,
+        notify_code_mode: bool,
         validate: &CallbackChecks<'_>,
     ) -> Result<Admission, Error> {
         if request.prompt.trim().is_empty() {
             return Err(invalid());
         }
+        let notify = notify_code_mode.then(|| SubmissionNotify {
+            task_id: parent.id(),
+            key: code_mode_notification_key(&request.key),
+        });
         self.admit_task_owned_subagent_checked(
             parent.id(),
             parent.owner().clone(),
@@ -748,7 +838,7 @@ impl Harness {
             Mode::Foreground,
             Some(request.prompt),
             Some(request.allowed_tools),
-            None,
+            notify,
             false,
             Some(validate),
         )

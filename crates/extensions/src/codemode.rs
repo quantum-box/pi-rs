@@ -560,7 +560,7 @@ impl Tool for ScriptTool {
                 rounds,
             )
             .await;
-            let (restored, deadline) = match restored {
+            let (restored, deadline, rounds) = match restored {
                 Ok(restored) => restored,
                 Err(error) => return Outcome::Failed(error).into(),
             };
@@ -941,15 +941,7 @@ fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
         .collect()
 }
 
-async fn restore_script_start(
-    code: &str,
-    options: &Options,
-    context: &ToolContext,
-    host: &dyn ToolHost,
-    store: Value,
-    started_at_millis: i64,
-    rounds: bool,
-) -> Result<(CodeModeStart, Option<ScriptDeadline>), String> {
+fn script_fingerprint(code: &str, rounds: bool) -> String {
     let mut fingerprint = Sha256::new();
     fingerprint.update(REPLAY_VM_PROTOCOL);
     let source_files = [
@@ -964,7 +956,19 @@ async fn restore_script_start(
         fingerprint.update(normalized);
     }
     fingerprint.update(code);
-    let fingerprint = format!("{:x}", fingerprint.finalize());
+    format!("{:x}", fingerprint.finalize())
+}
+
+async fn restore_script_start(
+    code: &str,
+    options: &Options,
+    context: &ToolContext,
+    host: &dyn ToolHost,
+    store: Value,
+    started_at_millis: i64,
+    rounds: bool,
+) -> Result<(CodeModeStart, Option<ScriptDeadline>, bool), String> {
+    let fingerprint = script_fingerprint(code, rounds);
     let random_seed = u32::from_be_bytes(context.operation_id.as_bytes()[..4].try_into().unwrap());
     let timeout_millis = options
         .timeout
@@ -996,14 +1000,26 @@ async fn restore_script_start(
         _ = context.cancellation.cancelled() => return Err("Script cancelled during Code Mode startup".into()),
         start = host.code_mode_start(candidate) => start?,
     };
-    if saved.fingerprint != fingerprint {
+    let rounds = if saved.fingerprint == fingerprint {
+        rounds
+    } else if rounds
+        && saved
+            .tools
+            .iter()
+            .any(|tool| tool.name == "foreground_subagent")
+        && saved.fingerprint == script_fingerprint(code, false)
+    {
+        // Earlier hosts configured with a foreground subagent used live calls.
+        // Keep that VM protocol, and therefore the same admissions, on resume.
+        false
+    } else {
         return Err("Code Mode cannot resume a different script or VM".into());
-    }
+    };
     let deadline = ScriptDeadline::from_start(&saved, wall_time_millis()?)?;
     if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
         return Err(deadline.error());
     }
-    Ok((saved, deadline))
+    Ok((saved, deadline, rounds))
 }
 
 enum ScriptInput {
@@ -4014,6 +4030,90 @@ mod tests {
                 "finished": {"final": "third", "time": start + 20}
             })
         );
+    }
+
+    #[tokio::test]
+    async fn codemode_foreground_start_keeps_live_calls_after_rounds_become_available() {
+        #[derive(Default)]
+        struct ForegroundHost {
+            start: Mutex<Option<CodeModeStart>>,
+            rounds: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for ForegroundHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "foreground_subagent".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                self.rounds.load(std::sync::atomic::Ordering::Relaxed)
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                Ok(self.start.lock().unwrap().get_or_insert(candidate).clone())
+            }
+
+            async fn call_with_cancellation(
+                &self,
+                name: &str,
+                input: Value,
+                _: pi_rs_core::CancellationToken,
+            ) -> Outcome {
+                self.call(name, input).await
+            }
+
+            async fn call(&self, name: &str, input: Value) -> Outcome {
+                assert_eq!(name, "foreground_subagent");
+                assert_eq!(input, json!({"key":"same","prompt":"one answer"}));
+                Outcome::Succeeded("original result".into())
+            }
+
+            async fn advance_code_mode(&self, _: CodeModeRound) -> ExtensionResult<CodeModeNext> {
+                panic!("a persisted foreground live call must keep its execution protocol")
+            }
+        }
+
+        let host = Arc::new(ForegroundHost::default());
+        let script = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let source = json!({"code": "return await tools.foreground_subagent({key:'same', prompt:'one answer'});"});
+        for rounds in [false, true] {
+            host.rounds
+                .store(rounds, std::sync::atomic::Ordering::Relaxed);
+            let outcome = script
+                .invoke_with_host(
+                    source.clone(),
+                    ToolContext {
+                        operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                        cancellation: Default::default(),
+                    },
+                    None,
+                    host.clone(),
+                )
+                .await;
+            let Outcome::Structured { data, .. } = outcome else {
+                panic!("Code Mode foreground startup could not be replayed: {outcome:?}");
+            };
+            assert!(
+                data["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("original result")
+            );
+        }
     }
 
     #[tokio::test]

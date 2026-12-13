@@ -231,6 +231,10 @@ impl Task {
         self.typed_wake = Some(wake);
     }
 
+    pub(crate) fn code_mode_submission_woke(&self) -> bool {
+        matches!(self.typed_wake(), Some(TypedWake::Submission(_)))
+    }
+
     /// Why the registry wait woke, retained if the resumed attempt is recovered.
     pub fn registry_wake(&self) -> Option<RegistryWake> {
         self.registry_wake
@@ -259,7 +263,7 @@ impl Task {
         self.ended_children = Some(ended);
     }
 
-    /// A registry wake can legitimately occur with zero ended children. Keep
+    /// A registry or submission wake can occur with zero ended children. Keep
     /// that distinct from an empty snapshot recording a script timeout.
     pub(crate) fn set_mixed_child_wake(&mut self, on: Vec<Uuid>, ended: Vec<Uuid>) {
         self.wake_children = Some(on);
@@ -431,6 +435,20 @@ impl Task {
             && (observed.is_nil()
                 || *registry_until_millis < 0
                 || until_millis.is_some_and(|time| time < 0))
+        {
+            return Err(TransitionError::InvalidWait);
+        }
+        if let WaitFor::CodeModeWork {
+            children,
+            submissions,
+            registry,
+            until_millis,
+        } = &condition
+            && (submissions.is_empty()
+                || children.len().saturating_add(submissions.len()) > 256
+                || until_millis.is_some_and(|at| at < 0)
+                || registry.is_some_and(|(epoch, at)| epoch.is_nil() || at < 0)
+                || !crate::task_store::valid_submission_wait_keys(submissions))
         {
             return Err(TransitionError::InvalidWait);
         }

@@ -910,6 +910,11 @@ pub enum DurableWait {
         observed: uuid::Uuid,
         until_millis: i64,
     },
+    /// Park a Code Mode parent on task and foreground submission results.
+    CodeModeWork {
+        calls: Vec<CodeModeChild>,
+        registry: Option<(uuid::Uuid, i64)>,
+    },
     /// Park a replay-safe tool until a registry publication, a scheduler reopen,
     /// or the persisted absolute Unix millisecond deadline.
     RegistryChange {
@@ -966,6 +971,14 @@ pub(crate) fn durable_progress_key(task: uuid::Uuid, attempt: uuid::Uuid) -> Vec
 
 pub(crate) use replay_safe::live_checkpointable_progress;
 
+/// Child references available to a replayed Code Mode invocation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CodeModeChild {
+    Task(AsyncTaskCall),
+    Foreground(crate::owned_subagent::CodeModeForegroundCall),
+}
+
 /// Start one foreground conversation owned by the current checkpointable task.
 pub struct ForegroundSubagentRequest {
     /// Stable key within the owning task.
@@ -1013,6 +1026,22 @@ pub trait DurableTaskHost: Send + Sync {
         _request: ForegroundSubagentRequest,
     ) -> Result<crate::owned_subagent::Admission, String> {
         Err("foreground subagent admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn start_code_mode_foreground(
+        &self,
+        _request: ForegroundSubagentRequest,
+    ) -> Result<crate::owned_subagent::CodeModeForegroundCall, String> {
+        Err("Code Mode foreground subagent admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_foreground_result(
+        &self,
+        _child: &crate::owned_subagent::CodeModeForegroundCall,
+    ) -> Result<Option<Outcome>, String> {
+        Err("Code Mode foreground subagent result is unavailable".into())
     }
 
     /// Wait for the owned submission's settled answer. A timeout leaves the
@@ -1158,6 +1187,14 @@ pub trait DurableTaskHost: Send + Sync {
         Err("durable Code Mode child wait is unavailable".into())
     }
 
+    #[doc(hidden)]
+    async fn code_mode_work_snapshot(
+        &self,
+        _calls: &[CodeModeChild],
+    ) -> Result<(Option<usize>, bool), String> {
+        Err("Code Mode foreground wait is unavailable".into())
+    }
+
     /// Wait for an immediately admitted child while keeping this attempt
     /// active. A timeout returns `None`; use a park to release the worker
     /// while waiting for capacity or a long-running child.
@@ -1251,9 +1288,9 @@ pub fn checkpointable_tool_with_foreground_subagent(
     })
 }
 
-const FOREGROUND_SUBAGENT: &str = "foreground_subagent";
+pub(crate) const FOREGROUND_SUBAGENT: &str = "foreground_subagent";
 
-struct ForegroundSubagent {
+pub(crate) struct ForegroundSubagent {
     config: crate::runtime::Config,
     allowed_tools: Vec<String>,
 }
@@ -1288,7 +1325,10 @@ impl ForegroundSubagent {
         }
     }
 
-    fn request(&self, arguments: serde_json::Value) -> Result<ForegroundSubagentRequest, String> {
+    pub(crate) fn request(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<ForegroundSubagentRequest, String> {
         let arguments: ForegroundArguments = serde_json::from_value(arguments)
             .map_err(|_| "foreground subagent requires a key and prompt")?;
         if arguments.key.trim().is_empty()
@@ -1598,8 +1638,7 @@ impl CheckpointableTool {
             tools.push(ForegroundSubagent::spec());
         }
         let code_mode_start = host.supports_code_mode_start();
-        let code_mode_rounds =
-            code_mode_start && self.child_timeout.is_some() && !has_foreground_subagent;
+        let code_mode_rounds = code_mode_start && self.child_timeout.is_some();
         let code_mode_namespaces = if code_mode_rounds {
             host.code_mode_namespaces()?
         } else {
@@ -1664,7 +1703,7 @@ impl CheckpointableTool {
                                 host.cancel_code_mode_children_on_completion()?;
                                 dispatch = Some(CodeModeDispatch::load(host, start).await?);
                             }
-                            match dispatch.as_mut().expect("initialized dispatch").advance(host, round).await? {
+                            match dispatch.as_mut().expect("initialized dispatch").advance(host, self.foreground.as_ref(), round).await? {
                                 DispatchNext::Vm(next) => Ok(next),
                                 DispatchNext::Park(wait) => {
                                     park = Some(wait);

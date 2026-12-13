@@ -4387,6 +4387,10 @@ impl DetachedInvocation {
 }
 
 impl AdmissionHandle<'_> {
+    pub(crate) fn owner_store(&self) -> &durable_store::Store {
+        self.lease.attachment.owner.store()
+    }
+
     /// The registry publication visible to this invocation. Save it with a
     /// registry wait and re-check availability after the wait wakes.
     pub fn registry_epoch(&self) -> Result<Uuid, Error> {
@@ -4408,6 +4412,7 @@ impl AdmissionHandle<'_> {
     pub(crate) fn admit_checkpointable_subagent(
         &self,
         request: crate::async_task_tool::ForegroundSubagentRequest,
+        notify_code_mode: bool,
         cancellation: &pi_rs_core::CancellationToken,
     ) -> Result<crate::owned_subagent::Admission, crate::runtime::Error> {
         use crate::runtime::Error as RuntimeError;
@@ -4420,6 +4425,7 @@ impl AdmissionHandle<'_> {
         harness.worker().admit_checkpointable_subagent(
             &self.running.task,
             request,
+            notify_code_mode,
             &|harness, task, publication| {
                 if task != &self.running.task
                     || cancellation.is_cancelled()
@@ -8268,11 +8274,27 @@ impl AdmissionHandle<'_> {
                 Some(batch) => {
                     let next = saved.updated(batch)?;
                     for delivery in &batch.deliveries {
-                        if let CodeModeDeliveryResult::Tool(call) = &delivery.result
-                            && (!call.belongs_to(task.id())
-                                || !docs.get_owned_child(call.task_id())?.is_terminal())
-                        {
-                            return Err("Code Mode delivery requires a settled direct child".into());
+                        match &delivery.result {
+                            CodeModeDeliveryResult::Tool(call)
+                                if !call.belongs_to(task.id())
+                                    || !docs.get_owned_child(call.task_id())?.is_terminal() =>
+                            {
+                                return Err(
+                                    "Code Mode delivery requires a settled direct child".into()
+                                );
+                            }
+                            CodeModeDeliveryResult::Foreground(call)
+                                if call
+                                    .outcome(store, task)
+                                    .map_err(|error| error.to_string())?
+                                    .is_none() =>
+                            {
+                                return Err(
+                                    "Code Mode delivery requires a settled foreground submission"
+                                        .into(),
+                                );
+                            }
+                            _ => (),
                         }
                     }
                     next
@@ -9372,6 +9394,7 @@ impl DetachedInvocation {
                 | WaitFor::TasksAny(ids)
                 | WaitFor::TasksAnyUntil { children: ids, .. }
                 | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+                | WaitFor::CodeModeWork { children: ids, .. }
                 | WaitFor::TasksFailFast(ids),
             ) => parent.task.attempt_id().is_none() && ids.contains(&self.running.task.id()),
             _ => false,
@@ -10387,6 +10410,13 @@ impl WakeReader {
                             } => Some(until_millis.map_or(*registry_until_millis, |at| {
                                 at.min(*registry_until_millis)
                             })),
+                            WaitFor::CodeModeWork {
+                                registry,
+                                until_millis,
+                                ..
+                            } => registry.map_or(*until_millis, |(_, at)| {
+                                Some(until_millis.map_or(at, |until| until.min(at)))
+                            }),
                             WaitFor::Sleep { until_millis, .. }
                             | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
                             _ => None,
@@ -17624,6 +17654,7 @@ impl Scheduler {
                     | WaitFor::TasksAny(ids)
                     | WaitFor::TasksAnyUntil { children: ids, .. }
                     | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+                    | WaitFor::CodeModeWork { children: ids, .. }
                     | WaitFor::TasksFailFast(ids),
                 ) = snapshot.task.state()
                 {
@@ -18575,6 +18606,10 @@ impl Scheduler {
                     children: ref waiting,
                     ..
                 }
+                | WaitFor::CodeModeWork {
+                    children: ref waiting,
+                    ..
+                }
                 | WaitFor::TasksFailFast(ref waiting) = condition
                 {
                     wait_graph_fence = true;
@@ -18603,7 +18638,9 @@ impl Scheduler {
                             };
                             if matches!(
                                 condition,
-                                WaitFor::TasksFailFast(_) | WaitFor::TasksAnyOrRegistry { .. }
+                                WaitFor::TasksFailFast(_)
+                                    | WaitFor::TasksAnyOrRegistry { .. }
+                                    | WaitFor::CodeModeWork { .. }
                             ) && child.task.owner() != &TaskOwner::Task(next.task.id())
                             {
                                 return self.reject_invalid_wait(
@@ -18711,6 +18748,7 @@ impl Scheduler {
                 | WaitFor::TasksAny(ids)
                 | WaitFor::TasksAnyUntil { children: ids, .. }
                 | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+                | WaitFor::CodeModeWork { children: ids, .. }
                 | WaitFor::TasksFailFast(ids),
             ) => ids.clone(),
             _ => Vec::new(),
@@ -20142,6 +20180,7 @@ pub(crate) fn validate_wait_graph(
                 | WaitFor::TasksAny(on)
                 | WaitFor::TasksAnyUntil { children: on, .. }
                 | WaitFor::TasksAnyOrRegistry { children: on, .. }
+                | WaitFor::CodeModeWork { children: on, .. }
                 | WaitFor::TasksFailFast(on),
             ) = task.state()
         {

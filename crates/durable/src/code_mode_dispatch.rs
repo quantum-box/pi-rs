@@ -1,8 +1,8 @@
 //! A single VM attempt replays the journal before admitting keyed child calls.
 
 use crate::async_task_tool::{
-    AsyncTaskCall, DurableTaskHost, DurableWait, NamespacedChild, NamespacedChildRequest,
-    ordinary_child_outcome,
+    AsyncTaskCall, CodeModeChild, DurableTaskHost, DurableWait, FOREGROUND_SUBAGENT,
+    ForegroundSubagent, NamespacedChild, NamespacedChildRequest, ordinary_child_outcome,
 };
 use crate::code_mode_journal::{
     CodeModeAcknowledgement, CodeModeDelivery, CodeModeDeliveryResult, CodeModeJournal,
@@ -23,14 +23,14 @@ pub(crate) struct CodeModeDispatch {
     staged: BTreeMap<u32, CodeModeCall>,
     fingerprints: Vec<String>,
     delivered: HashSet<u32>,
-    active: BTreeMap<u32, AsyncTaskCall>,
+    active: BTreeMap<u32, CodeModeChild>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
     direct_tools: HashSet<String>,
     namespace_tools: BTreeMap<String, String>,
     pending_namespaces: Vec<String>,
-    unavailable: BTreeMap<u32, String>,
+    rejected: BTreeMap<u32, CodeModeDeliveryResult>,
 }
 
 impl CodeModeDispatch {
@@ -69,7 +69,7 @@ impl CodeModeDispatch {
                 .filter(|namespace| namespace.pending)
                 .map(|namespace| namespace.name.clone())
                 .collect(),
-            unavailable: BTreeMap::new(),
+            rejected: BTreeMap::new(),
         })
     }
 
@@ -94,6 +94,7 @@ impl CodeModeDispatch {
     pub(crate) async fn advance(
         &mut self,
         host: &dyn DurableTaskHost,
+        foreground: Option<&ForegroundSubagent>,
         round: CodeModeRound,
     ) -> Result<DispatchNext, String> {
         check_deadline(self.deadline)?;
@@ -161,12 +162,28 @@ impl CodeModeDispatch {
         let mut registry_wait = None::<(uuid::Uuid, i64)>;
         for (id, call) in std::mem::take(&mut self.staged) {
             check_deadline(self.deadline)?;
+            if let Some(foreground) = foreground.filter(|_| call.name == FOREGROUND_SUBAGENT) {
+                let admission = match foreground.request(call.arguments) {
+                    Ok(request) => host.start_code_mode_foreground(request).await,
+                    Err(reason) => Err(reason),
+                };
+                match admission {
+                    Ok(child) => {
+                        self.active.insert(id, CodeModeChild::Foreground(child));
+                    }
+                    Err(reason) => {
+                        self.rejected
+                            .insert(id, CodeModeDeliveryResult::ForegroundRejected(reason));
+                    }
+                }
+                continue;
+            }
             let key = format!("code-mode-{id}");
             let Some(namespace) = self.namespace_for(&call.name) else {
                 let child = host
                     .start_child_now(&key, &call.name, call.arguments)
                     .await?;
-                self.active.insert(id, child);
+                self.active.insert(id, CodeModeChild::Task(child));
                 continue;
             };
             let saved_deadline = self.journal.namespace_deadline(id);
@@ -181,7 +198,7 @@ impl CodeModeDispatch {
                 .await?
             {
                 NamespacedChild::Started { call, .. } => {
-                    self.active.insert(id, call);
+                    self.active.insert(id, CodeModeChild::Task(call));
                 }
                 NamespacedChild::Pending {
                     observed,
@@ -203,27 +220,53 @@ impl CodeModeDispatch {
                     self.staged.insert(id, call);
                 }
                 NamespacedChild::Unavailable { reason } => {
-                    self.unavailable.insert(id, reason);
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::NamespaceUnavailable(reason));
                 }
             }
         }
-        if self.active.is_empty() && registry_wait.is_none() && self.unavailable.is_empty() {
+        if self.active.is_empty() && registry_wait.is_none() && self.rejected.is_empty() {
             return Err("Code Mode has no pending call to settle the script".into());
         }
 
         let calls: Vec<_> = self.active.values().cloned().collect();
-        let (ended, may_park) = host.code_mode_child_wait_snapshot(&calls).await?;
-        let ready = if let Some(first) = ended.first() {
+        let task_calls: Option<Vec<AsyncTaskCall>> = calls
+            .iter()
+            .map(|call| match call {
+                CodeModeChild::Task(child) => Some(child.clone()),
+                CodeModeChild::Foreground(_) => None,
+            })
+            .collect();
+        let (ready, may_park) = if let Some(task_calls) = &task_calls {
+            let (ended, may_park) = host.code_mode_child_wait_snapshot(task_calls).await?;
+            let ready = ended
+                .first()
+                .map(|first| {
+                    task_calls
+                        .iter()
+                        .position(|child| child.task_id() == *first)
+                        .ok_or("Code Mode observed an unknown child")
+                })
+                .transpose()?;
+            (ready, may_park)
+        } else {
+            host.code_mode_work_snapshot(&calls).await?
+        };
+        let ready = if let Some(index) = ready {
             let (&id, child) = self
                 .active
                 .iter()
-                .find(|(_, child)| child.task_id() == *first)
+                .nth(index)
                 .ok_or("Code Mode observed an unknown child")?;
-            Some((id, CodeModeDeliveryResult::Tool(child.clone())))
+            let result = match child {
+                CodeModeChild::Task(child) => CodeModeDeliveryResult::Tool(child.clone()),
+                CodeModeChild::Foreground(child) => {
+                    CodeModeDeliveryResult::Foreground(child.clone())
+                }
+            };
+            Some((id, result))
         } else {
-            self.unavailable
-                .pop_first()
-                .map(|(id, reason)| (id, CodeModeDeliveryResult::NamespaceUnavailable(reason)))
+            self.rejected.pop_first()
         };
         if let Some((id, result)) = ready {
             check_deadline(self.deadline)?;
@@ -242,14 +285,14 @@ impl CodeModeDispatch {
             return self.deliver(host, delivery).await;
         }
         if may_park || calls.is_empty() {
-            let wait = if let Some((observed, until_millis)) = registry_wait {
-                DurableWait::CodeModeRegistry {
+            let wait = match (task_calls, registry_wait) {
+                (Some(calls), Some((observed, until_millis))) => DurableWait::CodeModeRegistry {
                     calls,
                     observed,
                     until_millis,
-                }
-            } else {
-                DurableWait::CodeMode(calls)
+                },
+                (Some(calls), None) => DurableWait::CodeMode(calls),
+                (None, registry) => DurableWait::CodeModeWork { calls, registry },
             };
             return Ok(DispatchNext::Park(wait));
         }
@@ -273,7 +316,12 @@ impl CodeModeDispatch {
                     .ok_or("Code Mode delivery references an unsettled child")?;
                 ordinary_child_outcome(Ok(Some(outcome)))
             }
-            CodeModeDeliveryResult::NamespaceUnavailable(reason) => Outcome::Failed(reason),
+            CodeModeDeliveryResult::Foreground(call) => host
+                .code_mode_foreground_result(&call)
+                .await?
+                .ok_or("Code Mode delivery references an unsettled foreground submission")?,
+            CodeModeDeliveryResult::NamespaceUnavailable(reason)
+            | CodeModeDeliveryResult::ForegroundRejected(reason) => Outcome::Failed(reason),
             CodeModeDeliveryResult::Global { .. } => {
                 return Err("Code Mode VM cannot replay this global result".into());
             }
