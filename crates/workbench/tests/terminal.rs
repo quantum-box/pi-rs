@@ -486,6 +486,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
     const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
     const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
     const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+    const RESIZED_COLUMNS: u16 = 96;
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -572,6 +573,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         );
         gate.recv_timeout(Duration::from_secs(15)).unwrap();
         send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
         socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
     });
 
@@ -598,82 +600,112 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         ]);
     set_fixture_intro_seen(&command).unwrap();
     let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("scroll-model"))
-    });
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "scrollback fixture startup",
+        |frame| frame.contains("scroll-model"),
+    );
     master.write_all(b"Render isolated scrollback.\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    let mut streamed_heads = 0;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the first streamed paragraphs",
+        |frame| {
+            streamed_heads += frame.matches(HEAD).count();
             if !frame.contains(FIRST_TAIL) {
                 return false;
             }
             assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
-            assert_eq!(text.matches(HEAD).count(), 1);
-            true
-        })
-    });
-
-    master.write_all(b"/settings\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("Auto-compact"))
-    });
-    resize_widget_terminal(&master, &process, 18, 96);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if !frame.contains("\x1b[3J") || !frame.contains("Auto-compact") {
-                return false;
-            }
             assert_eq!(
-                frame.matches(HEAD).count(),
-                1,
-                "resize lost the live transcript"
+                streamed_heads, 1,
+                "streaming repeated the prefix: {frame:?}"
             );
             true
-        })
+        },
+    );
+
+    let assert_prefix_absent = |frame: &str| {
+        assert!(
+            !frame.contains(HEAD),
+            "frame repeated the scrolled prefix: {frame:?}"
+        );
+    };
+    master.write_all(b"/settings\r").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to open", |frame| {
+        assert_prefix_absent(frame);
+        frame.contains("Auto-compact")
     });
-    master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if frame.contains("Auto-compact") || !frame.contains(FIRST_TAIL) {
+    resize_widget_terminal(&master, &process, 18, RESIZED_COLUMNS);
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the transcript rebuild on resize",
+        |frame| {
+            let Some((before_clear, replay)) = frame.split_once("\x1b[3J") else {
+                assert_prefix_absent(frame);
                 return false;
-            }
-            assert!(
-                !frame.contains(HEAD),
-                "closing the modal repeated the live prefix"
-            );
+            };
+            assert!(frame.contains("Auto-compact"), "{frame:?}");
+            assert_prefix_absent(before_clear);
+            assert_eq!(replay.matches(HEAD).count(), 1, "{frame:?}");
             true
-        })
+        },
+    );
+    master.write_all(b"\x1b").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to close", |frame| {
+        assert_prefix_absent(frame);
+        !frame.contains("Auto-compact") && frame.contains(FIRST_TAIL)
     });
 
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the reference link repair",
+        |frame| {
             if !frame.contains(SECOND_TAIL) {
                 return false;
             }
-            assert!(
-                frame.contains("\x1b[3J"),
-                "reclassified row was not rewritten"
-            );
-            assert!(frame.contains(HEAD));
+            let (_, replay) = frame
+                .split_once("\x1b[3J")
+                .unwrap_or_else(|| panic!("reclassified row was not rewritten: {frame:?}"));
+            assert_eq!(frame.matches(HEAD).count(), 1, "{frame:?}");
+            assert!(replay.contains(HEAD), "{frame:?}");
             assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
             true
-        })
-    });
+        },
+    );
 
+    let assert_prefix_reused = |frame: &str| {
+        assert_prefix_absent(frame);
+        assert!(
+            !frame.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix: {frame:?}"
+        );
+    };
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        assert!(
-            !text.contains(HEAD),
-            "final commit duplicated the streamed prefix"
-        );
-        assert!(
-            !text.contains("\x1b[3J"),
-            "final commit rebuilt an unchanged prefix"
-        );
-        completed_frame(text, |frame| {
-            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
-        })
+    wait_for_synchronized_frame(&mut master, &mut output, "the final live delta", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+    });
+    advance.send(()).unwrap();
+    let idle_border = "─".repeat(usize::from(RESIZED_COLUMNS));
+    wait_for_synchronized_frame(&mut master, &mut output, "the idle commit", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+            && frame.contains("36 tokens")
+            // Both editor borders are full-width rules once the working label is gone.
+            && completion_terminal_text(frame)
+                .lines()
+                .filter(|line| *line == idle_border.as_str())
+                .count() >= 2
+    });
+    consume_synchronized_frames(&mut output, |frame| {
+        assert_prefix_reused(frame);
+        false
     });
     server.join().unwrap();
 }
@@ -888,8 +920,27 @@ fn read_terminal_until(
     predicate: impl Fn(&str) -> bool,
     diagnostic: impl FnOnce() -> String,
 ) {
-    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
+    read_terminal_output_until(
+        master,
+        timeout,
+        expected,
+        &mut output,
+        |output| predicate(&String::from_utf8_lossy(output)),
+        diagnostic,
+    );
+}
+
+#[track_caller]
+fn read_terminal_output_until(
+    master: &mut File,
+    timeout: Duration,
+    expected: &str,
+    output: &mut Vec<u8>,
+    mut predicate: impl FnMut(&mut Vec<u8>) -> bool,
+    diagnostic: impl FnOnce() -> String,
+) {
+    let deadline = Instant::now() + timeout;
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
         match master.read(&mut buffer) {
@@ -898,7 +949,7 @@ fn read_terminal_until(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => panic!("terminal read failed: {error}"),
         }
-        if predicate(&String::from_utf8_lossy(&output)) {
+        if predicate(output) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1373,6 +1424,695 @@ for line in sys.stdin:
             })
         });
     }
+}
+
+fn llama_router_terminal_command(root: &std::path::Path, address: std::net::SocketAddr) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root)
+        .env("PI_RS_HOME", root)
+        .env("TERM", "xterm-256color")
+        // A proxied request would reach this fixture as CONNECT and fail its route assertions.
+        .env("HTTP_PROXY", format!("http://{address}"))
+        .env("LLAMA_BASE_URL", "http://127.0.0.1:1/other")
+        .env("LLAMA_API_KEY", "wrong-router-key")
+        .current_dir(root)
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--tui-mode",
+            "regular",
+        ]);
+    command
+}
+
+fn spawn_llama_router_terminal(
+    root: &std::path::Path,
+    address: std::net::SocketAddr,
+) -> (File, File, Process) {
+    spawn_child_pty(&mut llama_router_terminal_command(root, address))
+}
+
+fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (held, requested) = std::sync::mpsc::channel();
+    let (closed, cancelled) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let catalog = json!({"data":[
+            {"id":"local-cold","source":"models_dir","status":{"value":"unloaded","failed":true}},
+            {"id":"org/chat:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"chat-preset","source":"preset","status":{"value":"sleeping","args":["--hf-repo","org/chat"]}},
+            {"id":"local-live","source":"models_dir","status":{"value":"loaded"},
+                "architecture":{"output_modalities":["decisions"]}},
+            {"id":"remote-cache","source":"cache","status":{"value":"loading"}}
+        ]});
+        for index in 0..5 {
+            let (socket, _) = listener.accept().unwrap();
+            prepare_gate(&socket);
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).unwrap();
+            assert_eq!(request.trim_end(), "GET /router/models HTTP/1.1");
+            let headers = (&mut socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                headers.iter().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("authorization")
+                            && value.trim() == "Bearer fixture-router-key"
+                    })
+                }),
+                "{headers:?}"
+            );
+            let (status, extra, body) = match index {
+                0 => (
+                    "307 Temporary Redirect",
+                    "Location: /unexpected\r\n",
+                    String::new(),
+                ),
+                1 => ("200 OK", "", catalog.to_string()),
+                2 => {
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":")
+                        .unwrap();
+                    held.send(()).unwrap();
+                    let end = socket.read(&mut [0]);
+                    assert!(
+                        matches!(end, Ok(0))
+                            || end
+                                .is_err_and(|error| { error.kind() == ErrorKind::ConnectionReset })
+                    );
+                    closed.send(()).unwrap();
+                    continue;
+                }
+                3 => ("200 OK", "", json!({"data":[]}).to_string()),
+                _ => (
+                    "200 OK",
+                    "",
+                    json!({"data":[{"id":"single-model"}]}).to_string(),
+                ),
+            };
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let (mut master, _slave, mut process) = spawn_llama_router_terminal(root.path(), address);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+
+    master.write_all(b"/lla").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("/llama") && text.contains("Manage llama.cpp router models")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("HTTP 307") && text.contains("Retry")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        let (Some(sleeping), Some(loaded), Some(unloaded)) = (
+            text.find("chat-preset"),
+            text.find("local-live"),
+            text.find("local-cold"),
+        ) else {
+            return false;
+        };
+        text.contains("sleeping")
+            && text.contains("unloaded (failed)")
+            && text.contains("models-dir")
+            && text.contains("loading")
+            && text.contains("hf cache · same repo as chat-preset")
+            && sleeping < loaded
+            && loaded < unloaded
+    });
+    master.write_all(b"remote-cache\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("remote-cache · loading · hf cache")
+    });
+
+    master.write_all(b"/llama\r").unwrap();
+    // Keep reading terminal output until the picker is visible and the request is held.
+    output_until(&mut master, |text| {
+        text.contains("Reading llama.cpp router catalog") && requested.try_recv().is_ok()
+    });
+    master.write_all(b"\x1b").unwrap();
+    // Keep draining the PTY while confirming the stream closes before its timeout.
+    output_until_with_timeout(&mut master, Duration::from_secs(1), |_| {
+        cancelled.try_recv().is_ok()
+    });
+
+    master.write_all(b"/llama\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("No models reported by the router") && text.contains("Refresh status")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("did not return a llama.cpp router catalog") && text.contains("Retry")
+    });
+    // Use the unambiguous Escape encoding before typing the next command.
+    master.write_all(b"\x1b[27u/quit\r").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut output = Vec::new();
+    while process.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        let mut buffer = [0; 8192];
+        if let Ok(count) = master.read(&mut buffer) {
+            output.extend_from_slice(&buffer[..count]);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = process.0.try_wait().unwrap();
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "terminal did not exit cleanly ({status:?}): {}",
+        String::from_utf8_lossy(&output)
+    );
+    server.join().unwrap();
+}
+
+fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
+    use serde_json::{Value, json};
+    use std::net::{TcpListener, TcpStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    fn read_request(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
+        let (socket, _) = listener.accept().unwrap();
+        prepare_gate(&socket);
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).unwrap();
+        let mut authorization = None;
+        let mut content_type = None;
+        let mut length = 0;
+        for line in (&mut socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = line.split_once(':').unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "authorization" => authorization = Some(value.trim().to_owned()),
+                "content-type" => content_type = Some(value.trim().to_owned()),
+                "content-length" => length = value.trim().parse::<usize>().unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-router-key"));
+        let body = if request.starts_with("POST ") {
+            assert_eq!(content_type.as_deref(), Some("application/json"));
+            let mut bytes = vec![0; length];
+            socket.read_exact(&mut bytes).unwrap();
+            Some(serde_json::from_slice(&bytes).unwrap())
+        } else {
+            assert_eq!(length, 0);
+            None
+        };
+        (socket.into_inner(), request.trim_end().to_owned(), body)
+    }
+
+    fn reply(mut socket: TcpStream, status: &str, content_type: &str, body: &str) {
+        write!(socket,
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    }
+
+    let server = std::thread::spawn(move || {
+        let catalog = |target: &str, resident: bool, broken: bool, ghost: bool| {
+            let mut rows = vec![
+                json!({"id":"other-live","source":"models_dir","status":{"value":"loaded"}}),
+                json!({"id":"org/chat:q4","source":"cache","status":{"value":target}}),
+                json!({"id":"broken","source":"preset","status":{"value":"unloaded","failed":broken,"exit_code":17}}),
+            ];
+            if resident {
+                rows.push(json!({"id":"resident","source":"preset","status":{"value":"sleeping"}}));
+            }
+            if ghost {
+                rows.push(json!({"id":"ghost","source":"preset","status":{"value":"unloaded"}}));
+            }
+            json!({"data":rows}).to_string()
+        };
+        let get = "GET /router/models HTTP/1.1";
+        let load = "POST /router/models/load HTTP/1.1";
+        let unload = "POST /router/models/unload HTTP/1.1";
+        let ok = "200 OK";
+        let accepted = json!({"success":true}).to_string();
+        let sse = "GET /router/models/sse HTTP/1.1";
+        let mut ghost_attempt = 0;
+        for (request, model, status, body) in [
+            (get, None, ok, catalog("unloaded", true, false, true)),
+            (load, Some("org/chat:q4"), ok, accepted.clone()),
+            (get, None, ok, catalog("sleeping", true, false, true)),
+            (get, None, ok, catalog("loading", true, false, true)),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (unload, Some("resident"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (load, Some("broken"), "409 Conflict", "{}".into()),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (load, Some("broken"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (load, Some("ghost"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", false, true, false)),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (load, Some("ghost"), ok, accepted),
+            (get, None, ok, catalog("loaded", false, true, false)),
+            (get, None, ok, catalog("loaded", false, true, false)),
+        ] {
+            let mut received = read_request(&listener);
+            if request == load {
+                // Either connection may arrive first. Send both responses before the first poll.
+                let mut watcher = read_request(&listener);
+                if received.1 == sse {
+                    std::mem::swap(&mut received, &mut watcher);
+                }
+                assert_eq!(watcher.1, sse);
+                assert!(watcher.2.is_none());
+                if model == Some("org/chat:q4") {
+                    reply(watcher.0, "404 Not Found", "application/json", "{}");
+                } else {
+                    let event = |model, event, status| {
+                        let payload = json!({"model":model,"event":event,"data":{"status":status}});
+                        format!("data: {payload}\n\n")
+                    };
+                    let mut events = event("other-live", "model_status", "unloaded");
+                    if model == Some("ghost") {
+                        let statuses = if ghost_attempt == 0 {
+                            ["loaded", "unloaded"]
+                        } else {
+                            ["unloaded", "loaded"]
+                        };
+                        ghost_attempt += 1;
+                        events.push_str(&event("ghost", "model_status", statuses[0]));
+                        events.push_str(&event("ghost", "status_change", statuses[1]));
+                    }
+                    reply(watcher.0, ok, "text/event-stream", &events);
+                }
+            }
+            let (socket, actual, payload) = received;
+            assert_eq!(actual, request);
+            assert_eq!(payload, model.map(|model| json!({"model":model})));
+            reply(socket, status, "application/json", &body);
+        }
+    });
+
+    let (mut master, _slave, _process) = spawn_llama_router_terminal(root.path(), address);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/llama\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("unloaded")
+    });
+
+    master.write_all(b"org/chat:q4\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load model? · org/chat:q4")
+            && frame.contains("router limits may evict other models")
+            && frame.contains("Cancel")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("org/chat:q4")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load model? · org/chat:q4")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Loaded org/chat:q4") && frame.contains("other-live")
+    });
+
+    master.write_all(b"resident\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unload model? · resident")
+    });
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("resident")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unload model? · resident")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unloaded resident") && frame.contains("other-live")
+    });
+
+    for message in ["HTTP 409", "model exited with code 17"] {
+        master.write_all(b"broken\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · broken"));
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains(message));
+    }
+
+    master.write_all(b"ghost\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp model failed to load") && frame.contains("ghost")
+    });
+
+    master.write_all(b"ghost\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load started for ghost")
+            && frame.contains("other-live")
+            && frame.contains("unloaded (failed)")
+    });
+    server.join().unwrap();
+}
+
+#[cfg(debug_assertions)]
+fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target() {
+    use serde_json::{Value, json};
+    use std::net::{TcpListener, TcpStream};
+
+    fn next(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Waiting for llama.cpp fixture request: {error}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).unwrap();
+        let mut authorization = None;
+        let mut length = 0;
+        for header in (&mut socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = header.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("Authorization") {
+                authorization = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("Content-Length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let expected_auth = (!line.starts_with("GET /hub/")).then_some("Bearer fixture-router-key");
+        assert_eq!(authorization.as_deref(), expected_auth);
+        let mut bytes = vec![0; length];
+        socket.read_exact(&mut bytes).unwrap();
+        let body = (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap());
+        (socket.into_inner(), line.trim_end().to_owned(), body)
+    }
+
+    fn reply(mut socket: TcpStream, mime: &str, body: &str) {
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+    }
+
+    fn catalog(socket: TcpStream, target: Option<(&str, &str)>) {
+        let mut rows = vec![json!({"id":"other-live","status":{"value":"loaded"}})];
+        if let Some((model, status)) = target {
+            rows.push(json!({"id":model,"status":{"value":status}}));
+        }
+        reply(
+            socket,
+            "application/json",
+            &json!({"data":rows}).to_string(),
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (finish, ready) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let get = "GET /router/models HTTP/1.1";
+        let reload = "GET /router/models?reload=1 HTTP/1.1";
+        let sse = "GET /router/models/sse HTTP/1.1";
+        let start = "POST /router/models HTTP/1.1";
+        let stop = "POST /router/models/unload HTTP/1.1";
+
+        let (socket, route, body) = next(&listener);
+        assert_eq!((route.as_str(), body), (get, None));
+        catalog(socket, None);
+
+        // The first staged download was declined. The next HTTP request is
+        // a public Hub search with neither the router key nor the Hub token.
+        let (socket, route, body) = next(&listener);
+        assert_eq!(
+            route,
+            "GET /hub/api/models?search=public+model&filter=gguf&sort=downloads&direction=-1&limit=20 HTTP/1.1"
+        );
+        assert!(body.is_none());
+        reply(
+            socket,
+            "application/json",
+            r#"[{"id":"org/public-model"},{"id":"org/private-model","private":true},{"id":"bad/../repo"}]"#,
+        );
+
+        for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
+            let (socket, route, body) = next(&listener);
+            assert_eq!((route.as_str(), body), (get, None));
+            catalog(
+                socket,
+                (!complete).then_some(("org/public-model:Q4_K_M", "unloaded")),
+            );
+            let mut watcher = next(&listener);
+            let mut mutation = next(&listener);
+            if watcher.1 == start {
+                std::mem::swap(&mut watcher, &mut mutation);
+            }
+            assert_eq!((watcher.1.as_str(), watcher.2), (sse, None));
+            assert_eq!(
+                (mutation.1.as_str(), mutation.2),
+                (start, Some(json!({"model":model})))
+            );
+            reply(mutation.0, "application/json", "{}");
+            let mut stream = watcher.0;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            for (target, done) in [("other-live", 97), (model, 39)] {
+                write!(
+                    stream,
+                    "data: {}\n\n",
+                    json!({
+                        "event":"download_progress", "model":target,
+                        "data":{"progress":{"file":{"done":done,"total":100}}}
+                    })
+                )
+                .unwrap();
+            }
+            let mut published = false;
+            loop {
+                let (socket, route, body) = next(&listener);
+                if complete && !published && ready.try_recv().is_ok() {
+                    write!(
+                        stream,
+                        "data: {}\n\n",
+                        json!({"event":"download_finished","model":model})
+                    )
+                    .unwrap();
+                    published = true;
+                }
+                match route.as_str() {
+                    path if path == get => {
+                        assert!(body.is_none());
+                        catalog(
+                            socket,
+                            Some((model, if published { "unloaded" } else { "downloading" })),
+                        );
+                    }
+                    path if path == reload && complete => {
+                        assert!(published && body.is_none());
+                        catalog(socket, Some((model, "unloaded")));
+                        break;
+                    }
+                    path if path == stop && !complete => {
+                        assert_eq!(body, Some(json!({"model":model})));
+                        write!(
+                            stream,
+                            "data: {}\n\n",
+                            json!({"event":"download_failed","model":model,"data":{"stopped":true}})
+                        )
+                        .unwrap();
+                        reply(socket, "application/json", "{}");
+                        for status in ["downloading", "incomplete"] {
+                            let (socket, route, body) = next(&listener);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog(socket, Some((model, status)));
+                        }
+                        break;
+                    }
+                    _ => panic!("Unexpected download request {route}"),
+                }
+            }
+        }
+    });
+
+    let mut command = llama_router_terminal_command(root.path(), address);
+    command
+        .args(["--model-timeout-secs", "30"])
+        .env("HF_TOKEN", "fixture-hub-read-token")
+        .env("PI_RS_TEST_LLAMA_HUB_URL", format!("http://{address}/hub"));
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/llama\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF by repository")
+    });
+
+    master.write_all(b"Download GGUF by repository\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master
+        .write_all(b"https://example.invalid/org/repo\r")
+        .unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Enter owner/repo or owner/repo:quant")
+    });
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master.write_all(b"org/declined:Q4_K_M\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/declined:Q4_K_M")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status")
+    });
+
+    // The catalog picker restores the previous filter after a declined confirmation.
+    let mut search = vec![0x7f; "Download GGUF by repository".len()];
+    search.extend_from_slice(b"Search Hugging Face\r");
+    master.write_all(&search).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Search public Hugging Face")
+    });
+    master.write_all(b"public model\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repositories")
+            && frame.contains("org/public-model")
+            && !frame.contains("org/private-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository") && frame.contains("org/public-model")
+    });
+    master.write_all(b":Q4_K_M\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/public-model:Q4_K_M")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+    finish.send(()).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Downloaded org/public-model:Q4_K_M") && frame.contains("other-live")
+    });
+
+    master.write_all(b"Download GGUF by repository\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master.write_all(b"org/stop-model\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/stop-model")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stop download? · org/stop-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Downloading org/stop-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stop download? · org/stop-model")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Paused download of org/stop-model")
+            && frame.contains("incomplete")
+            && frame.contains("other-live")
+    });
+    server.join().unwrap();
 }
 
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
@@ -1919,6 +2659,78 @@ for line in sys.stdin:
             .iter()
             .any(|r| r["type"] == "abort" || r["type"] == "clear_queue")
     );
+}
+
+fn durable_early_interrupt_restores_legacy_companion_input() {
+    use std::os::unix::fs::PermissionsExt;
+    for tagged in ["yes", "no"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, os, sys, time
+expected = 'held input\n\ndraft'
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+def reply(command, data=None):
+    emit(type='response', command=command, success=True, data=data)
+for command in ('get_state', 'get_messages'):
+    assert json.loads(sys.stdin.readline())['type'] == command
+# A resumed turn may start before the companion answers get_state.
+emit(type='agent_start')
+now = int(time.time() * 1000)
+emit(type='durable_model_retry', window={'from':now, 'at':now+60000, 'attempt':1, 'maxAttempts':3})
+requests = []
+for line in sys.stdin:
+    req = json.loads(line)
+    requests.append(req)
+    if req['type'] == 'abort':
+        break
+reply('get_state', {'isStreaming':True})
+reply('get_messages', {'messages':[]})
+image = {'type':'image', 'mimeType':'image/png', 'data':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
+if requests == [{'type':'clear_queue','includeContent':True}, {'type':'abort'}]:
+    first = {'content':[{'type':'text','text':'held input'}, image]}
+    if os.environ['TEST_TAGGED_INPUTS']=='yes':
+        reply('clear_queue', {'inputs':[dict(first, inputMode='steer')]})
+    else:
+        expected = 'held input\n\nlater\n\ndraft'
+        later = {'content':[{'type':'text','text':'later'}]}
+        reply('clear_queue', {'inputs':[later, first], 'steering':['held input'], 'followUp':['later']})
+emit(type='agent_end')
+reply('abort')
+prompt = json.loads(sys.stdin.readline())
+if prompt['type'] == 'prompt' and prompt['message'] == expected and prompt['images'] == [image]:
+    reply('get_state', {'sessionId':'restored-image', 'isStreaming':False})
+sys.stdin.read()
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("TEST_TAGGED_INPUTS", tagged)
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("再試行待ち"));
+        master.write_all(b"draft").unwrap();
+        output_until(&mut master, |text| text.contains("draft"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("held input"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| text.contains("restored-image"));
+    }
 }
 
 fn durable_empty_snapshot_keeps_overtaking_events() {
@@ -3463,6 +4275,250 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
     }
 }
 
+fn markdown_show_link_urls_redraws_saved_messages_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let home = workspace.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let settings_path = home.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"terminal":{"hyperlinks":true},"markdown":{"codeBlockIndent":""}}"#,
+        )
+        .unwrap();
+
+        let local = workspace.join("source.md");
+        std::fs::write(&local, "").unwrap();
+        let local_url = reqwest::Url::from_file_path(&local).unwrap();
+        let file_link = format!("\x1b]8;;{local_url}\x1b\\");
+        let session_path = workspace.join("session.jsonl");
+        pi_rs::Session::open(&session_path)
+            .unwrap()
+            .append_user_with_images(
+                "[Local](source.md:23:5) [Missing](missing.md)".into(),
+                vec![],
+                None,
+            )
+            .unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(&workspace)
+                .env("PI_RS_HOME", &home)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&session_path),
+        );
+        let shows_target = |text: &str| text.contains(" (source.md:23:5)");
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains(" (missing.md)");
+            if ready {
+                assert!(text.contains(&file_link), "{mode}: {text}");
+                assert!(!shows_target(text), "{mode}: {text}");
+                assert!(!text.contains("\x1b]8;;missing.md"), "{mode}: {text}");
+            }
+            ready
+        });
+
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Settings"));
+        master.write_all(b"Show link URLs").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "Show link URLs", "false")
+        });
+        master.write_all(b"\r").unwrap();
+        let redrawn = std::cell::Cell::new(false);
+        output_until(&mut master, |text| {
+            redrawn.set(redrawn.get() || (shows_target(text) && text.contains(&file_link)));
+            settings_row_shows(text, "Show link URLs", "true")
+        });
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(saved["markdown"]["showLinkUrls"], true);
+        assert_eq!(saved["markdown"]["codeBlockIndent"], "");
+        master.write_all(b"\x03").unwrap();
+        if !redrawn.get() {
+            output_until(&mut master, |text| {
+                shows_target(text) && text.contains(&file_link)
+            });
+        }
+    }
+}
+
+fn markdown_show_link_urls_respects_trusted_project_override() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let home = workspace.join("home");
+    let project = workspace.join(".pi");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let user_settings = home.join("settings.json");
+    let project_settings = project.join("settings.json");
+    let user_contents =
+        br#"{"radiusIntroShown":true,"terminal":{"hyperlinks":true},"markdown":{"showLinkUrls":true}}"#;
+    let project_contents = br#"{"markdown":{"showLinkUrls":false}}"#;
+    std::fs::write(&user_settings, user_contents).unwrap();
+    std::fs::write(&project_settings, project_contents).unwrap();
+
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--session",
+            ])
+            .arg(workspace.join("session.jsonl")),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Settings"));
+    master.write_all(b"Show link URLs").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Show link URLs", "false (project)")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        strip_sgr(text).contains("Show link URLs is set by the project")
+    });
+    assert_eq!(
+        std::fs::read(user_settings).unwrap().as_slice(),
+        user_contents
+    );
+    assert_eq!(
+        std::fs::read(project_settings).unwrap().as_slice(),
+        project_contents
+    );
+}
+
+fn markdown_links_follow_restored_imported_session_workspaces() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let launch = root.join("launch");
+    let home = root.join("user-home");
+    let agent = root.join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        br#"{"terminal":{"hyperlinks":true}}"#,
+    )
+    .unwrap();
+    let absolute = root.join("absolute");
+    let absolute_with_parent = root.join("missing/../absolute");
+    let actual = root.join("actual");
+    std::fs::create_dir_all(actual.join("sub")).unwrap();
+    std::fs::create_dir(&launch).unwrap();
+    std::os::unix::fs::symlink("../actual/sub", launch.join("ref")).unwrap();
+    std::os::unix::fs::symlink("actual/sub", root.join("alias")).unwrap();
+    std::fs::write(actual.join("notes.md"), "wrong target").unwrap();
+    let cases = [
+        ("../alias", root.join("alias")),
+        ("~/project", home.join("project")),
+        ("~/missing/../project", home.join("project")),
+        ("~/literal", launch.join("~/literal")),
+        ("~literal", launch.join("~literal")),
+        (".", launch.clone()),
+        ("ref/..", actual),
+        ("relative", launch.join("relative")),
+        ("missing/../relative", launch.join("relative")),
+        (absolute.to_str().unwrap(), absolute.clone()),
+        (absolute_with_parent.to_str().unwrap(), absolute.clone()),
+    ];
+    std::fs::create_dir_all(home.join("literal")).unwrap();
+    for (index, (stored_cwd, expected_cwd)) in cases.into_iter().enumerate() {
+        std::fs::create_dir_all(&expected_cwd).unwrap();
+        let (file, href) = if stored_cwd == "../alias" {
+            (root.join("notes.md"), "../notes.md")
+        } else {
+            (expected_cwd.join("source.md"), "source.md:23")
+        };
+        std::fs::write(&file, "").unwrap();
+        let url = reqwest::Url::from_file_path(file).unwrap();
+        let osc_link = format!("\x1b]8;;{url}\x1b\\");
+        let header = json!({"type":"session","version":3,"cwd":stored_cwd});
+        let message = json!({
+            "type":"message", "id":"user", "parentId":null,
+            "message":{"role":"user","content":format!("[Restored source]({href})")},
+        });
+        let source = root.join(format!("upstream-{index}.jsonl"));
+        let directory = root.join(format!("sessions-{index}"));
+        std::fs::create_dir(&directory).unwrap();
+        let session = directory.join("imported.jsonl");
+        std::fs::write(&source, format!("{header}\n{message}\n")).unwrap();
+        super::sessions::import(&source, &session).unwrap();
+        assert_eq!(
+            pi_rs::Session::snapshot(&session)
+                .unwrap()
+                .working_directory(),
+            Some(stored_cwd)
+        );
+
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            command
+                .current_dir(&launch)
+                .env("HOME", &home)
+                .env("PI_RS_HOME", &agent)
+                .env("TERM", "xterm-256color")
+                .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"]);
+            command
+        };
+        let inspected = |command: &mut Command| {
+            let output = command.arg("inspect").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{stored_cwd}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(stored_cwd));
+        };
+        if stored_cwd == "~/project" || stored_cwd.contains("missing/..") {
+            inspected(command().arg("--session").arg(&session));
+        }
+        if stored_cwd == "~/project" {
+            inspected(
+                command()
+                    .current_dir(&expected_cwd)
+                    .arg("--session-dir")
+                    .arg(&directory)
+                    .arg("--continue"),
+            );
+        }
+        let (mut master, _process) = spawn_capability_test_terminal(
+            command()
+                .args(["--tui-mode", "regular", "--session"])
+                .arg(&session),
+        );
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains("Restored source");
+            if ready {
+                assert!(text.contains(&osc_link), "{stored_cwd}: {text}");
+                assert!(
+                    !text.contains(&format!(" ({href})")),
+                    "{stored_cwd}: {text}"
+                );
+            }
+            ready
+        });
+    }
+}
+
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -3948,6 +5004,87 @@ fn completed_frame(text: &str, check: impl Fn(&str) -> bool) -> bool {
         .skip(1)
         .filter_map(|frame| frame.split_once("\x1b[?2026l"))
         .any(|(frame, _)| check(frame))
+}
+
+#[track_caller]
+fn wait_for_synchronized_frame(
+    master: &mut File,
+    output: &mut Vec<u8>,
+    expected: &str,
+    mut check: impl FnMut(&str) -> bool,
+) {
+    // A previous read may already have received this frame.
+    if consume_synchronized_frames(output, &mut check) {
+        return;
+    }
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        expected,
+        output,
+        |output| consume_synchronized_frames(output, &mut check),
+        String::new,
+    );
+}
+
+fn consume_synchronized_frames(output: &mut Vec<u8>, mut check: impl FnMut(&str) -> bool) -> bool {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut consumed = 0;
+    let mut matched = false;
+    while let Some(begin) = output[consumed..]
+        .windows(BEGIN.len())
+        .position(|bytes| bytes == BEGIN)
+    {
+        let start = consumed + begin + BEGIN.len();
+        let Some(end) = output[start..]
+            .windows(END.len())
+            .position(|bytes| bytes == END)
+        else {
+            break;
+        };
+        let end = start + end;
+        consumed = end + END.len();
+        if check(&String::from_utf8_lossy(&output[start..end])) {
+            matched = true;
+            break;
+        }
+    }
+    output.drain(..consumed);
+    matched
+}
+
+fn synchronized_terminal_frames_preserve_unread_bytes() {
+    let wire = concat!(
+        "noise\x1b[?2026hwaiting\x1b[?2026l",
+        "\x1b[?2026h前\x1b[?2026l",
+        "\x1b[?2026hbefore settings\x1b[?2026l",
+        "\x1b[?2026h後\x1b[?2026l\x1b[?20",
+    )
+    .as_bytes();
+    for split in 0..=wire.len() {
+        let mut output = wire[..split].to_vec();
+        let mut seen = Vec::new();
+        let mut first = |frame: &str| {
+            seen.push(frame.to_owned());
+            frame == "前"
+        };
+        let already_read = consume_synchronized_frames(&mut output, &mut first);
+        output.extend_from_slice(&wire[split..]);
+        if !already_read {
+            assert!(consume_synchronized_frames(&mut output, first));
+        }
+        assert!(consume_synchronized_frames(&mut output, |frame| {
+            seen.push(frame.to_owned());
+            frame == "後"
+        }));
+        assert_eq!(
+            seen,
+            ["waiting", "前", "before settings", "後"],
+            "split at {split}"
+        );
+        assert_eq!(output, b"\x1b[?20", "split at {split}");
+    }
 }
 
 #[track_caller]
@@ -12100,6 +13237,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_runner_rechecks_exits_observed_during_poll,
         terminal_runner_preserves_interrupt_during_fail_fast,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
+        synchronized_terminal_frames_preserve_unread_bytes,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
@@ -12114,10 +13252,15 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
+        llama_status_picker_reads_configured_router_and_cancels_in_flight,
+        llama_model_changes_require_confirmation_and_wait_for_the_selected_model,
+        #[cfg(debug_assertions)]
+        llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,
@@ -12135,6 +13278,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         model_command_preserves_qualified_literal_and_unlisted_routes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
+        markdown_show_link_urls_redraws_saved_messages_in_both_modes,
+        markdown_show_link_urls_respects_trusted_project_override,
+        markdown_links_follow_restored_imported_session_workspaces,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
         terminal_resume_prompts_again_for_a_shared_workspace,
         terminal_resume_prompts_again_for_shared_project_configuration,
