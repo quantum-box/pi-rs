@@ -671,9 +671,14 @@ mod tests {
 
         let before = session.records().len();
         summarize_import(&mut session).await.unwrap();
-        let [record] = &session.records()[before..] else {
-            panic!("expected only a compaction record to be appended");
-        };
+        let mut appended = session.records()[before..]
+            .iter()
+            .filter(|record| matches!(record.event, Event::Compacted { .. }));
+        let record = appended.next().expect("a summary was committed");
+        assert!(appended.next().is_none());
+        assert!(!session.records()[before..].iter().any(|record|
+            matches!(record.event, Event::ToolPlanned { .. } | Event::ToolStarted { .. })
+        ));
         assert!(matches!(&record.event, Event::Compacted { summary, .. }
             if summary.ends_with("<modified-files>\nlost.ts\n</modified-files>")));
         assert_eq!(

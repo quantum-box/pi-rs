@@ -3658,7 +3658,7 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
-                None,
+                CompactionSource::Existing,
                 None,
                 cancel,
                 observer,
@@ -5782,7 +5782,16 @@ impl Agent<'_> {
         ensure_settled(session.operations())?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host::<AgentInput>(
-            session, compaction, &states, None, None, None, None, cancel, observer, None,
+            session,
+            compaction,
+            &states,
+            None,
+            None,
+            CompactionSource::Existing,
+            None,
+            cancel,
+            observer,
+            None,
         )
         .await
         .map(|_| ())
@@ -5805,7 +5814,7 @@ impl Agent<'_> {
             &states,
             None,
             None,
-            None,
+            CompactionSource::Existing,
             None,
             cancel,
             observer,
@@ -5867,7 +5876,7 @@ impl Agent<'_> {
             &states,
             None,
             Some(retention),
-            None,
+            CompactionSource::Existing,
             None,
             cancel,
             observer,
@@ -6864,7 +6873,7 @@ impl Agent<'_> {
                 states,
                 result.usage.map(|usage| (usage, None)),
                 Some(retained),
-                Some(&result),
+                CompactionSource::Extension(&result),
                 prestart.map(|prior| prior.tokens_before),
                 cancel,
                 observer,
@@ -6880,6 +6889,9 @@ impl Agent<'_> {
             progress.failure = SummaryFailure::Optional;
             return Err(Error::Budget);
         }
+        // Validate the imported prefix before a paid summary request. Keep the
+        // result so committing the summary does not have to scan it again.
+        let files = crate::compaction_files::FileOperations::collect(session, retention.boundary)?;
         abandon_turn_request_for_summary(session, observer)?;
         let (mut request, transformed, _, _) = self
             .request(
@@ -7047,7 +7059,7 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
-                None,
+                CompactionSource::Generated(files),
                 prestart.map(|prior| prior.tokens_before),
                 cancel,
                 observer,
@@ -7096,20 +7108,26 @@ impl Agent<'_> {
         states: &ExtensionStates,
         billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
-        extension_result: Option<&crate::ExtensionCompaction>,
+        source: CompactionSource<'_>,
         prior_tokens: Option<u64>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<bool> {
-        let file_operations = if extension_result.is_none() {
-            minimum_retention
-                .map(|retention| {
-                    crate::compaction_files::FileOperations::collect(session, retention.boundary)
-                })
-                .transpose()?
-        } else {
-            None
+        let (file_operations, extension_result) = match source {
+            CompactionSource::Existing => (
+                minimum_retention
+                    .map(|retention| {
+                        crate::compaction_files::FileOperations::collect(
+                            session,
+                            retention.boundary,
+                        )
+                    })
+                    .transpose()?,
+                None,
+            ),
+            CompactionSource::Generated(files) => (Some(files), None),
+            CompactionSource::Extension(result) => (None, Some(result)),
         };
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
@@ -7772,6 +7790,13 @@ fn has_summary_prefix(session: &Session, boundary: Option<u64>) -> bool {
     conversation_entries(&session.branch(), session.operations())
         .iter()
         .any(|(source, _)| boundary.is_none_or(|boundary| *source < boundary))
+}
+
+enum CompactionSource<'a> {
+    /// A caller-supplied summary or one recovered from a prior model request.
+    Existing,
+    Generated(crate::compaction_files::FileOperations),
+    Extension(&'a crate::ExtensionCompaction),
 }
 
 #[derive(Clone, Copy)]
