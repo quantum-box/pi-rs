@@ -16,6 +16,8 @@ use crate::{
 pub(crate) const COMPACTION_FORMAT: &str = "pi-rs:prestart-compaction-v1";
 const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
 const IMAGE_PROMPT_FORMAT: &str = "pi-rs:prestart-image-prompt-v1";
+const ORIGINAL_IMAGE_PROMPT_METADATA: &str = "prestartImagePrompt";
+const ORIGINAL_IMAGE_PROMPT_FORMAT: &str = "pi-rs:original-image-prompt-v1";
 type PromptSectionEdits = Vec<(String, Option<String>)>;
 
 #[derive(Serialize, Deserialize)]
@@ -37,6 +39,64 @@ pub(crate) struct Plan {
     // Keep the image record separate so prompt bytes do not count against the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) image_prompt_record: Option<u64>,
+}
+
+pub(crate) fn append_image_run(
+    session: &mut Session,
+    text: String,
+    images: Vec<crate::ImageContent>,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    let prompt = serde_json::to_value(Session::user_input_event(text, images, None)?)?;
+    let event = Event::Run {
+        state: RunState::Running,
+        initial: None,
+    };
+    if session.supports_record_metadata() {
+        // Commit the original input atomically with the marker, outside the transcript.
+        let record = session.append_with_record_metadata(
+            event,
+            Value::Object(
+                [(ORIGINAL_IMAGE_PROMPT_METADATA.to_owned(), prompt)]
+                    .into_iter()
+                    .collect(),
+            ),
+        )?;
+        observer(Notification::Committed(record));
+    } else {
+        // Legacy stores can preserve the same payload as a separate preflight record.
+        observer(Notification::Committed(session.append(event)?));
+        observer(Notification::Committed(session.append(
+            Event::SourceEntry {
+                format: ORIGINAL_IMAGE_PROMPT_FORMAT.into(),
+                entry: prompt,
+            },
+        )?));
+    }
+    Ok(())
+}
+
+fn recorded_original_image_prompt<'a>(
+    session: &'a Session,
+    branch: &[&'a Record],
+    run_id: Uuid,
+) -> Option<(u64, &'a Value)> {
+    branch.iter().find_map(|record| {
+        if record.run_id != Some(run_id) {
+            return None;
+        }
+        let entry = match &record.event {
+            Event::Run {
+                state: RunState::Running,
+                ..
+            } => session
+                .record_metadata(record.id)?
+                .get(ORIGINAL_IMAGE_PROMPT_METADATA)?,
+            Event::SourceEntry { format, entry } if format == ORIGINAL_IMAGE_PROMPT_FORMAT => entry,
+            _ => return None,
+        };
+        Some((record.id, entry))
+    })
 }
 
 fn recorded_plan<'a>(branch: &[&'a Record], run_id: Uuid) -> Option<(u64, &'a Value)> {
@@ -186,10 +246,15 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
     }
     let plan = recorded_plan(&branch, run_id);
     let compaction = compaction_start(&branch, run_id);
-    let preflight_id = plan.map(|(id, _)| id).or(compaction)?;
+    let original = recorded_original_image_prompt(session, &branch, run_id);
+    let preflight_id = plan
+        .map(|(id, _)| id)
+        .or(compaction)
+        .or(original.map(|(id, _)| id))?;
     // A custom trigger already has its own recovery protocol, including branch
     // handoff. Provider dispatch and tool recovery likewise have their own rules.
-    let user_run = plan.is_some_and(|(_, entry)| entry["imagePromptRecord"].is_u64())
+    let user_run = original.is_some()
+        || plan.is_some_and(|(_, entry)| entry["imagePromptRecord"].is_u64())
         || compaction.is_some_and(|id| {
             matches!(&session.records()[(id - 1) as usize].event,
                 Event::SourceEntry { entry, .. } if !entry.is_null())
@@ -207,7 +272,8 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
         .iter()
         .any(|record| {
             record.run_id == Some(run_id)
-                && (plan.is_some() && matches!(record.event, Event::ModelRequested { .. })
+                && ((plan.is_some() || compaction.is_none())
+                    && matches!(record.event, Event::ModelRequested { .. })
                     || matches!(
                         record.event,
                         Event::Run {
@@ -276,13 +342,11 @@ fn starting_input(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     agent: &Agent<'_>,
     session: &mut Session,
     run_id: Uuid,
     effective_input: Option<&str>,
-    image_prompt: Option<ImagePrompt>,
     inputs: &mut mpsc::Receiver<T>,
     cancel: &CancellationToken,
     observer: &mut Observer<'_>,
@@ -303,13 +367,29 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     {
         return Ok(());
     }
-    let image_prompt = match (image_prompt, compaction_start) {
-        (None, Some(id)) => match &session.records()[(id - 1) as usize].event {
-            Event::SourceEntry { entry, .. } => serde_json::from_value(entry.clone())?,
-            _ => None,
-        },
-        (prompt, _) => prompt,
-    };
+    let image_prompt =
+        if let Some((_, entry)) = recorded_original_image_prompt(session, &branch, run_id) {
+            let Event::UserWithImages {
+                content, images, ..
+            } = Event::deserialize(entry)?
+            else {
+                return Err(Error::Session(
+                    "invalid original preflight image prompt".into(),
+                ));
+            };
+            Some(ImagePrompt {
+                text: content,
+                images,
+            })
+        } else if let Some(id) = compaction_start {
+            // Older journals kept the original input in the compaction marker.
+            match &session.records()[(id - 1) as usize].event {
+                Event::SourceEntry { entry, .. } => serde_json::from_value(entry.clone())?,
+                _ => None,
+            }
+        } else {
+            None
+        };
     let trigger = image_prompt.as_ref().map(|prompt| AgentStartTrigger::User {
         prompt: prompt.text.clone(),
         images: prompt.images.clone(),
@@ -321,15 +401,8 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     };
     let attempted_compaction = compaction_start.is_some()
         || (cfg!(not(target_family = "wasm"))
-            && Box::pin(agent.compact_before_start(
-                session,
-                run_id,
-                image_prompt.as_ref(),
-                cancel,
-                observer,
-                inputs,
-            ))
-            .await?);
+            && Box::pin(agent.compact_before_start(session, run_id, cancel, observer, inputs))
+                .await?);
     if !has_handlers && !attempted_compaction && image_prompt.is_none() {
         return Ok(());
     }
@@ -2679,6 +2752,189 @@ mod tests {
             }
             assert_eq!(user_texts(&requests[0]), ["earlier", "question"]);
         }
+    }
+
+    #[test]
+    fn before_agent_start_preserves_images_in_stores_without_record_metadata() {
+        struct Legacy(Vec<Record>);
+        impl crate::SessionStore for Legacy {
+            fn load(&mut self) -> Result<Vec<Record>> {
+                Ok(self.0.clone())
+            }
+            fn append(&mut self, record: &Record) -> Result<()> {
+                self.0.push(record.clone());
+                Ok(())
+            }
+        }
+        let mut journal = Session::with_store(Legacy(Vec::new())).unwrap();
+        let run_id = Uuid::new_v4();
+        journal.set_run_id(Some(run_id));
+        let images = vec![crate::ImageContent {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        }];
+        append_image_run(&mut journal, "legacy".into(), images.clone(), &mut |_| {}).unwrap();
+        let reopened = Session::with_store(Legacy(journal.records().to_vec())).unwrap();
+        assert_eq!(pending_run(&reopened), Some(run_id));
+        let (_, entry) =
+            recorded_original_image_prompt(&reopened, &reopened.branch(), run_id).unwrap();
+        assert!(matches!(
+            serde_json::from_value::<Event>(entry.clone()).unwrap(),
+            Event::UserWithImages { content, images: saved, .. }
+                if content == "legacy" && saved == images
+        ));
+    }
+
+    #[tokio::test]
+    async fn before_agent_start_resumes_image_prompt_interrupted_in_first_hook() {
+        struct PausedHook {
+            entered: tokio::sync::Notify,
+            original: crate::ImageContent,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for PausedHook {
+            fn id(&self) -> &str {
+                "paused-image-hook"
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                true
+            }
+
+            async fn before_agent_start(
+                &self,
+                event: &BeforeAgentStartEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::BeforeAgentStartResult> {
+                assert!(matches!(
+                    &event.trigger,
+                    AgentStartTrigger::User { prompt, images }
+                        if prompt == "image question" && images.as_slice() == std::slice::from_ref(&self.original)
+                ));
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let run_id = Uuid::new_v4();
+        let original = crate::ImageContent {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        let hook = Arc::new(PausedHook {
+            entered: tokio::sync::Notify::new(),
+            original: original.clone(),
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let model = Arc::new(Capture(requests.clone()));
+        let mut registry = Registry::default();
+        registry.register(hook.clone()).unwrap();
+        let agent = Agent {
+            registry: &registry,
+            model: model.as_ref(),
+            model_name: "fixture",
+            system_prompt: "host prompt",
+            limits: crate::Limits::default(),
+        };
+        let mut journal = Session::open(&path).unwrap();
+        let (_sender, mut followups) = mpsc::channel::<AgentInput>(1);
+        let cancel = CancellationToken::new();
+        let mut started = |_| panic!("run started before preflight completed");
+        let mut observe = |_: crate::AgentEvent<'_>| {};
+        let mut run = Box::pin(agent.run_correlated_with_start_and_images(
+            &mut journal,
+            run_id,
+            Some("image question".into()),
+            vec![original.clone()],
+            &mut followups,
+            &cancel,
+            &mut started,
+            &mut observe,
+        ));
+        tokio::select! {
+            _ = hook.entered.notified() => {}
+            result = &mut run => panic!("run finished before the hook paused: {result:?}"),
+        }
+        // Drop the pending future without cancellation or a terminal run record.
+        drop(run);
+        drop(journal);
+        assert!(requests.lock().unwrap().is_empty());
+
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let mut sdk = SessionBuilder::new(model, "fixture")
+            .extension(Arc::new(Hook {
+                id: "resumed-image-hook",
+                observations: observations.clone(),
+            }))
+            .unwrap()
+            .open(&path)
+            .unwrap();
+        {
+            let journal = sdk.journal().unwrap();
+            assert_eq!(journal.pending_before_agent_start_run(), Some(run_id));
+            assert!(journal.current_messages().is_empty());
+            assert!(interrupted_compaction(&journal.branch(), run_id).is_none());
+            assert!(plan(&journal, run_id).unwrap().is_none());
+        }
+        crate::with_user_image_preparer(
+            |text, mut images, delivery| async move {
+                assert!(matches!(delivery, crate::UserImagePreparation::Initial(_)));
+                assert_eq!(images.len(), 1);
+                images[0].data = "AQ==".into();
+                Ok((format!("{text} (prepared)"), images))
+            },
+            sdk.resume(),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            observations.lock().unwrap().as_slice(),
+            [(_, BeforeAgentStartEvent { trigger: AgentStartTrigger::User { prompt, images }, .. })]
+                if prompt == "image question" && images.as_slice() == std::slice::from_ref(&original)
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let prepared = crate::ImageContent {
+            data: "AQ==".into(),
+            ..original
+        };
+        let input: Vec<_> = requests[0]
+            .iter()
+            .filter_map(|message| match message {
+                Message::UserWithImages { content, images } => {
+                    Some((content.as_str(), images.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            input,
+            [("image question (prepared)", std::slice::from_ref(&prepared))]
+        );
+
+        let journal = sdk.journal().unwrap();
+        assert_eq!(journal.pending_before_agent_start_run(), None);
+        let committed: Vec<_> = journal
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::UserWithImages {
+                    content,
+                    images,
+                    input_id: Some(id),
+                } if *id == run_id => Some((content.as_str(), images.as_slice())),
+                Event::User {
+                    content,
+                    input_id: Some(id),
+                } if *id == run_id => Some((content.as_str(), &[][..])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(committed, input);
     }
 
     #[tokio::test]

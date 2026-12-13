@@ -1300,22 +1300,23 @@ impl Agent<'_> {
                 _ => None,
             })
         };
-        let image_prompt = (!images.is_empty()).then(|| crate::before_agent_start::ImagePrompt {
-            text: input.take().unwrap_or_default(),
-            images,
-        });
+        let image_prompt = (!images.is_empty()).then(|| (input.take().unwrap_or_default(), images));
         let mut effective_input = input
             .clone()
             .or(pending_initial)
             .map(|content| (run_id, content));
-        commit(
-            session,
-            Event::Run {
-                state: RunState::Running,
-                initial: input,
-            },
-            observer,
-        )?;
+        if let Some((text, images)) = image_prompt {
+            crate::before_agent_start::append_image_run(session, text, images, observer)?;
+        } else {
+            commit(
+                session,
+                Event::Run {
+                    state: RunState::Running,
+                    initial: input,
+                },
+                observer,
+            )?;
+        }
         let mut prior_result = if recovered_summary_overrun {
             Err(Error::Budget)
         } else {
@@ -1331,7 +1332,6 @@ impl Agent<'_> {
                 effective_input
                     .as_ref()
                     .map(|(_, content)| content.as_str()),
-                image_prompt,
                 followups,
                 cancel,
                 observer,
@@ -3368,12 +3368,10 @@ impl Agent<'_> {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn compact_before_start<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
-        image_prompt: Option<&crate::before_agent_start::ImagePrompt>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         followups: &mut mpsc::Receiver<T>,
@@ -3468,7 +3466,7 @@ impl Agent<'_> {
             session,
             Event::SourceEntry {
                 format: crate::before_agent_start::COMPACTION_FORMAT.into(),
-                entry: serde_json::to_value(image_prompt)?,
+                entry: serde_json::Value::Null,
             },
             observer,
         )?;
