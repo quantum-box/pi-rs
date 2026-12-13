@@ -2028,11 +2028,10 @@ impl BashOperations for LocalBashOperations {
         });
         let stdout = process.stdout();
         let stderr = process.stderr();
-        // ProcessGroup terminates the shell group if draining returns an error.
         let status = self
             .drain_output(
                 (stdout, stderr),
-                process.wait(),
+                &mut process,
                 deadline,
                 spawned_at,
                 &cancellation,
@@ -2054,13 +2053,13 @@ impl LocalBashOperations {
             impl tokio::io::AsyncRead + Unpin,
             impl tokio::io::AsyncRead + Unpin,
         ),
-        wait_for_exit: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+        process: &mut impl DrainProcess,
         deadline: impl std::future::Future<Output = Duration>,
         spawned_at: tokio::time::Instant,
         cancellation: &pi_rs::CancellationToken,
         output: &tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> Result<std::process::ExitStatus> {
-        tokio::pin!(wait_for_exit, deadline);
+        tokio::pin!(deadline);
         let mut stdout_open = true;
         let mut stderr_open = true;
         let mut stdout_buffer = [0u8; 8192];
@@ -2068,14 +2067,21 @@ impl LocalBashOperations {
         let mut shell_exit = None;
         let mut drain_deadline = None;
         let mut drain_max = None;
+        // Recreate the wait on each select. A child wrapper may have cached
+        // the exit status before pending on a separate job notification.
+        // Terminate before dropping the pipes on cancellation or timeout.
         'drain: while shell_exit.is_none() || stdout_open || stderr_open {
             let (count, buffer) = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                _ = cancellation.cancelled() => {
+                    process.terminate();
+                    return Err(Error::Cancelled);
+                },
                 timeout = &mut deadline => {
+                    process.terminate();
                     return Err(operation_timeout(timeout, shell_exit.filter(|_| stdout_open || stderr_open)));
                 },
-                result = &mut wait_for_exit, if shell_exit.is_none() => {
+                result = process.wait(), if shell_exit.is_none() => {
                     shell_exit = Some((result?, spawned_at.elapsed()));
                     drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
                     drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
@@ -2117,11 +2123,15 @@ impl LocalBashOperations {
             loop {
                 tokio::select! {
                     biased;
-                    _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                    _ = cancellation.cancelled() => {
+                        process.terminate();
+                        return Err(Error::Cancelled);
+                    },
                     timeout = &mut deadline => {
+                        process.terminate();
                         return Err(operation_timeout(timeout, shell_exit.filter(|_| stdout_open || stderr_open)));
                     },
-                    result = &mut wait_for_exit, if shell_exit.is_none() => {
+                    result = process.wait(), if shell_exit.is_none() => {
                         shell_exit = Some((result?, spawned_at.elapsed()));
                         drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
                         drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
@@ -4743,15 +4753,6 @@ impl ProcessGroup {
             finished: false,
         })
     }
-    fn terminate(&mut self) {
-        #[cfg(unix)]
-        if let Some(id) = self.group {
-            unsafe {
-                libc::kill(-(id as i32), libc::SIGKILL);
-            }
-        }
-        let _ = self.child.start_kill();
-    }
     fn stdin(&mut self) -> tokio::process::ChildStdin {
         #[cfg(windows)]
         {
@@ -4782,6 +4783,26 @@ impl ProcessGroup {
             self.child.stderr.take().expect("piped stderr")
         }
     }
+}
+
+trait DrainProcess {
+    fn wait(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send;
+    fn terminate(&mut self);
+}
+
+impl DrainProcess for ProcessGroup {
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.group {
+            unsafe {
+                libc::kill(-(id as i32), libc::SIGKILL);
+            }
+        }
+        let _ = self.child.start_kill();
+    }
+
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
     }

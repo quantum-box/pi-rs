@@ -3,6 +3,18 @@ use pi_rs::CancellationToken;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 
+struct ExitedShell;
+
+impl DrainProcess for ExitedShell {
+    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        Ok(ExitStatus::from_raw(7 << 8))
+    }
+
+    fn terminate(&mut self) {
+        panic!("the drain cap should return the recorded exit status");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     assert_eq!(SHELL_POST_EXIT_MAX, Duration::from_secs(2));
@@ -17,6 +29,7 @@ async fn assert_maximum_drain(
     ),
     byte: u8,
 ) {
+    let mut process = ExitedShell;
     let observation = DrainObserver::default();
     let operations = LocalBashOperations {
         shell: ShellConfig::default(),
@@ -27,7 +40,7 @@ async fn assert_maximum_drain(
     let cancellation = CancellationToken::new();
     let mut drain = std::pin::pin!(operations.drain_output(
         readers,
-        std::future::ready(Ok(ExitStatus::from_raw(7 << 8))),
+        &mut process,
         std::future::pending(),
         started,
         &cancellation,
@@ -63,6 +76,7 @@ async fn assert_maximum_drain(
 
 #[tokio::test(start_paused = true)]
 async fn post_exit_maximum_precedes_ready_reads_with_an_active_receiver() {
+    let mut process = ExitedShell;
     let observation = DrainObserver::default();
     let operations = LocalBashOperations {
         shell: ShellConfig::default(),
@@ -74,7 +88,7 @@ async fn post_exit_maximum_precedes_ready_reads_with_an_active_receiver() {
     let status = {
         let mut drain = std::pin::pin!(operations.drain_output(
             (&mut reader, tokio::io::empty()),
-            std::future::ready(Ok(ExitStatus::from_raw(7 << 8))),
+            &mut process,
             std::future::pending(),
             tokio::time::Instant::now(),
             &cancellation,
@@ -105,6 +119,81 @@ async fn post_exit_maximum_precedes_ready_reads_with_an_active_receiver() {
     let mut unread = [0; 4];
     reader.read_exact(&mut unread).await.unwrap();
     assert_eq!(&unread, b"late", "the drain read past its maximum");
+}
+
+#[tokio::test(start_paused = true)]
+async fn recheck_cached_exit_and_terminate_before_closing_pipes_on_timeout() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct CachedExit {
+        cached: bool,
+        terminated: Arc<AtomicBool>,
+    }
+    impl DrainProcess for CachedExit {
+        async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            // A Windows job wrapper can cache the shell status, then wait
+            // for a notification while another process still owns the pipes.
+            if !std::mem::replace(&mut self.cached, true) {
+                std::future::pending::<()>().await;
+            }
+            Ok(ExitStatus::from_raw(7 << 8))
+        }
+        fn terminate(&mut self) {
+            self.terminated.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct OpenPipe(Arc<AtomicBool>);
+    impl tokio::io::AsyncRead for OpenPipe {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+    impl Drop for OpenPipe {
+        fn drop(&mut self) {
+            assert!(
+                self.0.load(Ordering::SeqCst),
+                "pipe closed before termination"
+            );
+        }
+    }
+
+    let terminated = Arc::new(AtomicBool::new(false));
+    let mut process = CachedExit {
+        cached: false,
+        terminated: terminated.clone(),
+    };
+    let operations = LocalBashOperations {
+        shell: ShellConfig::default(),
+        drain_observation: None,
+    };
+    let (output, _receiver) = tokio::sync::mpsc::channel(1);
+    let limit = Duration::from_millis(50);
+    let error = operations
+        .drain_output(
+            (tokio::io::repeat(b'x'), OpenPipe(terminated)),
+            &mut process,
+            async {
+                tokio::time::sleep(limit).await;
+                limit
+            },
+            tokio::time::Instant::now(),
+            &CancellationToken::new(),
+            &output,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Config(message) if message.contains("The shell exited with code 7")),
+        "{error}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -297,7 +386,9 @@ fn reap_fixture_group(group: i32) -> bool {
         if error.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        assert_eq!(error.raw_os_error(), Some(libc::ECHILD), "{error}");
+        if error.raw_os_error() != Some(libc::ECHILD) {
+            return false;
+        }
         break;
     }
     process_is_gone(-group)
@@ -309,6 +400,15 @@ impl Drop for FixtureCleanup {
     fn drop(&mut self) {
         if let Some(group) = self.0.as_deref().and_then(fixture_pid) {
             unsafe { libc::kill(-group, libc::SIGKILL) };
+            #[cfg(target_os = "linux")]
+            {
+                // The isolated subreaper inherits descendants even when an
+                // assertion interrupts the normal asynchronous cleanup.
+                let limit = std::time::Instant::now() + Duration::from_secs(3);
+                while !reap_fixture_group(group) && std::time::Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
     }
 }
