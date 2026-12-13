@@ -521,6 +521,107 @@ mod tests {
     use pi_rs::{Message, Outcome};
     use serde_json::json;
 
+    #[tokio::test]
+    async fn compaction_tracks_imported_nested_file_calls_in_visible_prefix() {
+        struct SummaryModel;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Model for SummaryModel {
+            async fn stream(&self, _: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(pi_rs::ModelEvent::Text("summary".into())),
+                    Ok(pi_rs::ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pi.jsonl");
+        let nested_calls = json!({
+            "complete":false,
+            "calls":[
+                {"id":"codemode-1/1","name":"read","arguments":{"path":"a.ts"},"status":"ok"},
+                {"id":"codemode-1/2","name":"read","arguments":{"path":"a.ts"},"status":"ok"},
+                {"id":"codemode-1/3","name":"read","arguments":{"path":"b.ts"},"status":"ok"},
+                {"id":"codemode-1/4","name":"edit","arguments":{"path":"b.ts","edits":[]},"status":"error"},
+                {"id":"codemode-1/5","name":"write","arguments":{"path":"c.ts"},"status":"ok"},
+                {"id":"codemode-1/6","name":"write","argumentsBytes":40000,"status":"ok"},
+                {"id":"codemode-1/7","name":"read","arguments":{"path":42},"status":"ok"},
+                {"id":"codemode-1/8","name":"read","arguments":{"path":""},"status":"ok"},
+                {"id":"codemode-1/9","name":"other","arguments":{"path":"ignored.ts"},"status":"ok"},
+            ]
+        });
+        let entries = [
+            json!({"type":"session","version":3,"id":"fixture","timestamp":"2026-12-13T00:00:00.000Z","cwd":"/tmp"}),
+            json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+            json!({"type":"message","id":"script","parentId":"old","message":{"role":"assistant","content":[{"type":"toolCall","id":"codemode-1","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"sibling","parentId":"script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-1","content":[],"isError":false,"nestedCalls":{"complete":true,"calls":[{"id":"codemode-1/1","name":"write","arguments":{"path":"sibling.ts"},"status":"ok"}]}}}),
+            json!({"type":"message","id":"result","parentId":"script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-1","content":[],"isError":false,"usage":{"input":2,"output":1},"nestedCalls":nested_calls}}),
+            json!({"type":"message","id":"new","parentId":"result","message":{"role":"user","content":"retained turn"}}),
+            json!({"type":"message","id":"new-script","parentId":"new","message":{"role":"assistant","content":[{"type":"toolCall","id":"codemode-2","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"new-result","parentId":"new-script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-2","content":[],"isError":false,"nestedCalls":{"complete":true,"calls":[{"id":"codemode-2/1","name":"read","arguments":{"path":"retained.ts"},"status":"ok"}]}}}),
+        ];
+        let jsonl = entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, jsonl + "\n").unwrap();
+        let mut session = read(&path).unwrap();
+        assert!(
+            !session
+                .records()
+                .iter()
+                .any(|record| matches!(record.event, Event::ToolPlanned { .. }))
+        );
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: &SummaryModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Default::default(),
+        };
+        let cancel = pi_rs::CancellationToken::new();
+        for (next_turn, read_paths) in [
+            (None, &["a.ts"][..]),
+            (Some("latest turn"), &["a.ts", "retained.ts"][..]),
+        ] {
+            if let Some(content) = next_turn {
+                session
+                    .append_user_with_images(content.into(), Vec::new(), None)
+                    .unwrap();
+            }
+            agent
+                .summarize(&mut session, 1, &cancel, &mut |_| {})
+                .await
+                .unwrap();
+            let record = session
+                .records()
+                .iter()
+                .rev()
+                .find(|record| matches!(record.event, Event::Compacted { .. }))
+                .unwrap();
+            let Event::Compacted { summary, .. } = &record.event else {
+                unreachable!();
+            };
+            let read_list = read_paths.join("\n");
+            assert_eq!(
+                summary,
+                &format!(
+                    "summary\n\n<read-files>\n{read_list}\n</read-files>\n\n<modified-files>\nb.ts\nc.ts\n</modified-files>"
+                )
+            );
+            assert_eq!(
+                session.record_metadata(record.id).unwrap()["details"],
+                json!({"readFiles": read_paths, "modifiedFiles": ["b.ts", "c.ts"]})
+            );
+        }
+    }
+
     #[test]
     fn shared_import_google_tool_id_rule_matches_provider() {
         // The core importer cannot depend on the Google adapter. Keep this
