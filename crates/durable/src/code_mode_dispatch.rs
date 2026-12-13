@@ -26,7 +26,7 @@ pub(crate) struct CodeModeDispatch {
     active: BTreeMap<u32, CodeModeChild>,
     expired_foreground: HashSet<u32>,
     child_timeout: i64,
-    wake_deadline: Option<i64>,
+    expired_children: HashSet<u32>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
@@ -53,6 +53,12 @@ impl CodeModeDispatch {
             .into_iter()
             .flat_map(|cutoff| journal.foreground_deadlines_reached(cutoff))
             .collect();
+        let expired_children = host
+            .code_mode_child_deadline_reached()
+            .or_else(|| host.code_mode_submission_deadline_reached())
+            .into_iter()
+            .flat_map(|cutoff| journal.child_deadlines_reached(cutoff))
+            .collect();
         Ok(Self {
             journal,
             sequence: 0,
@@ -62,9 +68,7 @@ impl CodeModeDispatch {
             active: BTreeMap::new(),
             expired_foreground,
             child_timeout: i64::try_from(child_timeout.as_millis()).unwrap_or(i64::MAX),
-            wake_deadline: host
-                .code_mode_child_deadline_reached()
-                .or_else(|| host.code_mode_submission_deadline_reached()),
+            expired_children,
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
             finished: false,
@@ -192,8 +196,19 @@ impl CodeModeDispatch {
                 let now = crate::runtime::wall_time_millis();
                 if let Some(deadline) = self.journal.foreground_deadline(id) {
                     if now >= deadline || self.expired_foreground.contains(&id) {
-                        self.rejected
-                            .insert(id, CodeModeDeliveryResult::ForegroundTimedOut);
+                        match host.admitted_code_mode_foreground(&request) {
+                            Ok(Some(child)) => {
+                                self.active.insert(id, CodeModeChild::Foreground(child));
+                            }
+                            Ok(None) => {
+                                self.rejected
+                                    .insert(id, CodeModeDeliveryResult::ForegroundTimedOut);
+                            }
+                            Err(reason) => {
+                                self.rejected
+                                    .insert(id, CodeModeDeliveryResult::ForegroundRejected(reason));
+                            }
+                        }
                         continue;
                     }
                 } else {
@@ -221,10 +236,14 @@ impl CodeModeDispatch {
             let key = format!("code-mode-{id}");
             if self.journal.child_deadline(id).is_some_and(|at| {
                 let now = crate::runtime::wall_time_millis().max(self.last_clock);
-                now >= at || self.wake_deadline.is_some_and(|cutoff| cutoff >= at)
+                now >= at || self.expired_children.contains(&id)
             }) {
-                self.rejected
-                    .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                if let Some(child) = host.admitted_code_mode_child(&key)? {
+                    self.active.insert(id, CodeModeChild::Task(child));
+                } else {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                }
                 continue;
             }
             let Some(namespace) = self.namespace_for(&call.name) else {
@@ -330,11 +349,8 @@ impl CodeModeDispatch {
                 .keys()
                 .filter_map(|&id| {
                     if let Some(at) = self.journal.child_deadline(id) {
-                        (now.max(self.last_clock) >= at).then_some((
-                            at,
-                            id,
-                            CodeModeDeliveryResult::ChildTimedOut,
-                        ))
+                        (now.max(self.last_clock) >= at || self.expired_children.contains(&id))
+                            .then_some((at, id, CodeModeDeliveryResult::ChildTimedOut))
                     } else {
                         let at = self.journal.foreground_deadline(id)?;
                         (now >= at || self.expired_foreground.contains(&id)).then_some((

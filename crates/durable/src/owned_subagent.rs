@@ -77,6 +77,32 @@ impl CodeModeForegroundCall {
         })
     }
 
+    /// Reattach an expired round to a previously admitted submission without
+    /// starting a conversation after the call deadline.
+    pub(crate) fn existing(
+        store: &durable_store::Store,
+        parent: &Task,
+        request: &crate::async_task_tool::ForegroundSubagentRequest,
+    ) -> Result<Option<Self>, Error> {
+        let Some(row) = store.get(&reservation_key(parent.id(), &request.key))? else {
+            return Ok(None);
+        };
+        let stored: StoredAdmission = serde_json::from_slice(&row.value)?;
+        let admission = &stored.admission;
+        if stored.inherit_parent_config
+            || stored.inheritance_policy_version.is_some()
+            || admission.inherit_parent_tools
+            || admission.config != request.config
+            || admission.allowed_tools.as_deref() != Some(request.allowed_tools.as_slice())
+            || admission.submission.as_ref().map(|input| &input.content) != Some(&request.prompt)
+        {
+            return Err(invalid());
+        }
+        let call = Self::new(admission)?;
+        call.signal_key(store, parent)?;
+        Ok(Some(call))
+    }
+
     pub(crate) fn signal_key(
         &self,
         store: &durable_store::Store,
@@ -5876,6 +5902,68 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn code_mode_foreground_lookup_preserves_the_committed_request() {
+        use crate::async_task_tool::ForegroundSubagentRequest;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut harness = Harness::open_paused(directory.path().join("db"), options()).unwrap();
+        let (task, owner) = setup(&mut harness);
+        let parent = TaskStore::new(harness.subagent_store().unwrap())
+            .load(task)
+            .unwrap()
+            .unwrap()
+            .task;
+        let mut request = ForegroundSubagentRequest {
+            key: "delegate".into(),
+            config: config(),
+            prompt: "original".into(),
+            allowed_tools: vec![],
+        };
+        let store = harness.subagent_store().unwrap();
+        assert!(
+            CodeModeForegroundCall::existing(store, &parent, &request)
+                .unwrap()
+                .is_none()
+        );
+        let admission = harness
+            .submit_task_owned_subagent_notified(
+                task,
+                owner,
+                &request.key,
+                request.config.clone(),
+                request.prompt.clone(),
+                Some(request.allowed_tools.clone()),
+                code_mode_notification_key(&request.key),
+            )
+            .unwrap();
+
+        let store = harness.subagent_store().unwrap();
+        let key = reservation_key(task, &request.key);
+        let entry = store.get(&key).unwrap().unwrap();
+        let mut saved: StoredAdmission = serde_json::from_slice(&entry.value).unwrap();
+        saved.checkpointable_dispatch = true;
+        store
+            .commit(
+                &[Check {
+                    key: key.clone(),
+                    expected: Expected::Version(entry.version),
+                }],
+                &[Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&saved).unwrap(),
+                }],
+            )
+            .unwrap();
+        let call = CodeModeForegroundCall::new(&admission).unwrap();
+        assert_eq!(
+            CodeModeForegroundCall::existing(store, &parent, &request).unwrap(),
+            Some(call)
+        );
+        request.prompt = "different".into();
+        assert!(CodeModeForegroundCall::existing(store, &parent, &request).is_err());
     }
 
     #[tokio::test]

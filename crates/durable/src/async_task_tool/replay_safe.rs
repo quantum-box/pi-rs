@@ -1252,6 +1252,18 @@ impl DurableTaskHost for Host<'_, '_> {
             .map_err(|error| error.to_string())
     }
 
+    fn admitted_code_mode_foreground(
+        &self,
+        request: &super::ForegroundSubagentRequest,
+    ) -> Result<Option<crate::owned_subagent::CodeModeForegroundCall>, String> {
+        crate::owned_subagent::CodeModeForegroundCall::existing(
+            self.admission.owner_store(),
+            &self.task,
+            request,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
         match self.task.typed_wake() {
             Some(crate::task::TypedWake::SubmissionDeadline(at)) => Some(*at),
@@ -1473,6 +1485,16 @@ impl DurableTaskHost for Host<'_, '_> {
         self.task
             .child_wait_deadline()
             .filter(|_| self.task.child_wait_timed_out())
+    }
+
+    fn admitted_code_mode_child(&self, key: &str) -> Result<Option<AsyncTaskCall>, String> {
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        docs.admitted_tool_child(key)?
+            .map(|id| {
+                self.record_immediate_child(id)
+                    .map(|call| call.with_admission_key(key.into()))
+            })
+            .transpose()
     }
 
     async fn code_mode_child_wait_snapshot(
