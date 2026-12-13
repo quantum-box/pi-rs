@@ -5975,7 +5975,7 @@ fn check_terminal_extension_images(switch_model: bool) {
             home.join("models.json"),
             br#"{"providers":{"ollama":{"models":[
                 {"id":"fixture","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":16}}}},
-                {"id":"wide","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":64}}}}
+                {"id":"wide","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":24}}}}
             ]}}}"#,
         )
         .unwrap();
@@ -6188,9 +6188,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     return false;
                 }
                 assert_eq!(messages[0].images.len(), if switch_model { 1 } else { 2 });
-                if !switch_model {
-                    assert_eq!(image_width(&messages[0].images[0].data), 40);
-                }
+                assert_eq!(image_width(&messages[0].images[0].data), 40);
                 assert!(
                     messages[1..]
                         .iter()
@@ -6206,7 +6204,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             release.send(()).unwrap();
 
             let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_request_image(&second, "wide", "keep  two spaces", 40);
+            assert_request_image(&second, "wide", "keep  two spaces", 24);
             let session = pi_rs::Session::snapshot(&journal).unwrap();
             let delivered = session
                 .records()
@@ -6219,7 +6217,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 })
                 .unwrap();
             assert_eq!(delivered.len(), 1);
-            assert_eq!(image_width(&delivered[0].data), 40);
+            assert_eq!(image_width(&delivered[0].data), 24);
             assert!(session.queued_inputs().is_empty());
         }
         drop(release);
