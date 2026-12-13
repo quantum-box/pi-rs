@@ -6072,6 +6072,60 @@ def autocomplete(request):
     }
 }
 
+fn same_input_next_preserves_a_single_catalog_slash_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash-catalog', provider={
+        'trigger':'/', 'items':[{'value':'/my-command', 'label':'Catalog command'}]
+    }) is None
+    assert ui('setAutocompleteCallback', key='slash-next', extension='theme-extension', triggers=['/']) is True
+    notify('Current-line completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '猫 "unfinished\n/my':
+        assert not call['force']
+        return {'type':'next'}
+    if call['method'] == 'afterNext':
+        result = call['result']
+        assert result['prefix'] == '/my'
+        assert result['items'][0]['value'] == 'my-command'
+        Path(__file__).with_name('slash-next.txt').write_text('my-command')
+    return None
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Current-line completion ready",
+        );
+        // Paste the first line and partial token, then trigger one natural lookup.
+        write!(master, "\x1b[200~猫 \"unfinished\n/m\x1b[201~y").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog command");
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//my-command X"));
+            text.contains("/my-command X")
+        });
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "slash-next.txt",
+            "my-command",
+        );
+    }
+}
+
 fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -13223,6 +13277,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
         same_input_next_completes_current_line_commands_in_both_modes,
+        same_input_next_preserves_a_single_catalog_slash_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
         delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes,

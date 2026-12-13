@@ -876,12 +876,12 @@ impl View {
         if let Some((range, items)) =
             catalog_candidates(editor, &self.autocomplete_providers, force || slash)
         {
+            // A slash catalog stores the complete native spelling. Forward bare
+            // names through the combined provider, just like built-in commands.
+            let prefix = draft_text[range].to_owned();
             return Some(SuggestionFallback {
-                reply: AutocompleteReply::Suggestions {
-                    prefix: draft_text[range].to_owned(),
-                    items,
-                },
-                command: false,
+                command: slash && prefix.starts_with('/'),
+                reply: AutocompleteReply::Suggestions { prefix, items },
                 file_completion: FileCompletion::None,
             });
         }
