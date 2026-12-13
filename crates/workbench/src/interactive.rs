@@ -13240,7 +13240,9 @@ fn builtin_candidates(
                     return None;
                 }
                 let parent = if ends_in_separator { path } else { parent };
-                let directory = entry.file_type().ok()?.is_dir();
+                let file_type = entry.file_type().ok()?;
+                let directory =
+                    file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
                 let suffix = if directory { "/" } else { "" };
                 let display_path = parent.join(&file_name).display().to_string();
                 #[cfg(windows)]
@@ -16716,6 +16718,71 @@ exit {exit}
         assert_eq!(view.editor.take(), "@types/main.ts more");
         view.editor.replace("@types/main.ts".into());
         assert_eq!(view.autocomplete_draft().text, "@types/main.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn at_file_completion_continues_directory_symlinks_and_accepts_file_like_links() {
+        use super::*;
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/report.txt"), "").unwrap();
+        symlink("real", root.join("docs")).unwrap();
+        symlink("real/report.txt", root.join("latest.txt")).unwrap();
+        symlink("missing", root.join("broken-link")).unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = root.to_owned();
+        let mut view = View::default();
+
+        view.editor.replace("@do".into());
+        complete_natural_input(&args, &mut view);
+        let mut picker = view.picker.take().expect("directory link suggestion");
+        for name in ["dark", "light"] {
+            let theme = Theme::load(name, &[], root, false, false).unwrap();
+            let lines = picker.render(&theme, 80, 10, &Keys::default());
+            assert!(lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.text == "docs/" && span.color == theme.color("accent"))
+            }));
+        }
+        let Input::Select(Selection::Completion {
+            range,
+            text,
+            at_file,
+            ..
+        }) = picker.input(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &Keys::default(),
+        )
+        else {
+            panic!("expected to select the directory link");
+        };
+        assert!(at_file);
+        view.insert_native_completion(range, &text, at_file);
+        assert_eq!(view.editor.text, "docs/");
+        assert_eq!(view.editor.cursor, "docs/".len());
+        assert_eq!(view.autocomplete_draft().text, "@docs/");
+
+        view.editor.insert("rep");
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "docs/report.txt ");
+
+        for (prefix, completed) in [("@lat", "latest.txt "), ("@bro", "broken-link ")] {
+            view.editor.replace(prefix.into());
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, completed);
+        }
+        view.editor.replace("@broken-link/".into());
+        assert!(builtin_candidates(&args, &view.editor, &view.resources, true).is_none());
+
+        view.editor.replace("do".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "docs/");
     }
 
     #[test]

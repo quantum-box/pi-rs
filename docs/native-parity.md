@@ -7766,7 +7766,10 @@ Unix backslashes retain their filename meaning. A query such as `@ty` can match
 `@types` in the current search directory. Directory completions continue in the
 same token, including names such as `cfg=value/` and paths inside double
 quotes. Quoted Unix paths escape literal double quotes and backslashes.
-A file adds a separating space. A path such as `!date` becomes `./!date`.
+A directory symlink keeps its link name and gains a trailing slash, so
+completion continues through it. File symlinks and links whose target cannot
+be resolved use file completion. A file adds a separating space. A path such as
+`!date` becomes `./!date`.
 Native `@` completion quotes slash-led
 absolute paths, including `/export` and `/tmp/report.txt`, so they reach the
 model even if an extension registers the same path as a command. The
@@ -7798,6 +7801,7 @@ token. The terminal withholds Enter and follow-up confirmation while a
 changed file menu is refreshing, including after Tab requests a forced
 refresh. Superseded replies cannot complete the pending selection.
 [Pi file completion update](https://github.com/earendil-works/pi/commit/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596)
+and [path completion symlink handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L675-L685).
 
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
