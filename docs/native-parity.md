@@ -8089,8 +8089,10 @@ Tab opens a selectable list when more than one file or command matches. The
 selection replaces only the current word, preserving text to the right of
 the cursor. Enter and the configured `app.message.followUp` key submit the
 completed command from the slash command-name menu. Both keys insert a file
-completion and leave the draft in the editor. Tab inserts the selected
-completion, and Escape keeps the original draft.
+completion and leave the draft in the editor. A multi-component absolute path
+from a slash catalog stays in the draft through a callback's `Next` chain.
+A matching registered extension command retains command confirmation. Tab
+inserts the selected completion, and Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a

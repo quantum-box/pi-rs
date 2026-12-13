@@ -1236,6 +1236,18 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
+    if args.terminal_managed_worker {
+        // Slash catalogs can also offer literal paths. Only the worker knows
+        // which multi-component names are registered commands.
+        let names: Vec<_> = runtime
+            .registry
+            .registered_commands()
+            .into_iter()
+            .map(|command| command.invocation_name)
+            .filter(|name| name.contains('/'))
+            .collect();
+        output(json!({"type":"autocomplete_nested_commands","names":names}));
+    }
     notify_session_lifecycle(
         &args,
         &runtime,

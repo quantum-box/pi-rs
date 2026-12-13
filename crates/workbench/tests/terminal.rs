@@ -6815,6 +6815,119 @@ def autocomplete(request):
     }
 }
 
+fn slash_catalog_next_keeps_absolute_paths_editable_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+if '--pi-rs-extension-v1' in sys.argv:
+    request = json.load(sys.stdin)
+    reply = None
+    if request['type'] == 'describe':
+        reply = {'id':'slash-catalog','dependencies':[],'commands':['nested/status'],'tools':[],
+                 'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,
+                 'autocomplete_hook':True,'command_effects':True}
+    elif request['type'] == 'autocomplete':
+        call = request['call']
+        if call['method'] in ('getSuggestions', 'applyCompletion'):
+            reply = {'type':'next'}
+        if call['method'] == 'afterNext' and call['result'] and call['call']['method'] == 'getSuggestions':
+            prefix = call['result']['prefix']
+            if prefix in ('/tm', '/tmp'):
+                row = call['result']['items'][0]
+                assert row == {'value':'/tmp/report.txt','label':'Catalog report'}
+                if prefix == '/tmp':
+                    row['label'] = 'Returned report'
+                    reply = call['result']
+        if call['method'] == 'applyCompletion':
+            Path(__file__).with_name('selected-value').write_text(call['item']['value'])
+    elif request['type'] == 'command_effects':
+        assert request['name'] == 'nested/status'
+        reply = {'actions':[{'type':'message','message':{
+            'customType':'slash-catalog','content':'Registered slash command ran','display':True
+        }}]}
+    print(json.dumps({'version':1,'response':{'Ok':reply}}))
+    sys.exit(0)
+
+def ui(method, **fields):
+    print(json.dumps({'type':'ui','request':{'method':method,**fields}}), flush=True)
+    return json.loads(sys.stdin.readline())['Ok']
+
+event = json.loads(sys.stdin.readline())['request']['event']
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/tmp/report.txt', 'label':'Catalog report'},
+        {'value':'/nested/status', 'label':'Catalog command'},
+    ]}) is None
+    assert ui('setAutocompleteCallback', key='next', extension='slash-catalog', triggers=['/']) is True
+    assert ui('notify', message='Slash catalog ready') is None
+print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Slash catalog ready");
+        for (input, label, confirm, suffix) in [
+            (
+                b"/t\x1b[201~m".as_slice(),
+                "Catalog report",
+                b"\rE".as_slice(),
+                "E",
+            ),
+            (
+                b"/tm\x1b[201~p".as_slice(),
+                "Returned report",
+                b"\x1b\rF".as_slice(),
+                "F",
+            ),
+            (
+                b"/t\x1b[201~m".as_slice(),
+                "Catalog report",
+                b"\tT".as_slice(),
+                "T",
+            ),
+        ] {
+            master.write_all(b"\x15\x1b[200~").unwrap();
+            master.write_all(input).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
+            master.write_all(confirm).unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                &format!("/tmp/report.txt{suffix}"),
+            );
+            wait_for_fixture_record(
+                &mut master,
+                root.path(),
+                mode,
+                "selected-value",
+                "/tmp/report.txt",
+            );
+        }
+
+        master.write_all(b"\x15\x1b[200~/n\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog command");
+        master.write_all(b"\r").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Registered slash command ran",
+        );
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "selected-value",
+            "nested/status",
+        );
+    }
+}
+
 fn rewritten_autocomplete_default_edit_matches_pi_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -13971,6 +14084,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
         same_input_next_completes_current_line_commands_in_both_modes,
         same_input_next_preserves_a_single_catalog_slash_in_both_modes,
+        slash_catalog_next_keeps_absolute_paths_editable_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
         delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes,

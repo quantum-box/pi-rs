@@ -1,6 +1,6 @@
 //! Correlate background autocomplete calls with the draft that requested them.
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 
 use crossterm::event::{Event, KeyEvent};
@@ -253,7 +253,7 @@ enum FileCompletion {
 
 struct SuggestionFallback {
     reply: AutocompleteReply,
-    command: bool,
+    slash: SlashCompletion,
     file_completion: FileCompletion,
 }
 
@@ -365,15 +365,40 @@ fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
     (units == 0).then_some(line.len())
 }
 
-/// Native commands carry a leading slash. Pi's provider supplies bare names
-/// because its application step inserts the slash.
-fn pi_command_items(items: &mut [UiAutocompleteItem]) {
-    for item in items {
-        if let Some(name) = item.value.strip_prefix('/') {
-            item.value = name.to_owned();
+#[derive(Clone, Copy)]
+enum SlashCompletion {
+    None,
+    Commands,
+    Candidates,
+}
+
+fn multi_component_absolute_name(value: &str) -> Option<&str> {
+    value.strip_prefix('/').filter(|name| name.contains('/'))
+}
+
+impl SlashCompletion {
+    fn is_command(self, value: &str, nested_commands: &BTreeSet<String>) -> bool {
+        match self {
+            Self::None => false,
+            Self::Commands => true,
+            // Catalogs can contain absolute paths alongside command names.
+            Self::Candidates => multi_component_absolute_name(value)
+                .is_none_or(|name| nested_commands.contains(name)),
         }
-        let label = item.label.as_deref().unwrap_or(&item.value);
-        item.label = Some(label.strip_prefix('/').unwrap_or(label).to_owned());
+    }
+
+    /// Pi's provider supplies bare command names because apply inserts the slash.
+    fn for_provider(self, items: &mut [UiAutocompleteItem], nested_commands: &BTreeSet<String>) {
+        for item in items {
+            if !self.is_command(&item.value, nested_commands) {
+                continue;
+            }
+            if let Some(name) = item.value.strip_prefix('/') {
+                item.value = name.to_owned();
+            }
+            let label = item.label.as_deref().unwrap_or(&item.value);
+            item.label = Some(label.strip_prefix('/').unwrap_or(label).to_owned());
+        }
     }
 }
 
@@ -428,9 +453,10 @@ fn combined_edit_within(
     let item_closes_quote = item.value.ends_with('"');
     let end = (draft.cursor + usize::from(quoted && item_closes_quote && after.starts_with('"')))
         .min(visible.end);
-    let slash = prefix
-        .strip_prefix('/')
-        .is_some_and(|name| before_prefix.chars().all(pi_whitespace) && !name.contains('/'));
+    let slash = multi_component_absolute_name(&item.value).is_none()
+        && prefix
+            .strip_prefix('/')
+            .is_some_and(|name| before_prefix.chars().all(pi_whitespace) && !name.contains('/'));
     let directory = item.label.as_deref().unwrap_or(&item.value).ends_with('/');
     let attachment_space = prefix.starts_with('@') && !directory;
     let suffix = if slash || attachment_space { " " } else { "" };
@@ -452,6 +478,7 @@ fn combined_edit_within(
 
 #[derive(Default)]
 pub(super) struct DynamicAutocomplete {
+    pub(super) nested_commands: BTreeSet<String>,
     providers: Vec<AutocompleteCallback>,
     pending: Option<Pending>,
     cancelled: Option<Uuid>,
@@ -464,7 +491,7 @@ struct Menu {
     draft: AutocompleteDraft,
     prefix: String,
     application: DefaultApplication,
-    command: bool,
+    slash: SlashCompletion,
     has_native_files: bool,
 }
 
@@ -477,7 +504,7 @@ struct Pending {
     id: Uuid,
     call: AutocompleteCall,
     fallback: Option<AutocompleteReply>,
-    command: bool,
+    slash: SlashCompletion,
     file_completion: FileCompletion,
     refreshing_file_menu: bool,
     submit: Option<KeyEvent>,
@@ -570,8 +597,10 @@ impl DynamicAutocomplete {
             || self.menu.as_ref().is_some_and(|menu| menu.has_native_files)
     }
 
-    pub(super) fn submits_command(&self) -> bool {
-        self.menu.as_ref().is_some_and(|menu| menu.command)
+    pub(super) fn submits_command(&self, value: &str) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| menu.slash.is_command(value, &self.nested_commands))
     }
 
     pub(super) fn defer_submit(&mut self, key: KeyEvent) -> bool {
@@ -593,17 +622,15 @@ impl DynamicAutocomplete {
         worker: &mut Worker,
         call: AutocompleteCall,
         fallback: Option<AutocompleteReply>,
-        command: bool,
+        slash: SlashCompletion,
         file_completion: FileCompletion,
         delegated_commands: Option<AutocompleteReply>,
     ) -> bool {
         self.invalidate();
         let id = Uuid::new_v4();
         let mut provider_fallback = fallback.clone().or(delegated_commands);
-        if command
-            && let Some(AutocompleteReply::Suggestions { items, .. }) = &mut provider_fallback
-        {
-            pi_command_items(items);
+        if let Some(AutocompleteReply::Suggestions { items, .. }) = &mut provider_fallback {
+            slash.for_provider(items, &self.nested_commands);
         }
 
         if worker
@@ -620,7 +647,7 @@ impl DynamicAutocomplete {
             id,
             call,
             fallback,
-            command,
+            slash,
             file_completion,
             refreshing_file_menu: false,
             submit: None,
@@ -823,15 +850,12 @@ impl View {
         if !draft.valid() {
             return false;
         }
-        let (fallback, command, file_completion) = self
+        let (fallback, slash, file_completion) = self
             .suggestion_fallback(args, &self.editor, &draft.text, force, false)
-            .map_or((None, false, FileCompletion::None), |fallback| {
-                (
-                    Some(fallback.reply),
-                    fallback.command,
-                    fallback.file_completion,
-                )
-            });
+            .map_or(
+                (None, SlashCompletion::None, FileCompletion::None),
+                |fallback| (Some(fallback.reply), fallback.slash, fallback.file_completion),
+            );
         let call = AutocompleteCall::GetSuggestions { draft, force };
         // A wrapper can delegate to current-line commands even when the editor
         // has no native slash menu for this line.
@@ -849,7 +873,7 @@ impl View {
             worker,
             call,
             fallback,
-            command,
+            slash,
             file_completion,
             delegated_commands,
         );
@@ -876,11 +900,13 @@ impl View {
         if let Some((range, items)) =
             catalog_candidates(editor, &self.autocomplete_providers, force || slash)
         {
-            // A slash catalog stores the complete native spelling. Forward bare
-            // names through the combined provider, just like built-in commands.
             let prefix = draft_text[range].to_owned();
             return Some(SuggestionFallback {
-                command: slash && prefix.starts_with('/'),
+                slash: if slash && prefix.starts_with('/') {
+                    SlashCompletion::Candidates
+                } else {
+                    SlashCompletion::None
+                },
                 reply: AutocompleteReply::Suggestions { prefix, items },
                 file_completion: FileCompletion::None,
             });
@@ -903,7 +929,11 @@ impl View {
         };
         Some(SuggestionFallback {
             reply: AutocompleteReply::Suggestions { prefix, items },
-            command: slash,
+            slash: if slash {
+                SlashCompletion::Commands
+            } else {
+                SlashCompletion::None
+            },
             file_completion,
         })
     }
@@ -953,7 +983,7 @@ impl View {
             draft,
             prefix,
             application,
-            command,
+            slash,
             ..
         }) = self.dynamic_autocomplete.menu.take()
         else {
@@ -963,8 +993,11 @@ impl View {
             return true;
         }
         let mut provider_item = item.clone();
-        if command && matches!(application, DefaultApplication::Native(_)) {
-            pi_command_items(std::slice::from_mut(&mut provider_item));
+        if matches!(application, DefaultApplication::Native(_)) {
+            slash.for_provider(
+                std::slice::from_mut(&mut provider_item),
+                &self.dynamic_autocomplete.nested_commands,
+            );
         }
         let (fallback, file_completion) = match literal_prefix_range(&draft, &prefix) {
             Some(range) if at_file => {
@@ -999,7 +1032,7 @@ impl View {
                     item: provider_item,
                 },
                 fallback.clone(),
-                false,
+                SlashCompletion::None,
                 file_completion.clone(),
                 None,
             )
@@ -1061,10 +1094,10 @@ impl View {
                     (&delegated_editor, line)
                 };
                 let mut fallback = self.suggestion_fallback(args, editor, text, *force, true)?;
-                if fallback.command
-                    && let AutocompleteReply::Suggestions { items, .. } = &mut fallback.reply
-                {
-                    pi_command_items(items);
+                if let AutocompleteReply::Suggestions { items, .. } = &mut fallback.reply {
+                    fallback
+                        .slash
+                        .for_provider(items, &self.dynamic_autocomplete.nested_commands);
                 }
                 Some((
                     fallback.reply,
@@ -1169,10 +1202,12 @@ impl View {
                 } else {
                     None
                 };
-                let command = if native {
-                    pending.command
+                let slash = if native {
+                    pending.slash
+                } else if prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor]) {
+                    SlashCompletion::Candidates
                 } else {
-                    prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor])
+                    SlashCompletion::None
                 };
                 let range = native_range.clone().unwrap_or(draft.cursor..draft.cursor);
                 let native_rows = native_files
@@ -1189,7 +1224,7 @@ impl View {
                     } else {
                         DefaultApplication::Combined
                     },
-                    command,
+                    slash,
                     has_native_files: native_rows.contains(&true),
                 });
                 if force && items.len() == 1 {
@@ -1201,7 +1236,7 @@ impl View {
                         args.settings.autocomplete_max_visible(),
                         &native_rows,
                     );
-                    if !(native && command) {
+                    if !native || matches!(slash, SlashCompletion::None) {
                         picker.focus_completion(&prefix);
                     }
                     self.picker = Some(picker);
@@ -1235,7 +1270,7 @@ mod tests {
             id,
             call,
             fallback: None,
-            command: false,
+            slash: SlashCompletion::None,
             file_completion: FileCompletion::None,
             refreshing_file_menu: false,
             submit: None,
@@ -1324,7 +1359,7 @@ mod tests {
         let id = set_pending(&mut view, call);
         let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
         pending.fallback = Some(fallback.reply);
-        pending.command = fallback.command;
+        pending.slash = fallback.slash;
         pending.file_completion = fallback.file_completion;
         assert!(view.receive_dynamic_autocomplete(
             &args,
@@ -1361,7 +1396,7 @@ mod tests {
                 );
                 let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
                 pending.fallback = Some(fallback.reply);
-                pending.command = fallback.command;
+                pending.slash = fallback.slash;
                 pending.file_completion = fallback.file_completion;
                 assert!(view.receive_dynamic_autocomplete(
                     &args,
@@ -1965,7 +2000,7 @@ mod tests {
             false,
             true,
         );
-        assert!(!fallback.is_some_and(|result| result.command));
+        assert!(fallback.is_none_or(|result| matches!(result.slash, SlashCompletion::None)));
     }
 
     #[test]
@@ -2227,7 +2262,7 @@ mod tests {
             },
         );
         let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
-        pending.command = true;
+        pending.slash = SlashCompletion::Commands;
         pending.fallback = Some(AutocompleteReply::Suggestions {
             prefix: "/mo".into(),
             items: ["/skill:mo", "/model"]

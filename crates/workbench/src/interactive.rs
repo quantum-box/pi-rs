@@ -8107,6 +8107,11 @@ pub(super) async fn run(
                     dirty |= view.receive_transcript_extension_render(value);
                     continue;
                 }
+                if value["type"] == "autocomplete_nested_commands" {
+                    view.dynamic_autocomplete.nested_commands =
+                        serde_json::from_value(value["names"].take()).unwrap_or_default();
+                    continue;
+                }
                 if value["type"] == "autocomplete_fallback" {
                     view.reply_autocomplete_fallback(&args, active, &value)?;
                     continue;
@@ -9367,15 +9372,16 @@ pub(super) async fn run(
                                 view.llama.confirm(&mut view.picker, picker, action, id);
                                 continue;
                             }
-                            // A leading slash word opens the command-name menu.
-                            // File completions elsewhere can also start with "/".
-                            let submits_command =
-                                matches!(&selection, Selection::Completion { at_file: false, .. })
-                                    && if picker.is_extension_completion() {
-                                        view.dynamic_autocomplete.submits_command()
+                            let submits_command = match &selection {
+                                Selection::Completion { text, at_file: false, .. } => {
+                                    if picker.is_extension_completion() {
+                                        view.dynamic_autocomplete.submits_command(text)
                                     } else {
                                         autocomplete::native_slash_name(&view.editor)
-                                    };
+                                    }
+                                }
+                                _ => false,
+                            };
                             if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
                                     completion_submit_action = Some("app.message.followUp");
