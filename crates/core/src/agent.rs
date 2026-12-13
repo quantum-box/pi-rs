@@ -850,7 +850,8 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
 
 type InitialInput = (String, Vec<crate::ImageContent>);
 
-struct DriveStart {
+struct DriveStart<'a> {
+    migration_complete: &'a mut bool,
     input: Option<InitialInput>,
     force_request: bool,
     settled_previous_pass: bool,
@@ -1751,6 +1752,7 @@ impl<'agent> Agent<'agent> {
         };
         let mut settled_previous_pass = false;
         let mut in_process_continuation = false;
+        let mut migration_complete = false;
         let mut activity_head = session.head();
         loop {
             let continuing_activity = in_process_continuation && !start_new_activity;
@@ -1819,6 +1821,7 @@ impl<'agent> Agent<'agent> {
                             session,
                             run_id,
                             DriveStart {
+                                migration_complete: &mut migration_complete,
                                 input: effective_input.take(),
                                 force_request,
                                 settled_previous_pass,
@@ -2452,7 +2455,7 @@ impl<'agent> Agent<'agent> {
         &'run self,
         session: &'run mut Session,
         run_id: Uuid,
-        start: DriveStart,
+        start: DriveStart<'run>,
         followups: &'run mut mpsc::Receiver<T>,
         cancel: &'run CancellationToken,
         observer: &'run mut Observer<'run>,
@@ -2474,13 +2477,14 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        start: DriveStart,
+        start: DriveStart<'_>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
         let DriveStart {
+            migration_complete,
             input,
             force_request,
             settled_previous_pass,
@@ -2489,7 +2493,9 @@ impl<'agent> Agent<'agent> {
         } = start;
         let recovery = recover(session, observer);
         let mut states = match recovery {
-            Ok(()) if in_process_continuation => session.extension_states(),
+            // An error boundary can request another activity after migration
+            // failed. Only reuse state we have actually finished migrating.
+            Ok(()) if *migration_complete => session.extension_states(),
             Ok(()) => match self.migrate(session, observer) {
                 Ok(states) => states,
                 Err(error) => {
@@ -2529,6 +2535,7 @@ impl<'agent> Agent<'agent> {
             }
             Err(error) => return Err(error),
         };
+        *migration_complete = true;
         let mut state_record_count = session.records().len();
         if let Some((assistant_record, version)) =
             session.branch().iter().rev().find_map(|record| {

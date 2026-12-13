@@ -3085,6 +3085,12 @@ fn abort_during_migration_retains_an_accepted_image_prompt() {
 }
 
 #[cfg(unix)]
+#[test]
+fn rpc_image_continuation_cannot_bypass_failed_migration() {
+    shutdown_during_run_hook("migrate_error_continue", true);
+}
+
+#[cfg(unix)]
 fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3093,7 +3099,7 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let model = loopback_model_with_input(root, &["text", "image"]);
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
-    let migrating = matches!(hook, "migrate" | "migrate_error");
+    let migrating = hook.starts_with("migrate");
     let accepted = migrating || hook == "message_end";
     std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
@@ -3116,7 +3122,8 @@ result = None
 if request["type"] == "describe":
     result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
               "before_agent_start_hook":gate == "before_agent_start",
-              "lifecycle_hook":gate in ("agent_start", "migrate", "migrate_error"),
+              "lifecycle_hook":gate == "agent_start" or gate.startswith("migrate"),
+              "agent_before_settle_hook":gate == "migrate_error_continue",
               "message_lifecycle_hook":gate == "message_end",
               "input_hook":True}
 elif request["type"] == "input":
@@ -3135,9 +3142,17 @@ elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start
         wait_for_release("prompt")
 elif request["type"] == "migrate" and gate.startswith("migrate") and (root / "agent-start-returning").exists():
     wait_for_release("prompt")
-    if gate == "migrate_error":
+    if gate.startswith("migrate_error"):
+        if (root / "continuation-requested").exists():
+            (root / "migration-retried").touch()
         print(json.dumps({"version":1,"response":{"Err":"fixture migration failed"}}))
         sys.exit(0)
+elif request["type"] == "agent_before_settle":
+    assert request["event"]["outcome"] == "error"
+    (root / "continuation-requested").touch()
+    result = {"entries":[], "continue":True}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
 elif request["type"] == "message_lifecycle":
     event = request["event"]
     if event["type"] == "message_end" and event["message"]["role"] == "user_with_images":
@@ -3180,7 +3195,23 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert_eq!(event["type"], "agent_start", "{event}");
     }
 
-    if migrating {
+    if hook == "migrate_error_continue" {
+        std::fs::write(root.join("release"), "").unwrap();
+        loop {
+            let event = rpc.next();
+            assert_ne!(
+                event["type"], "request",
+                "model called after failed migration"
+            );
+            if event["type"] == "agent_settled" {
+                break;
+            }
+        }
+        assert!(root.join("continuation-requested").exists());
+        assert!(root.join("migration-retried").exists());
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+    } else if migrating {
         // Migration occupies the worker runtime. Send cancellation directly
         // and use the control reader as a barrier before releasing the hook.
         rpc.send(json!({"type":"abort","id":"abort"}));
