@@ -418,9 +418,11 @@ restores the branch model before checking the interrupted request's identity;
 queued trigger turns do not overtake an unresolved compaction recovery.
 Queued steering and other deferred context are held until interrupted
 compaction is resolved; an unresolved request leaves them queued.
-SDK recovery defers session-start callbacks until recovery succeeds; when
-extensions are registered it settles known and unconfirmed recovery usage using
-the restored model, then requires reconciliation before invoking them. An
+SDK recovery defers session-start callbacks until recovery succeeds. With
+extensions registered, it settles known and unconfirmed usage using the
+recorded route or restored model, then requires reconciliation before invoking
+callbacks. For an in-flight silent-overflow summary on a temporary trigger
+branch, it can settle usage and record the skip before callbacks run. An
 interrupted hard-overflow summary request is settled as unconfirmed before that
 reconciliation; it is never automatically resent.
 Public startup and prompt paths also reject an unresolved recovery before
@@ -7049,8 +7051,12 @@ runs B and C without restarting A. Abort, pre-delivery errors, and unresolved
 work retain their usual stop behavior. Startup resumes an undelivered trigger
 on its temporary branch with the same ID after cancellation or an interruption
 between its entry checkout and first run record. Recovery includes inputs saved
-on that branch during the handoff. A later checkout to one of those inputs
-honors the trigger's recorded delivery on that branch.
+on that branch during the handoff. If a child saved its reply before an
+automatic silent-overflow summary was interrupted, SDK resume checks the
+temporary branch's model against the request's recorded identity, settles the
+unconfirmed summary using its recorded route, and returns the saved reply.
+The selected branch is restored after recovery. A later checkout to one of
+those inputs honors the trigger's recorded delivery on that branch.
 Pending ordinary triggers remain local to their journal branch. Journal failures
 entering or restoring a handoff reach the caller, and reopen repairs the
 interrupted handoff. If the entry checkout failed to persist, reopening restores

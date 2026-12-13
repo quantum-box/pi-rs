@@ -6635,40 +6635,54 @@ impl AgentSession {
         .await
     }
     pub async fn resume(&mut self) -> Result<String> {
-        let (recovery, resumable_run) = {
+        let (recovery, resumable_run, handoff_recovery) = {
             let journal = self.journal_async().await;
-            (
-                crate::agent::resumable_compaction_run(&journal),
+            let recovery = crate::agent::resumable_compaction_run(&journal);
+            let resumable_run = journal
+                .pending_extension_boundary_run()
+                .or_else(|| journal.pending_before_agent_start_run());
+            let handoff_recovery = if let Some((run_id, _, _)) = &recovery {
                 journal
-                    .pending_extension_boundary_run()
-                    .or_else(|| journal.pending_before_agent_start_run()),
-            )
+                    .pending_tree_trigger_handoff()
+                    .and_then(|(marker, _)| {
+                        matches!(journal.records()[(marker - 1) as usize].event,
+                            crate::Event::TreeTriggerHandoff { run_id: trigger, .. }
+                                if trigger == *run_id)
+                        .then_some(*run_id)
+                    })
+            } else if resumable_run.is_none() {
+                crate::agent::pending_handoff_compaction_run(&journal)
+            } else {
+                None
+            };
+            (recovery, resumable_run, handoff_recovery)
         };
         let (_, startup_error, _) = self
             .start_with_fallback(
                 None,
                 false,
-                recovery.is_some() || resumable_run.is_some(),
+                recovery.is_some() || resumable_run.is_some() || handoff_recovery.is_some(),
                 None,
             )
             .await?;
         if let Some(error) = startup_error {
             return Err(error);
         }
-        if recovery.as_ref().is_some_and(|(_, model, _)| {
-            model.as_ref().is_some_and(|model| {
-                model.name != self.model_name
-                    || model
-                        .provider
-                        .as_ref()
-                        .is_some_and(|provider| self.model_provider.as_ref() != Some(provider))
-            })
-        }) {
-            return Err(Error::Session(
-                "pending compaction recovery requires its original model".into(),
-            ));
+        if let Some(run_id) = handoff_recovery {
+            // Startup restored the selection. The agent validates the
+            // recovery model after checking out the trigger's branch.
+            if crate::agent::pending_handoff_compaction_run(&*self.journal_async().await)
+                != Some(run_id)
+            {
+                return Err(Error::Session(
+                    "pending compaction recovery requires its original handoff".into(),
+                ));
+            }
+        } else if let Some((_, Some(model), _)) = recovery.as_ref() {
+            model.require_match(&self.model_name, self.model_provider.as_deref())?;
         }
         if let Some((run_id, _, _)) = recovery.as_ref()
+            && handoff_recovery.is_none()
             && !self.registry.extensions.is_empty()
         {
             let journal = self.journal_async().await;
@@ -6688,7 +6702,9 @@ impl AgentSession {
                     .into(),
             ));
         }
-        let run_id = recovery.map(|(run_id, _, _)| run_id).or(resumable_run);
+        let run_id = handoff_recovery
+            .or_else(|| recovery.map(|(run_id, _, _)| run_id))
+            .or(resumable_run);
         if run_id.is_none() {
             self.drain_idle_triggers().await?;
         }
@@ -19239,6 +19255,13 @@ mod tests {
 
     fn seed_settled_handoff(journal: &mut Session, unrelated: Option<Uuid>) -> (Uuid, u64) {
         journal.select_model("model-A", None).unwrap();
+        seed_settled_handoff_from_origin(journal, unrelated)
+    }
+
+    fn seed_settled_handoff_from_origin(
+        journal: &mut Session,
+        unrelated: Option<Uuid>,
+    ) -> (Uuid, u64) {
         journal
             .append_user_with_images("branch A".into(), vec![], None)
             .unwrap();
@@ -20006,6 +20029,263 @@ mod tests {
                 .iter()
                 .any(|record| record.id == sibling || record.id == selected)
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_handoff_compaction_requires_the_child_model() {
+        struct Router;
+
+        impl Extension for Router {
+            fn id(&self) -> &str {
+                "handoff-router"
+            }
+
+            fn virtual_models(&self) -> Vec<crate::VirtualModel> {
+                vec![crate::VirtualModel {
+                    info: crate::VirtualModelInfo {
+                        provider: "router".into(),
+                        id: "model-A".into(),
+                        name: "Model A".into(),
+                        thinking_levels: vec![],
+                        context_window: Some(1000),
+                    },
+                    router: Arc::new(Router),
+                }]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::VirtualModelRouter for Router {
+            async fn route(&self, _: crate::ModelRouteRequest<'_>) -> Result<crate::ModelRoute> {
+                Ok(crate::ModelRoute {
+                    target: crate::ModelRouteTarget {
+                        model: crate::ResolvedModelIdentity {
+                            provider: "fixture".into(),
+                            model: "physical-A".into(),
+                        },
+                        thinking_level: None,
+                    },
+                    state: None,
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct PhysicalModel {
+            calls: AtomicUsize,
+            summary_started: tokio::sync::Notify,
+            unconfirmed: Mutex<Vec<Uuid>>,
+            fail_settlement: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for PhysicalModel {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                assert_eq!(request.model, "physical-A");
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                let (answer, input_tokens) = match call {
+                    0 => ("parent answer", 10),
+                    1 => ("child answer", 1001),
+                    2 => {
+                        self.summary_started.notify_one();
+                        return std::future::pending().await;
+                    }
+                    _ => panic!("unexpected model request"),
+                };
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text(answer.into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(crate::Usage {
+                            input_tokens,
+                            output_tokens: 2,
+                        }),
+                    }),
+                ])))
+            }
+
+            async fn record_usage_with_metadata(
+                &self,
+                id: Uuid,
+                usage: &crate::UsageReport,
+                _: &crate::ModelMetadata,
+            ) -> Result<()> {
+                if matches!(usage, crate::UsageReport::Unconfirmed) {
+                    self.unconfirmed.lock().unwrap().push(id);
+                    if self.fail_settlement.swap(false, Ordering::SeqCst) {
+                        return Err(Error::Session("temporary settlement failure".into()));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let timeout = std::time::Duration::from_secs(3);
+        for (change_child_provider, fail_settlement) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+            journal
+                .select_provider_model_atomic("router", "model-A")
+                .unwrap();
+            journal
+                .append_user_with_images("older context".into(), vec![], None)
+                .unwrap();
+            journal
+                .append(crate::Event::Assistant {
+                    content: "older answer".into(),
+                    invocations: vec![],
+                    usage: None,
+                    request_id: None,
+                })
+                .unwrap();
+            let (parent, selected) = seed_settled_handoff_from_origin(&mut journal, None);
+            let physical = Arc::new(PhysicalModel {
+                fail_settlement: fail_settlement.into(),
+                ..PhysicalModel::default()
+            });
+            let mut catalog = crate::ModelCatalogBuilder::new();
+            catalog
+                .register("fixture", "physical-A", physical.clone())
+                .unwrap();
+            let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+                .provider_branch_model(
+                    "replacement",
+                    "model-A",
+                    Arc::new(NamedBranchModel("model-A")),
+                )
+                .unwrap()
+                .virtual_model_catalog(catalog.build())
+                .extension(Arc::new(Router))
+                .unwrap()
+                .extension(Arc::new(TriggerFromLifecycle {
+                    settled: true,
+                    fired: false.into(),
+                }))
+                .unwrap()
+                .limits(Limits {
+                    model_requests: 2,
+                    output_tokens_per_request: 16,
+                    context_window: Some(1000),
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: None,
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                })
+                .build(journal)
+                .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            platform_time::timeout(timeout, async {
+                tokio::select! {
+                    result = Box::pin(session.start()) => panic!("expected pending summary, got {result:?}"),
+                    _ = physical.summary_started.notified() => {}
+                }
+            })
+            .await
+            .unwrap();
+
+            let (child, summary) = {
+                let mut journal = session.journal().unwrap();
+                let (child, model, completed) =
+                    crate::agent::resumable_compaction_run(&journal).unwrap();
+                assert_ne!(child, parent);
+                assert!(!completed);
+                let model = model.unwrap();
+                assert_eq!(model.name, "model-A");
+                assert_eq!(model.provider.as_deref(), Some("router"));
+                assert!(journal.pending_tree_trigger_handoff().is_some());
+                let summary = journal
+                    .branch()
+                    .iter()
+                    .rev()
+                    .find_map(|record| match &record.event {
+                        crate::Event::ModelRequested {
+                            request_id: Some(id),
+                            model,
+                            ..
+                        } if record.run_id == Some(child) && model == "physical-A" => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(journal.branch().iter().any(|record| {
+                    record.run_id == Some(child)
+                        && matches!(&record.event, crate::Event::Assistant { content, .. }
+                            if content == "child answer")
+                }));
+                if change_child_provider {
+                    journal
+                        .select_provider_model_atomic("replacement", "model-A")
+                        .unwrap();
+                }
+                (child, summary)
+            };
+
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: parent,
+                    aborted: false,
+                }
+            );
+            if fail_settlement {
+                let result = platform_time::timeout(timeout, session.resume())
+                    .await
+                    .unwrap();
+                assert!(matches!(result, Err(Error::Session(message))
+                    if message == "temporary settlement failure"));
+                assert_eq!(session.journal().unwrap().head(), selected);
+                assert_eq!(
+                    settlements.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty)
+                );
+            }
+            let result = platform_time::timeout(timeout, session.resume())
+                .await
+                .unwrap();
+            if change_child_provider {
+                assert!(matches!(result, Err(Error::Session(message))
+                    if message == "pending compaction recovery requires its original model"));
+                assert!(physical.unconfirmed.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(result.unwrap(), "child answer");
+                assert_eq!(
+                    *physical.unconfirmed.lock().unwrap(),
+                    vec![summary; if fail_settlement { 2 } else { 1 }],
+                );
+                assert_eq!(
+                    settlements.try_recv().unwrap(),
+                    RunSettlement {
+                        run_id: child,
+                        aborted: false,
+                    }
+                );
+            }
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert_eq!(physical.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(session.model_name(), "model-B");
+            {
+                let journal = session.journal().unwrap();
+                assert_eq!(journal.head(), selected);
+                assert!(journal.pending_tree_trigger_handoff().is_none());
+                let skipped = journal.records().iter().find(|record| {
+                    matches!(&record.event, crate::Event::SourceEntry { format, .. }
+                        if format == "pi-rs:silent-overflow-skipped-v1")
+                });
+                if change_child_provider {
+                    assert!(skipped.is_none());
+                } else {
+                    assert_eq!(skipped.unwrap().run_id, Some(child));
+                    assert!(journal.pending_custom_trigger().is_none());
+                }
+            }
+            if !change_child_provider {
+                assert_eq!(session.prompt("selected branch").await.unwrap(), "model-B");
+            }
+        }
     }
 
     #[tokio::test]

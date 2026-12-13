@@ -761,6 +761,63 @@ impl<'agent> Agent<'agent> {
             .await
     }
 
+    async fn prepare_handoff_compaction_recovery<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+        followups: &mut mpsc::Receiver<T>,
+    ) -> Result<bool> {
+        let Some((pending, model, _)) = resumable_compaction_run(session) else {
+            return Ok(false);
+        };
+        if pending != run_id {
+            return Err(Error::Session(
+                "pending compaction recovery must be resumed before starting another run".into(),
+            ));
+        }
+        if let Some(model) = model {
+            model.require_match(self.model_name, session.model_provider())?;
+        }
+        if self.registry.extensions.is_empty() {
+            return Ok(false);
+        }
+
+        let branch = session.branch();
+        let epoch = overflow_recovery_epoch(&branch, run_id);
+        let interrupted_silent_summary = last_overflow_recovery_marker(epoch, run_id)
+            .is_some_and(|marker| {
+                matches!(&epoch[marker].event, Event::SourceEntry { format, entry }
+                    if format == "pi-rs:silent-overflow"
+                        && entry["requestId"].as_str().is_some_and(|id| Uuid::parse_str(id).is_ok()))
+                    && epoch[marker + 1..]
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.run_id == Some(run_id)
+                                && matches!(record.event,
+                                    Event::ModelRequested { .. } | Event::ModelFinished { .. })
+                        })
+                        .is_some_and(|record| {
+                            matches!(record.event, Event::ModelRequested { request_id: Some(_), .. })
+                        })
+            });
+        if interrupted_silent_summary {
+            // The reply is already saved. Account for the ambiguous request
+            // and record the skip before any extension sees the resumed run.
+            let states = session.extension_states();
+            self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups)
+                .await?;
+            return Ok(true);
+        }
+
+        self.settle_recovery_before_hooks(session, run_id).await?;
+        Err(Error::Session(
+            "pending compaction recovery requires reconciliation after extensions changed".into(),
+        ))
+    }
+
     fn settle_recorded_recovery<'a>(
         &'a self,
         session: &Session,
@@ -1203,8 +1260,11 @@ impl<'agent> Agent<'agent> {
                 observer,
                 tool_call_sink,
                 &mut completion,
+                handoff.is_some() && run_events.is_some(),
             )
             .await;
+        let handoff_recovery_pending =
+            handoff.is_some() && result.is_err() && resumable_compaction_run(session).is_some();
         drop(activity);
         session.set_run_id(None);
         let publication = completion.settlement_to_publish();
@@ -1237,6 +1297,7 @@ impl<'agent> Agent<'agent> {
         });
         // A run-wide abort leaves any callback-triggered work queued.
         while handoff_restored
+            && !handoff_recovery_pending
             && !cancel.is_cancelled()
             && ensure_settled(session.operations()).is_ok()
             && !(result.is_err() && resumable_compaction_run(session).is_some())
@@ -1327,8 +1388,12 @@ impl<'agent> Agent<'agent> {
                     observer,
                     tool_call_sink,
                     &mut completion,
+                    handoff.is_some() && run_events.is_some(),
                 )
                 .await;
+            let trigger_recovery_pending = handoff.is_some()
+                && trigger_result.is_err()
+                && resumable_compaction_run(session).is_some();
             drop(activity);
             session.set_run_id(None);
             let publication = completion.settlement_to_publish();
@@ -1358,6 +1423,9 @@ impl<'agent> Agent<'agent> {
                 error: trigger_error.as_deref(),
             });
             restoration?;
+            if trigger_recovery_pending {
+                return trigger_result;
+            }
             if trigger_result.is_err() {
                 // A settled provider failure consumes this trigger. Finish its
                 // handoff FIFO without retrying it or bypassing a fatal error.
@@ -1393,12 +1461,19 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
         completion: &mut RunCompletion,
+        sdk_handoff: bool,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
             dispatch_agent_before_settle, has_activity_queue, recover_agent_before_settle,
         };
 
+        let recovered_handoff_compaction =
+            sdk_handoff
+                && Box::pin(self.prepare_handoff_compaction_recovery(
+                    session, run_id, cancel, observer, followups,
+                ))
+                .await?;
         let recovered = if session.pending_extension_boundary_run() == Some(run_id) {
             recover_agent_before_settle(session, run_id, observer)?
         } else {
@@ -1451,6 +1526,7 @@ impl<'agent> Agent<'agent> {
         // turn. Conversely, resume() can finish a saved turn with a fresh ID.
         let can_replay = effective_input.is_none()
             && recovered.is_none()
+            && !recovered_handoff_compaction
             && branch
                 .iter()
                 .rev()
@@ -8263,7 +8339,10 @@ fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usi
     })
 }
 
-fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&'a Record] {
+fn overflow_recovery_epoch<'a, 'record>(
+    branch: &'a [&'record Record],
+    run_id: Uuid,
+) -> &'a [&'record Record] {
     let start = branch
         .iter()
         .rposition(|record| {
@@ -8416,6 +8495,22 @@ pub(crate) struct CompactionRecoveryModel {
     pub(crate) provider: Option<String>,
 }
 
+impl CompactionRecoveryModel {
+    pub(crate) fn require_match(&self, name: &str, provider: Option<&str>) -> Result<()> {
+        if self.name != name
+            || self
+                .provider
+                .as_deref()
+                .is_some_and(|original| Some(original) != provider)
+        {
+            return Err(Error::Session(
+                "pending compaction recovery requires its original model".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn compaction_recovery_model(
     branch: &[&Record],
     id: Option<Uuid>,
@@ -8434,24 +8529,50 @@ fn compaction_recovery_model(
     }
 }
 
-// Recover only an unfinished marker on the current branch's latest run.
-// A started request may be ambiguous even when no completed summary exists.
 pub(crate) fn resumable_compaction_run(
     session: &Session,
 ) -> Option<(Uuid, Option<CompactionRecoveryModel>, bool)> {
-    let branch = session.branch();
+    let pending = compaction_recovery_on_branch(&session.branch())?;
+    let completed = pending.summary_model.is_some_and(|physical| {
+        ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"]
+            .iter()
+            .any(|marker| {
+                completed_overflow_summary(session, pending.run_id, marker, physical).is_some()
+            })
+    });
+    Some((pending.run_id, pending.model, completed))
+}
+
+pub(crate) fn pending_handoff_compaction_run(session: &Session) -> Option<Uuid> {
+    let run_id = session.pending_custom_trigger()?;
+    let target = session.tree_trigger_handoff_target(run_id)?;
+    let branch = session.path(target);
+    (compaction_recovery_on_branch(&branch)?.run_id == run_id).then_some(run_id)
+}
+
+struct PendingCompactionRecovery<'a> {
+    run_id: Uuid,
+    model: Option<CompactionRecoveryModel>,
+    summary_model: Option<&'a str>,
+}
+
+// Recover only an unfinished marker on the branch's latest run.
+// A started request may be ambiguous even when no completed summary exists.
+fn compaction_recovery_on_branch<'a>(
+    branch: &[&'a Record],
+) -> Option<PendingCompactionRecovery<'a>> {
     let run_id = branch.iter().rev().find_map(|record| {
         matches!(record.event, Event::Run { .. })
             .then_some(record.run_id)
             .flatten()
     })?;
-    let epoch = overflow_recovery_epoch(&branch, run_id);
+    let epoch = overflow_recovery_epoch(branch, run_id);
     let Some(marker) = last_overflow_recovery_marker(epoch, run_id) else {
-        let request_id = overflow_recovery_state(session, run_id)
+        let request_id = overflow_recovery_state_on_branch(branch, run_id)
             .filter(|state| !state.compacted)
             .map(|state| state.request_id)
             .or_else(|| {
-                pending_reply(session, run_id).and_then(|(id, metadata, _, _)| {
+                pending_reply_on_branch(branch, run_id).and_then(|(id, metadata, _, _)| {
                     (metadata.finish_reason.as_deref() == Some("length")).then_some(id)
                 })
             })?;
@@ -8460,10 +8581,14 @@ pub(crate) fn resumable_compaction_run(
                 request_id: Some(id),
                 model,
                 ..
-            } if *id == request_id => Some(compaction_recovery_model(&branch, Some(*id), model)),
+            } if *id == request_id => Some(compaction_recovery_model(branch, Some(*id), model)),
             _ => None,
         });
-        return Some((run_id, model, false));
+        return Some(PendingCompactionRecovery {
+            run_id,
+            model,
+            summary_model: None,
+        });
     };
     let following = &epoch[marker + 1..];
     if overflow_recovery_ended(epoch[marker], following) {
@@ -8482,19 +8607,20 @@ pub(crate) fn resumable_compaction_run(
     }) {
         return None;
     }
-    let request = following.iter().find_map(|record| match &record.event {
-        Event::ModelRequested {
-            model, request_id, ..
-        } if record.run_id == Some(run_id) => Some((*request_id, model.as_str())),
-        _ => None,
-    });
-    let completed = request.is_some_and(|(_, physical)| {
-        ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"]
-            .iter()
-            .any(|marker| completed_overflow_summary(session, run_id, marker, physical).is_some())
-    });
-    let model = request.map(|(id, physical)| compaction_recovery_model(&branch, id, physical));
-    Some((run_id, model, completed))
+    let request = following
+        .iter()
+        .copied()
+        .find_map(|record| match &record.event {
+            Event::ModelRequested {
+                model, request_id, ..
+            } if record.run_id == Some(run_id) => Some((*request_id, model.as_str())),
+            _ => None,
+        });
+    Some(PendingCompactionRecovery {
+        run_id,
+        model: request.map(|(id, physical)| compaction_recovery_model(branch, id, physical)),
+        summary_model: request.map(|(_, physical)| physical),
+    })
 }
 
 fn completed_overflow_summary(
@@ -8671,8 +8797,14 @@ fn completed_overflow_summary(
 }
 
 fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRecoveryState> {
-    let full_branch = session.branch();
-    let branch = overflow_recovery_epoch(&full_branch, run_id);
+    overflow_recovery_state_on_branch(&session.branch(), run_id)
+}
+
+fn overflow_recovery_state_on_branch(
+    full_branch: &[&Record],
+    run_id: Uuid,
+) -> Option<OverflowRecoveryState> {
+    let branch = overflow_recovery_epoch(full_branch, run_id);
     if let Some((marker_index, marker)) = branch.iter().enumerate().rev().find(|(_, record)| {
         record.run_id == Some(run_id)
             && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery")
@@ -10150,9 +10282,15 @@ fn pending_reply(
     session: &Session,
     run_id: Uuid,
 ) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
-    for record in session
-        .branch()
-        .into_iter()
+    pending_reply_on_branch(&session.branch(), run_id)
+}
+
+fn pending_reply_on_branch(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
+    for record in branch
+        .iter()
         .rev()
         .filter(|record| record.run_id == Some(run_id))
     {
