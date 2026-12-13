@@ -2490,7 +2490,22 @@ impl<'agent> Agent<'agent> {
         let recovery = recover(session, observer);
         let mut states = match recovery {
             Ok(()) if in_process_continuation => session.extension_states(),
-            Ok(()) => self.migrate(session, observer)?,
+            Ok(()) => match self.migrate(session, observer) {
+                Ok(states) => states,
+                Err(error) => {
+                    // A host may already have acknowledged this image prompt.
+                    // Keep it in the transcript even when migration fails before
+                    // the normal delivery point. Do not dispatch a model turn.
+                    if let Some((content, images)) = input
+                        && !images.is_empty()
+                    {
+                        let event = Session::user_input_event(content, images, Some(run_id))?;
+                        let event = self.edit_input_event(session, event, observer).await;
+                        commit(session, event, observer)?;
+                    }
+                    return Err(error);
+                }
+            },
             Err(Error::PendingOperation(_)) => {
                 if let Some((invocation, _)) =
                     session

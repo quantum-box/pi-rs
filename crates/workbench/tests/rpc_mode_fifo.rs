@@ -3081,6 +3081,7 @@ fn shutdown_retains_an_accepted_image_prompt() {
 #[test]
 fn abort_during_migration_retains_an_accepted_image_prompt() {
     shutdown_during_run_hook("migrate", true);
+    shutdown_during_run_hook("migrate_error", true);
 }
 
 #[cfg(unix)]
@@ -3092,7 +3093,8 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let model = loopback_model_with_input(root, &["text", "image"]);
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
-    let accepted = matches!(hook, "migrate" | "message_end");
+    let migrating = matches!(hook, "migrate" | "migrate_error");
+    let accepted = migrating || hook == "message_end";
     std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
         &script,
@@ -3114,7 +3116,7 @@ result = None
 if request["type"] == "describe":
     result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
               "before_agent_start_hook":gate == "before_agent_start",
-              "lifecycle_hook":gate in ("agent_start", "migrate"),
+              "lifecycle_hook":gate in ("agent_start", "migrate", "migrate_error"),
               "message_lifecycle_hook":gate == "message_end",
               "input_hook":True}
 elif request["type"] == "input":
@@ -3127,12 +3129,15 @@ elif request["type"] == "before_agent_start":
     wait_for_release("prompt")
     result = {}
 elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start":
-    if gate == "migrate":
+    if gate.startswith("migrate"):
         (root / "agent-start-returning").touch()
     else:
         wait_for_release("prompt")
-elif request["type"] == "migrate" and gate == "migrate" and (root / "agent-start-returning").exists():
+elif request["type"] == "migrate" and gate.startswith("migrate") and (root / "agent-start-returning").exists():
     wait_for_release("prompt")
+    if gate == "migrate_error":
+        print(json.dumps({"version":1,"response":{"Err":"fixture migration failed"}}))
+        sys.exit(0)
 elif request["type"] == "message_lifecycle":
     event = request["event"]
     if event["type"] == "message_end" and event["message"]["role"] == "user_with_images":
@@ -3175,53 +3180,65 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert_eq!(event["type"], "agent_start", "{event}");
     }
 
-    // Keep a separate input response pending so shutdown stays in its grace
-    // period while the worker processes the barrier and the gated callbacks.
-    rpc.send(json!({"type":"steer","id":"steer","message":"hold shutdown grace"}));
-    wait_for_callback_file(root, "steer", "steer-entered", Duration::from_secs(20));
-    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    if accepted {
-        // Cancel the accepted run explicitly while its callback is held.
+    if migrating {
+        // Migration occupies the worker runtime. Send cancellation directly
+        // and use the control reader as a barrier before releasing the hook.
         rpc.send(json!({"type":"abort","id":"abort"}));
-    }
-    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
-    let mut prompt_seen = accepted;
-    let mut steer_seen = false;
-    let mut abort_seen = !accepted;
-    loop {
-        let event = rpc.next();
-        assert_ne!(event["type"], "agent_start", "{event}");
-        if event["type"] != "response" {
-            continue;
+        rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+        assert_eq!(rpc.response("barrier")["success"], true);
+        std::fs::write(root.join("release"), "").unwrap();
+        assert_eq!(rpc.response("abort")["success"], true);
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+    } else {
+        // Keep a separate input response pending so shutdown stays in its grace
+        // period while the worker processes the barrier and the gated callbacks.
+        rpc.send(json!({"type":"steer","id":"steer","message":"hold shutdown grace"}));
+        wait_for_callback_file(root, "steer", "steer-entered", Duration::from_secs(20));
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        if accepted {
+            // Cancel the accepted run explicitly while its callback is held.
+            rpc.send(json!({"type":"abort","id":"abort"}));
         }
-        match event["id"].as_str() {
-            Some("barrier") => {
-                assert_eq!(event["success"], true, "{event}");
-                std::fs::write(root.join("release"), "").unwrap();
+        rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+        let mut prompt_seen = accepted;
+        let mut steer_seen = false;
+        let mut abort_seen = !accepted;
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "agent_start", "{event}");
+            if event["type"] != "response" {
+                continue;
             }
-            Some("prompt") => {
-                assert!(!prompt_seen, "{event}");
-                assert_eq!(event["success"], false, "{event}");
-                assert!(
-                    event["error"].as_str().unwrap().contains("cancel"),
-                    "{event}"
-                );
-                prompt_seen = true;
+            match event["id"].as_str() {
+                Some("barrier") => {
+                    assert_eq!(event["success"], true, "{event}");
+                    std::fs::write(root.join("release"), "").unwrap();
+                }
+                Some("prompt") => {
+                    assert!(!prompt_seen, "{event}");
+                    assert_eq!(event["success"], false, "{event}");
+                    assert!(
+                        event["error"].as_str().unwrap().contains("cancel"),
+                        "{event}"
+                    );
+                    prompt_seen = true;
+                }
+                Some("steer") => {
+                    assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                    steer_seen = true;
+                }
+                Some("abort") => {
+                    assert_eq!(event["success"], true, "{event}");
+                    abort_seen = true;
+                }
+                Some("shutdown") => {
+                    assert!(prompt_seen && steer_seen && abort_seen, "{event}");
+                    assert_eq!(event["success"], true, "{event}");
+                    break;
+                }
+                _ => panic!("unexpected response during shutdown: {event}"),
             }
-            Some("steer") => {
-                assert_eq!(event["data"]["disposition"], "handled", "{event}");
-                steer_seen = true;
-            }
-            Some("abort") => {
-                assert_eq!(event["success"], true, "{event}");
-                abort_seen = true;
-            }
-            Some("shutdown") => {
-                assert!(prompt_seen && steer_seen && abort_seen, "{event}");
-                assert_eq!(event["success"], true, "{event}");
-                break;
-            }
-            _ => panic!("unexpected response during shutdown: {event}"),
         }
     }
     assert!(rpc.child.wait().unwrap().success());
@@ -3254,7 +3271,11 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
     let messages = request["messages"].to_string();
     assert!(messages.contains("next prompt"), "{request}");
-    assert_eq!(messages.contains("gated prompt"), accepted, "{request}");
+    assert_eq!(
+        messages.matches("gated prompt").count(),
+        usize::from(accepted),
+        "{request}"
+    );
     assert_eq!(messages.contains("image_url"), accepted, "{request}");
     while resumed.next()["type"] != "agent_settled" {}
     resumed.send(json!({"type":"shutdown","id":"shutdown"}));

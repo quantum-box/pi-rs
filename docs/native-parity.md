@@ -904,6 +904,9 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+An image prompt acknowledged as started remains in the conversation if
+extension migration fails, including when cancellation arrives during migration.
+
 When resuming multiple queued image prompts, RPC emits each message's start
 and end in queue order after `agent_start`, with one `turn_start` for the group.
 
