@@ -1,8 +1,8 @@
 //! Rendered editor rows mapped back to the original UTF-8 byte positions.
 use std::ops::Range;
 
+use super::cell_width::{grapheme_width, text_width};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 pub struct Layout {
     rows: Vec<Range<usize>>,
@@ -18,7 +18,7 @@ impl Layout {
             let mut opportunity = None;
             let mut glyphs = line.grapheme_indices(true).peekable();
             while let Some((index, glyph)) = glyphs.next() {
-                let size = display_width(glyph);
+                let size = editor_grapheme_width(glyph);
                 if used + size > width && start < index {
                     let (end, preceding) = opportunity
                         .filter(|(_, preceding)| used - preceding + size <= width)
@@ -65,7 +65,7 @@ impl Layout {
         let mut used = 0;
         let mut cursor = range.start;
         for (offset, glyph) in text[range.clone()].grapheme_indices(true) {
-            used += display_width(glyph);
+            used += editor_grapheme_width(glyph);
             let end = range.start + offset + glyph.len();
             if used > column || (wraps && end == range.end) {
                 break;
@@ -89,12 +89,20 @@ impl Layout {
     }
 }
 
+fn editor_grapheme_width(glyph: &str) -> usize {
+    if glyph == "\t" {
+        4
+    } else {
+        grapheme_width(glyph)
+    }
+}
+
 fn display_width(text: &str) -> usize {
     if text.contains('\t') {
-        return text.split('\t').map(UnicodeWidthStr::width).sum::<usize>()
+        return text.split('\t').map(text_width).sum::<usize>()
             + text.bytes().filter(|byte| *byte == b'\t').count() * 4;
     }
-    text.width()
+    text_width(text)
 }
 
 fn cjk(glyph: &str) -> bool {
@@ -104,6 +112,29 @@ fn cjk(glyph: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regional_indicator_width_keeps_wrap_and_cursor_in_sync() {
+        for text in ["A🇯B", "A🇯🇵B"] {
+            let before_b = text.find('B').unwrap();
+            let layout = Layout::new(text, 3);
+            assert_eq!(
+                layout.visible(text, 0, 2).collect::<Vec<_>>(),
+                [&text[..before_b], "B"],
+            );
+            assert_eq!(layout.row(before_b), 1);
+
+            let layout = Layout::new(text, 4);
+            assert_eq!(layout.column(text, 0, before_b), 3);
+            assert_eq!(layout.cursor_at(text, 0, 2), 1);
+            assert_eq!(layout.cursor_at(text, 0, 3), before_b);
+        }
+
+        let text = "\tж\u{483}界·";
+        let layout = Layout::new(text, 8);
+        assert_eq!(layout.len(), 1);
+        assert_eq!(layout.column(text, 0, text.len()), 8);
+    }
 
     #[test]
     fn wraps_at_words_and_keeps_utf8_cursor_positions_in_the_visual_row() {

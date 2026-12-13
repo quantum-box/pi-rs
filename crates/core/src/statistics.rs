@@ -16,11 +16,17 @@ pub struct SessionStats {
     pub cost: Option<f64>,
 }
 impl SessionStats {
-    fn add_usage(&mut self, usage: crate::Usage, metadata: Option<&crate::ModelMetadata>) {
+    fn add_usage(
+        &mut self,
+        usage: crate::Usage,
+        metadata: Option<&crate::ModelMetadata>,
+        recovered_cost: Option<f64>,
+    ) {
         self.tokens.add(usage, metadata);
         let cost = metadata
             .and_then(|metadata| metadata.cost_usd.as_ref())
             .and_then(serde_json::Number::as_f64)
+            .or(recovered_cost)
             .filter(|cost| cost.is_finite() && *cost >= 0.0);
         self.cost = self
             .cost
@@ -63,23 +69,25 @@ impl TokenTotals {
     }
 }
 
-/// Durable session totals include branches and compacted history, as Pi does.
-fn statistics(session: &Session) -> SessionStats {
-    let records = session.records();
+fn statistics<'a>(
+    session: &Session,
+    records: impl Iterator<Item = &'a crate::Record> + Clone,
+    selected_branch: bool,
+) -> SessionStats {
     let measured: std::collections::BTreeMap<_, _> = records
-        .iter()
+        .clone()
         .filter_map(|record| match &record.event {
             Event::ModelFinished {
                 request_id,
                 usage: crate::UsageReport::Measured { usage },
                 metadata,
                 ..
-            } => Some((*request_id, (*usage, metadata))),
+            } => Some((*request_id, (*usage, metadata, record))),
             _ => None,
         })
         .collect();
     let nested: std::collections::BTreeSet<_> = records
-        .iter()
+        .clone()
         .filter_map(|record| match &record.event {
             Event::ToolPlanned { invocation, .. } => Some(invocation.operation_id),
             _ => None,
@@ -91,8 +99,23 @@ fn statistics(session: &Session) -> SessionStats {
         cost: Some(0.0),
         ..SessionStats::default()
     };
-    for (usage, metadata) in measured.values() {
-        stats.add_usage(*usage, Some(metadata));
+    let legacy_costs: std::collections::BTreeMap<_, _> = measured
+        .iter()
+        .filter(|(_, (_, metadata, _))| metadata.cost_usd.is_none())
+        .filter_map(|(id, (_, _, record))| {
+            crate::pi_import::legacy_imported_completion_cost(session, record)
+                .map(|cost| (id, cost))
+        })
+        .collect();
+    let legacy_sources = legacy_costs.values().map(|(source, _)| *source).collect();
+    let verified = (!legacy_costs.is_empty())
+        .then(|| crate::pi_import::validate_conversions(session, &legacy_sources).ok())
+        .flatten();
+    for (id, (usage, metadata, _)) in &measured {
+        let recovered_cost = legacy_costs.get(id).and_then(|(source, cost)| {
+            (verified.as_ref()?.get(source).copied()? > 0).then_some(*cost)
+        });
+        stats.add_usage(*usage, Some(metadata), recovered_cost);
     }
     let mut pending_summary = None;
     for record in records {
@@ -113,7 +136,7 @@ fn statistics(session: &Session) -> SessionStats {
                 if let Some(usage) = usage
                     && request_id.is_none_or(|id| !measured.contains_key(&id))
                 {
-                    stats.add_usage(*usage, None);
+                    stats.add_usage(*usage, None, None);
                 }
                 pending_summary = None;
             }
@@ -142,17 +165,29 @@ fn statistics(session: &Session) -> SessionStats {
             Event::CacheWarm {
                 usage, metadata, ..
             } => {
-                stats.add_usage(*usage, Some(metadata));
+                stats.add_usage(*usage, Some(metadata), None);
             }
             Event::Compacted { .. } | Event::BranchSummary { .. } => {
-                if let Some((usage, details)) = record.summary_usage(records) {
+                // An unlinked, physically adjacent completion can be from an
+                // unrelated branch. Explicit summary metadata still works
+                // when the actual summary request ran on the abandoned branch.
+                let lookup = if selected_branch && record.parent != record.id.checked_sub(1) {
+                    &[][..]
+                } else {
+                    session.records()
+                };
+                if let Some((usage, details)) = record.summary_usage(lookup) {
                     let counted = details
                         .as_ref()
                         .map_or(Some(usage) == pending_summary, |details| {
                             measured.contains_key(&details.request_id)
                         });
                     if !counted {
-                        stats.add_usage(usage, details.as_ref().map(|details| &details.metadata));
+                        stats.add_usage(
+                            usage,
+                            details.as_ref().map(|details| &details.metadata),
+                            None,
+                        );
                     }
                 }
                 pending_summary = None;
@@ -172,8 +207,14 @@ pub struct ContextUsage {
 }
 
 impl Session {
+    /// Durable totals across all branches and compacted history, as in Pi.
     pub fn statistics(&self) -> SessionStats {
-        statistics(self)
+        statistics(self, self.records().iter(), false)
+    }
+
+    /// Totals for the selected branch, including its compacted history.
+    pub fn branch_statistics(&self) -> SessionStats {
+        statistics(self, self.branch().into_iter(), true)
     }
 
     /// Current branch usage for a known context window. Zero means unknown.
@@ -256,6 +297,64 @@ impl Session {
 mod tests {
     use super::*;
     use crate::{ContextContent, MemoryStore, Usage};
+
+    #[test]
+    fn branch_totals_only_reuse_a_sibling_completion_with_summary_metadata() {
+        for has_summary_metadata in [false, true] {
+            let mut session = Session::with_store(MemoryStore::default()).unwrap();
+            let target = session.head();
+            session
+                .append_user_with_images("sibling".into(), vec![], None)
+                .unwrap();
+            let from = session.head();
+            let request_id = uuid::Uuid::new_v4();
+            let usage = Usage {
+                input_tokens: 10,
+                output_tokens: 4,
+            };
+            let metadata = crate::ModelMetadata {
+                cost_usd: serde_json::Number::from_f64(0.5),
+                cached_input_tokens: Some(3),
+                ..Default::default()
+            };
+            session
+                .append(Event::ModelFinished {
+                    request_id,
+                    metadata: metadata.clone(),
+                    usage: crate::UsageReport::Measured { usage },
+                    failure: None,
+                    partial: String::new(),
+                    reply: None,
+                })
+                .unwrap();
+            session
+                .append(Event::BranchSummary {
+                    summary: "Summary".into(),
+                    fallback_model: None,
+                    extension_summary: None,
+                    from: Some(from),
+                    target: Some(target),
+                    usage: Some(usage),
+                    usage_metadata: has_summary_metadata.then(|| {
+                        Box::new(crate::SummaryUsageMetadata {
+                            request_id,
+                            metadata,
+                        })
+                    }),
+                    read_files: vec![],
+                    modified_files: vec![],
+                })
+                .unwrap();
+            let branch = session.branch_statistics();
+            assert_eq!(branch.tokens.total, 14);
+            assert_eq!(
+                branch.tokens.cache_read,
+                if has_summary_metadata { 3 } else { 0 }
+            );
+            assert_eq!(branch.cost, has_summary_metadata.then_some(0.5));
+            assert_eq!(session.statistics().cost, Some(0.5));
+        }
+    }
 
     fn assistant(
         session: &mut Session,
