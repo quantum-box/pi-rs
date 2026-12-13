@@ -4755,6 +4755,7 @@ mod tests {
                 [
                     "web-search",
                     "web__search",
+                    "mcpdocs__status",
                     "mcp__docs__list",
                     "mcp__docs__list_users",
                     "mcp__docs__v2__up_date",
@@ -4805,6 +4806,7 @@ mod tests {
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
                     () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
+                    () => tools.mcp.docs.V2Update, () => tools.mcp__docs.V2Update,
                     () => tools.mcp.Lab.Info, () => tools.mcp.docs__v2.Update,
                     () => tools.MCP__Docs__V2.Update, () => tools.mcp.docs__v2__Update,
                 ]) {
