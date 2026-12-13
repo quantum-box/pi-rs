@@ -841,8 +841,27 @@ async fn resume_after_summary_backoff_preserves_steering_and_response_retry() {
         ]
     );
     let records = session.journal().unwrap().records().to_vec();
-    let cutoff = threshold_abort_index(&records);
-    let run_id = records[cutoff].run_id;
+    let abort = threshold_abort_index(&records);
+    let run_id = records[abort].run_id;
+    // The controls accept both inputs before cancelling. The agent journals
+    // them on the next poll, before it delivers the first item in the batch.
+    let cutoff = records
+        .iter()
+        .position(|record| {
+            matches!(
+                record.event, Event::User { input_id: Some(id), .. } if id == steering_ids[1]
+            )
+        })
+        .unwrap()
+        - 1;
+    assert!(cutoff >= abort);
+    assert_eq!(
+        Session::from_records(records[..=cutoff].to_vec())
+            .unwrap()
+            .queued_inputs()
+            .len(),
+        2,
+    );
     let delivered_steering = |records: &[Record]| {
         records
             .iter()
@@ -890,7 +909,7 @@ async fn resume_after_summary_backoff_preserves_steering_and_response_retry() {
     for format in ["current", "legacy", "legacy-empty-partial"] {
         let mut snapshot = records[..=cutoff].to_vec();
         if format != "current" {
-            for (index, key) in [(retry, "attempt"), (cutoff, "summaryRequestIds")] {
+            for (index, key) in [(retry, "attempt"), (abort, "summaryRequestIds")] {
                 let Event::SourceEntry { entry, .. } = &mut snapshot[index].event else {
                     unreachable!();
                 };
