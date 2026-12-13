@@ -4420,6 +4420,71 @@ mod tests {
     }
 
     #[test]
+    fn long_assistant_reference_rows_match_live_and_settled_across_frame_budget() {
+        use crate::ui::mermaid::Mermaid;
+
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let paragraphs: String = (0..20)
+            .map(|index| format!("Terminal paragraph {index}\n\n"))
+            .collect();
+        let entry = Entry::Assistant(
+            format!(
+                "[Head][fixture]\n\n{paragraphs}Visible\n\n\
+                 [fixture]: https://example.invalid/\n\nResolved\n\nComplete"
+            )
+            .into(),
+        );
+        let live_options = TranscriptOptions {
+            padding: 1,
+            hyperlinks: false,
+            mermaid: Mermaid::Streaming,
+            ..Default::default()
+        };
+        let settled_options = TranscriptOptions {
+            mermaid: Mermaid::Final,
+            ..live_options
+        };
+        let live = || {
+            entry.render_streaming(
+                &theme,
+                96,
+                true,
+                live_options,
+                &mut StreamingMarkdownCache::default(),
+            )
+        };
+        let settled = || entry.render(&theme, 96, false, true, settled_options);
+        let expected = live();
+        let settled_rows = settled();
+        let (expired_live, expired_settled) = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            (live(), settled())
+        };
+
+        assert_eq!(expected.len(), 49);
+        assert_eq!(
+            expected[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            " Head (https://example.invalid/)"
+        );
+        for (path, rows) in [
+            ("settled", settled_rows),
+            ("expired live", expired_live),
+            ("expired settled", expired_settled),
+        ] {
+            assert_eq!(rows.len(), expected.len(), "{path}");
+            for (index, (row, expected)) in rows.iter().zip(&expected).enumerate() {
+                assert_eq!(row.spans, expected.spans, "{path} row {index}");
+                assert_eq!(row.background, expected.background, "{path} row {index}");
+                assert_eq!(row.image, expected.image, "{path} row {index}");
+            }
+        }
+    }
+
+    #[test]
     fn markdown_preserves_indentation_around_html_comments() {
         let theme = Theme::system();
         for (source, expected) in [
