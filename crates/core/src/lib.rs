@@ -22,6 +22,8 @@ mod model_price;
 mod persistent_map;
 #[doc(hidden)]
 pub mod pi_import;
+#[doc(hidden)]
+pub mod pi_session;
 mod provider_hooks;
 mod provider_retry;
 mod resource;
@@ -63,7 +65,9 @@ pub use lifecycle::{
     notify_with_outcome as notify_extension_lifecycle_with_outcome,
 };
 pub use live_model::{LiveModelControl, LiveModelSelection, observed_request_thinking};
-pub use mcp_registration::{McpRegistryHost, McpServerDeclaration, RegisteredMcpServer};
+pub use mcp_registration::{
+    McpRegistryHost, McpServerDeclaration, RegisteredMcpServer, is_mcp_input_schema_declarable,
+};
 pub use message_hooks::{
     AssistantMessageUpdate, CustomMessageLifecycleEvent, MessageLifecycleEvent, MessageStatus,
 };

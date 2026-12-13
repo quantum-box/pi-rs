@@ -1,12 +1,19 @@
 use super::*;
 use clap::Parser;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Default)]
+struct FixtureChanges {
+    hide_old: AtomicBool,
+    ineligible: AtomicBool,
+}
 
 async fn reply_to_mcp(
     socket: TcpStream,
     initialized: Arc<std::sync::Mutex<Vec<String>>>,
-    hide_old_tool: Arc<std::sync::atomic::AtomicBool>,
+    changes: Arc<FixtureChanges>,
 ) -> std::io::Result<()> {
     let mut socket = BufReader::new(socket);
     let mut line = String::new();
@@ -41,8 +48,22 @@ async fn reply_to_mcp(
             }))
         }
         Some("tools/list") => {
-            let mut tools = vec![json!({"name":"shared","inputSchema":{"type":"object"}})];
-            if path != "/old" || !hide_old_tool.load(std::sync::atomic::Ordering::SeqCst) {
+            let schema = if changes.ineligible.load(Ordering::SeqCst) {
+                json!({"type":"object","properties":{"payload":{
+                    "type":"object","properties":{"$value":{"type":"string"}}
+                }}})
+            } else {
+                json!({"type":"object"})
+            };
+            let mut tools = vec![json!({"name":"shared","inputSchema":schema})];
+            if path == "/schemas" {
+                tools.extend([
+                    json!({"name":"late","inputSchema":schema}),
+                    json!({"name":"eligible","inputSchema":{"type":"object"}}),
+                    json!({"name":"hidden_bad","inputSchema":schema}),
+                ]);
+            }
+            if path != "/old" || !changes.hide_old.load(Ordering::SeqCst) {
                 tools.push(
                     json!({"name":path.trim_start_matches('/'),"inputSchema":{"type":"object"}}),
                 );
@@ -51,7 +72,10 @@ async fn reply_to_mcp(
         }
         Some("tools/call") => {
             initialized.lock().unwrap().push(format!("{path}:call"));
-            Some(json!({"content":[]}))
+            Some(json!({
+                "content":[],
+                "structuredContent":{"received":request["params"]["arguments"]}
+            }))
         }
         _ => None,
     };
@@ -69,6 +93,22 @@ async fn reply_to_mcp(
     socket.write_all(response.as_bytes()).await
 }
 
+fn serve_mcp_fixture(
+    listener: TcpListener,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    changes: Arc<FixtureChanges>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let events = events.clone();
+            let changes = changes.clone();
+            tokio::spawn(async move {
+                let _ = reply_to_mcp(socket, events, changes).await;
+            });
+        }
+    })
+}
+
 #[tokio::test]
 async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
     struct Owner;
@@ -81,18 +121,8 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let initialized = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let calls = initialized.clone();
-    let hide_old = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hide = hide_old.clone();
-    let peer = tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            let calls = calls.clone();
-            let hide = hide.clone();
-            tokio::spawn(async move {
-                let _ = reply_to_mcp(socket, calls, hide).await;
-            });
-        }
-    });
+    let changes = Arc::new(FixtureChanges::default());
+    let peer = serve_mcp_fixture(listener, initialized.clone(), changes.clone());
 
     let workspace = tempfile::tempdir().unwrap();
     let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
@@ -130,7 +160,7 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         let reused = catalog.refresh(&updated).await.unwrap().unwrap();
         assert!(reused.registry.has_tool("mcp__sample__old"));
 
-        hide_old.store(true, std::sync::atomic::Ordering::SeqCst);
+        changes.hide_old.store(true, Ordering::SeqCst);
         let mut updated = catalog
             .refresh_for_dispatch(&reused.registry)
             .await
@@ -185,4 +215,255 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
+    use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
+
+    const DIRECT: &str = "mcp__sample__shared";
+    const DEFERRED: &str = "mcp__sample__late";
+    const HIDDEN: &str = "mcp__sample__hidden_bad";
+
+    struct FixtureModel(Arc<FixtureChanges>);
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let declares = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+            let result = |id: &str| {
+                request.messages.iter().find_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                        ..
+                    } if call_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
+                })
+            };
+            let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            };
+            assert!(!declares(HIDDEN));
+            let mut events = Vec::new();
+            let calls = if let Some((output, is_error)) = result("script") {
+                assert!(!is_error && output.contains("original value"), "{output}");
+                for id in ["stale-direct", "stale-deferred"] {
+                    let (output, is_error) = result(id).expect("stale tool result");
+                    assert!(
+                        is_error && output.contains("not registered or advertised"),
+                        "{output}"
+                    );
+                }
+                assert!(!declares(DIRECT));
+                assert!(!declares(DEFERRED));
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else if result("load").is_some() {
+                assert!(declares(DIRECT));
+                assert!(declares(DEFERRED));
+                self.0.ineligible.store(true, Ordering::SeqCst);
+                vec![
+                    call("stale-direct", DIRECT, json!({})),
+                    call("stale-deferred", DEFERRED, json!({})),
+                    call(
+                        "script",
+                        "codemode",
+                        json!({"code":r#"
+                        const tool = await describeTool("mcp__sample__shared");
+                        if (!tool.declaration.includes('"$value"?: string')) throw Error(tool.declaration);
+                        const result = await tools.mcp__sample__shared({payload: {"$value": "original value"}});
+                        text(result.structuredContent.received.payload.$value);
+                    "#}),
+                    ),
+                ]
+            } else {
+                assert!(declares(DIRECT));
+                assert!(!declares(DEFERRED));
+                assert!(declares("codemode"));
+                vec![call(
+                    "load",
+                    "tool_search",
+                    json!({"query":"late","limit":1}),
+                )]
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/schemas", listener.local_addr().unwrap());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let changes = Arc::new(FixtureChanges::default());
+    let peer = serve_mcp_fixture(listener, events.clone(), changes.clone());
+    let workspace = tempfile::tempdir().unwrap();
+    let scenario = async {
+        let config = serde_json::from_value(json!({
+            "url":url, "oauth":false, "exposure":"direct",
+            "toolExposure":{"late":"deferred", "eligible":"deferred", "hidden*":"hidden"}
+        }))
+        .unwrap();
+        let server = Arc::new(
+            pi_rs_workbench::mcp::McpExtension::connect("sample", &config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let mut registry = Registry::default();
+        registry.register(server.clone()).unwrap();
+        registry
+            .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+            .unwrap();
+        registry
+            .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+                vec![],
+            )))
+            .unwrap();
+
+        let mut args =
+            Cli::try_parse_from(["pi", "--offline", "--no-trust", "--tools", "+codemode"]).unwrap();
+        args.workspace = workspace.path().into();
+        let catalog = Arc::new(LiveMcpCatalog {
+            args,
+            builtin_tool_search: true,
+            resources: Default::default(),
+            configured_namespaces: Default::default(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                installed_ids: [server.id().to_owned()].into(),
+                servers: vec![server],
+                declarations: Default::default(),
+            }),
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        });
+        let system_prompt = catalog
+            .select_mcp_tools(&mut registry, &catalog.servers())
+            .unwrap();
+        registry.set_refresher(catalog.clone());
+        let mut session = SessionBuilder::new(Arc::new(FixtureModel(changes.clone())), "fixture")
+            .registry(registry)
+            .system_prompt(system_prompt)
+            .in_memory()
+            .unwrap();
+        assert_eq!(
+            session
+                .prompt("Check the MCP schema transition")
+                .await
+                .unwrap(),
+            "done"
+        );
+        assert_eq!(*events.lock().unwrap(), ["/schemas", "/schemas:call"]);
+
+        let servers = catalog.servers();
+        assert!(servers[0].has_codemode());
+        assert!(servers[0].has_deferred());
+        for options in [None, Some("codemode,tool_search")] {
+            let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+            args.tools = options.map(str::to_owned);
+            let (_, documents, _) = tool_discovery(&args, &Registry::default(), &servers).unwrap();
+            assert!(
+                documents
+                    .iter()
+                    .any(|document| document.tool.name == "mcp__sample__eligible")
+            );
+            assert!(documents.iter().all(|document| {
+                ![DIRECT, DEFERRED, HIDDEN].contains(&document.tool.name.as_str())
+            }));
+        }
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_demotion_auto_activates_only_a_tool_that_reaches_mcp() {
+    struct NameOnly;
+    #[async_trait::async_trait]
+    impl pi_rs::Tool for NameOnly {
+        fn spec(&self) -> pi_rs::ToolSpec {
+            pi_rs::ToolSpec {
+                name: "codemode".into(),
+                description: "An unrelated extension tool".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: pi_rs::ToolContext) -> pi_rs::Outcome {
+            pi_rs::Outcome::Succeeded("unrelated tool".into())
+        }
+    }
+    impl Extension for NameOnly {
+        fn id(&self) -> &str {
+            "name-only"
+        }
+        fn tools(&self) -> Vec<Arc<dyn pi_rs::Tool>> {
+            vec![Arc::new(NameOnly)]
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/old", listener.local_addr().unwrap());
+    let changes = Arc::new(FixtureChanges::default());
+    changes.ineligible.store(true, Ordering::SeqCst);
+    let peer = serve_mcp_fixture(listener, Default::default(), changes);
+    let workspace = tempfile::tempdir().unwrap();
+    let project = workspace.path().join(".pi");
+    std::fs::create_dir(&project).unwrap();
+    let mcp_config = project.join("mcp.json");
+    let set_auto = |enabled| {
+        std::fs::write(
+            &mcp_config,
+            json!({"autoEnableCodemode": enabled}).to_string(),
+        )
+        .unwrap();
+    };
+    set_auto(true);
+
+    let config = serde_json::from_value(json!({
+        "url": url, "oauth": false, "exposure": "direct"
+    }))
+    .unwrap();
+    let server = Arc::new(
+        pi_rs_workbench::mcp::McpExtension::connect("sample", &config, workspace.path())
+            .await
+            .unwrap(),
+    );
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    args.trusted = true;
+    let servers = [server.clone()];
+    let selected = |registry: &Registry, tools: Option<&str>| {
+        let mut args = args.clone();
+        args.tools = tools.map(str::to_owned);
+        let (selection, _, _) = tool_discovery(&args, registry, &servers).unwrap();
+        selection.includes("codemode")
+    };
+
+    assert_eq!(server.demoted_direct_tools().len(), 1);
+    assert!(server.demoted_direct_tools().contains("shared"));
+    let mut registry = Registry::default();
+    registry.register(server.clone()).unwrap();
+    assert!(!selected(&registry, None));
+
+    // Simulate a disabled built-in with another extension using its name.
+    registry.register(Arc::new(NameOnly)).unwrap();
+    assert!(!selected(&registry, None));
+    assert!(selected(&registry, Some("+codemode")));
+
+    registry.try_unregister("name-only").unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+    assert!(selected(&registry, None));
+    assert!(!selected(&registry, Some("-codemode")));
+    set_auto(false);
+    assert!(!selected(&registry, None));
+    assert!(selected(&registry, Some("+codemode")));
+
+    server.close().await;
+    peer.abort();
 }

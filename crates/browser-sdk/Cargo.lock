@@ -811,6 +811,7 @@ dependencies = [
  "js-sys",
  "pi-rs-browser-fetch",
  "pi-rs-core",
+ "serde",
  "serde_json",
  "tokio",
  "wasm-bindgen",
