@@ -92,6 +92,85 @@ impl Section for Prompt {
         Ok(Some(self.0.into()))
     }
 }
+
+struct KeyedPrompt(&'static str, bool);
+#[async_trait]
+impl Section for KeyedPrompt {
+    fn key(&self) -> &str {
+        self.0
+    }
+    fn tagged(&self) -> bool {
+        self.1
+    }
+    async fn render(&self, _: &Context<'_>) -> Result<Option<String>, String> {
+        Ok(Some("file content".into()))
+    }
+}
+
+#[tokio::test]
+async fn untagged_section_keys_accept_paths_without_weakening_registry_checks() {
+    use pi_rs_durable::extension::{Registry, RegistryError};
+    let extension = |sections: Vec<Arc<dyn Section>>| Extension {
+        name: "files".into(),
+        sections,
+        ..Default::default()
+    };
+    let mut registry = Registry::default();
+    registry
+        .install(extension(vec![Arc::new(KeyedPrompt(
+            "/repo/AGENTS.md",
+            false,
+        ))]))
+        .unwrap();
+    registry
+        .install(extension(vec![Arc::new(KeyedPrompt(" ", false))]))
+        .unwrap();
+    for (key, tagged) in [
+        ("", false),
+        ("instructions", false),
+        ("/repo/AGENTS.md", true),
+        ("Bad Key", true),
+    ] {
+        assert!(matches!(
+            registry.install(extension(vec![Arc::new(KeyedPrompt(key, tagged))])),
+            Err(RegistryError::InvalidSection(_))
+        ));
+    }
+    assert!(matches!(
+        registry.install(extension(vec![
+            Arc::new(KeyedPrompt("/repo/AGENTS.md", false)),
+            Arc::new(KeyedPrompt("/repo/AGENTS.md", false)),
+        ])),
+        Err(RegistryError::Duplicate {
+            kind: "section",
+            ..
+        })
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(FakeModel::default());
+    let mut harness = Harness::open_paused(
+        dir.path().join("db"),
+        options(model.clone(), Arc::new(FakeTool::default())),
+    )
+    .unwrap();
+    harness
+        .install_extension(extension(vec![Arc::new(KeyedPrompt(
+            "/repo/AGENTS.md",
+            false,
+        ))]))
+        .unwrap();
+    let id = harness.create_conversation(config()).unwrap();
+    harness.select_extensions(id, vec!["files".into()]).unwrap();
+    harness
+        .submit_and_run(id, None, "go".into(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let requests = model.0.lock().unwrap();
+    assert!(
+        matches!(&requests[0].messages[0], Message::System { content } if content == "base\n\nfile content")
+    );
+}
 struct Rewrite(i64);
 #[async_trait]
 impl Hook for Rewrite {
@@ -1598,12 +1677,32 @@ async fn queued_steer_or_followup_supersedes_yield_continuation() {
             .unwrap()
             .unwrap()
             .forget();
+        // The yielded assistant has already entered the committed transcript,
+        // although the submission is still running and has no final answer ID.
+        let before = scheduler.conversation(id).unwrap();
+        assert!(matches!(before.submissions[0].status, Status::Running));
+        assert!(before.answer_id(before.submissions[0].id).is_none());
+        let assistant_index = before
+            .messages
+            .iter()
+            .rposition(
+                |message| matches!(message, Message::Assistant { calls, .. } if calls.is_empty()),
+            )
+            .unwrap();
+        let occurrence = scheduler.message_render_ids(&before).unwrap()[assistant_index]
+            .expect("yielded assistant occurrence");
         scheduler
             .submit_with_mode(id, None, "queued".into(), mode)
             .unwrap();
         release.add_permits(1);
         scheduler.wait(id).await.unwrap();
         let c = scheduler.conversation(id).unwrap();
+        assert!(
+            scheduler
+                .message_render_ids(&c)
+                .unwrap()
+                .contains(&Some(occurrence))
+        );
         assert!(
             c.submissions
                 .iter()

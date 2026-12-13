@@ -234,12 +234,17 @@ impl Review<'_> {
         if !completed && (limits.output_tokens_per_run == 0 || limits.model_requests == 0) {
             return Err(Error::Budget);
         }
-        let tools = agent.registry.read_only_subset(&self.allowed_tools)?;
+        let mut tools = agent.registry.read_only_subset(&self.allowed_tools)?;
+        let system_prompt = tools.compose_system_prompt(
+            "Independently review the supplied conversation and give concrete findings with evidence."
+                .into(),
+            Vec::new(),
+        );
         let reviewer = Agent {
             model: agent.model,
             model_name: agent.model_name,
             registry: &tools,
-            system_prompt: "Independently review the supplied conversation and give concrete findings with evidence.",
+            system_prompt: &system_prompt,
             limits,
         };
         agent.extension_command(
