@@ -68,6 +68,15 @@ struct DynamicExtension {
     command_host: Mutex<Option<Arc<dyn ToolHost>>>,
 }
 
+fn startup_usage() -> pi_rs_core::UsageRecord {
+    serde_json::from_value(json!({
+        "kind":"classifier", "provider":"fixture", "model":"startup",
+        "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                 "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+    }))
+    .unwrap()
+}
+
 #[async_trait::async_trait]
 impl Extension for DynamicExtension {
     fn id(&self) -> &str {
@@ -100,6 +109,9 @@ impl Extension for DynamicExtension {
             assert!(host.supports_tool_registration());
             host.register_tool(Arc::new(Echo::new("echo_session", "[startup] ")))?;
             assert!(host.tools().iter().any(|tool| tool.name == "echo_session"));
+            if host.supports_usage_records() {
+                host.append_usage(startup_usage()).await?;
+            }
             *self.startup_host.lock().unwrap() = Some(host);
         }
         Ok(())
@@ -247,6 +259,8 @@ async fn startup_and_command_tools_are_discoverable_and_dispatch_through_the_sdk
     for host in [&extension.startup_host, &extension.command_host] {
         let host = host.lock().unwrap().take().unwrap();
         assert!(!host.supports_tool_registration());
+        assert!(!host.supports_usage_records());
+        assert!(host.append_usage(startup_usage()).await.is_err());
         assert!(
             host.register_tool(Arc::new(Echo::new("stale", "")))
                 .is_err()
@@ -258,6 +272,15 @@ async fn startup_and_command_tools_are_discoverable_and_dispatch_through_the_sdk
         "done"
     );
     let journal = session.journal().unwrap();
+    let usage = journal
+        .records()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            pi_rs_core::Event::UsageRecorded { record } => Some(record),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage, [&startup_usage()]);
     let operations = journal.operations();
     let result = |id: &str| {
         &operations

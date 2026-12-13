@@ -102,14 +102,14 @@ impl Runtime {
         }
     }
 
-    pub async fn discover_resources(
+    pub(super) async fn discover_resources_observed(
         &mut self,
         args: &Cli,
         session: &mut Session,
         reason: pi_rs::ResourceDiscoveryReason,
+        observer: &mut pi_rs::Observer<'_>,
     ) -> Result<pi_rs::DiscoveredResources> {
-        self.discover_resources_checked(args, session, reason, false)
-            .await
+        self.discover_resources_checked(args, session, reason, false, Some(observer)).await
     }
 
     async fn discover_resources_checked(
@@ -118,6 +118,7 @@ impl Runtime {
         session: &mut Session,
         reason: pi_rs::ResourceDiscoveryReason,
         require_complete: bool,
+        mut observer: Option<&mut pi_rs::Observer<'_>>,
     ) -> Result<pi_rs::DiscoveredResources> {
         if !self.registry.has_resource_discovery_hooks() {
             return Ok(pi_rs::DiscoveredResources::default());
@@ -156,7 +157,18 @@ impl Runtime {
                     &event,
                     session,
                     args.tool_timeout(),
-                    &mut |event| super::observe(event, args.trace),
+                    &mut |event| {
+                        if let Some(observer) = &mut observer {
+                            observer(event);
+                        } else if !matches!(
+                            event,
+                            pi_rs::Notification::Committed(record)
+                                if matches!(record.event, pi_rs::Event::UsageRecorded { .. })
+                        ) {
+                            // Share preparation records usage only in its in-memory copy.
+                            super::observe(event, args.trace);
+                        }
+                    },
                     &mut on_error,
                 )
                 .await?
@@ -861,16 +873,6 @@ impl Runtime {
         self.refresh_read_image_policy(args);
         Ok(())
     }
-    pub async fn session_lifecycle(
-        &self,
-        args: &Cli,
-        session: &Session,
-        event: pi_rs::LifecycleEvent,
-    ) {
-        self.session_lifecycle_failed(args, session, event, |_| true)
-            .await;
-    }
-
     async fn session_lifecycle_failed(
         &self,
         args: &Cli,
@@ -974,12 +976,16 @@ impl Runtime {
                 }
                 startup?;
             } else {
+                let mut usage_entries = super::backend::JsonUsageEntries::new(args);
                 pi_rs::notify_extension_lifecycle_in_session(
                     &self.registry,
                     session,
                     event,
                     args.tool_timeout(),
-                    &mut observer,
+                    &mut |notification| {
+                        usage_entries.observe(args, &notification);
+                        observer(notification);
+                    },
                 )
                 .await?;
             }
@@ -1117,6 +1123,7 @@ async fn standalone_share_snapshot_with_runtime(
                 &mut session,
                 pi_rs::ResourceDiscoveryReason::Startup,
                 true,
+                None,
             )
             .await?;
         let base = runtime.share_base();
