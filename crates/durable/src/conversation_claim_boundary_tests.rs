@@ -239,6 +239,193 @@ impl Model for ModelStub {
         .boxed())
     }
 }
+#[tokio::test]
+async fn namespaced_generic_child_result_survives_conversation_reopen() {
+    use crate::{
+        async_task_tool::{NamespacedChild, NamespacedChildRequest},
+        task::{Checkpoint, Task, TaskOwner, WaitFor},
+        task_scheduler::{Handler, Step},
+        task_store::{Signal, TaskStore},
+        task_tool::TaskTool,
+    };
+
+    struct Parent;
+
+    #[async_trait]
+    impl Tool for Parent {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "root".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the parent uses the Durable entry point")
+        }
+    }
+
+    #[async_trait]
+    impl DurableAsyncTool for Parent {
+        async fn execute_durable(
+            &self,
+            _: Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            if let Some(checkpoint) = resume.checkpoint {
+                let call: AsyncTaskCall =
+                    serde_json::from_value(checkpoint).map_err(|error| error.to_string())?;
+                let Some(AsyncTaskResult::Outcome(outcome)) = host.child_result(&call).await?
+                else {
+                    return Err("expected the settled generic child outcome".into());
+                };
+                return Ok(DurableToolStep::Complete(outcome));
+            }
+            let NamespacedChild::Started { call, .. } = host
+                .start_namespaced_child_now(NamespacedChildRequest {
+                    namespace: "files".into(),
+                    name: "files__lookup".into(),
+                    key: "lookup".into(),
+                    input: json!({}),
+                    until_millis: None,
+                })
+                .await?
+            else {
+                return Err("expected an admitted namespace child".into());
+            };
+            Ok(DurableToolStep::Park {
+                checkpoint: serde_json::to_value(&call).unwrap(),
+                wait: DurableWait::Any(vec![call]),
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let handler: Arc<dyn Handler> = Arc::new(|task: &Task| {
+        Ok(if task.checkpoint().phase == "initial" {
+            Step::Wait {
+                checkpoint: Checkpoint {
+                    phase: "lookup".into(),
+                    data: Value::Null,
+                },
+                condition: WaitFor::Signal("finish".into()),
+                children: vec![],
+            }
+        } else {
+            Step::Succeed(json!({"matches":2}))
+        })
+    });
+    let mut registry = Registry::default();
+    assert!(registry.register_shared("files-lookup", true, handler.clone()));
+    let leaf = Arc::new(TaskTool::new(
+        ToolSpec {
+            name: "files__lookup".into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        },
+        "files-lookup",
+        true,
+        1,
+        handler,
+    ));
+    let root = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(Parent),
+        "namespace-root",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    registry
+        .set_child_namespace(&root, "files", false, vec![leaf])
+        .unwrap();
+    let options = Options {
+        model: Arc::new(ModelStub {
+            arguments: "{}".into(),
+        }),
+        tools: vec![root.register()],
+        restart_limit: 4,
+        max_turns: 4,
+        uncertain_policy: UncertainPolicy::RequireReconciliation,
+    };
+    let mut scheduler = Scheduler::open(&path, options.clone()).unwrap();
+    let driver = scheduler.start_tasks(registry.clone()).unwrap();
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+    let store = durable_store::Store::open(&path).unwrap();
+    let tasks = TaskStore::new(&store);
+    let (parent, child) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = tasks.list().unwrap();
+            if let Some((parent, child)) = rows.iter().find_map(|row| {
+                let TaskState::Waiting(WaitFor::TasksAny(ids)) = row.task.state() else {
+                    return None;
+                };
+                let [child] = ids.as_slice() else {
+                    return None;
+                };
+                (row.task.owner() == &TaskOwner::Conversation(conversation)
+                    && rows.iter().any(|row| {
+                        row.task.id() == *child
+                            && matches!(row.task.state(), TaskState::Waiting(WaitFor::Signal(_)))
+                    }))
+                .then_some((row.task.id(), *child))
+            }) {
+                break (parent, child);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent and child must both park");
+    assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
+    scheduler.shutdown().await.unwrap();
+
+    registry
+        .set_child_namespace(&root, "files", false, vec![])
+        .unwrap();
+    let scheduler = Scheduler::open(&path, options).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    driver
+        .signal(&Signal::new(
+            uuid::Uuid::new_v4(),
+            child,
+            "finish".into(),
+            Value::Null,
+        ))
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let task = driver.get(parent).unwrap().unwrap();
+            if task.is_terminal() {
+                break task.state().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent must resume from the saved handle");
+    assert_eq!(
+        result,
+        TaskState::Succeeded(
+            serde_json::to_value(Outcome::Succeeded(r#"{"matches":2}"#.into())).unwrap()
+        )
+    );
+    assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
+    scheduler.shutdown().await.unwrap();
+}
+
 struct AsyncTool {
     name: &'static str,
     child: Option<&'static str>,
