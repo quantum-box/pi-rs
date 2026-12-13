@@ -2281,7 +2281,7 @@ async fn run_worker(
                 let mut control = operation_control.lock().expect("worker control");
                 control.agent_active = extension_input_enabled && active;
                 if !active {
-                    control.clear_model_run(operation_phase.as_ref());
+                    control.clear_model_run(operation_phase.as_deref());
                 }
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
                     phase.set_phase(operation, if active { 1 } else { 2 });
@@ -2319,7 +2319,7 @@ async fn run_worker(
             state.token = None;
             state.agent_active = false;
             state.rpc_operation = None;
-            state.clear_model_run(rpc_phase.as_ref());
+            state.clear_model_run(rpc_phase.as_deref());
             if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
                 && compact_response.is_none()
             {
