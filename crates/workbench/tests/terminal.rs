@@ -12453,7 +12453,7 @@ fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
             |text| {
                 completed_frame(text, |frame| {
                     let plain = completion_terminal_text(frame);
-                    if !plain.contains("Custom error: Could not find") {
+                    if !plain.contains("Custom error: Tool failed: Could not find") {
                         return false;
                     }
                     assert_eq!(
