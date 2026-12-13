@@ -1756,6 +1756,12 @@ fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
         Duration::from_secs(20),
     );
 
+    // Make the opted-in command the first prompt after startup, with no RPC
+    // round trip to give the controller time to consume worker stdout.
+    rpc.send(json!({"type":"prompt","id":"input","message":"/send startup steering"}));
+    let input = rpc.response("input");
+    assert_eq!(input["data"]["disposition"], "handled", "{input}");
+
     rpc.send(json!({"type":"prompt","id":"ordinary","message":"/ordinary"}));
     let ordinary = rpc.response("ordinary");
     assert_eq!(ordinary["success"], false, "{ordinary}");
@@ -1764,10 +1770,6 @@ fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
         "streamingBehavior is required while running"
     );
     assert!(!root.join("ordinary-called").exists());
-
-    rpc.send(json!({"type":"prompt","id":"input","message":"/send startup steering"}));
-    let input = rpc.response("input");
-    assert_eq!(input["data"]["disposition"], "handled", "{input}");
     let journal = root.join("session.jsonl");
     let session = pi_rs::Session::snapshot(&journal).unwrap();
     let running = session

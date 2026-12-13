@@ -410,13 +410,16 @@ pub(super) fn run(
         }
         // Registered commands can bypass input hooks and outstanding queue
         // controls. Ordinary prompts, including slash text, still obey the FIFO.
-        let active_command = if request["type"] == "prompt" {
-            request["message"].as_str().and_then(|message| {
-                let active = worker.as_ref().filter(|active| {
-                    active.operation_busy() && active.recognizes_extension_command(message)
-                })?;
-                Some(active.rpc_model_run())
-            })
+        let active_command = if request["type"] == "prompt"
+            && let (Some(message), Some(active)) = (request["message"].as_str(), &mut worker)
+        {
+            match active.active_extension_command(message) {
+                Ok(run) => run,
+                Err(error) => {
+                    response(&request, Err(error))?;
+                    continue;
+                }
+            }
         } else {
             None
         };

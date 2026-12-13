@@ -2,7 +2,8 @@
 use super::Cli;
 use pi_rs::{Error, Result, Session, SessionShutdownReason, SessionStartReason};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
@@ -170,18 +171,20 @@ pub(super) struct RpcModelRun {
 /// The first word stores the current operation and its phase. The second
 /// allocates unique operation and model run IDs. The third identifies the
 /// model run accepting commands and whether it has passed its start hooks.
+/// The fourth publishes the immutable command names written after the mapped prefix.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
     _file: Option<tempfile::NamedTempFile>,
 }
 
 impl RpcPhase {
-    const LENGTH: usize = 3 * std::mem::size_of::<u64>();
+    const LENGTH: usize = 4 * std::mem::size_of::<u64>();
 
     pub(super) fn create() -> Result<Self> {
         let file = tempfile::NamedTempFile::new()?;
         file.as_file().set_len(Self::LENGTH as u64)?;
-        // The file remains open and is never resized while either process maps it.
+        // Neither process truncates the file. The worker appends the catalog
+        // outside the mapped prefix.
         let mapping = unsafe {
             memmap2::MmapOptions::new()
                 .len(Self::LENGTH)
@@ -193,31 +196,48 @@ impl RpcPhase {
         })
     }
 
-    pub(super) fn open() -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os(RPC_PHASE_ENV) else {
-            return Ok(None);
-        };
-        let file = std::fs::OpenOptions::new()
+    pub(super) fn open(commands: &[String]) -> Result<Option<Self>> {
+        std::env::var_os(RPC_PHASE_ENV)
+            .map(|path| Self::open_with_commands(path.as_ref(), commands))
+            .transpose()
+    }
+
+    fn open_with_commands(path: &std::path::Path, commands: &[String]) -> Result<Self> {
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)?;
         if file.metadata()?.len() != Self::LENGTH as u64 {
             return Err(Error::Config("invalid RPC worker phase file".into()));
         }
-        // The controller owns the file and does not resize it during this worker's lifetime.
+        file.seek(SeekFrom::Start(Self::LENGTH as u64))?;
+        serde_json::to_writer(&mut file, commands)?;
+        // The controller maps only the fixed prefix. Both processes access
+        // that prefix through atomics and the catalog is written only once.
         let mapping = unsafe {
             memmap2::MmapOptions::new()
                 .len(Self::LENGTH)
                 .map_mut(&file)?
         };
-        Ok(Some(Self {
+        let phase = Self {
             mapping,
             _file: None,
-        }))
+        };
+        phase.word(3).store(1, std::sync::atomic::Ordering::Release);
+        Ok(phase)
+    }
+
+    fn extension_commands(&self) -> Result<Option<BTreeSet<String>>> {
+        if self.word(3).load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        let mut file = self._file.as_ref().expect("owned phase file").reopen()?;
+        file.seek(SeekFrom::Start(Self::LENGTH as u64))?;
+        Ok(Some(serde_json::from_reader(BufReader::new(file))?))
     }
 
     fn word(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
-        // The three words are aligned, zero-initialized, and both processes
+        // These words are aligned, zero-initialized, and both processes
         // access them exclusively through AtomicU64.
         unsafe {
             &*self
@@ -322,7 +342,7 @@ pub(super) struct Worker {
     pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
     pub(super) pending_theme_requests: std::collections::BTreeSet<Uuid>,
     extension_sources: std::collections::BTreeMap<String, Value>,
-    extension_commands: std::collections::BTreeSet<String>,
+    extension_commands: Option<BTreeSet<String>>,
     pub(super) message_renderer_types: std::collections::BTreeSet<String>,
     pub(super) entry_renderer_types: std::collections::BTreeSet<String>,
     pub(super) tool_rendering: bool,
@@ -791,13 +811,6 @@ impl Worker {
                         .flat_map(|sources| sources.iter())
                         .map(|(id, path)| (id.clone(), path.clone()))
                         .collect();
-                    self.extension_commands = event["commands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
                     return None;
                 }
                 if event["type"] == "extension_error"
@@ -1116,15 +1129,22 @@ impl Worker {
         self.busy || self.rpc_phase().1 != 0 || self.rpc_pending_submission.is_some()
     }
 
-    pub(super) fn recognizes_extension_command(&self, input: &str) -> bool {
-        pi_rs::split_extension_command(input)
-            .is_some_and(|(name, _)| self.extension_commands.contains(name))
-    }
-
-    pub(super) fn rpc_model_run(&self) -> RpcModelRun {
-        self.rpc_phase
+    pub(super) fn active_extension_command(&mut self, input: &str) -> Result<Option<RpcModelRun>> {
+        let Some((name, _)) = pi_rs::split_extension_command(input) else {
+            return Ok(None);
+        };
+        let Some(phase) = self.rpc_phase.as_ref().filter(|_| self.operation_busy()) else {
+            return Ok(None);
+        };
+        let submitted = phase.model_run();
+        if self.extension_commands.is_none() {
+            self.extension_commands = phase.extension_commands()?;
+        }
+        Ok(self
+            .extension_commands
             .as_ref()
-            .map_or_else(RpcModelRun::default, RpcPhase::model_run)
+            .is_some_and(|commands| commands.contains(name))
+            .then_some(submitted))
     }
 
     pub(super) fn send_active_prompt(&mut self, args: &Cli, mut request: Value) -> Result<()> {
@@ -1380,6 +1400,23 @@ mod tests {
         phase.set_phase(automatic, 0);
         assert_eq!(phase.snapshot(), (3, 1));
         assert_eq!(phase.begin(), 5);
+    }
+
+    #[test]
+    fn rpc_command_catalog_is_available_before_stdout_events() {
+        let controller = super::RpcPhase::create().unwrap();
+        assert!(controller.extension_commands().unwrap().is_none());
+
+        let path = controller._file.as_ref().unwrap().path();
+        let worker = super::RpcPhase::open_with_commands(path, &["send".into()]).unwrap();
+        let generation = worker.begin_model_run();
+
+        let run = controller.model_run();
+        assert_eq!(run.generation, generation);
+        assert!(!run.started);
+        let commands = controller.extension_commands().unwrap().unwrap();
+        assert!(commands.contains("send"));
+        assert!(!commands.contains("unregistered"));
     }
 
     #[test]

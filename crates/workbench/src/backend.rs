@@ -1158,17 +1158,19 @@ async fn run_worker(
             .unwrap_or((SessionStartReason::Startup, None));
     let mut model_reports_thinking = super::thinking::reported(&args).is_some();
     let mut runtime = runtime::configure(&args, true).await?;
-    if args.mode == Some(super::OutputMode::Rpc) {
+    let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
         let commands: Vec<_> = runtime
             .registry
             .registered_commands()
             .into_iter()
             .map(|command| command.invocation_name)
             .collect();
-        super::output(
-            json!({"type":"worker_extension_sources", "sources":runtime.extension_sources, "commands":commands}),
-        );
-    }
+        let phase = super::process::RpcPhase::open(&commands)?.map(Arc::new);
+        super::output(json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}));
+        phase
+    } else {
+        None
+    };
     let mut ui = super::extension_ui::Broker::new(args.terminal_managed_worker);
     ui.autocomplete_extensions = runtime
         .registry
@@ -1180,11 +1182,6 @@ async fn run_worker(
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
     let active = Arc::new(Mutex::new(ControlState::default()));
-    let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
-        super::process::RpcPhase::open()?.map(Arc::new)
-    } else {
-        None
-    };
     let stopping = Arc::new(AtomicBool::new(false));
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
