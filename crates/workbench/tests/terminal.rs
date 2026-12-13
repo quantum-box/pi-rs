@@ -7008,7 +7008,13 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
         master.write_all(b"\x1b[200~/ho\x1b[201~t").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Callback hotkeys");
         master.write_all(b"\r").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Scroll to bottom");
+        // The fullscreen viewport shows the end of the shortcuts listing.
+        let visible_binding = if mode == "fullscreen" {
+            "tui.select.confirm"
+        } else {
+            "Scroll to bottom"
+        };
+        wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
         wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", "/hotkeys");
     }
 }
