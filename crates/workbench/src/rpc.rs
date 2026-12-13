@@ -49,6 +49,10 @@ pub(super) fn run(
     drop(session);
     let reported_settings = args.settings.diagnostics().to_vec();
     interactive::restore_workspace_cancellable(&mut args, &cancelled)?;
+    args.load_selected_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite);
+    if args.uses_llama_chat_router() {
+        super::thinking::adjust(&mut args);
+    }
     for warning in args.settings.diagnostics() {
         if !reported_settings.contains(warning) {
             eprintln!("{warning}");
@@ -74,7 +78,7 @@ pub(super) fn run(
         }
     });
     let mut worker: Option<Worker> = None;
-    let mut pending_abort: Option<Value> = None;
+    let mut pending_aborts: Vec<(u64, Value)> = Vec::new();
     let mut pending_bash: Option<Value> = None;
     let mut pending_compact: Option<Value> = None;
     let mut pending_queries: Vec<Value> = Vec::new();
@@ -82,6 +86,7 @@ pub(super) fn run(
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
+    let mut pending_shutdown = None;
     let mut shutdown_waiting = false;
     let mut mode_worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
@@ -204,15 +209,38 @@ pub(super) fn run(
                     Some("bash_execution_end") => active.bashing = false,
                     _ => {}
                 }
+                let settled_operation = match event["type"].as_str() {
+                    Some("agent_settled")
+                        if !is_compaction_operation(
+                            &pending_compact,
+                            event["_rpc_operation"].as_u64(),
+                        ) =>
+                    {
+                        event["_rpc_operation"].as_u64()
+                    }
+                    Some("response")
+                        if event["command"] == "compact"
+                            && is_compaction_operation(
+                                &pending_compact,
+                                event["_rpc_operation"].as_u64(),
+                            ) =>
+                    {
+                        event["_rpc_operation"].as_u64()
+                    }
+                    _ => None,
+                };
                 forward_event(
                     event,
                     &mut active.busy,
-                    &mut pending_abort,
+                    &mut pending_aborts,
                     &mut pending_bash,
                     &mut pending_compact,
                     &mut stream,
                     &args,
                 )?;
+                if let Some(operation) = settled_operation {
+                    active.observe_rpc_settlement(operation);
+                }
             }
             if let Some(status) = active.child.try_wait()? {
                 live_prompt = false;
@@ -231,7 +259,7 @@ pub(super) fn run(
                     forward_event(
                         event,
                         &mut finished.busy,
-                        &mut pending_abort,
+                        &mut pending_aborts,
                         &mut pending_bash,
                         &mut pending_compact,
                         &mut stream,
@@ -293,7 +321,7 @@ pub(super) fn run(
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
                 }
                 stream.reset();
-                if let Some(request) = pending_abort.take() {
+                for (_, request) in pending_aborts.drain(..) {
                     response(&request, Ok(None))?;
                 }
                 if let Some(request) = pending_bash.take() {
@@ -305,6 +333,13 @@ pub(super) fn run(
                     )?;
                 }
             }
+        }
+        if pending_aborts.is_empty()
+            && let Some(request) = pending_shutdown.take()
+        {
+            drop(worker.take());
+            response(&request, Ok(None))?;
+            break;
         }
         // Keep a following session change from replacing the discovery worker.
         if !pending_queries.is_empty() {
@@ -340,7 +375,8 @@ pub(super) fn run(
                         && transition.is_none()
                         && deferred.is_empty()
                         && pending_modes.is_empty()
-                        && pending_thinking.is_none() =>
+                        && pending_thinking.is_none()
+                        && pending_aborts.is_empty() =>
                 {
                     break;
                 }
@@ -663,7 +699,12 @@ pub(super) fn run(
                 )
             })();
             match result {
-                Ok(()) => pending_compact = Some(request),
+                Ok(()) => {
+                    let mut request = request;
+                    request["_rpc_operation"] =
+                        json!(worker.as_ref().map_or(0, Worker::rpc_submitted_operation));
+                    pending_compact = Some(request);
+                }
                 Err(error) => response(&request, Err(error))?,
             }
             continue;
@@ -693,18 +734,45 @@ pub(super) fn run(
             response(&request, result.map(|()| None))?;
             continue;
         }
-        if request["type"] == "abort" && worker.as_ref().is_some_and(|worker| worker.busy) {
-            if pending_abort.is_some() {
-                response(&request, Err(Error::Config("abort already pending".into())))?;
-            } else if let Some(active) = &mut worker {
-                match active.send(json!({"type":"cancel"})) {
-                    Ok(()) => pending_abort = Some(request),
-                    Err(error) => response(&request, Err(error))?,
-                }
+        if request["type"] == "abort"
+            && let Some(active) = worker.as_mut()
+        {
+            let (operation, phase) = active.rpc_phase();
+            if phase == 2 && !is_compaction_operation(&pending_compact, Some(operation)) {
+                response(&request, Ok(None))?;
+                continue;
             }
-            continue;
+            let reserved = active.rpc_pending_submission();
+            if phase == 0
+                && active.rpc_settlement_pending(operation)
+                && reserved.is_none_or(|reserved| reserved == operation)
+            {
+                pending_aborts.push((operation, request));
+                continue;
+            }
+            let operation = if phase == 0 {
+                reserved.unwrap_or(operation)
+            } else {
+                operation
+            };
+            if phase != 0 || reserved == Some(operation) {
+                if !pending_aborts.iter().any(|(id, _)| *id == operation)
+                    && let Err(error) =
+                        active.send(json!({"type":"cancel_rpc","operation":operation}))
+                {
+                    response(&request, Err(error))?;
+                } else {
+                    pending_aborts.push((operation, request));
+                }
+                continue;
+            }
         }
         if request["type"] == "shutdown" {
+            if !pending_aborts.is_empty() {
+                shutdown_waiting = true;
+                pending_shutdown = Some(request);
+                continue;
+            }
             drop(worker.take());
             response(&request, Ok(None))?;
             break;
@@ -721,7 +789,7 @@ pub(super) fn run(
         if request["type"] == "set_thinking_level"
             && let Some(active) = worker
                 .as_mut()
-                .filter(|active| active.busy && pending_compact.is_none())
+                .filter(|active| active.operation_busy() && pending_compact.is_none())
         {
             match begin_live_thinking(&request, active, &mut args, live_prompt) {
                 Ok(pending) => pending_thinking = pending,
@@ -863,9 +931,17 @@ fn live_thinking_event(
     }
     let selection = pending.take().expect("pending thinking");
     if event["success"] == true {
-        args.thinking = Some(selection.level);
-        emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
-        response(&selection.request, Ok(None))?;
+        let reported = event["data"]["thinking"].as_str();
+        let level = reported.map_or(selection.level, str::to_owned);
+        let changed = args.thinking.as_deref().unwrap_or("off") != level;
+        args.thinking = Some(level);
+        if changed {
+            emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
+        }
+        response(
+            &selection.request,
+            Ok(reported.map(|_| json!({"level":args.thinking}))),
+        )?;
     } else {
         let mut event = event.clone();
         event["command"] = selection.request["type"].clone();
@@ -994,7 +1070,10 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     let queue_kind = match name {
         "steer" => Some(InputKind::Steer),
         "follow_up" => Some(InputKind::FollowUp),
-        _ if worker.as_ref().is_some_and(|worker| worker.busy) => {
+        _ if worker
+            .as_ref()
+            .is_some_and(|worker| worker.operation_busy()) =>
+        {
             match request["streamingBehavior"].as_str() {
                 Some("steer") => Some(InputKind::Steer),
                 Some("followUp") => Some(InputKind::FollowUp),
@@ -1884,24 +1963,30 @@ fn command_cancellable(
             if model.is_empty() {
                 return Err(not_found());
             }
-            let value = if args
+            let (value, llama_chat) = if args
                 .model_profiles
                 .model_ids(&provider)
                 .iter()
                 .any(|id| id == model)
             {
-                model_value(args, &provider, model)
+                (model_value(args, &provider, model), None)
             } else {
                 let generation = next_model_generation(args);
                 let current = args.clone();
                 let selected = provider.clone();
                 let candidate = model.to_owned();
-                discover_models(move || async move {
+                super::model_selection::discover_models(move || async move {
                     let probe = current.allow_endpoint_probes(current.endpoint_for(&selected));
-                    if !probe {
+                    let generated_router = selected.id() == "llama.cpp"
+                        && current
+                            .model_profiles
+                            .llama_router(current.endpoint_for(&selected))
+                            .is_some();
+                    if !probe && !generated_router {
                         return Ok(None);
                     }
-                    let catalog = super::model_selection::catalog(&current, selected, true).await?;
+                    let catalog =
+                        super::model_selection::catalog(&current, selected, probe).await?;
                     if !catalog.models.contains(&candidate) {
                         return Ok(None);
                     }
@@ -1929,18 +2014,25 @@ fn command_cancellable(
                         metadata,
                         &mut model,
                     );
-                    Ok(Some(model_with_input_details(
-                        model,
-                        details.get(&candidate),
+                    Ok(Some((
+                        model_with_input_details(model, details.get(&candidate)),
+                        catalog.llama_chat,
                     )))
                 })?
                 .ok_or_else(not_found)?
             };
-            args.change_model(
+            let mode = if let Some(catalog) = llama_chat {
+                args.llama_chat_catalog = Some(catalog);
+                crate::ModelChangeMode::IdleWithFreshCatalog
+            } else {
+                crate::ModelChangeMode::Idle
+            };
+            args.change_model_in_mode(
                 provider,
                 model.to_owned(),
                 None,
                 pi_rs::ModelSelectSource::Set,
+                mode,
             )?;
             Ok(Some(value))
         }
@@ -2053,7 +2145,7 @@ pub(super) fn snapshot_command(name: &str) -> bool {
 }
 
 fn state_flags(args: &Cli, worker: &Option<Worker>) -> Result<Value> {
-    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| worker.busy && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
+    let mut state = json!({"isStreaming":worker.as_ref().is_some_and(|worker| (worker.operation_busy()) && !worker.compacting && !worker.retrying),"isCompacting":worker.as_ref().is_some_and(|worker| worker.busy && worker.compacting),"isBashRunning":worker.as_ref().is_some_and(|worker| worker.bashing),"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off")});
     if !args.no_session {
         state["sessionFile"] = json!(args.session);
     }
@@ -2138,11 +2230,7 @@ pub(super) fn snapshot_response(
             }
             Ok(result)
         }
-        "get_fork_messages" => {
-            let entries = super::rpc_entries::Entries::new(session);
-            entries.ensure_valid()?;
-            Ok(entries.fork_messages())
-        }
+        "get_fork_messages" => super::rpc_entries::fork_messages(session),
         "get_last_assistant_text" => Ok(session
             .last_assistant_text()
             .map_or_else(|| json!({}), |text| json!({"text":text}))),
@@ -2246,6 +2334,9 @@ fn model_value_without_cache(args: &Cli, provider: &super::Provider, model: &str
         .unwrap_or(model);
     let adapter = args.model_profiles.model_adapter(provider, model);
     let mut value = json!({"id":model,"name":name,"provider":provider.id(),"api":adapter.api()});
+    if let Some(router) = args.llama_chat_model_for(provider, model) {
+        value["reasoning"] = json!(router.reasoning());
+    }
     if let Some(configured) = configured {
         configured.apply_catalog_metadata(&mut value);
         if let Some(input) = configured.input_modalities() {
@@ -2492,8 +2583,13 @@ fn available_models_at(
         return Ok((args.model_scope.clone(), Vec::new()));
     }
     let args = args.clone();
-    discover_models(move || async move {
-        let mut catalogs = super::model_selection::catalogs(&args, false).await?;
+    super::model_selection::discover_models(move || async move {
+        let mut catalogs = super::model_selection::catalogs_with_llama_cache(
+            &args,
+            false,
+            super::operation_models::LlamaCachePolicy::ReadOnly,
+        )
+        .await?;
         if !include_details {
             catalogs.sort_by_key(|catalog| {
                 args.model_profiles
@@ -2559,19 +2655,6 @@ fn model_with_input_details(model: Value, details: Option<&pi_rs::ollama::ModelD
         };
     }
     model
-}
-
-fn discover_models<T: Send + 'static, F: std::future::Future<Output = Result<T>>>(
-    query: impl FnOnce() -> F + Send + 'static,
-) -> Result<T> {
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(query())
-    })
-    .join()
-    .map_err(|_| Error::Config("model discovery worker stopped".into()))?
 }
 
 fn session_name(request: &Value) -> Result<String> {
@@ -2688,7 +2771,7 @@ fn session_tree(session: &Session) -> Vec<Value> {
 fn busy(worker: &Option<Worker>) -> bool {
     worker
         .as_ref()
-        .is_some_and(|worker| worker.busy || worker.bashing)
+        .is_some_and(|worker| worker.operation_busy() || worker.bashing)
 }
 
 // Native extensions identify themselves by ID, whereas Pi identifies a
@@ -2719,10 +2802,31 @@ fn manual_compaction_end(response: &Value, aborted: bool) -> Value {
     event
 }
 
+fn is_compaction_operation(pending: &Option<Value>, operation: Option<u64>) -> bool {
+    operation.is_some()
+        && pending
+            .as_ref()
+            .and_then(|request| request["_rpc_operation"].as_u64())
+            == operation
+}
+
+fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) -> Result<()> {
+    let mut remaining = Vec::new();
+    for (id, request) in pending.drain(..) {
+        if operation == Some(id) {
+            response(&request, Ok(None))?;
+        } else {
+            remaining.push((id, request));
+        }
+    }
+    *pending = remaining;
+    Ok(())
+}
+
 fn forward_event(
     event: Value,
     busy: &mut bool,
-    pending_abort: &mut Option<Value>,
+    pending_aborts: &mut Vec<(u64, Value)>,
     pending_bash: &mut Option<Value>,
     pending_compact: &mut Option<Value>,
     stream: &mut super::rpc_events::Stream,
@@ -2757,12 +2861,20 @@ fn forward_event(
             emit(event)
         }
         Some("response") if event["command"] == "compact" => {
-            pending_compact.take();
-            *busy = false;
-            emit(manual_compaction_end(&event, stream.aborted()))?;
-            emit(event)?;
-            if let Some(request) = pending_abort.take() {
-                response(&request, Ok(None))?;
+            let operation = event["_rpc_operation"].as_u64();
+            let matches_pending = is_compaction_operation(pending_compact, operation);
+            let mut event = event;
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("_rpc_operation");
+            }
+            if matches_pending {
+                pending_compact.take();
+                *busy = false;
+                emit(manual_compaction_end(&event, stream.aborted()))?;
+                emit(event)?;
+                respond_to_aborts(pending_aborts, operation)?;
+            } else {
+                emit(event)?;
             }
             Ok(())
         }
@@ -2810,7 +2922,7 @@ fn forward_event(
         }
         Some("agent_started") => {
             *busy = true;
-            if pending_compact.is_some() {
+            if is_compaction_operation(pending_compact, event["_rpc_operation"].as_u64()) {
                 stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
@@ -2821,7 +2933,9 @@ fn forward_event(
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
-        Some("agent_settled") if pending_compact.is_some() => {
+        Some("agent_settled")
+            if is_compaction_operation(pending_compact, event["_rpc_operation"].as_u64()) =>
+        {
             // The compact response ends this operation and releases any
             // abort response waiting for it.
             stream.mark_aborted(event["aborted"] == true);
@@ -2840,9 +2954,7 @@ fn forward_event(
                 )?;
             }
             stream.reset();
-            if let Some(request) = pending_abort.take() {
-                response(&request, Ok(None))?;
-            }
+            respond_to_aborts(pending_aborts, event["_rpc_operation"].as_u64())?;
             Ok(())
         }
         _ => {
@@ -2886,7 +2998,7 @@ fn response(request: &Value, result: Result<Option<Value>>) -> Result<()> {
     emit(response_value(request, result))
 }
 
-fn response_value(request: &Value, result: Result<Option<Value>>) -> Value {
+pub(super) fn response_value(request: &Value, result: Result<Option<Value>>) -> Value {
     let mut value = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         value["command"] = command.clone();
@@ -4211,15 +4323,52 @@ mod tests {
     }
 
     #[test]
-    fn compaction_stays_busy_until_its_completion_response() {
+    fn automatic_run_events_do_not_complete_a_reserved_compaction() {
         let mut busy = true;
-        let mut abort = Some(json!({"type":"abort","id":"during-compaction"}));
+        let mut abort = vec![(1, json!({"type":"abort","id":"compact-abort"}))];
         let mut bash = None;
-        let mut compact = Some(json!({"type":"compact","id":"focus"}));
+        let mut compact = Some(json!({"type":"compact","id":"focus","_rpc_operation":1}));
         let mut stream = super::super::rpc_events::Stream::default();
         let args = Cli::try_parse_from(["pi"]).unwrap();
         forward_event(
-            json!({"type":"agent_settled","success":true}),
+            json!({"type":"agent_started","thinking":"off","_rpc_operation":2}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(stream.rpc_agent_active());
+        forward_event(
+            json!({"type":"agent_settled","success":true,"_rpc_operation":2}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(compact.is_some());
+        assert_eq!(abort.len(), 1);
+        assert_eq!(abort[0].1["id"], "compact-abort");
+    }
+
+    #[test]
+    fn compaction_stays_busy_until_its_completion_response() {
+        let mut busy = true;
+        let mut abort = vec![
+            (0, json!({"type":"abort","id":"during-compaction"})),
+            (1, json!({"type":"abort","id":"next-run"})),
+        ];
+        let mut bash = None;
+        let mut compact = Some(json!({"type":"compact","id":"focus","_rpc_operation":0}));
+        let mut stream = super::super::rpc_events::Stream::default();
+        let args = Cli::try_parse_from(["pi"]).unwrap();
+        forward_event(
+            json!({"type":"agent_settled","success":true,"_rpc_operation":0}),
             &mut busy,
             &mut abort,
             &mut bash,
@@ -4230,10 +4379,23 @@ mod tests {
         .unwrap();
         assert!(busy);
         assert!(compact.is_some());
-        assert_eq!(abort.as_ref().unwrap()["id"], "during-compaction");
+        assert_eq!(abort[0].1["id"], "during-compaction");
+        forward_event(
+            json!({"type":"response","command":"compact","id":"unrelated",
+                "success":true,"data":{"summary":"other"},"_rpc_operation":1}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(compact.is_some());
+        assert_eq!(abort.len(), 2);
         let response = json!({
             "type": "response", "command": "compact", "id": "focus",
-            "success": true, "data": {"summary": "done"},
+            "success": true, "data": {"summary": "done"}, "_rpc_operation": 0,
         });
         forward_event(
             response,
@@ -4247,7 +4409,44 @@ mod tests {
         .unwrap();
         assert!(!busy);
         assert!(compact.is_none());
-        assert!(abort.is_none());
+        assert_eq!(abort.len(), 1);
+        assert_eq!(abort[0].1["id"], "next-run");
+    }
+
+    #[test]
+    fn settling_one_run_preserves_abort_waiting_for_the_next() {
+        let mut busy = true;
+        let mut abort = vec![
+            (3, json!({"type":"abort","id":"first"})),
+            (4, json!({"type":"abort","id":"second"})),
+        ];
+        let mut bash = None;
+        let mut compact = None;
+        let mut stream = super::super::rpc_events::Stream::default();
+        let args = Cli::try_parse_from(["pi"]).unwrap();
+        forward_event(
+            json!({"type":"agent_settled","success":false,"_rpc_operation":3}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert_eq!(abort.len(), 1);
+        assert_eq!(abort[0].1["id"], "second");
+        forward_event(
+            json!({"type":"agent_settled","success":false,"_rpc_operation":4}),
+            &mut busy,
+            &mut abort,
+            &mut bash,
+            &mut compact,
+            &mut stream,
+            &args,
+        )
+        .unwrap();
+        assert!(abort.is_empty());
     }
 
     #[test]
