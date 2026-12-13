@@ -1133,6 +1133,193 @@ fn radius_intro_scopes_runtime_key_to_the_radius_route() {
     }
 }
 
+fn package_config_picker_saves_only_the_selected_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = temp.path().join("agent");
+    let workspace = temp.path().join("workspace");
+    let user_themes = temp.path().join("user-package/themes");
+    let project_themes = workspace.join("project-package/themes");
+    for directory in [
+        &agent,
+        &workspace.join(".pi"),
+        &user_themes,
+        &project_themes,
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        user_themes.parent().unwrap().join("package.json"),
+        r#"{"name":"fixture-user-package","pi":{"themes":["themes"]}}"#,
+    )
+    .unwrap();
+    let mut fixture_theme: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+    fixture_theme["name"] = "fixture-paint".into();
+    fixture_theme["colors"]["success"] = "#19324b".into();
+    let theme = serde_json::to_vec(&fixture_theme).unwrap();
+    for (path, bytes) in [
+        (user_themes.join("fixture-paint.json"), theme.as_slice()),
+        (
+            user_themes.join("theme-a.json"),
+            include_bytes!("../assets/themes/dark.json").as_slice(),
+        ),
+        (
+            user_themes.join("theme-b.json"),
+            include_bytes!("../assets/themes/light.json").as_slice(),
+        ),
+        (
+            project_themes.join("private.json"),
+            include_bytes!("../assets/themes/light.json").as_slice(),
+        ),
+    ] {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let user_path = agent.join("settings.json");
+    let project_path = workspace.join(".pi/settings.json");
+    let trust_path = agent.join("trust.json");
+    let user_original = serde_json::json!({
+        "theme": "fixture-paint",
+        "terminal": {"trueColor": true},
+        "packages": [{
+            "source": "../user-package",
+            "themes": ["themes/*.json", "-themes/theme-b.json"],
+            "prompts": ["!*"],
+            "extra": "keep"
+        }]
+    });
+    let project_original = serde_json::json!({
+        "packages": ["../project-package"],
+        "editorPaddingX": 2
+    });
+    let trust_original = serde_json::to_vec(&std::collections::BTreeMap::from([(
+        workspace.canonicalize().unwrap(),
+        false,
+    )]))
+    .unwrap();
+    std::fs::write(&user_path, serde_json::to_vec(&user_original).unwrap()).unwrap();
+    std::fs::write(
+        &project_path,
+        serde_json::to_vec(&project_original).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&trust_path, &trust_original).unwrap();
+    std::fs::write(
+        agent.join("keybindings.json"),
+        r#"{"tui.select.down":["ctrl+n"]}"#,
+    )
+    .unwrap();
+    std::fs::write(agent.join("models.json"), "{invalid").unwrap();
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let selected_row = |frame: &str, row: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {row}"))
+    };
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &agent)
+            .env_remove("NO_COLOR");
+        command.arg("config");
+        // The picker and the raw-mode implementation must use this PTY even
+        // if the test runner itself has a controlling terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+    };
+    let exit = |mut process: Process, success: bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                assert_eq!(status.success(), success, "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "pi config did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let read = |path: &std::path::Path| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command());
+    output_until(&mut master, |frame| {
+        frame.contains("Global Resources")
+            && frame.contains("\x1b[38;2;25;50;75m")
+            && frame.contains("theme-b.json")
+            && !frame.contains("private.json")
+            && !frame.contains("switch mode")
+    });
+    master.write_all(b"theme-").unwrap();
+    output_until(&mut master, |frame| {
+        selected_row(frame, "[x] theme-a.json") && frame.contains("> theme-")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[ ] theme-a.json"));
+    master.write_all(b"\x0e").unwrap(); // Remapped Select Down.
+    output_until(&mut master, |frame| selected_row(frame, "[ ] theme-b.json"));
+    master.write_all(b"\x1b[D").unwrap(); // Cursor movement keeps the selected row.
+    output_until(&mut master, |frame| selected_row(frame, "[ ] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    exit(process, true);
+    let mut user_expected = user_original;
+    user_expected["packages"][0]["themes"] = serde_json::json!([
+        "themes/*.json",
+        "-themes/theme-a.json",
+        "+themes/theme-b.json"
+    ]);
+    assert_eq!(read(&user_path), user_expected);
+    assert_eq!(read(&project_path), project_original);
+
+    let (mut master, _slave, process) =
+        spawn_child_pty_with_initial_settings(command().arg("--local"));
+    output_until(&mut master, |frame| {
+        frame.contains("Project is not trusted")
+    });
+    exit(process, false);
+
+    let (mut master, _slave, process) =
+        spawn_child_pty_with_initial_settings(command().args(["-l", "-a"]));
+    output_until(&mut master, |frame| {
+        frame.contains("Project Local Resources") && frame.contains("private.json")
+    });
+    master.write_all(b"theme-b").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[-] theme-b.json"));
+    let project_unloaded = read(&project_path);
+    let delta = &project_unloaded["packages"][1];
+    assert_eq!(delta["autoload"], false);
+    assert_eq!(delta["themes"], serde_json::json!(["-themes/theme-b.json"]));
+    assert_eq!(read(&user_path), user_expected);
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[+] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    master.write_all(b"\t").unwrap();
+    output_until(&mut master, |frame| {
+        frame.contains("Global Resources") && selected_row(frame, "[x] theme-b.json")
+    });
+    master.write_all(b"\x03").unwrap();
+    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    exit(process, true);
+    assert_eq!(read(&user_path), user_expected);
+    assert_eq!(read(&project_path), project_original);
+    assert_eq!(std::fs::read(trust_path).unwrap(), trust_original);
+    assert!(!agent.join("sessions").exists());
+    assert!(!agent.join("packages/index.json").exists());
+    assert!(!agent.join("auth.json").exists());
+}
+
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     set_fixture_intro_seen(command).unwrap();
     spawn_child_pty_with_initial_settings(command)
@@ -11808,6 +11995,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
+        package_config_picker_saves_only_the_selected_scope,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,

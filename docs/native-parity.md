@@ -5753,6 +5753,32 @@ journal bookkeeping. A PTY fixture exercised all three interrupt settings,
 filter shortcuts and settings persistence, and the existing branch navigation
 fixture verified folding, label editing, checkout and terminal restoration.
 
+### Standalone package resource picker
+
+`pi config` opens the terminal picker for configured package resources in the
+active agent profile. It groups resources by package and kind, including
+disabled resources. Typing filters the list by name, kind, or path. The
+picker uses the configured theme and selection keys. Space or Enter writes
+an individual package filter immediately. Escape or Ctrl+C closes the picker.
+
+With project trust, Tab switches scope and `pi config --local` starts in
+project scope. Project overrides cycle through inherited, load, and unload.
+Returning to inherited removes the individual override and any empty
+override-only project entry. `--approve` and `--no-approve` apply to this
+invocation and leave the saved trust decision alone.
+
+The native picker inspects local directories and installed package caches.
+Package installation and updates remain explicit operations. The picker opens
+before session or model setup and requires terminal stdin and stdout.
+Standalone resource paths are managed through settings. The picker follows
+native package manifest and executable rules, including theme-only discovery
+from explicit Pi `package.json` resource lists. Single-file native extensions
+bypass package filters. Global mode writes the active profile's `packages`
+array. Project mode writes the approved workspace's `.pi/settings.json`
+package filters.
+[Pi config entry point](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/package-manager-cli.ts#L971-L1053)
+· [Pi resource selector](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/components/config-selector.ts)
+
 ### Offline startup and native package update checkpoint
 
 Native bare `pi update` and `pi update --extensions` reconcile configured

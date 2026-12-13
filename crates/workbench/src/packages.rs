@@ -39,6 +39,8 @@ use serde_json::{Value, json};
 
 use super::{Cli, config, output};
 
+#[path = "package_config.rs"]
+pub(super) mod package_config;
 #[path = "package_diagnostic.rs"]
 mod package_diagnostic;
 
@@ -1022,6 +1024,19 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             .filter(|entry| entry.transient)
             .collect());
     }
+    let transient_identities = declarations(args)?
+        .into_iter()
+        .filter(|entry| entry.transient)
+        .map(|entry| source_identity(&entry.source))
+        .collect();
+    configured_resource_declarations(args, args.trusted, &transient_identities)
+}
+
+fn configured_resource_declarations(
+    args: &Cli,
+    trusted: bool,
+    transient_identities: &BTreeSet<String>,
+) -> Result<Vec<Declaration>> {
     let agent = config::agent_dir();
     let project = args.workspace.join(".pi");
     let read = |base: &Path| -> Result<Vec<Declaration>> {
@@ -1049,16 +1064,11 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             })
             .collect()
     };
-    let transient_identities: std::collections::BTreeSet<_> = declarations(args)?
-        .into_iter()
-        .filter(|entry| entry.transient)
-        .map(|entry| source_identity(&entry.source))
-        .collect();
     let users: Vec<_> = read(&agent)?
         .into_iter()
         .filter(|entry| !transient_identities.contains(&source_identity(&entry.source)))
         .collect();
-    let projects = if args.trusted {
+    let projects = if trusted {
         read(&project)?
             .into_iter()
             .filter(|entry| !transient_identities.contains(&source_identity(&entry.source)))
