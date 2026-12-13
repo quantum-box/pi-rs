@@ -1099,6 +1099,123 @@ mod tests {
             Event::SourceEntry { format, .. } if format.starts_with("pi-rs:silent-overflow"))));
     }
 
+    #[tokio::test]
+    async fn sdk_resume_revalidates_corrupt_import_after_length_stop() {
+        use std::sync::Arc;
+
+        struct LengthModel;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Model for LengthModel {
+            async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                assert_eq!(request.max_output_tokens, 16);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(pi_rs::ModelEvent::Text("partial".into())),
+                    Ok(pi_rs::ModelEvent::Metadata(pi_rs::ModelMetadata {
+                        finish_reason: Some("length".into()),
+                        ..Default::default()
+                    })),
+                    Ok(pi_rs::ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(pi_rs::Usage {
+                            input_tokens: 4,
+                            output_tokens: 1,
+                        }),
+                    }),
+                ])))
+            }
+        }
+
+        struct UnexpectedCompactionHook;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Extension for UnexpectedCompactionHook {
+            fn id(&self) -> &str {
+                "unexpected-compaction"
+            }
+
+            fn handles_before_summary_compaction(&self) -> bool {
+                true
+            }
+
+            async fn before_summary_compaction(
+                &self,
+                _: &pi_rs::CompactionPreparation,
+                _: Option<&pi_rs::ExtensionState>,
+                _: Arc<dyn pi_rs::ToolHost>,
+            ) -> pi_rs::ExtensionResult<Option<pi_rs::BeforeSummaryCompactionResult>> {
+                panic!("compaction hook ran before imported history validation");
+            }
+        }
+
+        let build = |journal| {
+            pi_rs::SessionBuilder::new(Arc::new(LengthModel), "fixture")
+                .extension(Arc::new(UnexpectedCompactionHook))
+                .unwrap()
+                .limits(pi_rs::Limits {
+                    context_window: Some(100_000),
+                    model_requests: 2,
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(pi_rs::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Default::default()
+                })
+                .build(journal)
+                .unwrap()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("after-length.jsonl");
+        let mut sdk = build(corrupt_conversion_count());
+        let initial_error = sdk.prompt("next").await.unwrap_err();
+        let (run_id, before_resume) = {
+            let journal = sdk.journal().unwrap();
+            let run_id = journal
+                .records()
+                .iter()
+                .find(|record| {
+                    matches!(&record.event, Event::ModelFinished { metadata, reply: Some(_), .. }
+                        if metadata.finish_reason.as_deref() == Some("length"))
+                })
+                .expect("the length reply was recorded")
+                .run_id
+                .unwrap();
+            journal.export_jsonl(&path).unwrap();
+            (run_id, journal.records().len())
+        };
+        drop(sdk);
+
+        let mut reopened = build(read(&path).unwrap());
+        let resume_error = reopened.resume().await.unwrap_err();
+        for error in [initial_error, resume_error] {
+            assert!(
+                matches!(error, Error::Session(ref message)
+                    if message == "invalid imported Pi conversion provenance"),
+                "{error:?}"
+            );
+        }
+        let journal = reopened.journal().unwrap();
+        let records = journal.records();
+        assert!(records[before_resume..].iter().any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(record.event, Event::Run { state: pi_rs::RunState::Running, .. })
+        }));
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+                .count(),
+            1
+        );
+        assert!(!records.iter().any(|record| {
+            record.run_id == Some(run_id)
+                && (matches!(&record.event,
+                    Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery")
+                    || matches!(record.event, Event::Assistant { .. } | Event::Compacted { .. }))
+        }));
+    }
+
     struct RejectMigration;
 
     #[async_trait::async_trait]

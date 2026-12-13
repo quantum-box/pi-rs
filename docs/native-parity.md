@@ -7191,8 +7191,11 @@ message identifies manual versus automatic threshold compaction, and aborted
 events omit the error message. Native compaction retains its existing
 preflight, error types, and extension replacement behavior. Manual and threshold
 compaction accept extension-provided summaries before model generation.
-Supported overflow recovery also invokes the hook; ambiguous interrupted
-requests or hooks are not automatically repeated.
+Supported overflow recovery also invokes the hook. Length-stop recovery
+validates the compaction prefix before recording that recovery has started.
+SDK resume with extensions can replay the saved length-stop reply before that
+marker exists. Ambiguous interrupted requests or hooks are not automatically
+repeated.
 For host-bound workbench sessions, resource discovery
 uses the state-only API and session transitions require the owning host. The
 state-only `Registry::discover_resources` and `session_transition_cancelled`

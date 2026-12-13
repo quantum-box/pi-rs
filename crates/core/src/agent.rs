@@ -772,11 +772,19 @@ impl<'agent> Agent<'agent> {
         (matches_model && matches_extensions).then_some(saved)
     }
 
-    pub(crate) fn can_recover_overflow_summary(&self, session: &Session, run_id: Uuid) -> bool {
-        OVERFLOW_MARKERS.iter().any(|marker| {
-            self.saved_overflow_summary(session, run_id, marker)
-                .is_some()
-        })
+    pub(crate) fn can_resume_overflow_recovery(&self, session: &Session, run_id: Uuid) -> bool {
+        let branch = session.branch();
+        let epoch = overflow_recovery_epoch(&branch, run_id);
+        // A saved length reply can be pending before any compaction hook starts.
+        let unstarted_length_recovery = last_overflow_recovery_marker(epoch, run_id).is_none()
+            && pending_reply_on_branch(&branch, run_id).is_some_and(|(_, metadata, _, _)| {
+                metadata.finish_reason.as_deref() == Some("length")
+            });
+        unstarted_length_recovery
+            || OVERFLOW_MARKERS.iter().any(|marker| {
+                self.saved_overflow_summary(session, run_id, marker)
+                    .is_some()
+            })
     }
 
     pub(crate) fn settle_recovery_before_hooks<'a>(
@@ -822,7 +830,7 @@ impl<'agent> Agent<'agent> {
                 .await?;
             return Err(Error::Cancelled);
         }
-        if self.registry.extensions.is_empty() || self.can_recover_overflow_summary(session, run_id)
+        if self.registry.extensions.is_empty() || self.can_resume_overflow_recovery(session, run_id)
         {
             return Ok(false);
         }
@@ -2766,7 +2774,7 @@ impl<'agent> Agent<'agent> {
             }));
         }
         let mut route_after_compaction = None;
-        let mut recovery_marker_created_in_run = false;
+        let mut pending_length_recovery = None;
         let lifecycle = crate::lifecycle::enabled(self.registry);
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
@@ -2795,6 +2803,10 @@ impl<'agent> Agent<'agent> {
             if let Some(control) = session.live_model.clone() {
                 control.commit_pending(session, observer);
             }
+            let length_recovery = pending_length_recovery.take();
+            let recovery = length_recovery
+                .map(OverflowRecoveryState::unstarted)
+                .or_else(|| overflow_recovery_state(session, run_id));
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
@@ -2806,8 +2818,7 @@ impl<'agent> Agent<'agent> {
                     .as_ref()
                     .is_none_or(|current| !Arc::ptr_eq(current, &next.selection))
                 && pending.is_none()
-                && overflow_recovery_state(session, run_id)
-                    .is_none_or(|recovery| recovery.compacted)
+                && recovery.as_ref().is_none_or(|recovery| recovery.compacted)
             {
                 if !next.journaled {
                     session.apply_live_model_selection(&next.selection, observer)?;
@@ -2834,7 +2845,7 @@ impl<'agent> Agent<'agent> {
             // A recorded provider overflow survives process interruption. The
             // marker is committed before compaction so recovery is attempted at
             // most once, including after reopening the journal.
-            if let Some(recovery) = overflow_recovery_state(session, run_id)
+            if let Some(recovery) = recovery
                 && !recovery.compacted
             {
                 if recovery.aborted {
@@ -2847,7 +2858,6 @@ impl<'agent> Agent<'agent> {
                 }
                 if recovery.started
                     && !recovery.summary_started
-                    && !recovery_marker_created_in_run
                     && !active.registry.extensions.is_empty()
                 {
                     // The prior process may have entered a pre-summary hook
@@ -2907,11 +2917,15 @@ impl<'agent> Agent<'agent> {
                 )?;
                 let prefix = retention.prepare_summary(session)?;
                 if !recovery.started {
+                    let mut entry = serde_json::json!({"requestId": recovery.request_id});
+                    if length_recovery.is_some() {
+                        entry["kind"] = serde_json::json!("length");
+                    }
                     commit(
                         session,
                         Event::SourceEntry {
                             format: "pi-rs:overflow-recovery".into(),
-                            entry: serde_json::json!({"requestId": recovery.request_id}),
+                            entry,
                         },
                         observer,
                     )?;
@@ -3646,17 +3660,9 @@ impl<'agent> Agent<'agent> {
                 )
                 .is_ok_and(|retention| has_summary_prefix(session, retention.boundary))
             {
-                // The completed attempt is durable in ModelFinished but never
-                // becomes a model-visible assistant/tool message.
-                commit(
-                    session,
-                    Event::SourceEntry {
-                        format: "pi-rs:overflow-recovery".into(),
-                        entry: serde_json::json!({"requestId": reply.request_id, "kind": "length"}),
-                    },
-                    observer,
-                )?;
-                recovery_marker_created_in_run = true;
+                // ModelFinished preserves the truncated reply for replay. The
+                // next iteration validates the prefix before recording recovery.
+                pending_length_recovery = Some(reply.request_id);
                 continue;
             }
             if recoverable_length
@@ -8445,6 +8451,18 @@ struct OverflowRecoveryState {
     aborted: bool,
 }
 
+impl OverflowRecoveryState {
+    fn unstarted(request_id: Uuid) -> Self {
+        Self {
+            request_id,
+            started: false,
+            compacted: false,
+            summary_started: false,
+            aborted: false,
+        }
+    }
+}
+
 const OVERFLOW_RECOVERY_ABORTED_FORMAT: &str = "pi-rs:overflow-recovery-aborted-v1";
 const OVERFLOW_RECOVERY_ABORTED_MESSAGE: &str = "context overflow recovery was cancelled";
 const OPTIONAL_THRESHOLD_ABORTED_FORMAT: &str = "pi-rs:threshold-compaction-aborted-v1";
@@ -9252,13 +9270,7 @@ fn overflow_recovery_state_on_branch(
             | Event::ModelFinished { .. } => Some(None),
             _ => None,
         })??;
-    Some(OverflowRecoveryState {
-        request_id,
-        started: false,
-        compacted: false,
-        summary_started: false,
-        aborted: false,
-    })
+    Some(OverflowRecoveryState::unstarted(request_id))
 }
 
 // A cut can occur on an internal record. It must not separate legacy image
