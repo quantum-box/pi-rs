@@ -65,17 +65,13 @@
         return result.value;
     };
     const pendingTool = (owner, member, flat = false) => {
-        // A literal flat prefix shared by pending owners can be resolved by
-        // comparing their catalogs. Other paths cannot assume the shorter owner.
+        // Namespace access cannot implicitly select the shorter server
+        // when an embedded server reserves the same path.
         if (embeddedServers.size && member.includes("__")) {
             const path = member.split("__");
             for (const server of embeddedServers) {
                 if (!server.startsWith(owner + "__")) continue;
                 const suffix = server.slice(owner.length + 2);
-                const prefix = suffix + "__";
-                if (flat && pending.has(server) && member.startsWith(prefix) && member.length > prefix.length) {
-                    continue;
-                }
                 const boundary = suffix.split("__");
                 if (path.length > boundary.length &&
                     boundary.every((part, index) => comparable(part) === comparable(path[index]))) {
@@ -93,8 +89,10 @@
                 if (typeof key !== "string" || key in Object.prototype || key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
-                // A flat tool prefix keeps its resolution mode through nested members.
-                return pendingTool(owner, member + "__" + key, flat);
+                // Re-resolve the full spelling just like direct flat access. Later
+                // segments may complete a longer exact server name or a ready tool.
+                if (flat) return exposedTools[owner + "__" + member + "__" + key];
+                return pendingTool(owner, member + "__" + key);
             },
         });
     };
@@ -300,7 +298,8 @@
         groups.set(prefix, view);
         return view;
     };
-    globalThis.tools = members(tools, identifiers, "tools", "");
+    const exposedTools = members(tools, identifiers, "tools", "");
+    globalThis.tools = exposedTools;
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
     const discover = async (operation, args) => {
         const reply = JSON.parse(await __discover(operation, JSON.stringify(args)));

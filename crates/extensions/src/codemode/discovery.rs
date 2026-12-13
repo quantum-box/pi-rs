@@ -807,6 +807,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_flat_paths_resolve_exact_names_before_case_aliases() {
+        for servers in [
+            ["guides", "guides__v2__items", "guides__V2__items"],
+            ["guides__V2__items", "guides__v2__items", "guides"],
+        ] {
+            let host = Late::with_servers(&servers);
+            host.run(
+                r#"
+                await tools.mcp__guides__v2.items.update();
+                await tools.mcp__guides__v2__items__update();
+                await tools.mcp__guides__V2.items.lookup();
+                await tools.mcp__guides__V2__items__lookup();
+            "#,
+            )
+            .await;
+            let lower = (
+                "mcp__guides__v2__items".to_owned(),
+                "update".to_owned(),
+                json!({}),
+            );
+            let upper = (
+                "mcp__guides__V2__items".to_owned(),
+                "lookup".to_owned(),
+                json!({}),
+            );
+            assert_eq!(
+                *host.calls.lock().unwrap(),
+                [lower.clone(), lower, upper.clone(), upper]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_mixed_flat_path_compares_exact_embedded_pending_owners() {
         let host = Late::with_servers(&["guides", "guides__v2__items", "stalled"]);
         host.run(
