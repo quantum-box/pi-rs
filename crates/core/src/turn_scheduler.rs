@@ -3480,17 +3480,15 @@ mod start_tests {
         programmatic: bool,
         cancel: &CancellationToken,
     ) -> ToolReply {
-        let tool = Arc::new(DeadlineProbe(settles_host_timeout));
-        let spec = tool.spec();
+        let tool = RegisteredTool::new(
+            "timeout-test",
+            Arc::new(DeadlineProbe(settles_host_timeout)),
+            false,
+        )
+        .unwrap();
         let cancellation = cancel.child_token();
         let preparation = TurnPreparation::Ready {
-            tool: Arc::new(RegisteredTool {
-                owner: "timeout-test".into(),
-                validator: jsonschema::validator_for(&spec.parameters).unwrap(),
-                spec,
-                tool,
-                constrained_sampling: None,
-            }),
+            tool: Arc::new(tool),
             args: serde_json::json!({}),
             guard: cancellation.clone().drop_guard(),
             context: ToolContext {

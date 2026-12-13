@@ -55,7 +55,7 @@ impl RegisteredTools {
 }
 
 impl RegisteredTool {
-    pub(super) fn new(owner: &str, tool: Arc<dyn Tool>, dynamic: bool) -> Result<Self> {
+    pub(crate) fn new(owner: &str, tool: Arc<dyn Tool>, dynamic: bool) -> Result<Self> {
         let spec = tool.spec();
         let name = &spec.name;
         if name.is_empty()
