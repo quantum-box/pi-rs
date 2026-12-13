@@ -5542,14 +5542,12 @@ render_call_id: None,
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
         // Errors and omission notices also need visible rows before acknowledgement.
-        let previewing = !modal
-            && !searching
-            && self.lines.iter().any(|entry| {
-                matches!(entry, Entry::Tool { finished: false, parts, .. }
+        let previewing = !modal && !searching && self.lines.iter().any(|entry| {
+            matches!(entry, Entry::Tool { finished: false, parts, .. }
                 if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
                     awaiting_frame: Some(_), ..
                 })))
-            });
+        });
         let min_body = if searching {
             Search::OVERLAY_HEIGHT
         } else if modal {
@@ -12704,7 +12702,9 @@ fn select(
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
                 if member == "showLinkUrls" && project_sets_show_link_urls(args) {
-                    return Err(Error::Config("Show link URLs is set by the project".into()));
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
                 }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
