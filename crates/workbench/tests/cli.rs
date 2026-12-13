@@ -15489,12 +15489,14 @@ record={'kind':'fixture','provider':'fixture','model':'child','usage':usage}
 if '--pi-rs-extension-v1' in sys.argv:
     request=json.load(sys.stdin)
     if request['type']=='describe':
-        result={'id':'usage-fixture','dependencies':[],'commands':['account','account_and_run'],'tools':[],
+        result={'id':'usage-fixture','dependencies':[],'commands':['account','account_and_run','account_and_input'],'tools':[],
                 'command_effects':True,'lifecycle_hook':True,'session_lifecycle_hook':True,
                 'lifecycle_host_calls':True,'resource_discovery_hook':True,'resources_hook_host_calls':True,
                 'input_hook':True,'input_hook_host_calls':True}
     elif request['type']=='command_effects':
         result={'actions':[{'type':'usage','record':{**record,'note':'command'}}]}
+        if request['name']=='account_and_input':
+            result['actions'].append({'type':'send_user_message','message':{'content':'from command'}})
         if request['name']=='account_and_run':
             result['actions'].append({'type':'trigger_message',
                 'message':{'customType':'fixture','content':'run','display':False}})
@@ -15523,6 +15525,8 @@ else:
         print(json.dumps({'type':'append_usage','record':{**record,'note':note}}),flush=True)
         assert json.loads(sys.stdin.readline())=={'Ok':None}
         if note=='input' and os.getenv('PI_USAGE_FIXTURE_TRIGGER_INPUT'):
+            if os.getenv('PI_USAGE_FIXTURE_EXTENSION_INPUT'):
+                assert request['event']['source']=='extension'
             assert frame['has_custom_messages']
             print(json.dumps({'type':'send_message','delivery':'triggerTurn',
                  'message':{'customType':'fixture','content':'trigger from input','display':False}}),flush=True)
@@ -15557,6 +15561,12 @@ else:
             "json",
             &["handled prompt"][..],
             &["startup", "discovery", "input", "shutdown"][..],
+        ),
+        (
+            "extension_input_then_run",
+            "json",
+            &["/account_and_input"][..],
+            &["startup", "discovery", "command", "input", "shutdown"][..],
         ),
         (
             "resume_trigger",
@@ -15685,6 +15695,7 @@ else:
             name,
             "command_then_run"
                 | "input_then_run"
+                | "extension_input_then_run"
                 | "resume_trigger"
                 | "explicit_resume"
                 | "resume_off_branch"
@@ -15705,6 +15716,7 @@ else:
             if matches!(
                 name,
                 "input_then_run"
+                    | "extension_input_then_run"
                     | "resume_trigger"
                     | "explicit_resume"
                     | "resume_off_branch"
@@ -15712,8 +15724,11 @@ else:
             ) {
                 command.args(["--model", "fixture"]);
             }
-            if name == "input_then_run" {
+            if matches!(name, "input_then_run" | "extension_input_then_run") {
                 command.env("PI_USAGE_FIXTURE_TRIGGER_INPUT", "1");
+            }
+            if name == "extension_input_then_run" {
+                command.env("PI_USAGE_FIXTURE_EXTENSION_INPUT", "1");
             }
             explicit_id.is_none().then(|| std::thread::spawn(move || {
                 let mut seen = 0;
@@ -15834,7 +15849,10 @@ else:
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        if matches!(name, "input_then_run" | "resume_trigger") {
+        if matches!(
+            name,
+            "input_then_run" | "extension_input_then_run" | "resume_trigger"
+        ) {
             assert!(events.iter().any(|event| event["type"] == "agent_start"));
             assert!(events.iter().any(|event| event["type"] == "agent_settled"
                 && event["aborted"].as_bool() == Some(false)));
@@ -15901,7 +15919,7 @@ else:
                 );
             }
         }
-        if name == "input_then_run" {
+        if matches!(name, "input_then_run" | "extension_input_then_run") {
             assert!(journal.pending_custom_trigger().is_none());
             assert!(journal.records().iter().any(|record| {
                 matches!(

@@ -3813,11 +3813,16 @@ async fn execute(
             }
         }
         if let Some(event) = command_input {
-            let Some(event) = agent.prepare_extension_user_input_in_session(&mut session, event, &cancel, &mut observer).await? else {
+            if let Some(event) = agent.prepare_extension_user_input_in_session(&mut session, event, &cancel, &mut observer).await? {
+                input = Some(event.text);
+                images = event.images;
+            } else if let Some(run_id) = session.pending_custom_trigger() {
+                input_trigger = Some(run_id);
+                input = None;
+                images = Vec::new();
+            } else {
                 continue;
-            };
-            input = Some(event.text);
-            images = event.images;
+            }
         }
         let run_id = input_trigger.or_else(|| {
             if index == Some(0) {

@@ -139,7 +139,7 @@ impl UserMessageRequest {
             biased;
             _ = self.reply.closed() => return None,
             _ = self.cancellation.cancelled() => return None,
-            result = crate::runtime::time::timeout(timeout, registry.prepare_input_with_host(self.input, &states, host)) => result,
+            result = crate::runtime::time::timeout(timeout, registry.prepare_input_with_host_scoped(self.input, &states, host, &self.cancellation)) => result,
         };
         match prepared {
             Ok(Ok(Some(input))) => {

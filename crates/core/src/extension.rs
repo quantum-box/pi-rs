@@ -3835,10 +3835,11 @@ impl Registry {
             input: inputs,
             session_id: Some(session_id),
             custom_messages: false,
-            run,
+            run: run.clone(),
             callback: None,
         });
-        self.prepare_input_with_host(event, states, host).await
+        self.prepare_input_with_host_scoped(event, states, host, &run)
+            .await
     }
 
     pub(crate) async fn prepare_input_with_host(
@@ -3847,7 +3848,17 @@ impl Registry {
         states: &ExtensionStates,
         host: Arc<dyn ToolHost>,
     ) -> Result<Option<InputEvent>> {
-        prepare_input_inner(&self.extensions, event, states, Some(host)).await
+        prepare_input_with_host(&self.extensions, event, states, host).await
+    }
+
+    pub(crate) async fn prepare_input_with_host_scoped(
+        &self,
+        event: InputEvent,
+        states: &ExtensionStates,
+        host: Arc<dyn ToolHost>,
+        parent: &CancellationToken,
+    ) -> Result<Option<InputEvent>> {
+        prepare_input_inner(&self.extensions, event, states, Some(host), Some(parent)).await
     }
 
     pub fn set_refresher(&mut self, refresher: Arc<dyn RegistryRefresher>) {
@@ -4381,7 +4392,7 @@ pub(crate) async fn prepare_input(
     event: InputEvent,
     states: &ExtensionStates,
 ) -> Result<Option<InputEvent>> {
-    prepare_input_inner(extensions, event, states, None).await
+    prepare_input_inner(extensions, event, states, None, None).await
 }
 
 pub(crate) async fn prepare_input_with_host(
@@ -4390,7 +4401,7 @@ pub(crate) async fn prepare_input_with_host(
     states: &ExtensionStates,
     host: Arc<dyn ToolHost>,
 ) -> Result<Option<InputEvent>> {
-    prepare_input_inner(extensions, event, states, Some(host)).await
+    prepare_input_inner(extensions, event, states, Some(host), None).await
 }
 
 async fn prepare_input_inner(
@@ -4398,6 +4409,7 @@ async fn prepare_input_inner(
     mut event: InputEvent,
     states: &ExtensionStates,
     host: Option<Arc<dyn ToolHost>>,
+    parent: Option<&CancellationToken>,
 ) -> Result<Option<InputEvent>> {
     for extension in extensions
         .iter()
@@ -4407,7 +4419,8 @@ async fn prepare_input_inner(
         let response = crate::sdk::scope_extension_callback(owner, async {
             match &host {
                 Some(host) => {
-                    let lifetime = CancellationToken::new();
+                    let lifetime =
+                        parent.map_or_else(CancellationToken::new, CancellationToken::child_token);
                     let _revoke = lifetime.clone().drop_guard();
                     let scoped = host
                         .with_callback_lifetime(lifetime)

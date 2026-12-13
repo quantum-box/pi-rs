@@ -166,7 +166,7 @@ else:
     assert duplex == (transport == 'duplex')
     prep = request['preparation']
     if kind == 'before_tree':
-        records = prep['entriesToSummarize' if modern else 'entries_to_summarize']
+        records = prep['entriesToSummarize' if modern or duplex else 'entries_to_summarize']
     else:
         assert kind == 'before_summary_compaction'
         records = prep['branchEntries']

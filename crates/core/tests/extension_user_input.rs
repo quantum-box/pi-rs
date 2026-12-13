@@ -326,22 +326,22 @@ async fn active_extension_user_input_reuses_user_queues_and_input_hooks() {
         .await
         .unwrap()
         .unwrap();
-    let requests = model.0.lock().unwrap();
-    let user_texts = |i: usize| {
-        requests[i]
-            .iter()
-            .filter_map(|message| match message {
-                Message::User { content } => Some(content.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(requests.len(), 3);
-    assert_eq!(user_texts(0), ["start!"]);
-    assert_eq!(user_texts(1), ["start!", "steering!"]);
-    assert_eq!(user_texts(2), ["start!", "steering!", "follow-up!"]);
-    let journal = session.journal().unwrap();
-    assert_fixture_usage(&journal, &["active input", "prepared extension input"]);
+    {
+        let requests = model.0.lock().unwrap();
+        let user_texts = |i: usize| {
+            requests[i]
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(requests.len(), 3);
+        assert_eq!(user_texts(0), ["start!"]);
+        assert_eq!(user_texts(1), ["start!", "steering!"]);
+        assert_eq!(user_texts(2), ["start!", "steering!", "follow-up!"]);
+    }
     let expired = hook.1.lock().unwrap().take().expect("prepared input host");
     assert!(
         expired
@@ -349,10 +349,8 @@ async fn active_extension_user_input_reuses_user_queues_and_input_hooks() {
             .await
             .is_err()
     );
-    assert_fixture_usage(
-        &session.journal().unwrap(),
-        &["active input", "prepared extension input"],
-    );
+    let journal = session.journal().unwrap();
+    assert_fixture_usage(&journal, &["active input", "prepared extension input"]);
     let queued = journal
         .records()
         .iter()

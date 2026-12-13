@@ -4367,7 +4367,9 @@ fn project_usage_records(request: &mut ProtocolRequest, supported: bool) {
     }
     let records = match request {
         ProtocolRequest::BeforeTree { preparation, .. } => &mut preparation.entries_to_summarize,
-        ProtocolRequest::BeforeSummaryCompaction { preparation, .. } => &mut preparation.branch_entries,
+        ProtocolRequest::BeforeSummaryCompaction { preparation, .. } => {
+            &mut preparation.branch_entries
+        }
         _ => return,
     };
     for record in records {

@@ -123,16 +123,16 @@ impl Processor {
         }
         let (generation, cancellation) = {
             let state = self.active.lock().expect("worker control");
-            let Some(cancellation) = state.token.as_ref().filter(|_| state.agent_active) else {
+            let Some(cancellation) = &state.agent_input_scope else {
                 return Ok(false);
             };
             (state.operation_generation, cancellation.clone())
         };
         let records = self.snapshot.lock().expect("session snapshot").records.clone();
-        let snapshot = Session::from_records(records)?;
-        let session_id = snapshot.session_id();
-        let managed = snapshot.host_binding().is_some();
-        let states = snapshot.extension_states();
+        let (session_id, managed, states) = {
+            let session = Session::from_records(records)?;
+            (session.session_id(), session.host_binding().is_some(), session.extension_states())
+        };
         let registry = self.registry.clone();
         let command_states = states.clone();
         let content = content.to_owned();
@@ -180,7 +180,7 @@ impl Processor {
         }
         let replies = {
             let state = self.active.lock().expect("worker control");
-            if !state.agent_active || state.operation_generation != generation || cancellation.is_cancelled() {
+            if state.operation_generation != generation || cancellation.is_cancelled() {
                 return Err(Error::Config("the active run finished before the extension command submitted input".into()));
             }
             let permits = self.inputs.try_reserve_many(submissions.len()).map_err(|_| queue_full())?;

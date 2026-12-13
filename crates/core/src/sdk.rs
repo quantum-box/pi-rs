@@ -1594,7 +1594,10 @@ impl crate::ToolHost for InputMessageHost {
         tokio::select! {
             biased;
             _ = self.input.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
-            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+            result = crate::classification::classify(
+                self.classifier.as_ref(), request, cancellation,
+                Some(self.callback.as_ref().unwrap_or(&self.run)),
+            ) => result,
         }
     }
 

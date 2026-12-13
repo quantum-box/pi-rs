@@ -365,7 +365,7 @@ struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
     operation_generation: u64,
-    agent_active: bool,
+    agent_input_scope: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
     pending_rpc_cancels: std::collections::HashSet<u64>,
@@ -377,6 +377,16 @@ struct ControlState {
 }
 
 impl ControlState {
+    fn set_agent_input_active(&mut self, active: bool) {
+        if active {
+            if self.agent_input_scope.is_none() {
+                self.agent_input_scope = self.token.as_ref().map(CancellationToken::child_token);
+            }
+        } else if let Some(scope) = self.agent_input_scope.take() {
+            scope.cancel();
+        }
+    }
+
     fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
         if self.rpc_operation == Some(operation) {
             if let Some(cancel) = &self.token {
@@ -1690,7 +1700,7 @@ async fn run_worker(
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
             state.operation_generation = state.operation_generation.wrapping_add(1);
-            state.agent_active = false;
+            state.set_agent_input_active(false);
             let reserved = request.rpc_operation();
             state.rpc_operation = rpc_phase.as_ref().map(|phase| {
                 if let Some(operation) = reserved {
@@ -1897,6 +1907,7 @@ async fn run_worker(
                                             extension_input = true;
                                             true
                                         } else {
+                                            pending_discovery_trigger = session.pending_custom_trigger();
                                             false
                                         }
                                     }
@@ -2033,6 +2044,7 @@ async fn run_worker(
                         let mut text = None;
                         if let Submission::UserMessage(input) = submission {
                             let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? else {
+                                pending_discovery_trigger = session.pending_custom_trigger();
                                 return Ok(());
                             };
                             if input.images.is_empty() {
@@ -2227,7 +2239,10 @@ async fn run_worker(
         let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
-                operation_control.lock().expect("worker control").agent_active = extension_input_enabled && active;
+                operation_control
+                    .lock()
+                    .expect("worker control")
+                    .set_agent_input_active(extension_input_enabled && active);
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
                     phase.set_phase(operation, if active { 1 } else { 2 });
                 }
@@ -2262,7 +2277,7 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
-            state.agent_active = false;
+            state.set_agent_input_active(false);
             state.rpc_operation = None;
             if compact_response.is_none()
                 && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
@@ -5014,6 +5029,23 @@ mod share_context_tests {
 #[cfg(test)]
 mod message_host_tests {
     use super::*;
+
+    #[test]
+    fn active_extension_input_scope_expires_when_the_agent_settles() {
+        let operation = CancellationToken::new();
+        let mut state = ControlState {
+            token: Some(operation.clone()),
+            ..ControlState::default()
+        };
+        state.set_agent_input_active(true);
+        let input = state.agent_input_scope.clone().unwrap();
+        state.set_agent_input_active(true);
+        assert!(!input.is_cancelled());
+        state.set_agent_input_active(false);
+        assert!(input.is_cancelled());
+        assert!(!operation.is_cancelled());
+        assert!(state.agent_input_scope.is_none());
+    }
 
     struct BashHook;
     #[async_trait::async_trait]

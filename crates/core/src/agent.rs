@@ -8663,7 +8663,7 @@ impl ToolHost for LifecycleMessageHost {
         tokio::select! {
             biased;
             _ = self.sender.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
-            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, self.usage_scope.as_ref()) => result,
         }
     }
 
