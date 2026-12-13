@@ -110,6 +110,7 @@ impl Drop for Companion {
 
 #[derive(Default)]
 struct Conversation {
+    session_id: Option<String>,
     active: bool,
     compaction_capability: Option<bool>,
     compaction_cancel_waiting: bool,
@@ -211,6 +212,15 @@ impl Conversation {
         // A newer clipboard action supersedes any pending assistant response.
         self.copy_request = None;
         view.copy_selected_text(text);
+    }
+
+    fn set_session_identity(&mut self, view: &mut View, data: &Value) {
+        self.session_id = data["sessionId"].as_str().map(str::to_owned);
+        view.session_name = data["sessionName"]
+            .as_str()
+            .map(pi_rs::sanitize_session_name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.session_id.clone());
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
@@ -330,7 +340,7 @@ impl Conversation {
                         view.picker = None;
                         view.clear_streaming_markdown_cache();
                         view.streaming.clear();
-                        view.session_name = event["data"]["sessionId"].as_str().map(str::to_owned);
+                        self.set_session_identity(view, &event["data"]);
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
@@ -340,7 +350,7 @@ impl Conversation {
                         view.regular.committed_rows = 0;
                         view.regular.live_prefix.clear();
                         view.regular.max_rows = 0;
-                        restore_messages(view, &event["data"]);
+                        restore_messages(view, self.session_id.as_deref(), &event["data"]);
                         view.append(if command == Some("fork_at_entry") {
                             "Forked to new session"
                         } else {
@@ -393,15 +403,18 @@ impl Conversation {
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
-                        if let Some(session) = event["data"]["sessionId"].as_str()
-                            && view.session_name.as_deref() != Some(session)
-                        {
-                            view.clear_streaming_markdown_cache();
-                            if view.session_name.is_some() {
-                                self.copy_request = None;
+                        if let Some(session) = event["data"]["sessionId"].as_str() {
+                            let changed = self.session_id.as_deref() != Some(session);
+                            if changed {
+                                view.clear_streaming_markdown_cache();
+                                if self.session_id.is_some() {
+                                    self.copy_request = None;
+                                }
                             }
-                            view.session_name = Some(session.to_owned());
-                            append_session_reference(view);
+                            self.set_session_identity(view, &event["data"]);
+                            if changed {
+                                append_session_reference(view, self.session_id.as_deref());
+                            }
                         }
                     }
                     Some("get_messages") => {
@@ -451,7 +464,7 @@ impl Conversation {
                                 && view.regular.committed > 0;
                             if !preserve_scrollback {
                                 view.lines.clear();
-                                append_session_reference(view);
+                                append_session_reference(view, self.session_id.as_deref());
                             }
                             for message in messages {
                                 append_message(view, message);
@@ -839,10 +852,10 @@ fn entry_id(value: &Value) -> Option<Uuid> {
     Uuid::parse_str(value.as_str()?).ok()
 }
 
-fn restore_messages(view: &mut View, data: &Value) {
+fn restore_messages(view: &mut View, session_id: Option<&str>, data: &Value) {
     if let Some(messages) = data["messages"].as_array() {
         view.lines.clear();
-        append_session_reference(view);
+        append_session_reference(view, session_id);
         for message in messages {
             append_message(view, message);
         }
@@ -967,9 +980,13 @@ impl TerminalTree {
     }
 }
 
-fn append_session_reference(view: &mut View) {
-    if let Some(session) = &view.session_name {
-        view.append(&format!("Durable session ID {session}"));
+fn append_session_reference(view: &mut View, session_id: Option<&str>) {
+    if let Some(session) = session_id {
+        let label = match view.session_name.as_deref() {
+            Some(name) if name != session => format!("Durable session ID {session} · {name}"),
+            _ => format!("Durable session ID {session}"),
+        };
+        view.append(&label);
     }
 }
 
@@ -1795,7 +1812,7 @@ for line in sys.stdin:
         );
 
         conversation.copy_request = Some(request());
-        view.session_name = Some(Uuid::new_v4().to_string());
+        conversation.session_id = Some(Uuid::new_v4().to_string());
         conversation.event(
             &mut view,
             &mut args,
@@ -2756,9 +2773,10 @@ for line in sys.stdin:
         let mut view = View::default();
         let state = json!({
             "type":"response","command":"get_state","success":true,
-            "data":{"sessionId":session}
+            "data":{"sessionId":session,"sessionName":"Later title"}
         });
         conversation.event(&mut view, &mut args, state.clone());
+        assert_eq!(view.session_name.as_deref(), Some("Later title"));
         conversation.event(
             &mut view,
             &mut args,
@@ -2771,8 +2789,29 @@ for line in sys.stdin:
         conversation.event(&mut view, &mut args, state);
         assert!(matches!(
             &view.lines[..],
-            [Entry::Notice(text), Entry::User(_)] if text == &format!("Durable session ID {session}")
+            [Entry::Notice(text), Entry::User(_)]
+                if text == &format!("Durable session ID {session} · Later title")
         ));
+
+        for (command, name, expected) in [
+            ("checkout_entry", json!("Earlier title"), "Earlier title"),
+            ("fork_at_entry", Value::Null, session.as_str()),
+        ] {
+            let mut data = json!({"sessionId":session,"messages":[]});
+            if !name.is_null() {
+                data["sessionName"] = name;
+            }
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":command,"success":true,"data":data}),
+            );
+            assert_eq!(view.session_name.as_deref(), Some(expected));
+            assert!(matches!(
+                view.lines.first(),
+                Some(Entry::Notice(text)) if text.starts_with(&format!("Durable session ID {session}"))
+            ));
+        }
     }
 
     #[test]

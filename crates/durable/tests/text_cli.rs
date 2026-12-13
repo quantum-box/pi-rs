@@ -2273,11 +2273,13 @@ fn rpc_history_navigation_reinitializes_coding_tool_observers() {
         &[
             json!({"type":"set_session_name", "name":"first"}),
             json!({"type":"get_entries"}),
+            json!({"type":"set_session_name", "name":"later"}),
             json!({"type":"get_state"}),
         ],
     );
     let leaf = initial[1]["data"]["leafId"].as_str().unwrap();
-    let parent = initial[2]["data"]["sessionId"].as_str().unwrap();
+    assert_eq!(initial[3]["data"]["sessionName"], "later");
+    let parent = initial[3]["data"]["sessionId"].as_str().unwrap();
     let moved = rpc(
         &["--conversation", parent],
         &[
@@ -2288,7 +2290,9 @@ fn rpc_history_navigation_reinitializes_coding_tool_observers() {
     );
     assert_eq!(moved[0]["success"], true);
     assert_eq!(moved[0]["data"]["sessionId"], parent);
+    assert_eq!(moved[0]["data"]["sessionName"], "first");
     assert_eq!(moved[1]["success"], true);
+    assert_eq!(moved[1]["data"]["sessionName"], "first");
     let child = moved[1]["data"]["sessionId"].as_str().unwrap();
     assert_ne!(child, parent);
     assert_eq!(moved[2]["data"]["sessionId"], child);

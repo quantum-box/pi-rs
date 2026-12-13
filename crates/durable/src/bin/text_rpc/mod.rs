@@ -456,6 +456,7 @@ pub(super) async fn run(
                                 tools = child_tools;
                                 Ok(Some(json!({
                                     "sessionId": id,
+                                    "sessionName": state.session_name(),
                                     "model": {"id": provider_model},
                                     "messages": messages(&state)
                                 })))
