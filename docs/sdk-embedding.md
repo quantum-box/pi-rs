@@ -758,13 +758,18 @@ fn abort(state: tauri::State<'_, AppState>) {
     state.control.abort();
 }
 
+#[tauri::command]
+async fn wait_for_idle(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.control.wait_for_idle().await.map_err(|e| e.to_string())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let model = Arc::new(Ollama::new("http://127.0.0.1:11434/v1/chat/completions", None)?);
     let session = SessionBuilder::new(model, "qwen2.5:7b").in_memory()?;
     let control = session.controls();
     tauri::Builder::default()
         .manage(AppState { session: Mutex::new(session), control })
-        .invoke_handler(tauri::generate_handler![prompt, abort])
+        .invoke_handler(tauri::generate_handler![prompt, abort, wait_for_idle])
         .run(tauri::generate_context!())?;
     Ok(())
 }
@@ -772,7 +777,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 Call `invoke('prompt', { text: 'Hello' })` or `invoke('abort')` from the
 frontend using `@tauri-apps/api/core`. Prompt calls are serialized by the async
-mutex. Abort uses a cloned control and does not wait for the prompt's lock.
+mutex. A separate `invoke('wait_for_idle')` can await settlement through the
+cloned control while the prompt owns that mutex. Abort also uses the control.
+In the supervised fixture, aborting a prompt lets a pending idle wait succeed
+once the run settles. Closing the host rejects that wait as soon as shutdown
+begins, even if the prompt still holds the session mutex.
 For streaming, subscribe before starting a prompt with `session.subscribe()`
 and forward only the events the frontend needs; slow receivers can lag, and
 request/record events may contain private context. Call `close().await` when
@@ -901,6 +910,85 @@ Use `SessionEvent::Retry` from
 `set_auto_retry_enabled(enabled)` keeps the current retry count and delay
 settings. It changes the decision to schedule later retries. Use
 `abort_retry()` to cancel a backoff that is already in progress.
+
+## Live session status
+
+Keep a clone of `SessionControl` outside the managed session mutex. A separate
+Tauri command can call `is_streaming()` and `is_idle()` while a prompt is
+running. Streaming covers run preparation and continuation through settlement,
+including tool work and retry backoff. Standalone compaction and tree navigation
+make the session busy while streaming stays false. Clearing streaming status
+before the settled hook lets a host observe the same lifecycle boundary as Pi.
+Activity describes work started through the SDK. A separate `Agent` driven
+directly against a journal has its own activity.
+
+Use `SessionControl::wait_for_idle().await` when a host command needs to await
+settlement. The SDK shares the completion signal among concurrent waiters. A
+call that observes idle returns immediately, including during the settled hook.
+A call that observes a busy run waits through its settled callbacks. A waiter
+that starts during tree navigation also waits for a turn requested by the
+`session_tree` hook. Dropping a waiter leaves the operation running. Cancelling or dropping the operation
+releases its waiters. Closing the session reports a closed-session error to
+pending waiters. A callback that tries to await its own busy operation receives
+an error. This also applies to SDK-spawned callbacks and callbacks running in
+a nested SDK session. Expired callback-scoped controls remain invalid.
+
+A callback that awaits a prompt on a second owned session can run it in the
+same task. The SDK keeps the run future on the heap to reduce stack use in
+nested prompts.
+
+## Run settlement events
+
+Call `AgentSession::subscribe_run_settlement()` before starting work to receive
+live `RunSettlement` notifications for this owned SDK session. This is the Rust
+SDK's `agent_settled` event. Each notification carries a `run_id` that matches
+`SessionEvent::RunStarted`. The `aborted` flag records a run-wide abort. For a
+recorded run, `abort()` during `before_agent_start` can settle it with
+`aborted: true` before model dispatch. Calling `abort_retry()` on its own stops
+the retry wait and the prompt still returns `Error::Cancelled`. Its settlement
+has `aborted: false`, as does an ordinary terminal failure.
+
+Publication follows the run's terminal journal record and settled extension
+callbacks. Automatic retries, compaction, and continuations inside a run share
+one settlement. A settled callback can schedule a separate run. The first
+settlement is published before that run starts, and the triggered run has its
+own ID and settlement. A waiter registered while busy can remain pending until
+both runs finish. During a temporary tree handoff, the SDK runs these triggers
+on the branch where the hook queued them, using that branch's model and
+restoring the selected branch after each run. The drain follows journal order.
+If a hook queues A and B and A's settled hook queues C, the runs start in the
+order A, B, C. If A was delivered and settles after an ordinary provider
+reply failure, B and C still run in order. Pre-delivery failures, usage
+settlement errors, and unresolved work stop the drain. A journal error
+entering or restoring a handoff is returned to the caller. If the drain is
+interrupted, reopening restores the selected branch and pending hook
+triggers remain reachable from their owning branch.
+
+After a run-wide abort, a trigger queued by a settled hook
+stays in the journal for a later SDK operation. The current waiter is released
+without starting that trigger. If a trigger itself is aborted before delivery,
+startup can resume its original ID. Its settlement is deferred while that ID
+stays pending, and the abort still releases idle waiters. Replaying a completed
+run's saved reply with `run(None, run_id, ...)` or `resume()` emits no new
+settlement, even when an extension queues a message for the next turn.
+Retrying an interrupted replay also skips publication for the saved reply.
+If its settled hook schedules a separate run, that run still drains on the
+owning branch and publishes its own settlement. Processing a queued follow-up,
+finishing an interrupted turn-end callback, or compacting a saved
+answer still publishes a settlement. Reconciling an interrupted summary
+also counts as work, even if the summary is skipped without a new model
+request. Recovery may use a fresh run ID.
+
+Use `SessionControl::wait_for_idle()`
+to wait for the SDK operation, including standalone compaction or tree navigation.
+
+A notification requires a run to reach its terminal boundary with its tool
+operations resolved. A preparation error, unresolved work, or a dropped prompt
+future can still release idle waiters. The existing `subscribe()` stream
+continues to provide run records and diagnostics, including `RunEnded` and
+`RunFailed`. The settlement stream retains up to 32 events, reports lag, and
+closes with the session. Hosts that read both streams can correlate future
+events by `run_id`.
 
 ## Compaction events
 
