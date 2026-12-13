@@ -271,24 +271,27 @@ impl CopilotListingSnapshot {
         const PROVIDER: &str = "github-copilot";
         const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-        if let Ok(Ok(guard)) =
+        if let Ok(acquired) =
             tokio::time::timeout(LOCK_WAIT, super::auth_lock::acquire_async(path)).await
-            && let Ok(value) = config::read_auth_object_locked(&guard)
         {
-            let mut current = Keys::parse(&value);
-            current
-                .entries
-                .retain(|provider, entry| provider == PROVIDER && entry.oauth);
-            // Publish while holding the auth lock so overlapping lists cannot
-            // restore an older snapshot after a newer read.
-            *self.0.lock().expect("Copilot listing snapshot") = Some(current);
+            // Keep the guard until publication. Read-only stores use the same
+            // checked snapshot as ordinary configuration reads.
+            let value = match acquired {
+                Ok(ref guard) => config::read_auth_object_locked(guard),
+                Err(error) => config::read_readonly_auth(path, error),
+            };
+            if let Ok(value) = value {
+                let mut current = Keys::parse(&value);
+                current.entries.retain(|provider, _| provider == PROVIDER);
+                *self.0.lock().expect("Copilot listing snapshot") = Some(current);
+            }
         }
 
         let snapshot = self.0.lock().expect("Copilot listing snapshot");
         if let Some(snapshot) = snapshot.as_ref() {
             if let Some(entry) = snapshot.entries.get(PROVIDER) {
                 keys.entries.insert(PROVIDER.into(), entry.clone());
-            } else if keys.entries.get(PROVIDER).is_some_and(|entry| entry.oauth) {
+            } else {
                 keys.forget(PROVIDER);
             }
         }
@@ -1221,6 +1224,60 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn copilot_listing_updates_across_key_and_subscription_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let endpoint = provider.default_endpoint();
+        let snapshot = CopilotListingSnapshot::default();
+        let mut keys = Keys::default();
+        let subscription = json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": ["fixture-model"]
+            }
+        });
+        std::fs::write(&path, subscription.to_string()).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        assert_eq!(keys.available_model_ids(&provider, endpoint).unwrap(), ["fixture-model"]);
+
+        std::fs::write(&path, r#"{"github-copilot":{"type":"api_key","key":"fixture"}}"#).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        assert!(matches!(keys.credential(&provider, endpoint), Some(Credential::Literal(_))));
+        assert!(keys.available_model_ids(&provider, endpoint).is_none());
+
+        std::fs::write(&path, "{}").unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        assert!(keys.credential(&provider, endpoint).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_listing_reads_updated_ids_in_a_read_only_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let snapshot = CopilotListingSnapshot::default();
+        let mut keys = Keys::default();
+        let saved = |model: &str| json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": [model]
+            }
+        }).to_string();
+        std::fs::write(&path, saved("before")).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        let original = std::fs::metadata(dir.path()).unwrap().permissions();
+        std::fs::write(&path, saved("after")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        assert_eq!(keys.available_model_ids(&provider, provider.default_endpoint()).unwrap(), ["after"]);
+    }
 
     #[tokio::test]
     async fn copilot_listing_uses_startup_keys_on_first_contended_read() {

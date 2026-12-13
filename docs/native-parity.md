@@ -6092,7 +6092,8 @@ including provider-qualified globs and per-model thinking suffixes.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
 data and retain models discovered at startup. GitHub Copilot listings reread
-saved sign-in data with a 100 ms wait for the auth lock. On read failure they
+the saved subscription or API key with a 100 ms wait for the auth lock.
+Read-only stores use the checked configuration snapshot. On read failure they
 reuse the last readable snapshot, initially the startup state. Local and API key
 routes retain live discovery.
 Loopback tests exercised all three providers in one session and a PTY verified
