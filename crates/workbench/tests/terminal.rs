@@ -6505,7 +6505,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         };
         assert_eq!(image_width(&image.data), 16);
         let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_request_image(&first, "fixture", *caption, 16);
+        assert_request_image(&first, "fixture", caption, 16);
 
         let path = "  /tmp/a  b.txt  ";
         let prose = "  indented  text  ";
