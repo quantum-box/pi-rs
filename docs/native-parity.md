@@ -6703,11 +6703,12 @@ available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
 RPC. The host normalizes text blocks with newlines, runs input hooks with
 `InputSource::Extension`, and journals the result as a user message.
 A handled input does not start a turn. An idle command can submit one initial
-user message. Workbench applies the selected model's image resize settings to
-command-submitted images after input hooks, including images supplied by a
-hook. It omits each image that fails preparation and appends the reason to
-the user text. The terminal draws committed user text and images in the live
-transcript using the same message content as replay.
+user message. Workbench passes the images from the input hooks to
+`before_agent_start`, then prepares them using the selected model's image
+resize profile, including a model selected during the hook. It omits each
+image that fails preparation and appends the reason to the user text. The
+terminal draws committed user text and images in the live transcript using
+the same message content as replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a

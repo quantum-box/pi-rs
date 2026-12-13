@@ -309,14 +309,24 @@ pub enum Notification<'a> {
     },
 }
 
-type PreparedQueuedImages = (String, Vec<crate::ImageContent>);
-type QueueImagePreparer = dyn Fn(String, Vec<crate::ImageContent>) -> BoxFuture<'static, Result<PreparedQueuedImages>>
+#[doc(hidden)]
+pub enum UserImagePreparation {
+    Initial(Option<Arc<crate::LiveModelSelection>>),
+    Queued,
+}
+
+type PreparedImages = (String, Vec<crate::ImageContent>);
+type ImagePreparer = dyn Fn(
+        String,
+        Vec<crate::ImageContent>,
+        UserImagePreparation,
+    ) -> BoxFuture<'static, Result<PreparedImages>>
     + Send
     + Sync;
 
 tokio::task_local! {
     static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(bool) + Send + Sync>;
-    static QUEUE_IMAGE_PREPARER: Arc<QueueImagePreparer>;
+    static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
 }
 
 /// Prepare marked Workbench queue attachments before user message hooks and journaling.
@@ -327,14 +337,72 @@ pub async fn with_queue_image_preparer<F, P>(
 ) -> F::Output
 where
     F: std::future::Future,
-    P: std::future::Future<Output = Result<PreparedQueuedImages>> + Send + 'static,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
 {
-    QUEUE_IMAGE_PREPARER
+    with_user_image_preparer(
+        move |text, images, delivery| match delivery {
+            UserImagePreparation::Initial(_) => {
+                futures_util::future::Either::Left(std::future::ready(Ok((text, images))))
+            }
+            UserImagePreparation::Queued => {
+                futures_util::future::Either::Right(prepare(text, images))
+            }
+        },
+        operation,
+    )
+    .await
+}
+
+/// Prepare initial extension images after preflight and marked queue images at delivery.
+#[doc(hidden)]
+pub async fn with_user_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>, UserImagePreparation) -> P
+    + Send
+    + Sync
+    + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    USER_IMAGE_PREPARER
         .scope(
-            Arc::new(move |text, images| Box::pin(prepare(text, images))),
+            Arc::new(move |text, images, delivery| Box::pin(prepare(text, images, delivery))),
             operation,
         )
         .await
+}
+
+pub(crate) async fn prepare_starting_images(
+    session: &mut Session,
+    prompt: crate::before_agent_start::ImagePrompt,
+    cancel: &CancellationToken,
+    observer: &mut Observer<'_>,
+) -> Result<crate::before_agent_start::ImagePrompt> {
+    let Ok(prepare) = USER_IMAGE_PREPARER.try_with(Arc::clone) else {
+        return Ok(prompt);
+    };
+    let selection = if let Some(control) = session.live_model.clone() {
+        control.commit_pending(session, observer);
+        if let Some(next) = control.selection() {
+            if !next.journaled {
+                // Save the route before saving a prompt prepared for it.
+                session.apply_live_model_selection(&next.selection, observer)?;
+            }
+            Some(next.selection)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (text, images) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(Error::Cancelled),
+        result = prepare(prompt.text, prompt.images, UserImagePreparation::Initial(selection)) => result?,
+    };
+    Ok(crate::before_agent_start::ImagePrompt { text, images })
 }
 
 /// Observe an agent run becoming active and entering its settled lifecycle hook.
@@ -730,7 +798,7 @@ impl Agent<'_> {
                 break;
             }
             let (event, prepare_images) = event?;
-            let event = match (event, QUEUE_IMAGE_PREPARER.try_with(Arc::clone)) {
+            let event = match (event, USER_IMAGE_PREPARER.try_with(Arc::clone)) {
                 (
                     Event::UserWithImages {
                         content,
@@ -742,7 +810,7 @@ impl Agent<'_> {
                     let (content, images) = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        result = prepare(content, images) => result?,
+                        result = prepare(content, images, UserImagePreparation::Queued) => result?,
                     };
                     Session::user_input_event(content, images, input_id)?
                 }
@@ -814,11 +882,42 @@ impl Agent<'_> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut AgentObserver<'_>,
     ) -> Result<String> {
+        self.run_correlated_with_start_and_images(
+            session,
+            run_id,
+            input,
+            Vec::new(),
+            followups,
+            cancel,
+            on_started,
+            observer,
+        )
+        .await
+    }
+
+    /// Start a Workbench extension prompt whose original images must reach preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_start_and_images<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<String>,
+        images: Vec<crate::ImageContent>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        if !images.is_empty() {
+            ensure_settled(session.operations())?;
+        }
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
             session,
             run_id,
             input,
+            images,
             followups,
             cancel,
             on_started,
@@ -844,6 +943,7 @@ impl Agent<'_> {
             session,
             run_id,
             input,
+            Vec::new(),
             followups,
             cancel,
             &mut |_| {},
@@ -867,6 +967,7 @@ impl Agent<'_> {
             session,
             run_id,
             input,
+            Vec::new(),
             followups,
             cancel,
             &mut |_| {},
@@ -882,13 +983,15 @@ impl Agent<'_> {
         session: &mut Session,
         run_id: Uuid,
         input: Option<String>,
+        images: Vec<crate::ImageContent>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
     ) -> Result<String> {
-        if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
+        let has_input = input.is_some() || !images.is_empty();
+        if images.is_empty() && input.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::Config("empty user input".into()));
         }
         if session
@@ -925,7 +1028,7 @@ impl Agent<'_> {
         }
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
-        let handoff = if input.is_none() {
+        let handoff = if !has_input {
             match session.begin_tree_trigger_handoff(run_id) {
                 Ok(handoff) => handoff,
                 Err(error) => {
@@ -955,7 +1058,7 @@ impl Agent<'_> {
             .any(|record| record.run_id == Some(run_id));
         if recorded {
             let branch = session.branch();
-            let invalid = input.is_some()
+            let invalid = has_input
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
                 || (branch.iter().rev().find_map(|record| match record.event {
                     Event::Run { .. } => record.run_id,
@@ -1020,6 +1123,7 @@ impl Agent<'_> {
                 session,
                 run_id,
                 input,
+                images,
                 followups,
                 cancel,
                 on_started,
@@ -1119,6 +1223,7 @@ impl Agent<'_> {
                     session,
                     trigger_id,
                     None,
+                    Vec::new(),
                     followups,
                     cancel,
                     on_started,
@@ -1150,7 +1255,8 @@ impl Agent<'_> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<String>,
+        mut input: Option<String>,
+        images: Vec<crate::ImageContent>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
@@ -1194,6 +1300,10 @@ impl Agent<'_> {
                 _ => None,
             })
         };
+        let image_prompt = (!images.is_empty()).then(|| crate::before_agent_start::ImagePrompt {
+            text: input.take().unwrap_or_default(),
+            images,
+        });
         let mut effective_input = input
             .clone()
             .or(pending_initial)
@@ -1221,6 +1331,7 @@ impl Agent<'_> {
                 effective_input
                     .as_ref()
                     .map(|(_, content)| content.as_str()),
+                image_prompt,
                 followups,
                 cancel,
                 observer,
@@ -2049,14 +2160,26 @@ impl Agent<'_> {
                     )?;
                 }
             }
-            if let Some((id, content)) = input {
+            let starting_user = if let Some((id, content)) = input {
+                Some(Event::User {
+                    content,
+                    input_id: Some(id),
+                })
+            } else if let Some(source) = plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record)
+                && !session.branch().iter().any(|record| matches!(
+                    record.event,
+                    Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                        if id == run_id
+                ))
+            {
+                Some(crate::before_agent_start::prepared_image_prompt(session, run_id, source)?)
+            } else {
+                None
+            };
+            if let Some(event) = starting_user {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let event = Event::User {
-                    content,
-                    input_id: Some(id),
-                };
                 let event = self.edit_input_event(session, event, observer).await;
                 commit(session, event, observer)?;
             }
@@ -3245,10 +3368,12 @@ impl Agent<'_> {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn compact_before_start<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
+        image_prompt: Option<&crate::before_agent_start::ImagePrompt>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         followups: &mut mpsc::Receiver<T>,
@@ -3343,7 +3468,7 @@ impl Agent<'_> {
             session,
             Event::SourceEntry {
                 format: crate::before_agent_start::COMPACTION_FORMAT.into(),
-                entry: serde_json::Value::Null,
+                entry: serde_json::to_value(image_prompt)?,
             },
             observer,
         )?;

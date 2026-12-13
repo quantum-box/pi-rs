@@ -3774,11 +3774,11 @@ async fn execute(
             }
             }
         }
+        let extension_input = command_input.is_some();
         if let Some(event) = command_input {
-            let Some(mut event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
+            let Some(event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
                 continue;
             };
-            backend::resize_extension_images(&mut event.text, &mut event.images, args.model_image_resize(), &cancel).await?;
             input = Some(event.text);
             images = event.images;
         }
@@ -3792,14 +3792,16 @@ async fn execute(
         } else {
             None
         }.unwrap_or_else(Uuid::new_v4);
-        let image_record = if images.is_empty() {
-            None
-        } else {
-            if session.records().iter().any(|record| record.run_id == Some(run_id) || matches!(record.event, Event::UserWithImages { input_id: Some(id), .. } if id == run_id)) {
-                return Err(Error::DuplicateRun(run_id));
-            }
-            agent.append_prompt_with_images(&mut session, input.take().unwrap_or_default(), images, run_id, &cancel, &mut observer).await?;
+        if !images.is_empty()
+            && session.records().iter().any(|record| record.run_id == Some(run_id) || matches!(record.event, Event::UserWithImages { input_id: Some(id), .. } if id == run_id))
+        {
+            return Err(Error::DuplicateRun(run_id));
+        }
+        let image_record = if !extension_input && !images.is_empty() {
+            agent.append_prompt_with_images(&mut session, input.take().unwrap_or_default(), std::mem::take(&mut images), run_id, &cancel, &mut observer).await?;
             session.records().last()
+        } else {
+            None
         };
         if args.mode == Some(OutputMode::Json) {
             output(json!({"type":"agent_start"}));
@@ -3807,8 +3809,22 @@ async fn execute(
         if let Some(record) = image_record {
             observer(Notification::Committed(record));
         }
-        let answer = agent.run_correlated_with_events(
-            &mut session, run_id, input, &mut receiver, &cancel, &mut event_observer,
+        let image_profile = args.model_image_resize();
+        let image_cancel = cancel.clone();
+        let answer = pi_rs::with_user_image_preparer(
+            move |mut text, mut images, delivery| {
+                let cancel = image_cancel.clone();
+                async move {
+                    if matches!(delivery, pi_rs::UserImagePreparation::Initial(_)) {
+                        backend::resize_extension_images(&mut text, &mut images, image_profile, &cancel).await?;
+                    }
+                    Ok((text, images))
+                }
+            },
+            Box::pin(agent.run_correlated_with_start_and_images(
+                &mut session, run_id, input, images, &mut receiver, &cancel,
+                &mut |_| {}, &mut event_observer,
+            )),
         ).await;
         if let Some(stream) = &mut stream {
             let aborted = matches!(&answer, Err(Error::Cancelled));

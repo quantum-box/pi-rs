@@ -6199,16 +6199,30 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageModelSwitch {
+    None,
+    BeforeAgentStart,
+    FollowUp,
+}
+
 fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
-    check_terminal_extension_images(false);
+    check_terminal_extension_images(ImageModelSwitch::None);
+}
+
+fn extension_initial_images_use_the_model_selected_during_preflight_in_both_modes() {
+    check_terminal_extension_images(ImageModelSwitch::BeforeAgentStart);
 }
 
 fn extension_followup_resizes_for_the_live_model_in_both_modes() {
-    check_terminal_extension_images(true);
+    check_terminal_extension_images(ImageModelSwitch::FollowUp);
 }
 
-fn check_terminal_extension_images(switch_model: bool) {
+fn check_terminal_extension_images(model_switch: ImageModelSwitch) {
     use base64::Engine;
+
+    let switch_initial = model_switch == ImageModelSwitch::BeforeAgentStart;
+    let switch_model = model_switch != ImageModelSwitch::None;
 
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -6230,12 +6244,14 @@ fn check_terminal_extension_images(switch_model: bool) {
         let extension = write_ui_extension_script(
             root.path(),
             r#"#!/usr/bin/env python3
-import base64, json, os, sys
+import base64, json, os, sys, time
 from pathlib import Path
 r = json.load(sys.stdin)
+root = Path(__file__).parent
 if r["type"] == "describe":
     result = {"id":"terminal-input","dependencies":[],"tools":[],"commands":["ops/show","ops/followup"],
-              "command_effects":True,"input_hook":True,"active_input_commands":["ops/followup"]}
+              "command_effects":True,"input_hook":True,"active_input_commands":["ops/followup"],
+              "before_agent_start_hook":os.environ["PI_RS_TEST_SWITCH_BEFORE_AGENT_START"] == "1"}
 elif r["type"] == "command_effects":
     message = {"content":r["arguments"]}
     if r["name"] == "ops/followup":
@@ -6248,9 +6264,18 @@ elif r["type"] == "input":
         text = "Caption after input hook" if event["text"] == "raw-caption" else event["text"]
         result = {"action":"transform","text":text,
                   "images":[{"mimeType":"image/png","data":base64.b64encode(
-                      Path(__file__).with_name("fixture.png").read_bytes()).decode()}]}
+                      (root / "fixture.png").read_bytes()).decode()}]}
         if os.environ["PI_RS_TEST_BROKEN_EXTENSION_IMAGE"] == "1":
             result["images"].append({"mimeType":"image/png","data":"iVBORw0KGgo="})
+elif r["type"] == "before_agent_start":
+    event = r["event"]
+    assert event["prompt"] == "Caption after input hook", event
+    image, = event["images"]
+    assert base64.b64decode(image["data"]) == (root / "fixture.png").read_bytes()
+    (root / "before-agent-start").write_text("ready")
+    while not (root / "release-before-agent-start").exists():
+        time.sleep(0.01)
+    result = {}
 elif r["type"] in ("context", "before_request"):
     result = r["request"]
 else:
@@ -6325,6 +6350,10 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env(
+                "PI_RS_TEST_SWITCH_BEFORE_AGENT_START",
+                if switch_initial { "1" } else { "0" },
+            )
+            .env(
                 "PI_RS_TEST_BROKEN_EXTENSION_IMAGE",
                 if switch_model { "0" } else { "1" },
             )
@@ -6343,6 +6372,25 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         master
             .write_all(b"\x1b[200~ /ops/show raw-caption \x1b[201~\r")
             .unwrap();
+        if switch_initial {
+            wait_for_fixture_record(
+                &mut master,
+                root.path(),
+                mode,
+                "before-agent-start",
+                "ready",
+            );
+            let snapshot = pi_rs::Session::snapshot(&journal).unwrap();
+            assert!(
+                snapshot.records().iter().all(|record| {
+                    !matches!(&record.event, pi_rs::Event::UserWithImages { .. })
+                })
+            );
+            assert!(received.try_recv().is_err());
+            master.write_all(b"/model ollama/wide\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
+            std::fs::write(root.path().join("release-before-agent-start"), b"").unwrap();
+        }
         read_terminal_until(
             &mut master,
             Duration::from_secs(10),
@@ -6400,9 +6448,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             let url = image["image_url"]["url"].as_str().unwrap();
             assert_eq!(image_width(url.split_once(";base64,").unwrap().1), width);
         };
-        assert_eq!(image_width(&image.data), 16);
+        let (first_model, first_width) = if switch_initial {
+            ("wide", 24)
+        } else {
+            ("fixture", 16)
+        };
+        assert_eq!(image_width(&image.data), first_width);
         let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_request_image(&first, "fixture", caption, 16);
+        assert_request_image(&first, first_model, caption, first_width);
 
         let path = "  /tmp/a  b.txt  ";
         let prose = "  indented  text  ";
@@ -6443,13 +6496,25 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             },
             || "stream is held open by the model fixture".into(),
         );
-        if switch_model {
+        if model_switch == ImageModelSwitch::FollowUp {
             master.write_all(b"/model ollama/wide\r").unwrap();
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
+        }
+        if switch_model {
             release.send(()).unwrap();
 
             let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
             assert_request_image(&second, "wide", "keep  two spaces", 24);
+            let initial_user = second["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "user")
+                .unwrap();
+            let url = initial_user["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap();
+            assert_eq!(url.split_once(";base64,").unwrap().1, image.data);
             let session = pi_rs::Session::snapshot(&journal).unwrap();
             let delivered = session
                 .records()
@@ -12663,6 +12728,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
         submitted_multi_component_extension_commands_reach_the_worker_in_both_modes,
         extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
+        extension_initial_images_use_the_model_selected_during_preflight_in_both_modes,
         extension_followup_resizes_for_the_live_model_in_both_modes,
         padded_absolute_path_prompt_preserves_the_draft_in_both_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
