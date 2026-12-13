@@ -2929,6 +2929,8 @@ pub struct SessionBuilder {
     tool_timeout_explicit: bool,
     branch_models: std::collections::BTreeMap<String, Arc<dyn Model>>,
     provider_models: std::collections::BTreeMap<(String, String), Arc<dyn Model>>,
+    virtual_model_catalog: Option<crate::ModelCatalog>,
+    virtual_model_thinking: Option<Arc<crate::virtual_model::ThinkingResolver>>,
     historical_model_resolver: Option<Arc<dyn HistoricalModelResolver>>,
     cycled_model_resolver: Option<Arc<CycledModelResolver>>,
 }
@@ -2944,6 +2946,8 @@ impl SessionBuilder {
             tool_timeout_explicit: false,
             branch_models: Default::default(),
             provider_models: Default::default(),
+            virtual_model_catalog: None,
+            virtual_model_thinking: None,
             historical_model_resolver: None,
             cycled_model_resolver: None,
         }
@@ -3008,6 +3012,23 @@ impl SessionBuilder {
         Ok(self)
     }
 
+    /// Authorize exact physical targets for virtual model routing. Catalog builders
+    /// already install their catalog when creating this session builder.
+    pub fn virtual_model_catalog(mut self, catalog: crate::ModelCatalog) -> Self {
+        self.virtual_model_catalog = Some(catalog);
+        self
+    }
+
+    /// Bind optional per-request thinking levels to host-owned physical clients.
+    /// Called only for exact identities authorized by the virtual model catalog.
+    pub fn virtual_model_thinking_resolver(
+        mut self,
+        resolve: impl Fn(&str, &str, &str) -> Result<Option<Arc<dyn Model>>> + Send + Sync + 'static,
+    ) -> Self {
+        self.virtual_model_thinking = Some(Arc::new(resolve));
+        self
+    }
+
     /// Opt in to host-controlled restoration or fallback for unavailable,
     /// provider-qualified historical models during construction and branch transitions.
     pub fn historical_model_resolver(mut self, resolver: Arc<dyn HistoricalModelResolver>) -> Self {
@@ -3067,6 +3088,9 @@ impl SessionBuilder {
         if self.model_name.trim().is_empty() {
             return Err(Error::Config("model name is empty".into()));
         }
+        self.registry.virtual_models.catalog = self.virtual_model_catalog;
+        self.registry.virtual_models.thinking = self.virtual_model_thinking;
+        self.registry.virtual_models.validate_catalog()?;
         let extension_registration_scope = Arc::new(());
         let reservation = self
             .registry
@@ -3773,7 +3797,7 @@ impl AgentSession {
     /// Resolve the configured or provider-reported context window within the model timeout.
     pub async fn context_usage(&self) -> Result<Option<crate::ContextUsage>> {
         self.ensure_open()?;
-        let (name, model) = {
+        let (name, model, limits) = {
             let journal = self.session.lock().await;
             if let Some((provider, name, _)) = journal.model_identity_at(journal.head()) {
                 let model = selected_branch_client(
@@ -3786,12 +3810,35 @@ impl AgentSession {
                 .ok_or_else(|| {
                     Error::Config(format!("session branch requires registered model {name}"))
                 })?;
-                (name, model)
+                let mut limits = self.limits.clone();
+                if provider
+                    .as_deref()
+                    .is_some_and(|p| self.registry.virtual_models.get(p, &name).is_some())
+                    && let Some(target) =
+                        crate::virtual_model::latest_response(&journal, &journal.branch())
+                {
+                    self.registry
+                        .virtual_models
+                        .apply_limits(&target, &mut limits);
+                    if limits.context_window.is_none()
+                        && let Ok(client) = self.registry.virtual_models.resolve(&target)
+                    {
+                        (target.model.model, client, limits)
+                    } else {
+                        (name, model, limits)
+                    }
+                } else {
+                    (name, model, limits)
+                }
             } else {
-                (self.model_name.clone(), self.model.clone())
+                (
+                    self.model_name.clone(),
+                    self.model.clone(),
+                    self.limits.clone(),
+                )
             }
         };
-        let window = match self.limits.context_window {
+        let window = match limits.context_window {
             Some(window) => Some(window),
             None => platform_time::timeout(self.limits.model_timeout, model.context_window(&name))
                 .await
@@ -4102,6 +4149,47 @@ impl AgentSession {
         Ok(selection.and_then(|(_, _, level)| level))
     }
 
+    /// List the native extension models available to this session.
+    pub fn virtual_models(&self) -> impl Iterator<Item = &crate::VirtualModelInfo> {
+        self.registry.virtual_models.list()
+    }
+
+    /// Select a virtual identity and its branch-local thinking level.
+    pub async fn select_virtual_model(
+        &mut self,
+        provider: &str,
+        id: &str,
+        thinking: Option<&str>,
+    ) -> Result<()> {
+        let model = self
+            .registry
+            .virtual_models
+            .get(provider, id)
+            .ok_or_else(|| {
+                Error::Config(format!("virtual model {provider}/{id} is not registered"))
+            })?
+            .clone();
+        let levels = &model.info.thinking_levels;
+        let thinking = thinking.unwrap_or_else(|| levels.first().map_or("off", String::as_str));
+        if !(levels.iter().any(|level| level == thinking) || levels.is_empty() && thinking == "off")
+        {
+            return Err(Error::Config(format!(
+                "unsupported thinking level for {provider}/{id}"
+            )));
+        }
+        self.select_model_with_hooks(
+            ModelSelection {
+                client: model.clone(),
+                provider: Some(provider.into()),
+                name: id.into(),
+                thinking: Some(thinking.into()),
+            },
+            serde_json::json!({"provider": provider, "id": id, "name": model.info.name, "api": "pi-virtual"}),
+            None,
+            crate::ModelSelectSource::Set,
+        ).await
+    }
+
     /// Supply a client for a historical model name in this session.
     pub fn register_branch_model(
         &self,
@@ -4205,7 +4293,19 @@ impl AgentSession {
                 || committed_thinking_level(journal),
                 |(_, level)| level.clone(),
             );
-        let revoked_binding = if let (Some(provider), Some(thinking)) = (provider, thinking) {
+        let virtual_model =
+            provider.and_then(|provider| self.registry.virtual_models.get(provider, name));
+        let revoked_binding = if let Some(model) = virtual_model {
+            let virtual_client: Arc<dyn Model> = model.clone();
+            if !Arc::ptr_eq(client, &virtual_client) {
+                return Err(Error::Config(format!(
+                    "duplicate model {}/{name}",
+                    model.info.provider
+                )));
+            }
+            journal.select_provider_model(provider, name, thinking.as_deref())?;
+            None
+        } else if let (Some(provider), Some(thinking)) = (provider, thinking) {
             let exact = CycledModelSelection {
                 id: Uuid::new_v4(),
                 provider: provider.into(),
@@ -4849,6 +4949,24 @@ impl AgentSession {
 
         let mut registry = update.registry.clone();
         registry.prepare_session_reload(&self.registry);
+        registry.virtual_models.validate_catalog()?;
+        for model in registry.virtual_models.list() {
+            if self
+                .registry
+                .virtual_models
+                .get(&model.provider, &model.id)
+                .is_none()
+                && self
+                    .registry
+                    .provider_branch_config(self.session_id, &model.provider, &model.id)
+                    .is_some()
+            {
+                return Err(Error::Config(format!(
+                    "duplicate model {}/{}",
+                    model.provider, model.id
+                )));
+            }
+        }
         if update.system_prompt.is_none() {
             registry.host_system_prompt = self.registry.host_system_prompt.clone();
         }
@@ -4874,6 +4992,18 @@ impl AgentSession {
         retire_extension_claims(&retired[first_removed..]);
         let registry = Arc::new(registry);
         let old_registry = std::mem::replace(&mut self.registry, registry.clone());
+        if let Some(provider) = &self.model_provider
+            && old_registry
+                .virtual_models
+                .get(provider, &self.model_name)
+                .is_some()
+        {
+            if let Some(model) = registry.virtual_models.get(provider, &self.model_name) {
+                self.model = model.clone();
+            } else {
+                self.model_identity_resolved = false;
+            }
+        }
         if let Some(prompt) = &update.system_prompt {
             self.system_prompt = prompt.clone();
         }
@@ -5068,6 +5198,23 @@ impl AgentSession {
             .map_err(|_| Error::Session("session journal is in use".into()))?;
         let mut registry = self.registry.as_ref().clone();
         registry.register_session_extension(extension.clone())?;
+        for model in registry.virtual_models.list() {
+            if self
+                .registry
+                .virtual_models
+                .get(&model.provider, &model.id)
+                .is_none()
+                && self
+                    .registry
+                    .provider_branch_config(self.session_id, &model.provider, &model.id)
+                    .is_some()
+            {
+                return Err(Error::Config(format!(
+                    "duplicate model {}/{}",
+                    model.provider, model.id
+                )));
+            }
+        }
         let instances = std::slice::from_ref(&extension);
         if self.exclusive_extensions {
             claim_exclusive_extensions(&[], instances, &self.extension_registration_scope)?;
@@ -6363,9 +6510,13 @@ impl AgentSession {
             return Err(error);
         }
         if recovery.as_ref().is_some_and(|(_, model, _)| {
-            model
-                .as_ref()
-                .is_some_and(|model| model != &self.model_name)
+            model.as_ref().is_some_and(|model| {
+                model.name != self.model_name
+                    || model
+                        .provider
+                        .as_ref()
+                        .is_some_and(|provider| self.model_provider.as_ref() != Some(provider))
+            })
         }) {
             return Err(Error::Session(
                 "pending compaction recovery requires its original model".into(),
@@ -6465,7 +6616,28 @@ impl AgentSession {
         )
         .await
     }
-    async fn run_input_with_events(
+    // Keep the SDK run future's construction out of prompt and resume polling frames.
+    #[inline(never)]
+    fn run_input_with_events<'run>(
+        &'run mut self,
+        input: Option<String>,
+        images: Option<Vec<crate::ImageContent>>,
+        run_id: Uuid,
+        input_source: Option<InputSource>,
+        already_started: bool,
+        observer: &'run mut crate::AgentObserver<'run>,
+    ) -> impl std::future::Future<Output = Result<String>> + use<'run> {
+        Box::pin(self.run_input_with_events_inner(
+            input,
+            images,
+            run_id,
+            input_source,
+            already_started,
+            observer,
+        ))
+    }
+
+    async fn run_input_with_events_inner(
         &mut self,
         mut input: Option<String>,
         mut images: Option<Vec<crate::ImageContent>>,
