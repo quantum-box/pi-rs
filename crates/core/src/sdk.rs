@@ -2,7 +2,7 @@
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -1302,6 +1302,12 @@ impl crate::ToolHost for ScopedIdleHost {
     fn tools(&self) -> Vec<crate::ToolSpec> {
         self.inner.tools()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        if self.scope.lifetime.is_cancelled() {
+            return BTreeMap::new();
+        }
+        self.inner.script_tool_namespaces()
+    }
     fn supports_progress(&self) -> bool {
         self.inner.supports_progress()
     }
@@ -1418,6 +1424,9 @@ impl crate::ToolHost for OwnerBoundHost {
     }
     fn tools(&self) -> Vec<crate::ToolSpec> {
         self.inner.tools()
+    }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.inner.script_tool_namespaces()
     }
     fn supports_progress(&self) -> bool {
         self.inner.supports_progress()
@@ -7071,7 +7080,14 @@ mod tests {
         #[async_trait::async_trait]
         impl ToolHost for Inner {
             fn tools(&self) -> Vec<crate::ToolSpec> {
-                vec![]
+                vec![crate::ToolSpec {
+                    name: "mcp__docs__v2__read".into(),
+                    description: "Read a fixture".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }]
+            }
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                BTreeMap::from([("mcp__docs__v2__read".into(), "mcp__docs__v2".into())])
             }
             fn supports_prevalidated_call_accounting(&self) -> bool {
                 true
@@ -7113,12 +7129,17 @@ mod tests {
             owner_id: Uuid::new_v4(),
         };
         assert!(!default_owner.supports_prevalidated_call_accounting());
+        assert!(default_owner.script_tool_namespaces().is_empty());
         let inner = Arc::new(Inner(AtomicUsize::new(0)));
         let owner = OwnerBoundHost {
             inner: inner.clone(),
             owner_id: Uuid::new_v4(),
         };
         assert!(owner.supports_prevalidated_call_accounting());
+        assert_eq!(
+            owner.script_tool_namespaces(),
+            inner.script_tool_namespaces()
+        );
         let calls = || {
             vec![
                 ("big".into(), None),
@@ -7165,6 +7186,10 @@ mod tests {
             scope,
         };
         assert!(scoped.supports_prevalidated_call_accounting());
+        assert_eq!(
+            scoped.script_tool_namespaces(),
+            inner.script_tool_namespaces()
+        );
         let default_scoped = ScopedIdleHost {
             inner: default_inner.clone(),
             scope: scoped.scope.clone(),
@@ -7184,6 +7209,7 @@ mod tests {
         );
         lifetime.cancel();
         assert!(!scoped.supports_prevalidated_call_accounting());
+        assert!(scoped.script_tool_namespaces().is_empty());
         assert_eq!(
             scoped.call_batch_prevalidated(calls()).await,
             vec![crate::Outcome::Skipped("idle input callback has finished".into()); 2]

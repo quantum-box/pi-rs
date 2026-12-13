@@ -437,6 +437,9 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.messages.script_tool_namespaces()
+    }
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
         self.messages.call(name, arguments).await
     }
@@ -566,6 +569,10 @@ pub trait ToolHost: Send + Sync {
     fn tools(&self) -> Vec<ToolSpec>;
     /// Result schemas for callable tools that declare their programmatic output.
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        BTreeMap::new()
+    }
+    /// Registered script tool names mapped to their namespaces (e.g. `mcp__docs`).
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
     fn supports_progress(&self) -> bool {
@@ -736,6 +743,10 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// JSON Schema for the value the tool returns to a Codemode script.
     fn script_output_schema(&self) -> Option<Arc<Value>> {
+        None
+    }
+    /// The namespace assigned to this tool at registration, if any.
+    fn script_tool_namespace(&self) -> Option<String> {
         None
     }
     /// Optional owner-supplied presentation for this tool.
@@ -3768,6 +3779,18 @@ impl Registry {
                     .tool
                     .script_output_schema()
                     .map(|schema| (name.clone(), schema))
+            })
+            .collect()
+    }
+
+    pub(crate) fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.tools
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_tool_namespace()
+                    .map(|namespace| (name.clone(), namespace))
             })
             .collect()
     }
