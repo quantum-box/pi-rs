@@ -16893,7 +16893,7 @@ exit {exit}
         assert_eq!(view.autocomplete_draft().text, "src/");
 
         accept_directory(&mut view);
-        view.editor.set_value("src/".into());
+        view.editor.replace("src/".into());
         assert_eq!(view.autocomplete_draft().text, "src/");
 
         accept_directory(&mut view);

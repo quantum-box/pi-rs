@@ -1019,6 +1019,17 @@ mod tests {
     }
 
     #[test]
+    fn setting_the_same_input_value_forgets_the_file_trigger() {
+        let mut editor = Editor::default();
+        editor.replace("src/".into());
+        editor.remember_file_completion_trigger(0, editor.text.len(), false);
+        assert!(editor.removed_file_trigger().is_some());
+        editor.set_value("src/".into());
+        assert_eq!(editor.text, "src/");
+        assert!(editor.removed_file_trigger().is_none());
+    }
+
+    #[test]
     fn setting_input_value_breaks_kill_and_yank_without_losing_the_ring() {
         let mut editor = Editor::default();
         editor.set_value("one two".into());
