@@ -3551,10 +3551,19 @@ async fn execute(
             json_session,
         )
         .await?;
+    let mut usage_entries = backend::JsonUsageEntries::new(&args);
+    let mut observer = |event: Notification<'_>| {
+        usage_entries.observe(&args, &event);
+        observe(event, args.trace);
+    };
     runtime
-        .discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup)
+        .discover_resources_observed(
+            &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
+        )
         .await?;
-    run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+    if !matches!(command, Command::Run { .. } | Command::Resume) {
+        run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
+    }
         use pi_rs::ExtensionCommandSubmission as Submission;
         let mut extension_input = None;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
@@ -3565,7 +3574,7 @@ async fn execute(
             }
             let submission = runtime.agent(&args, &session).extension_command_with_submission(
                 &mut session, extension_id, extension_command, arguments,
-                &mut |event| observe(event, args.trace),
+                &mut observer,
             )?;
             match submission {
                 Submission::Handled => return Ok(()),
@@ -3590,14 +3599,23 @@ async fn execute(
                 runtime = runtime::configure(&args, false).await?;
                 session.set_auto_compaction_control(runtime.auto_compaction.clone());
                 session.set_retry_control(runtime.retry.clone());
-                runtime.discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup).await?;
-                run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+                let mut observer = |event: Notification<'_>| {
+                    usage_entries.observe(&args, &event);
+                    observe(event, args.trace);
+                };
+                runtime.discover_resources_observed(
+                    &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
+                ).await?;
+                run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
             }
             command = Command::Resume;
         }
         let registry = &runtime.registry;
         let agent = runtime.agent(&args, &session);
-        let mut observer = |event: Notification<'_>| observe(event, args.trace);
+        let mut observer = |event: Notification<'_>| {
+            usage_entries.observe(&args, &event);
+            observe(event, args.trace);
+        };
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
     install_ctrl_c(move || signal.cancel()).await;
@@ -3667,7 +3685,7 @@ async fn execute(
                 ).await,
                 None => agent.compact_configured_with_host(&mut session, summary, &cancel, &mut observer).await,
             };
-            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session).await;
+            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await;
             return compacted.and(triggered);
         }
         Command::Compact {
@@ -3681,7 +3699,7 @@ async fn execute(
                     &mut session, &cancel, &mut observer, None, instructions.as_deref(),
                 ).await,
             };
-            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session).await;
+            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await;
             return compacted.and(triggered);
         }
         Command::Run { prompt } => Some(prompt),
@@ -3690,9 +3708,26 @@ async fn execute(
     };
     let mut initial_images = args.initial_images.clone();
     let mut last_answer = None;
-    let inputs = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some));
-    for (index, mut input) in inputs.enumerate() {
-        let mut images = std::mem::take(&mut initial_images);
+    let startup_trigger = if input.is_none() && args.run_id.is_some() {
+        None
+    } else {
+        pending_cli_trigger(&args, &session)
+    };
+    let supersedes_resume = extension_input.is_none()
+        && input.is_none()
+        && startup_trigger.is_some_and(|id| session.tree_trigger_handoff_target(id).is_none());
+    let (_startup_sender, mut startup_inputs) = mpsc::channel(1);
+    let startup = startup_trigger.map(|id| (None, None, Some(id)));
+    let prompts = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some))
+        .enumerate()
+        .filter(|(index, _)| !supersedes_resume || *index != 0)
+        .map(|(index, prompt)| (Some(index), prompt, None));
+    for (index, mut input, mut input_trigger) in startup.into_iter().chain(prompts) {
+        let mut images = if index == Some(0) {
+            std::mem::take(&mut initial_images)
+        } else {
+            Vec::new()
+        };
         let mut stream = (args.mode == Some(OutputMode::Json)).then(|| {
             if pi_style_invocation && !args.trace {
                 rpc_events::Stream::compact_json()
@@ -3704,6 +3739,7 @@ async fn execute(
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {
                 pi_rs::AgentEvent::Notification(event) => {
+                    usage_entries.observe(&args, &event);
                     if let Notification::Committed(record) = &event
                         && let Event::ModelFinished { metadata, .. } = &record.event
                     {
@@ -3728,12 +3764,12 @@ async fn execute(
             }
         };
         let mut observer = |event: Notification<'_>| event_observer(pi_rs::AgentEvent::Notification(event));
-        let mut command_input = extension_input.take();
+        let mut command_input = if index == Some(0) { extension_input.take() } else { None };
         if let Some(prompt) = &mut input {
-            if index == 0 && skip_initial_prompt {
+            if index == Some(0) && skip_initial_prompt {
                 continue;
             }
-            if index == 0 && prompt.starts_with('/')
+            if index == Some(0) && prompt.starts_with('/')
                 && let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
@@ -3753,38 +3789,53 @@ async fn execute(
                     source: pi_rs::InputSource::Interactive,
                     streaming_behavior: None,
                 };
-                let states = session.extension_states();
                 let prepared = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = registry.prepare_input(event, &states) => result?,
+                    result = registry.prepare_input_in_session(event, &mut session, &mut observer) => result?,
                 };
-                let Some(prepared) = prepared else { continue };
-                *prompt = prepared.text;
-                images = prepared.images;
+                if let Some(prepared) = prepared {
+                    *prompt = prepared.text;
+                    images = prepared.images;
+                } else if let Some(run_id) = session.pending_custom_trigger() {
+                    input_trigger = Some(run_id);
+                    input = None;
+                    images = Vec::new();
+                } else {
+                    continue;
+                }
             }
-            if let Some(expanded) = runtime.resources.expand(prompt) {
+            if let Some(prompt) = &mut input
+                && let Some(expanded) = runtime.resources.expand(prompt)
+            {
                 *prompt = expanded;
             }
             }
         }
         if let Some(event) = command_input {
-            let Some(event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
+            if let Some(event) = agent.prepare_extension_user_input_in_session(&mut session, event, &cancel, &mut observer).await? {
+                input = Some(event.text);
+                images = event.images;
+            } else if let Some(run_id) = session.pending_custom_trigger() {
+                input_trigger = Some(run_id);
+                input = None;
+                images = Vec::new();
+            } else {
                 continue;
-            };
-            input = Some(event.text);
-            images = event.images;
+            }
         }
-        let run_id = if index == 0 {
-            args.run_id.or_else(|| {
-                input.is_none().then(|| {
-                    session.pending_extension_boundary_run()
-                        .or_else(|| session.pending_before_agent_start_run())
-                }).flatten()
-            })
-        } else {
-            None
-        }.unwrap_or_else(Uuid::new_v4);
+        let run_id = input_trigger.or_else(|| {
+            if index == Some(0) {
+                args.run_id.or_else(|| {
+                    input.is_none().then(|| {
+                        session.pending_extension_boundary_run()
+                            .or_else(|| session.pending_before_agent_start_run())
+                    }).flatten()
+                })
+            } else {
+                None
+            }
+        }).unwrap_or_else(Uuid::new_v4);
         let image_record = if images.is_empty() {
             None
         } else {
@@ -3800,8 +3851,15 @@ async fn execute(
         if let Some(record) = image_record {
             observer(Notification::Committed(record));
         }
+        // Preliminary startup turns can run on another branch. Keep prompt
+        // inputs buffered for the requested run while sharing cancellation.
+        let run_inputs = if index.is_none() && !supersedes_resume {
+            &mut startup_inputs
+        } else {
+            &mut receiver
+        };
         let answer = agent.run_correlated_with_events(
-            &mut session, run_id, input, &mut receiver, &cancel, &mut event_observer,
+            &mut session, run_id, input, run_inputs, &cancel, &mut event_observer,
         ).await;
         if let Some(stream) = &mut stream {
             let aborted = matches!(&answer, Err(Error::Cancelled));
@@ -3995,22 +4053,26 @@ fn observe_with_stream(event: Notification<'_>, trace: bool, json_stream: bool) 
     }
 }
 
+fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {
+    if session.pending_extension_boundary_run().is_some()
+        || session.pending_before_agent_start_run().is_some()
+    {
+        return None;
+    }
+    session
+        .pending_custom_trigger()
+        .filter(|id| args.run_id != Some(*id))
+}
+
 async fn run_pending_custom_trigger(
     args: &Cli,
     runtime: &runtime::Runtime,
     session: &mut Session,
+    observer: &mut pi_rs::Observer<'_>,
 ) -> Result<()> {
-    if session.pending_extension_boundary_run().is_some()
-        || session.pending_before_agent_start_run().is_some()
-    {
-        return Ok(());
-    }
-    let Some(run_id) = session.pending_custom_trigger() else {
+    let Some(run_id) = pending_cli_trigger(args, session) else {
         return Ok(());
     };
-    if args.run_id == Some(run_id) {
-        return Ok(());
-    }
     let agent = runtime.agent(args, session);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
     let answer = agent
@@ -4020,7 +4082,7 @@ async fn run_pending_custom_trigger(
             None,
             &mut inputs,
             &CancellationToken::new(),
-            &mut |event| observe(event, args.trace),
+            observer,
         )
         .await?;
     output(json!({"type":"answer", "content":answer}));
@@ -4168,6 +4230,7 @@ fn metadata(record: &pi_rs::Record) -> Value {
             metadata.reasoning = None;
             json!({"event": "model_finished", "request_id": request_id, "metadata": metadata, "usage": usage, "failure": failure})
         }
+        Event::UsageRecorded { record } => json!({"event":"usage_recorded","record":record}),
         Event::CacheWarm {
             metadata,
             usage,
