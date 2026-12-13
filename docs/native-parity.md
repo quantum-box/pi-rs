@@ -8694,8 +8694,15 @@ Native extensions can cancel new sessions, resumes, and forks through
 are configured, the terminal and RPC start a worker for the first
 transition even before a model request. A veto keeps the active journal and skips creating
 the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the same fork
-hook through `AgentSession::fork_with_hooks`.
+position immediately before it. The owned SDK exposes the fork hook through
+`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+`new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
+`Error::Cancelled` before destination journal I/O. After an accepted switch,
+`session_shutdown` on the source precedes `session_start` on the destination.
+SDK hosts supply the destination builder, including the model and extensions,
+and select the native journal path or in-memory storage for a new session.
+They rebind controls and subscriptions to the new session. The browser
+JavaScript API retains its separate, host-managed storage and session handles.
 
 ### Tool-call argument mutation checkpoint
 
