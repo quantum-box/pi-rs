@@ -3671,6 +3671,25 @@ the native process and nested shell stop before a delayed side effect. Frames
 are bounded to 4 MiB. Native invocation uses the host's tool deadline, while
 legacy metadata hooks retain their existing bounded execution.
 
+### Runtime tool registration
+
+An extension can publish a tool during `session_start` or from an idle
+extension command. Like Pi's `/add-echo-tool` example, the callback and the next model
+request can see the new tool without reloading the extension. The Rust SDK
+reports the tool's owner, source and active status through its normal inventory
+APIs. The command and startup paths work through the terminal, RPC and the
+embedded Rust session.
+
+The host applies its normal name and input-schema checks and tool selection.
+An extension can replace its own tool by name. Native pi-rs rejects a name
+owned by a different extension. Native tool loadouts and the terminal's
+tool listing use the Rust tool description. Executable extensions negotiate
+runtime registration through the versioned native protocol and resolve each
+invocation by name, since a later request can run in a different process.
+A full reload can register tools again during its startup callback. The tool
+definitions live in the registry instead of the session journal.
+[Pi dynamic tools example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/dynamic-tools.ts)
+
 ### Markdown presentation checkpoint
 
 Terminal Markdown keeps the code block height stable while a closing fence
@@ -5678,6 +5697,14 @@ The Rust SDK exposes the active branch's effective level with
 `AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
 It checks the session's exact registered client binding before reporting the
 selection and uses `off` when the branch has no explicit level.
+`AgentSession::thinking_options(&catalog)` also returns the active model's
+reasoning flag and display choices, following Pi's
+[session methods](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L2899-L2913)
+and [default levels](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/ai/src/models.ts#L1312-L1325).
+Native hosts can supply their own ordered list, including an empty list,
+which takes precedence. Missing reasoning metadata remains unknown. Only
+the exact provider and model from the supplied snapshot can supply choices.
+Display defaults leave the catalog and explicit client binding policy unchanged.
 The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact

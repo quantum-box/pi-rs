@@ -1385,6 +1385,7 @@ impl LiveMcpCatalog {
             );
             if previous.servers.is_empty()
                 && previous.installed_ids.is_empty()
+                && !current.dynamic_tools_changed_since_prompt()
                 && declarations == previous.declarations
                 && (!retry_missing || declarations.is_empty())
             {
@@ -2040,6 +2041,12 @@ fn select_tools(
         .map(|tool| tool.name)
         .collect();
     registry.set_active_tools(active)?;
+    let selection = selection.clone();
+    registry.set_dynamic_tool_selection(move |tool| {
+        selection
+            .callable(&tool.name)
+            .then(|| tool.name != super::operation_models::TOOL && selection.includes(&tool.name))
+    });
     let visible_tools: Vec<_> = registry
         .active_tool_specs()
         .into_iter()

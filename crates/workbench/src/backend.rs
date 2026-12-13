@@ -314,6 +314,7 @@ struct ReaderControls {
     resources_ready: tokio::sync::watch::Receiver<bool>,
     share_ready: tokio::sync::watch::Receiver<bool>,
     registry: pi_rs::Registry,
+    render_registry: Arc<Mutex<pi_rs::Registry>>,
     lifecycle_timeout: std::time::Duration,
     rpc_selection_hooks: Option<RpcSelectionHooks>,
     rpc_phase: Option<Arc<super::process::RpcPhase>>,
@@ -1195,6 +1196,7 @@ async fn run_worker(
     )?));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
+    let render_registry = Arc::new(Mutex::new(runtime.registry.clone()));
     let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
@@ -1217,6 +1219,7 @@ async fn run_worker(
             resources_ready: ready_receiver,
             share_ready: share_receiver,
             registry: runtime.registry.clone(),
+            render_registry: render_registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
             rpc_selection_hooks: rpc_selection_hooks.cloned(),
             rpc_phase: rpc_phase.clone(),
@@ -1273,6 +1276,7 @@ async fn run_worker(
             },
         )
         .await?;
+    *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
     let refreshed = {
         let mut snapshot = snapshot.lock().expect("session snapshot");
         let entries = snapshot.refresh(&session);
@@ -1567,6 +1571,7 @@ async fn run_worker(
             model_reports_thinking = reported_thinking;
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
+                runtime.registry.clear_dynamic_tools();
                 ui.refresh_themes(&base_theme_paths);
                 notify_session_lifecycle(
                     &args,
@@ -1588,6 +1593,7 @@ async fn run_worker(
                         pi_rs::ResourceDiscoveryReason::Startup,
                     )
                     .await?;
+                *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
                 refresh_snapshot(&snapshot, &session);
                 pending_discovery_trigger = pending_worker_run(&session);
                 drop(session);
@@ -1784,6 +1790,7 @@ async fn run_worker(
                 snapshot.lock().expect("session snapshot").share_base =
                     Some(Arc::new(runtime.share_base()));
             }
+            *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -2062,6 +2069,8 @@ async fn run_worker(
                                 runtime.refresh_mcp(&args).await
                             } => result?,
                         }
+                        *render_registry.lock().expect("tool renderer registry") =
+                            runtime.registry.clone();
                         let agent = runtime.agent(&args, session);
                         let run_id = Uuid::new_v4();
                         let mut text = None;
@@ -2846,6 +2855,7 @@ fn read_requests(
         resources_ready,
         share_ready,
         registry,
+        render_registry,
         lifecycle_timeout,
         rpc_selection_hooks,
         rpc_phase,
@@ -2858,7 +2868,6 @@ fn read_requests(
     let runtime = tokio::runtime::Handle::current();
     let message_renderers = registry.custom_message_renderers();
     let entry_renderers = registry.custom_entry_renderers();
-    let tool_renderers = registry.tool_renderers();
     let tool_cwd = shell.cwd.clone();
     let markdown_transformers = registry.markdown_transformers();
     let prepare_in_background = registry.has_input_hooks()
@@ -2971,7 +2980,10 @@ fn read_requests(
                             .expect("session snapshot")
                             .tool_render_records(records);
                         let cwd = tool_cwd.clone();
-                        let renderers = tool_renderers.clone();
+                        let renderers = render_registry
+                            .lock()
+                            .expect("tool renderer registry")
+                            .tool_renderers();
                         runtime.spawn(async move {
                             let missing = records.started.is_some() && source[1].is_none()
                                 || records.result.is_some() && source[2].is_none();
@@ -3011,7 +3023,10 @@ fn read_requests(
                         options.apply(&mut context);
                         runtime.spawn(render_tool_response(
                             id,
-                            tool_renderers.clone(),
+                            render_registry
+                                .lock()
+                                .expect("tool renderer registry")
+                                .tool_renderers(),
                             Some(context),
                             slot,
                         ));
