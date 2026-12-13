@@ -1236,6 +1236,48 @@ impl DurableTaskHost for Host<'_, '_> {
             .map_err(|error| error.to_string())
     }
 
+    async fn start_namespaced_child_now(
+        &self,
+        request: super::NamespacedChildRequest,
+    ) -> Result<super::NamespacedChild, String> {
+        use super::NamespacedChild;
+        use crate::task_scheduler::NamespacedToolResolution;
+
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        self.check_immediate_child_key(&docs, &request.key)?;
+        match self
+            .admission
+            .resolve_namespaced_child(&request)
+            .map_err(|error| error.to_string())?
+        {
+            NamespacedToolResolution::Registered(tool) => {
+                let name = tool.spec_ref().name.clone();
+                let id = self
+                    .admission
+                    .admit_namespaced_child(
+                        &tool,
+                        &request.key,
+                        request.namespace,
+                        request.name,
+                        request.input,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let call = self.record_immediate_child(id)?;
+                Ok(NamespacedChild::Started { name, call })
+            }
+            NamespacedToolResolution::Pending {
+                observed,
+                until_millis,
+            } => Ok(NamespacedChild::Pending {
+                observed,
+                until_millis,
+            }),
+            NamespacedToolResolution::Unavailable(reason) => {
+                Ok(NamespacedChild::Unavailable { reason })
+            }
+        }
+    }
+
     fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
         self.admission
             .registry_epoch()
@@ -1310,26 +1352,12 @@ impl DurableTaskHost for Host<'_, '_> {
     ) -> Result<AsyncTaskCall, String> {
         let child = self.children.get(tool).ok_or("child is not registered")?;
         let docs = self.docs.lock().map_err(|error| error.to_string())?;
-        if self.cancellation.is_cancelled()
-            || docs
-                .keyed_children
-                .iter()
-                .any(|(staged, _, _)| staged == key)
-        {
-            return Err("cannot immediately admit a cancelled or already staged child".into());
-        }
+        self.check_immediate_child_key(&docs, key)?;
         let id = self
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.immediate
-            .lock()
-            .map_err(|error| error.to_string())?
-            .insert(id);
-        Ok(AsyncTaskCall(crate::task_tool::NestedTaskCall::new(
-            self.task.id(),
-            id,
-        )))
+        self.record_immediate_child(id)
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
@@ -1505,6 +1533,33 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 }
 impl Host<'_, '_> {
+    fn check_immediate_child_key(
+        &self,
+        documents: &crate::document::TaskDocuments<'_>,
+        key: &str,
+    ) -> Result<(), String> {
+        if self.cancellation.is_cancelled()
+            || documents
+                .keyed_children
+                .iter()
+                .any(|(staged, _, _)| staged == key)
+        {
+            return Err("cannot immediately admit a cancelled or already staged child".into());
+        }
+        Ok(())
+    }
+
+    fn record_immediate_child(&self, id: uuid::Uuid) -> Result<AsyncTaskCall, String> {
+        self.immediate
+            .lock()
+            .map_err(|error| error.to_string())?
+            .insert(id);
+        Ok(AsyncTaskCall(crate::task_tool::NestedTaskCall::new(
+            self.task.id(),
+            id,
+        )))
+    }
+
     fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
         if calls.is_empty() || calls.len() > 256 {
             return Err("invalid wait size".into());

@@ -37,6 +37,12 @@ pub(crate) enum Error {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NamespacedBinding {
+    pub(crate) namespace: String,
+    pub(crate) requested: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     tool: String,
     arguments: Value,
@@ -47,6 +53,8 @@ struct Identity {
     restart_limit: u32,
     #[serde(default)]
     task_tool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    namespace: Option<NamespacedBinding>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -197,6 +205,30 @@ pub(crate) fn valid_key(key: &str) -> bool {
     !(key.is_empty() || key.contains('/') || key == "__proto__" || positive_integer)
 }
 
+/// Read the tool identity already bound to this call before resolving an alias
+/// against the current registry. Admission still checks the full binding.
+pub(crate) fn bound_tool_identity(
+    store: &Store,
+    parent: Uuid,
+    key: &str,
+    namespace: &str,
+    requested: &str,
+) -> Result<Option<crate::task_tool::Identity>, Error> {
+    let Some(entry) = store.get(&record_key(parent, key))? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_slice(&entry.value)?;
+    if record
+        .identity
+        .namespace
+        .as_ref()
+        .is_none_or(|binding| binding.namespace != namespace || binding.requested != requested)
+    {
+        return Err(Error::IdentityMismatch);
+    }
+    Ok(Some(serde_json::from_str(&record.identity.tool)?))
+}
+
 /// Child IDs supplied on duplicate requests are candidates, not identity. The
 /// original ID wins. A successful return is linearized against parent closure.
 pub(crate) fn admit(
@@ -219,6 +251,18 @@ pub(crate) fn prepare(
     tool: &str,
     arguments: &Value,
     child: &Task,
+) -> Result<Prepared, Error> {
+    prepare_call(store, parent, key, tool, arguments, child, None)
+}
+
+pub(crate) fn prepare_call(
+    store: &Store,
+    parent: &StoredTask,
+    key: &str,
+    tool: &str,
+    arguments: &Value,
+    child: &Task,
+    namespace: Option<NamespacedBinding>,
 ) -> Result<Prepared, Error> {
     let kind = child
         .kind()
@@ -252,6 +296,7 @@ pub(crate) fn prepare(
         initial_checkpoint: child.checkpoint().clone(),
         restart_limit: child.restart_limit(),
         task_tool: child.is_task_tool(),
+        namespace,
     };
     let key = record_key(parent.task.id(), key);
     let parent_key = crate::task_store::key(parent.task.id());
@@ -350,6 +395,7 @@ pub(crate) fn prepare_staged_parent(
         initial_checkpoint: child.checkpoint().clone(),
         restart_limit: child.restart_limit(),
         task_tool: child.is_task_tool(),
+        namespace: None,
     };
     Ok(crate::task_store::OwnedBatch {
         checks: vec![Check {

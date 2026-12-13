@@ -70,6 +70,10 @@ impl NestedTaskCall {
 }
 
 impl TaskTool {
+    pub(crate) fn spec_ref(&self) -> &ToolSpec {
+        &self.spec
+    }
+
     /// `definition_version` must be nonzero and must change whenever the
     /// handler's behavior or interpretation of its checkpoint changes. Register
     /// the same kind, version, policy and handler with the task driver.
