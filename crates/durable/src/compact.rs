@@ -56,16 +56,35 @@ fn summary_prompt(transcript: &str, instructions: Option<&str>) -> String {
 }
 
 /// A pinned input snapshot. Treat this value as opaque; persist it for recovery.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Preparation {
     source: Vec<Message>,
+    retry_provider_errors: bool,
+    system_end: usize,
+    first_kept: usize,
+    request: ModelRequest,
+    instructions: Option<String>,
+    // None is reserved for standalone and legacy preparations. Runtime-owned
+    // preparations bind to the context generation before being committed.
+    context_generation: Option<Uuid>,
+    retained_target: Option<RetainedTarget>,
+    source_blocks:
+        Option<std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>>,
+}
+
+// Remote derive keeps the legacy object shape without cloning its transcript.
+// The retry bit is represented solely by the outer, versioned discriminator.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Preparation")]
+struct PreparationFields {
+    source: Vec<Message>,
+    #[serde(skip)]
+    retry_provider_errors: bool,
     system_end: usize,
     first_kept: usize,
     request: ModelRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
-    // None is reserved for standalone and legacy preparations. Runtime-owned
-    // preparations bind to the context generation before being committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_generation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +92,166 @@ pub struct Preparation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_blocks:
         Option<std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>>,
+}
+
+impl Serialize for Preparation {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.retry_provider_errors {
+            if !serializer.is_human_readable() {
+                return Err(serde::ser::Error::custom(
+                    "retryable compaction requires a human-readable format",
+                ));
+            }
+            #[derive(Serialize)]
+            struct Retryable<'a> {
+                #[serde(with = "PreparationFields")]
+                retryable_v1: &'a Preparation,
+            }
+            Retryable { retryable_v1: self }.serialize(serializer)
+        } else {
+            PreparationFields::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Preparation {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return PreparationFields::deserialize(deserializer);
+        }
+        deserializer.deserialize_struct(
+            "Preparation",
+            &[
+                "source",
+                "system_end",
+                "first_kept",
+                "request",
+                "instructions",
+                "context_generation",
+                "retained_target",
+                "source_blocks",
+            ],
+            PreparationVisitor {
+                allow_wrapper: true,
+            },
+        )
+    }
+}
+
+struct PreparationVisitor {
+    allow_wrapper: bool,
+}
+
+impl<'de> serde::de::Visitor<'de> for PreparationVisitor {
+    type Value = Preparation;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a compaction preparation")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        sequence: A,
+    ) -> std::result::Result<Preparation, A::Error> {
+        if !self.allow_wrapper {
+            return Err(serde::de::Error::custom(
+                "retryable preparation must be a map",
+            ));
+        }
+        PreparationFields::deserialize(serde::de::value::SeqAccessDeserializer::new(sequence))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Preparation, A::Error> {
+        use serde::de::{DeserializeSeed, Error, IgnoredAny};
+        struct Payload;
+        impl<'de> DeserializeSeed<'de> for Payload {
+            type Value = Preparation;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> std::result::Result<Preparation, D::Error> {
+                d.deserialize_map(PreparationVisitor {
+                    allow_wrapper: false,
+                })
+            }
+        }
+        let mut source = None;
+        let mut system_end = None;
+        let mut first_kept = None;
+        let mut request = None;
+        let mut instructions = None;
+        let mut context_generation = None;
+        let mut retained_target = None;
+        let mut source_blocks = None;
+        let mut wrapper = None;
+        let mut fields = 0usize;
+        macro_rules! field {
+            ($slot:ident, $name:literal) => {{
+                if $slot.is_some() {
+                    return Err(A::Error::duplicate_field($name));
+                }
+                $slot = Some(map.next_value()?);
+            }};
+        }
+        while let Some(key) = map.next_key::<String>()? {
+            fields += 1;
+            match key.as_str() {
+                "source" => field!(source, "source"),
+                "system_end" => field!(system_end, "system_end"),
+                "first_kept" => field!(first_kept, "first_kept"),
+                "request" => field!(request, "request"),
+                "instructions" => field!(instructions, "instructions"),
+                "context_generation" => field!(context_generation, "context_generation"),
+                "retained_target" => field!(retained_target, "retained_target"),
+                "source_blocks" => field!(source_blocks, "source_blocks"),
+                "retry_provider_errors" => {
+                    return Err(A::Error::custom("invalid compaction retry representation"));
+                }
+                "retryable_v1" if self.allow_wrapper => {
+                    if wrapper.is_some() {
+                        return Err(A::Error::duplicate_field("retryable_v1"));
+                    }
+                    wrapper = Some(map.next_value_seed(Payload)?);
+                }
+                "retryable_v1" => return Err(A::Error::custom("nested compaction retry wrapper")),
+                _ if key.starts_with("retryable_") => {
+                    return Err(A::Error::custom("unsupported compaction retry version"));
+                }
+                _ if !self.allow_wrapper => {
+                    return Err(A::Error::custom("unknown retryable preparation field"));
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        if let Some(mut preparation) = wrapper {
+            if fields != 1 {
+                return Err(A::Error::custom("ambiguous compaction retry wrapper"));
+            }
+            preparation.retry_provider_errors = true;
+            return Ok(preparation);
+        }
+        Ok(Preparation {
+            source: source.ok_or_else(|| A::Error::missing_field("source"))?,
+            retry_provider_errors: false,
+            system_end: system_end.ok_or_else(|| A::Error::missing_field("system_end"))?,
+            first_kept: first_kept.ok_or_else(|| A::Error::missing_field("first_kept"))?,
+            request: request.ok_or_else(|| A::Error::missing_field("request"))?,
+            instructions: instructions.unwrap_or(None),
+            context_generation: context_generation.unwrap_or(None),
+            retained_target: retained_target.unwrap_or(None),
+            source_blocks: source_blocks.unwrap_or(None),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -246,6 +425,7 @@ fn prepare_inner(
     let transcript = serialize_summary_source(&messages[system_end..first_kept], None)?;
     let prompt = summary_prompt(&transcript, instructions);
     Ok(Some(Preparation {
+        retry_provider_errors: false,
         source: messages.to_vec(),
         system_end,
         first_kept,
@@ -386,6 +566,13 @@ fn serialize_summary_source(
 }
 
 impl Preparation {
+    pub(crate) fn with_provider_retry(mut self) -> Self {
+        self.retry_provider_errors = true;
+        self
+    }
+    pub(crate) fn retries_provider_errors(&self) -> bool {
+        self.retry_provider_errors
+    }
     pub(crate) fn has_blocks(&self) -> bool {
         self.source_blocks.is_some()
     }
@@ -500,17 +687,32 @@ impl Preparation {
         session_id: Uuid,
         cancel: &CancellationToken,
     ) -> Result<CompactionResult> {
-        let generation = collect_generation(
+        let generation = self
+            .collect_summary(model, request_id, session_id, cancel)
+            .await?;
+        self.finish(generation)
+    }
+
+    pub(crate) async fn collect_summary<M: Model + ?Sized>(
+        &self,
+        model: &M,
+        request_id: Uuid,
+        session_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<CompletedGeneration> {
+        collect_generation(
             model.stream_for_summary(request_id, session_id, self.request.clone()),
             cancel,
             |_| {},
         )
-        .await?;
-        self.finish(generation)
+        .await
     }
 }
 
 impl CompactionResult {
+    pub(crate) fn retries_provider_errors(&self) -> bool {
+        self.preparation.retries_provider_errors()
+    }
     pub(crate) fn has_blocks(&self) -> bool {
         self.preparation.source_blocks.is_some()
     }
@@ -1018,6 +1220,149 @@ mod tests {
             old.hook_input(crate::extension::CompactionReason::Manual)
                 .instructions,
             None
+        );
+    }
+
+    #[test]
+    fn retry_preparation_has_one_versioned_representation_and_survives_result() {
+        let plain = prep(&history());
+        let legacy = serde_json::to_value(&plain).unwrap();
+        assert!(legacy.get("source").is_some());
+        assert!(legacy.get("retryable_v1").is_none());
+        assert_eq!(
+            serde_json::from_value::<Preparation>(legacy.clone()).unwrap(),
+            plain
+        );
+
+        let retry = plain.clone().with_provider_retry();
+        let value = serde_json::to_value(&retry).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert!(value["retryable_v1"].get("source").is_some());
+        assert!(value["retryable_v1"].get("retry_provider_errors").is_none());
+        assert_eq!(
+            serde_json::from_value::<Preparation>(value.clone()).unwrap(),
+            retry
+        );
+        let result = retry.finish(completed("summary")).unwrap();
+        let saved = serde_json::to_value(&result).unwrap();
+        assert_eq!(saved["preparation"], value);
+        assert_eq!(
+            serde_json::from_value::<CompactionResult>(saved).unwrap(),
+            result
+        );
+
+        let mut dual = legacy;
+        dual["retryable_v1"] = value["retryable_v1"].clone();
+        assert!(serde_json::from_value::<Preparation>(dual.clone()).is_err());
+        dual.as_object_mut().unwrap().remove("retryable_v1");
+        dual["retryable_v2"] = value["retryable_v1"].clone();
+        assert!(serde_json::from_value::<Preparation>(dual).is_err());
+        let mut unknown = value.clone();
+        unknown["retryable_v1"]["future"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Preparation>(unknown).is_err());
+        let mut flat = value["retryable_v1"].clone();
+        flat["retry_provider_errors"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Preparation>(flat.clone()).is_err());
+        assert!(
+            serde_json::from_value::<Preparation>(serde_json::json!({"retryable_v1": flat}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Preparation>(
+                serde_json::json!({"retryable_v2": value["retryable_v1"]})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn preparation_rejects_duplicate_fields_and_uses_legacy_nonhuman_deserializer() {
+        use serde::de::{Error as _, IntoDeserializer};
+
+        let plain = prep(&history());
+        let value = serde_json::to_value(&plain).unwrap();
+        let json = serde_json::to_string(&value).unwrap();
+        let duplicated = format!("{{\"source\":[],{}", &json[1..]);
+        assert!(
+            serde_json::from_str::<Preparation>(&duplicated)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate field")
+        );
+        let duplicated_optional = format!(
+            "{{\"instructions\":null,\"instructions\":null,{}",
+            &json[1..]
+        );
+        assert!(
+            serde_json::from_str::<Preparation>(&duplicated_optional)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate field")
+        );
+        let wrapped = serde_json::to_value(plain.clone().with_provider_retry()).unwrap();
+        let repeated_wrapper = format!(
+            "{{\"retryable_v1\":{},\"retryable_v1\":{}}}",
+            wrapped["retryable_v1"], wrapped["retryable_v1"]
+        );
+        assert!(
+            serde_json::from_str::<Preparation>(&repeated_wrapper)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate field")
+        );
+
+        // A non-self-describing deserializer may implement deserialize_struct
+        // but not deserialize_any; do not route legacy values through Value.
+        struct NonHuman(serde_json::Value);
+        impl<'de> serde::Deserializer<'de> for NonHuman {
+            type Error = serde_json::Error;
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                _: V,
+            ) -> std::result::Result<V::Value, Self::Error> {
+                Err(Self::Error::custom("deserialize_any unsupported"))
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                name: &'static str,
+                fields: &'static [&'static str],
+                visitor: V,
+            ) -> std::result::Result<V::Value, Self::Error> {
+                self.0
+                    .into_deserializer()
+                    .deserialize_struct(name, fields, visitor)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+        assert_eq!(Preparation::deserialize(NonHuman(value)).unwrap(), plain);
+    }
+
+    #[test]
+    fn legacy_positional_preparation_is_accepted_but_retry_payload_is_map_only() {
+        let plain = prep(&history());
+        let value = serde_json::to_value(&plain).unwrap();
+        let positional = serde_json::json!([
+            value["source"],
+            value["system_end"],
+            value["first_kept"],
+            value["request"],
+            value["instructions"],
+            value["context_generation"],
+            value["retained_target"],
+            value["source_blocks"]
+        ]);
+        assert_eq!(
+            serde_json::from_value::<Preparation>(positional.clone()).unwrap(),
+            plain
+        );
+        assert!(
+            serde_json::from_value::<Preparation>(serde_json::json!({"retryable_v1": positional}))
+                .is_err()
         );
     }
 

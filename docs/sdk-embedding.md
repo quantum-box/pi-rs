@@ -380,6 +380,30 @@ workbench RPC counts Pi-projected message entries and adds usage from its
 native model operations, so message counts and usage totals can differ from
 the SDK snapshot.
 
+## Switch sessions with extension hooks
+
+On an idle `AgentSession`, call `new_session_with_hooks(builder, destination)`
+to start a fresh session, or `switch_session_with_hooks(builder, path)` to
+resume an existing native journal. For a new session, pass `None` for
+in-memory storage or `Some(path)` for an unused journal path. The host chooses
+the path and supplies the new session's model clients, extensions and UI in
+the `SessionBuilder`.
+
+The current session receives `session_before_switch` before any destination
+journal I/O. An extension veto returns `Error::Cancelled` and leaves the
+current session active. Destination preparation errors also leave it active.
+After the replacement is installed, the SDK shuts down the source and
+starts the destination with the corresponding `new` or `resume` lifecycle
+reason. Errors or cancellation during that final step leave the replacement
+installed. A subsequent `start().await` or operation that starts the session
+can finish pending startup.
+
+After replacement, take new controls and event subscriptions from the
+`AgentSession`. A Tauri host that keeps a cloned control outside its session
+mutex can rebind it when the session changes. Keep the builder and path
+selection in the Rust backend so the host retains control of credentials
+and journal access.
+
 ## Fork picker
 
 Call `AgentSession::fork_messages()` to get the original text of user messages
@@ -510,6 +534,24 @@ binding, then emits `thinking_level_select`. This uses the same native binding I
 and reopen callbacks as model cycling. Capability policy, client authorization,
 and any application-wide default persistence belong to the host.
 [Pinned Pi thinking-level implementation](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L2782-L2857)
+
+### Subscribe to effective thinking level changes
+
+Use `AgentSession::subscribe_thinking_level_changes()` before changing the
+thinking level or model. The dedicated subscription returns a serializable
+`ThinkingLevelChanged { level }` for each change committed by an SDK selection,
+including a model switch that changes the effective level. The SDK publishes
+before selection hooks and supports subscribers in sessions without extensions.
+A clamp to the current level and a rejected selection produce no update.
+After a binding is revoked during a journal write, an authorized replacement
+is compared with the effective level in use before the revocation.
+
+Tauri hosts can forward the event over an IPC channel and Rust hosts targeting
+WASM can consume the same subscription. Read the active selection for initial
+display and after restoring a branch. If the receiver falls behind the 32-event
+buffer and reports `Lagged`, take a fresh subscription and read the active
+selection under the same host session lock. After the session closes or is
+dropped, the receiver can drain buffered updates before it reports `Closed`.
 
 ## Package settings and resource snapshots
 
@@ -727,6 +769,22 @@ credential, and network policies. The SDK's session state is not a sandbox.
 See [Tauri's state guide](https://v2.tauri.app/develop/state-management/) and
 [command guide](https://v2.tauri.app/develop/calling-rust/).
 
+### Extension event subscriptions
+
+Call `session.has_extension_handlers("tool_execution_update")` to check
+whether a registered extension opted into intermediate tool results.
+`Registry::has_extension_handlers` also works before building a session.
+Queries use exact, case-sensitive Pi event names and reflect the current
+registry after registration or reload. They do not deliver an event, start
+a model request or count host subscriptions such as `subscribe_tool_progress`.
+
+Native capabilities can cover several events. For example, the tool
+lifecycle flag covers start and end. Progress additionally requires
+the update flag on the same extension. Unknown names and implicit legacy
+callbacks without a subscription flag (`context`, `before_provider_request`)
+return false. Use this information for display only. Keep all hook dispatch
+and policy checks enabled, including legacy tool callbacks.
+
 ### Live tool results
 
 Subscribe with `AgentSession::subscribe_tool_progress()` before starting work.
@@ -736,6 +794,13 @@ partial result, and parent call ID for nested tools. The payload
 keeps the result format supplied by the tool. Hosts can use it to update their
 tool renderer while the call is running. Final results still arrive as
 committed records on `AgentSession::subscribe()`.
+
+Key rows by `operation_id` (`operationId` in Tauri JSON). It matches the
+invocation and its committed `ToolStarted` and `ToolFinished` records.
+A provider may reuse `tool_call_id` on a later turn. A nested tool receives
+its own operation ID, which appears in the `ToolPlanned` invocation.
+When consuming the progress and record streams at different speeds, ignore
+buffered updates for an operation whose final result is already on screen.
 
 The progress stream retains up to 32 updates per session. A slow subscription
 reports `RecvError::Lagged` and can then continue with the retained updates.
@@ -758,6 +823,36 @@ This is a Rust API in `pi-rs-core` and also compiles for `wasm32-unknown-unknown
 The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the core
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
+
+## Set the input source
+
+Use `InputSource::Interactive` for input typed into your native UI or
+`InputSource::Rpc` for input received by an RPC host. The source is visible
+to extension input hooks. Pass an empty image list for text-only input.
+
+```rust,ignore
+use pi_rs_core::InputSource;
+
+// Keep this clone outside the host's session lock.
+let control = session.controls();
+let reply = session
+    .prompt_with_source("Review this diagram", images, InputSource::Interactive)
+    .await?;
+
+// From a separate host task, these controls also work during an active prompt.
+let steering_id = control
+    .steer_with_source("Focus on the legend", Vec::new(), InputSource::Interactive)
+    .await?;
+let follow_up_id = control
+    .follow_up_with_source("Summarize the findings", Vec::new(), InputSource::Rpc)
+    .await?;
+```
+
+Existing prompt and queue methods use `InputSource::Extension`. A submission
+within the session's callback scope also uses `Extension`. Active queue
+submissions tell the hook whether the message is steering or a follow-up.
+The source is hook metadata. The journal records the resulting input and its
+attachments through the usual prompt and queue paths.
 
 ## Read the committed input queue
 
