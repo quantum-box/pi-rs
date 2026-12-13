@@ -326,8 +326,11 @@ impl CodeModeDispatch {
         }
         let outcome = match delivery.result {
             CodeModeDeliveryResult::Tool(child) => {
+                // Older journals can authenticate the child by the original round ID
+                // even if their saved handle does not carry the admission key.
+                let child = child.with_admission_key(format!("code-mode-{id}"));
                 let outcome = host
-                    .code_mode_child_result(&format!("code-mode-{id}"), &child)
+                    .child_result(&child)
                     .await?
                     .ok_or("Code Mode delivery references an unsettled child")?;
                 ordinary_child_outcome(Ok(Some(outcome)))

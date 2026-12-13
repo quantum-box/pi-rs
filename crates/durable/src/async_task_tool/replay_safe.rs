@@ -1268,7 +1268,7 @@ impl DurableTaskHost for Host<'_, '_> {
                     )
                     .map_err(|error| error.to_string())?;
                 let call = self.record_immediate_child(id)?;
-                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
+                let call = call.with_admission_key(request.key);
                 Ok(NamespacedChild::Started { name, call })
             }
             NamespacedToolResolution::Pending {
@@ -1363,7 +1363,9 @@ impl DurableTaskHost for Host<'_, '_> {
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.record_immediate_child(id)
+        Ok(self
+            .record_immediate_child(id)?
+            .with_admission_key(key.into()))
     }
 
     fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, String> {
@@ -1418,35 +1420,6 @@ impl DurableTaskHost for Host<'_, '_> {
             .map_err(|error| error.to_string())?
             .cancel_children_on_completion = true;
         Ok(())
-    }
-
-    async fn code_mode_child_result(
-        &self,
-        call_key: &str,
-        child: &AsyncTaskCall,
-    ) -> Result<Option<AsyncTaskResult>, String> {
-        let identity = self
-            .docs
-            .lock()
-            .map_err(|error| error.to_string())?
-            .code_mode_child_identity(call_key, child.task_id())?;
-        if identity.is_checkpointable() {
-            return self.child_result(child).await;
-        }
-        let mut docs = self.docs.lock().map_err(|error| error.to_string())?;
-        Ok(match child.0.result(&self.task, &mut docs)? {
-            Some(NestedTaskResult::Succeeded(value)) => {
-                Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string()),
-                )))
-            }
-            Some(NestedTaskResult::Failed(reason)) => Some(AsyncTaskResult::Failed(reason)),
-            Some(NestedTaskResult::Cancelled) => Some(AsyncTaskResult::Cancelled),
-            None => None,
-        })
     }
 
     fn code_mode_child_deadline_reached(&self) -> Option<i64> {
