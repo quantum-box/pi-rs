@@ -1384,7 +1384,9 @@ fn render_api(
                 .iter()
                 .filter(|document| document.namespace == name)
                 .collect();
-            if matches.is_empty() {
+            // Explicit namespaces were resolved before loading the catalog.
+            // Do not substitute a folded neighbor when its peer is unavailable.
+            if matches.is_empty() && namespace.is_none() {
                 matches = documents
                     .iter()
                     .filter(|document| matches_name(&document.namespace))

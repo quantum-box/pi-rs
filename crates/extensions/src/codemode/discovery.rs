@@ -32,24 +32,93 @@ fn is_builtin_namespace(input: &str) -> bool {
     name.eq_ignore_ascii_case("builtin") || name.eq_ignore_ascii_case("pi")
 }
 
-fn selected(namespace: &PendingToolNamespace, selector: &str, allow_tool: bool) -> bool {
-    if is_builtin_namespace(selector) {
-        return false;
-    }
-    let wanted = target_name(selector);
-    std::iter::once(&namespace.name)
-        .chain(&namespace.aliases)
-        .any(|alias| {
-            let alias = target_name(alias);
-            wanted == alias
-                || (allow_tool
-                    && wanted
-                        .strip_prefix(&alias)
-                        .is_some_and(|suffix| suffix.starts_with("__")))
-        })
+enum Namespace<'a> {
+    One(&'a str),
+    Ambiguous,
+    Unknown,
 }
 
 impl Discovery {
+    // Use the same resolution for waiting and rendering. A folded match
+    // cannot shadow an exact spelling, even when it connected earlier.
+    fn namespace(&self, selector: &str) -> Namespace<'_> {
+        if is_builtin_namespace(selector) {
+            return Namespace::One("builtin");
+        }
+        let path = selector.trim().replace(['.', '/'], "__");
+        let bare = path.strip_prefix("mcp__").unwrap_or(&path);
+        let wanted = target_name(selector);
+        let mut best = 0;
+        let mut names = BTreeSet::new();
+        let visible = self
+            .documents
+            .iter()
+            .map(|d| d.namespace.as_str())
+            .filter(|name| *name != "builtin")
+            .collect::<BTreeSet<_>>();
+        for (name, aliases) in self
+            .pending
+            .iter()
+            .map(|ns| (ns.name.as_str(), ns.aliases.as_slice()))
+            .chain(visible.into_iter().map(|name| (name, &[][..])))
+        {
+            let rank = if name.strip_prefix("mcp__").unwrap_or(name) == bare {
+                3
+            } else if aliases
+                .iter()
+                .any(|a| a == selector.trim() || a.strip_prefix("mcp__").unwrap_or(a) == bare)
+            {
+                2
+            } else if target_name(name) == wanted
+                || aliases.iter().any(|a| target_name(a) == wanted)
+            {
+                1
+            } else {
+                continue;
+            };
+            if rank > best {
+                names.clear();
+                best = rank;
+            }
+            if rank == best {
+                names.insert(name);
+            }
+        }
+        match names.len() {
+            0 => Namespace::Unknown,
+            1 => Namespace::One(names.pop_first().unwrap()),
+            _ => Namespace::Ambiguous,
+        }
+    }
+
+    // A flat name can belong to either side of an embedded "__". Compare
+    // declarations from the captured attempts before invoking any tool.
+    async fn flat_owner<'a>(
+        &self,
+        name: &str,
+        owners: &[&'a PendingToolNamespace],
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<&'a PendingToolNamespace> {
+        let waits = owners.iter().map(|owner| {
+            self.host
+                .wait_for_tool_namespace(owner, cancellation.clone())
+        });
+        let catalogs = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err("cancelled while resolving a tool".into()),
+            _ = cancellation.cancelled() => return Err("cancelled while resolving a tool".into()),
+            catalogs = join_all(waits) => catalogs,
+        };
+        let mut found = None;
+        for (&owner, catalog) in owners.iter().zip(catalogs) {
+            if catalog?.tools.iter().any(|tool| tool.name == name) && found.replace(owner).is_some()
+            {
+                return Err(format!("ambiguous tool {name}"));
+            }
+        }
+        found.ok_or_else(|| format!("ambiguous namespace for {name}: use an exact flat tool name"))
+    }
+
     pub(super) async fn call_pending(
         &self,
         name: &str,
@@ -57,17 +126,30 @@ impl Discovery {
         args: Value,
         cancellation: CancellationToken,
     ) -> pi_rs_core::Outcome {
-        let Some((handle, member)) =
-            self.pending
-                .iter()
-                .find(|ns| ns.name == owner)
-                .and_then(|ns| {
-                    let member = name.strip_prefix(owner)?.strip_prefix("__")?;
-                    (!member.is_empty()).then_some((ns, member))
-                })
-        else {
+        let owners: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|ns| {
+                name.strip_prefix(&ns.name)
+                    .and_then(|s| s.strip_prefix("__"))
+                    .is_some_and(|m| !m.is_empty())
+            })
+            .collect();
+        let Some(&handle) = owners.iter().find(|ns| ns.name == owner) else {
             return pi_rs_core::Outcome::Skipped("unknown pending tool namespace".into());
         };
+        let handle = if owners.len() > 1 {
+            match self.flat_owner(name, &owners, &cancellation).await {
+                Ok(handle) => handle,
+                Err(error) => return pi_rs_core::Outcome::Skipped(error),
+            }
+        } else {
+            handle
+        };
+        if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
+            return pi_rs_core::Outcome::Skipped("cancelled before nested dispatch".into());
+        }
+        let member = &name[handle.name.len() + 2..];
         self.host
             .call_pending_tool(handle, member, args, cancellation)
             .await
@@ -83,19 +165,31 @@ impl Discovery {
             if allow_tool && self.documents.iter().any(|d| d.tool.name == name) {
                 return;
             }
-            // A server can have a separator inside its registered name. A
-            // more specific server wins over a shared prefix.
-            let targets = self
-                .pending
-                .iter()
-                .enumerate()
-                .filter(|(_, ns)| selected(ns, name, allow_tool));
-            if let Some(longest) = targets.clone().map(|(_, ns)| ns.name.len()).max() {
-                indices.extend(
-                    targets
-                        .filter(|(_, ns)| ns.name.len() == longest)
-                        .map(|(i, _)| i),
-                );
+            match self.namespace(name) {
+                Namespace::One(target) => {
+                    indices.extend(
+                        self.pending
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, ns)| ns.name == target)
+                            .map(|(i, _)| i),
+                    );
+                }
+                Namespace::Unknown if allow_tool => {
+                    // A separator can occur in both a server and a member.
+                    // Wait for the possible owners only, never unrelated servers.
+                    let wanted = target_name(name);
+                    for (i, ns) in self.pending.iter().enumerate() {
+                        if std::iter::once(&ns.name).chain(&ns.aliases).any(|alias| {
+                            wanted
+                                .strip_prefix(&target_name(alias))
+                                .is_some_and(|rest| rest.starts_with("__"))
+                        }) {
+                            indices.insert(i);
+                        }
+                    }
+                }
+                _ => {}
             }
         };
         match op {
@@ -181,18 +275,12 @@ impl Discovery {
                 });
             }
         }
-        let namespace = |name: &str| {
-            if is_builtin_namespace(name) {
-                return "builtin".into();
-            }
-            if let Some(ns) = self.pending.iter().find(|ns| selected(ns, name, false)) {
-                return ns.name.clone();
-            }
-            let wanted = target_name(name);
-            documents
-                .iter()
-                .find(|d| api_name(&d.namespace) == wanted)
-                .map_or(wanted, |d| d.namespace.clone())
+        let namespace = |name: &str| match self.namespace(name) {
+            Namespace::One(canonical) => canonical.to_owned(),
+            // No exact name was found. Preserve the original spelling for
+            // diagnostics without treating a folded collision as an owner.
+            Namespace::Ambiguous => name.trim().to_owned(),
+            Namespace::Unknown => target_name(name),
         };
         let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
         let answer = match op {
@@ -205,12 +293,9 @@ impl Discovery {
                         *value = Value::String(namespace(name));
                     } else if let Some(name) = selector.as_str()
                         && !documents.iter().any(|d| d.tool.name == name)
+                        && !matches!(self.namespace(name), Namespace::Unknown)
                     {
-                        if is_builtin_namespace(name) {
-                            *selector = json!({"namespace":"builtin"});
-                        } else if self.pending.iter().any(|ns| selected(ns, name, false)) {
-                            *selector = Value::String(namespace(name));
-                        }
+                        *selector = json!({"namespace":namespace(name)});
                     }
                 }
                 Value::String(render_api_with_pending(
@@ -585,11 +670,90 @@ mod tests {
             }
             if (await tools.mcp__docs__v2__update() !== "arrived") throw Error("flat target");
         "#).await;
-        assert_eq!(*host.waits.lock().unwrap(), ["mcp__docs__v2"]);
         assert_eq!(
             *host.calls.lock().unwrap(),
             [("mcp__docs__v2".into(), "update".into(), json!({}))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_shorter_pending_owner_keeps_its_exact_flat_tool_over_a_longer_alias() {
+        let host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
+        host.run(
+            r#"
+            const key = "mcp__docs__v2__up_date";
+            const entry = await describeTool(key);
+            if (entry?.name !== key) throw Error("wrong declaration");
+            if (await tools[key]({source:1}) !== "arrived") throw Error("shorter owner");
+            let error;
+            try { await tools.mcp__docs__v2__upDate(); } catch (caught) {error = caught}
+            if (!error?.message.includes("ambiguous namespace")) throw Error("guessed a route");
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [(
+                "mcp__docs".into(),
+                "v2__up_date".into(),
+                json!({"source":1})
+            )]
+        );
+        assert!(
+            !host
+                .waits
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "mcp__stalled")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_competing_owner_prevents_speculative_flat_dispatch() {
+        let host = Late::with_servers(&["failed", "failed__v2", "stalled"]);
+        host.run(
+            r#"
+            let error;
+            try {await tools.mcp__failed__v2__lookup();} catch (caught) {error = caught}
+            if (!error?.message.includes("server unavailable")) throw Error("incomplete catalog");
+        "#,
+        )
+        .await;
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exact_namespace_selectors_do_not_wait_for_folded_neighbors() {
+        let host = Late::with_servers(&["Docs", "docs", "stalled"]);
+        host.run(r#"
+            for (const name of ["mcp__docs", "docs", "mcp.docs"]) {
+                const answer = await api(name, {namespace:name});
+                if (!answer.includes("tools.mcp__docs__v2__up_date") || answer.includes("mcp__Docs")) {
+                    throw Error(answer);
+                }
+                if ((await describeNamespace(name))?.name !== "mcp__docs") throw Error("namespace");
+            }
+            const answer = await api("mcp__DOCS", "read");
+            if (answer.includes("tools.mcp__") || !answer.includes("tools.read")) throw Error(answer);
+            if (await describeNamespace("DOCS")) throw Error("ambiguous namespace");
+            if ((await searchTools("manual", {namespace:"DOCS"})).length) throw Error("ambiguous search");
+        "#).await;
+        let waits = host.waits.lock().unwrap();
+        assert!(
+            !waits.is_empty() && waits.iter().all(|n| n == "mcp__docs"),
+            "{waits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_exact_namespace_does_not_render_its_ready_case_variant() {
+        let host = Late::with_servers(&["Failed", "failed"]);
+        host.run(r#"
+            if (!(await api("Failed")).includes("tools.mcp__Failed__lookup")) throw Error("missing catalog");
+            const answer = await api("failed", {namespace:"failed"}, "read");
+            if (answer.includes("tools.mcp__Failed") || !answer.includes("tools.read")) throw Error(answer);
+        "#).await;
     }
 
     #[tokio::test]

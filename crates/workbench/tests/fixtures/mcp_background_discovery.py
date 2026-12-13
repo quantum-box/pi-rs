@@ -90,12 +90,12 @@ def stdio(root, mode):
             (root / marker).touch()
 
 
-def tool_calls(calls):
+def tool_calls(calls, offset=0):
     return [
         {"delta": {"tool_calls": [
             {
                 "index": index,
-                "id": f"call-{index}",
+                "id": f"call-{offset + index}",
                 "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }
@@ -106,7 +106,7 @@ def tool_calls(calls):
 
 
 @contextmanager
-def model_fixture(root, calls=(), stdio_gates=(), release_before_reply=None):
+def model_fixture(root, calls=(), stdio_gates=(), follow_up_calls=()):
     requests = []
     first_request = threading.Event()
     first_reply = threading.Event()
@@ -127,19 +127,18 @@ def model_fixture(root, calls=(), stdio_gates=(), release_before_reply=None):
                 (root / "auth-challenged").touch()
                 return
             requests.append(((root / "release").exists(), request))
-            first = len(requests) == 1
-            if first:
+            request_number = len(requests)
+            if request_number == 1:
                 first_request.set()
                 for gate in stdio_gates:
                     wait_for(gate, 6)
-                if release_before_reply is not None:
-                    (release_before_reply / "release").write_text("requested from model")
-                    wait_for(release_before_reply / "listed", 6)
-            else:
+            if request_number == 2:
                 second_request.set()
-            events = tool_calls(calls) if first and calls else [
-                {"delta": {"content": "fixture answer"}, "finish_reason": "stop"}
-            ]
+            events = [{"delta": {"content": "fixture answer"}, "finish_reason": "stop"}]
+            if request_number == 1 and calls:
+                events = tool_calls(calls)
+            elif request_number == 2 and follow_up_calls:
+                events = tool_calls(follow_up_calls, offset=len(calls))
             body = "".join(
                 f"data: {json.dumps({'choices': [{'index': 0, **event}]})}\n\n"
                 for event in events
@@ -149,7 +148,7 @@ def model_fixture(root, calls=(), stdio_gates=(), release_before_reply=None):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            if first:
+            if request_number == 1:
                 first_reply.set()
 
         def log_message(self, *args):
@@ -213,59 +212,77 @@ def assert_stopped(pid, deadline):
     raise AssertionError(f"MCP fixture process {pid} survived CLI shutdown")
 
 
+def new_tool_results(request, offset, count):
+    results = [message for message in request["messages"] if message["role"] == "tool"]
+    assert [message["tool_call_id"] for message in results] == [
+        f"call-{index}" for index in range(offset + count)
+    ], results
+    return [message["content"] for message in results[offset:]]
+
+
+def assert_script_results(request, offset, expected):
+    for content, value in zip(new_tool_results(request, offset, len(expected)), expected):
+        result = json.loads(content)["data"]
+        assert result["isError"] is False, result
+        output = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        assert value in output, output
+
+
 def check_codemode_pending(cli, scenario):
-    named = {
-        "codemode-named-api": ('api("mcp__docs")', "result", "mcp__docs__hello"),
-        "codemode-next-script": ('api("mcp__docs")', "result", "mcp__docs__hello"),
-        "codemode-named-call": ('tools.MCP.Docs.Hello({})', "result.content[0].text", "late MCP greeting"),
-    }.get(scenario)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        has_docs = scenario != "codemode-unscoped"
         docs = root / "docs"
         gates = [root / "gated"]
-        arriving = scenario == "codemode-arrived"
-        if arriving:
-            configure(root, extra_servers=[("docs", "list")])
+        configure(root, mode="list", extra_servers=[("docs", "list")] if has_docs else ())
+        if has_docs:
             gates.append(docs / "gated")
-            # The first model response is held until docs sends tools/list.
-            # A second server is kept blocked throughout both catalog reads.
-            scripts = ['''
+
+        initial = [
+            ("codemode", {"code": 'return "calculated " + (38 * 29);'}),
+            ("codemode", {"code": 'return await api({query: "hello"});'}),
+        ]
+        follow_up = []
+        expected = []
+        if has_docs:
+            call_tool = scenario == "codemode-named-call"
+            operation = "tools.MCP.Docs.Hello({})" if call_tool else 'api("mcp__docs")'
+            value = "result.content[0].text" if call_tool else "result"
+            follow_up.append(("codemode", {"code": f'''
+const pending = {operation};
+const before = await Promise.race([
+    pending.then(() => {{ throw Error("named operation finished before docs was released"); }}),
+    api({{query: "hello"}}),
+]);
+const waiting = before.split("\\n").find(line => line.startsWith("// not searched, still connecting:"));
+if (!waiting?.includes("mcp__docs") || !waiting.includes("mcp__slow")) throw Error(before);
+const [result] = await Promise.all([
+    pending,
+    tools.write({{ path: "docs/release", content: "requested from QuickJS" }}),
+]);
+return {value};
+'''}))
+            expected.append("late MCP greeting" if call_tool else "mcp__docs__hello")
+
+            # The named operation has finished installing docs before either
+            # later script starts, while slow still has no tools/list response.
+            if scenario == "codemode-arrived":
+                follow_up.append(("codemode", {"code": '''
 const matches = await searchTools("hello");
 const signatures = await api({query: "hello"});
 if (!matches.some(tool => tool.name === "mcp__docs__hello")) throw Error("missing arrived tool");
 if (!signatures.includes("mcp__docs__hello") || !signatures.includes("still connecting: mcp__slow"))
     throw Error(signatures);
-return "arrived before the first script";
-''']
-            expected_results = ["arrived before the first script"]
-        elif named:
-            configure(root, extra_servers=[("docs", "list")])
-            gates.append(docs / "gated")
-            operation, returned, expected = named
-            # The script requests the target's operation before opening its tools/list gate.
-            # Both promises can run while the unrelated server stays in initialize.
-            scripts = [f'''
-const pending = {operation};
-const [result] = await Promise.all([
-    pending,
-    tools.write({{ path: "docs/release", content: "requested from QuickJS" }}),
-]);
-return {returned};
-''']
-            expected_results = [expected]
-            if scenario == "codemode-next-script":
-                # The two scripts are distinct tool calls in one model response.
-                scripts.append('return (await tools.mcp__docs__hello({})).content[0].text;')
-                expected_results.append("late MCP greeting")
-        else:
-            configure(root)
-            scripts = ['return "calculated " + (38 * 29);', 'return await api({query: "hello"});']
-            expected_results = ["calculated 1102", "// not searched, still connecting: mcp__slow"]
-        calls = [("codemode", {"code": script}) for script in scripts]
+return "found arrived docs";
+'''}))
+                expected.append("found arrived docs")
+            elif scenario == "codemode-next-script":
+                follow_up.append(("codemode", {
+                    "code": 'return (await tools.mcp__docs__hello({})).content[0].text;',
+                }))
+                expected.append("late MCP greeting")
 
-        with model_fixture(
-            root, calls, stdio_gates=gates, release_before_reply=docs if arriving else None
-        ) as model:
+        with model_fixture(root, initial, stdio_gates=gates, follow_up_calls=follow_up) as model:
             endpoint, requests, _, _, second_request = model
             args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
             with subprocess.Popen(
@@ -273,48 +290,87 @@ return {returned};
                 stderr=subprocess.PIPE, text=True,
             ) as process:
                 try:
-                    wait_for(root / "gated", 8)
-                    # A continuation after the ten-second initialize deadline would
-                    # also pass the closed-file check if discovery had failed first.
-                    deadline = float((root / "gated").read_text()) + 8
-                    assert second_request.wait(max(0, deadline - time.monotonic())), requests
+                    # Each stage must make progress before a full-catalog wait
+                    # could fall back at its ten-second deadline.
+                    assert second_request.wait(8), requests
+                    stdout, stderr = process.communicate(timeout=8)
+                    assert process.returncode == 0 and "fixture answer" in stdout, (stdout, stderr)
+                    assert len(requests) == (3 if has_docs else 2), requests
+                    assert all(not released for released, _ in requests), requests
+                    for _, request in requests:
+                        assert not any(name.startswith("mcp__") for name in offered(request)), request
+                    first, second = (request for _, request in requests[:2])
+                    assert "codemode" in offered(first), first
+                    assert "slow: connecting" in json.dumps(first["messages"]), first
+                    assert_script_results(second, 0, [
+                        "calculated 1102",
+                        "// not searched, still connecting:",
+                    ])
                     assert not (root / "release").exists()
                     assert not (root / "listed").exists()
-                    stdout, stderr = process.communicate(timeout=10)
-                    assert process.returncode == 0 and "fixture answer" in stdout, (stdout, stderr)
-                    assert len(requests) == 2, requests
-                    (_, first), (_, second) = requests
-                    assert "codemode" in offered(first), first
-                    assert not any(name.startswith("mcp__") for name in offered(first)), first
-                    assert "slow: connecting" in json.dumps(first["messages"]), first
-                    results = [message for message in second["messages"] if message["role"] == "tool"]
-                    assert [message["tool_call_id"] for message in results] == [
-                        f"call-{index}" for index in range(len(expected_results))
-                    ], results
-                    for message, expected in zip(results, expected_results):
-                        result = json.loads(message["content"])["data"]
-                        assert result["isError"] is False, result
-                        output = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
-                        assert expected in output, output
                     assert not (root / "called").exists()
-                    if arriving:
+                    if has_docs:
                         assert "docs: connecting" in json.dumps(first["messages"]), first
-                        assert (docs / "release").read_text() == "requested from model"
-                        assert not (docs / "called").exists()
-                    if named:
-                        assert "docs: connecting" in json.dumps(first["messages"]), first
+                        _, third = requests[2]
+                        assert_script_results(third, len(initial), expected)
                         assert (docs / "release").read_text() == "requested from QuickJS"
-                        assert (docs / "listed").exists()
                         if scenario in ("codemode-named-call", "codemode-next-script"):
                             assert (docs / "called").read_text().splitlines() == ["hello"]
                         else:
                             assert not (docs / "called").exists()
                 finally:
+                    for gate in gates:
+                        (gate.parent / "release").touch()
                     if process.poll() is None:
                         process.kill()
                         process.communicate()
-                    for gate in gates:
-                        (gate.parent / "release").touch()
+
+
+def check_foreground_deadline(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct", mode="list")
+        initial = [("codemode", {"code": "return 1234;"})]
+        follow_up = [
+            ("write", {"path": "release", "content": "allow direct discovery"}),
+            ("tool_search", {"query": "fixture greeting"}),
+        ]
+        with model_fixture(root, initial, stdio_gates=[root / "gated"], follow_up_calls=follow_up) as model:
+            endpoint, requests, _, first_reply, second_request = model
+            args = command(cli, root, endpoint) + [
+                "--no-session", "--tools", "+codemode,+tool_search", "-p", "Give a short fixture answer",
+            ]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    # The initial direct wait may use its full deadline.
+                    # The calculation must reach the model before another such wait.
+                    assert first_reply.wait(13), requests
+                    assert second_request.wait(8), requests
+                    stdout, stderr = process.communicate(timeout=12)
+                    assert process.returncode == 0 and "fixture answer" in stdout, (stdout, stderr)
+                    assert len(requests) == 3, requests
+                    (first_released, first), (second_released, second), (third_released, third) = requests
+                    assert "codemode" in offered(first), first
+                    assert not first_released and "mcp__slow__hello" not in offered(first), first
+                    assert "slow: connecting" in json.dumps(first["messages"]), first
+                    assert_script_results(second, 0, ["1234"])
+                    assert not second_released and "mcp__slow__hello" not in offered(second), second
+                    assert {"write", "tool_search"} <= offered(second), second
+                    # tool_search joins startup and finds no deferred tool here.
+                    # The direct tool enters the next request through catalog publication.
+                    _, search = new_tool_results(third, len(initial), len(follow_up))
+                    assert json.loads(search)["data"] == {"tools": [], "loaded": []}, search
+                    assert third_released and "mcp__slow__hello" in offered(third), third
+                    assert (root / "release").read_text() == "allow direct discovery"
+                    assert_stopped(int((root / "pid").read_text()), time.monotonic() + 3)
+                finally:
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
 
 
 def check(cli, scenario, exposure="codemode", overrides=None):
@@ -323,7 +379,6 @@ def check(cli, scenario, exposure="codemode", overrides=None):
         (root / "independent.txt").write_text("independent tool result")
         mode = {
             "failed": "fail",
-            "foreground-deadline": "list",
             "invalid-search": "list",
             "blank-search": "list",
             "ordered-search": "ordered-search",
@@ -345,7 +400,6 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 search,
                 ("write", {"path": "after-search", "content": "search settled"}),
             ],
-            "foreground-deadline": [("codemode", {"code": "return 1234;"})],
             "dispatch-deadline": [
                 ("codemode", {"code": "return 1234;"}),
                 ("read", {"path": "independent.txt"}),
@@ -357,8 +411,6 @@ def check(cli, scenario, exposure="codemode", overrides=None):
             args = command(cli, root, endpoint) + ["--no-session"]
             if scenario == "search" and exposure != "deferred":
                 args.extend(["--tools", "tool_search"])
-            if scenario == "foreground-deadline":
-                args.extend(["--tools", "+codemode"])
             if scenario in ("dispatch-deadline", "ordered-search"):
                 args.extend(["--model-timeout-secs", "2"])
             if scenario == "ordered-search":
@@ -383,8 +435,8 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     assert first_reply.wait(7), requests
                     assert second_request.wait(5), "invalid search waited for the pending MCP catalog"
                     assert not (root / "release").exists()
-                elif scenario in ("foreground-deadline", "codemode", "search", "failed"):
-                    assert first_reply.wait(13 if scenario == "foreground-deadline" else 7), requests
+                elif scenario in ("codemode", "search", "failed"):
+                    assert first_reply.wait(7), requests
                     assert not second_request.wait(0.25), requests
                     (root / "release").touch()
                 stdout, stderr = process.communicate(
@@ -434,8 +486,6 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                         assert "mcp__slow__hello" in json.dumps(results[1]), results
                         assert (root / "catalog-created").exists()
                         assert (root / "after-search").read_text() == "search settled"
-                    elif scenario == "foreground-deadline":
-                        assert "mcp__slow__hello" in offered(second), second
                     else:
                         assert "Fixture server summary." in messages, second
                         if scenario == "codemode":
@@ -913,6 +963,8 @@ if __name__ == "__main__":
             "codemode-next-script", "codemode-arrived",
         ):
             check_codemode_pending(cli, scenario)
+        elif scenario == "foreground-deadline":
+            check_foreground_deadline(cli)
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):
@@ -924,4 +976,4 @@ if __name__ == "__main__":
         elif scenario.startswith("handled-"):
             check_handled_input(cli, scenario)
         else:
-            check(cli, scenario, "direct" if scenario == "foreground-deadline" else "codemode")
+            check(cli, scenario)

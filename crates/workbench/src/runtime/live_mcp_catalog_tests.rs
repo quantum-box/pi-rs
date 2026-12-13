@@ -355,6 +355,15 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
 
 #[tokio::test]
 async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script() {
+    verify_pending_mcp_dispatch(true).await;
+}
+
+#[tokio::test]
+async fn codemode_pending_mcp_stays_script_only_without_tool_search() {
+    verify_pending_mcp_dispatch(false).await;
+}
+
+async fn verify_pending_mcp_dispatch(builtin_tool_search: bool) {
     use pi_rs::{
         Decision, ExtensionState, LifecycleEvent, Message, ModelEvent, ModelRequest, ModelStream,
         Outcome, RegistryRefresher as _, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost,
@@ -561,6 +570,8 @@ async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script(
     impl pi_rs::Model for FixtureModel {
         async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
             assert!(request.tools.iter().any(|tool| tool.name == "codemode"));
+            // Even after a script installs the tool, the model must not see it
+            // without a tool_search result authorizing its declaration.
             assert!(!request.tools.iter().any(|tool| tool.name == REMOTE));
             let mut events = Vec::new();
             let calls = if request.messages.iter().any(|message| {
@@ -621,7 +632,7 @@ async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script(
     args.workspace = workspace.path().into();
     let catalog = Arc::new(LiveMcpCatalog {
         args,
-        builtin_tool_search: false,
+        builtin_tool_search,
         resources: Default::default(),
         configured_namespaces: Default::default(),
         state: Mutex::new(McpCatalogState {
@@ -638,6 +649,13 @@ async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script(
     let scenario = async {
         let mut registry = Registry::default();
         registry.register(fixture.clone()).unwrap();
+        if builtin_tool_search {
+            registry
+                .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+                    vec![],
+                )))
+                .unwrap();
+        }
         for (name, url) in [("slow-docs", target_url), ("blocked", blocked_url)] {
             registry
                 .register_mcp_server(
@@ -680,13 +698,21 @@ async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script(
         let update = catalog.refresh(&registry).await.unwrap().unwrap();
         assert!(update.registry.has_tool(REMOTE));
         assert!(!update.registry.has_tool("mcp__slow_docs__gone"));
-        assert!(
-            !update
-                .registry
-                .active_tool_specs()
+        assert!(catalog.servers().iter().any(|server| {
+            server
+                .deferred_tools()
                 .iter()
                 .any(|tool| tool.name == REMOTE)
-        );
+        }));
+        if !builtin_tool_search {
+            assert!(
+                !update
+                    .registry
+                    .active_tool_specs()
+                    .iter()
+                    .any(|tool| tool.name == REMOTE)
+            );
+        }
 
         // The existing disable path removes and aborts this still-pending attempt.
         catalog.stop_startup("blocked");
@@ -728,9 +754,19 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
                         .iter()
                         .any(|tool| tool.name == "mcp__docs__shared")
                 );
-                let ready = self.catalog.startups.lock().unwrap().pending["docs"].readiness();
+                let ready = {
+                    let startups = self.catalog.startups.lock().unwrap();
+                    assert_eq!(startups.status("docs"), Some("connecting"));
+                    assert_eq!(startups.status("blocked"), Some("connecting"));
+                    startups.pending["docs"].readiness()
+                };
                 release.send(()).unwrap();
                 ready.await;
+                {
+                    let startups = self.catalog.startups.lock().unwrap();
+                    assert!(matches!(startups.pending["docs"].result(), Some(Ok(_))));
+                    assert_eq!(startups.status("blocked"), Some("connecting"));
+                }
                 vec![Ok(ModelEvent::Complete {
                     calls: vec![ToolCall {
                         id: "search".into(),

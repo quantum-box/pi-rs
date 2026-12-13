@@ -38,7 +38,7 @@ fn codemode_tool_alias_waits_only_for_its_mcp_server() {
 }
 
 #[test]
-fn codemode_sees_tools_that_arrived_during_the_first_model_request() {
+fn codemode_unscoped_discovery_sees_arrived_tools_while_another_server_connects() {
     run_fixture("codemode-arrived");
 }
 
@@ -48,7 +48,7 @@ fn codemode_can_call_a_tool_discovered_by_an_earlier_script_in_the_same_turn() {
 }
 
 #[test]
-fn mcp_direct_startup_deadline_allows_late_publication() {
+fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }
 

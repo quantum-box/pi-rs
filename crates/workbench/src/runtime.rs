@@ -2814,10 +2814,19 @@ fn select_tools(
 ) -> Result<String> {
     let only_code = args.settings.value()["codemode"]["mode"].as_str() == Some("only");
     registry.retain_tools(|tool| selection.callable(&tool.name));
+    // The built-in search extension removes unloaded schemas before a
+    // request. Without that hook, omit them here while retaining nested calls.
+    let filters_requests = registry
+        .registered_tool("tool_search")
+        .is_some_and(|tool| tool.extension_id == "tool-search");
     let active: Vec<_> = registry
         .tool_specs()
         .into_iter()
-        .filter(|tool| tool.name != super::operation_models::TOOL && selection.includes(&tool.name))
+        .filter(|tool| {
+            tool.name != super::operation_models::TOOL
+                && selection.includes(&tool.name)
+                && (filters_requests || !hidden.contains(&tool.name))
+        })
         .map(|tool| tool.name)
         .collect();
     registry.set_active_tools(active)?;

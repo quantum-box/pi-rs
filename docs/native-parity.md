@@ -1766,8 +1766,15 @@ performing a calculation does not start a wait. As in
 the named servers. A search across servers uses the tools already available.
 `api({query: "..."})` also lists servers it could not search yet. `ALL_TOOLS`
 remains a snapshot of the tools visible at script startup.
-Calling a member of a pending namespace waits only for that server, then uses
-normal nested tool authorization and dispatch. Missing members and failed
+Disabling the built-in tool search leaves script-only and deferred tools
+available to nested calls without adding their schemas to model requests.
+Calling a pending tool waits for its server. If a flat name such as
+`mcp__docs__v2__update` can belong to both `docs` and `docs__v2`, native
+compares those two catalogs before dispatch. It requires a single exact
+declaration and rejects incomplete or ambiguous matches. Exact namespace names
+take precedence over aliases. Native accepts a case-insensitive namespace
+only when it identifies one server. Calls use normal nested tool authorization
+and dispatch. Missing members and failed
 connections reject the call. Each wait is bound to the connection attempt
 captured at script startup. Cancellation stops a wait. Reconnect, reload, and
 shutdown discard superseded attempts.
