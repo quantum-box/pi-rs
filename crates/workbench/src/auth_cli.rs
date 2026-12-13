@@ -150,7 +150,26 @@ async fn resolve(
     let endpoint = model
         .and_then(|id| args.model_profiles.model_endpoint(provider, id))
         .unwrap_or_else(|| args.model_profiles.endpoint(provider));
+    if provider.is_google_ai_ultra() {
+        if wanted.is_some()
+            || model.is_some_and(|id| !args.model_profiles.has_model_definition(provider, id))
+        {
+            return Ok(None);
+        }
+        args.model_profiles.check_google_ai_ultra_configuration()?;
+    }
     if let Some(credential) = args.configured_model_credential(provider, endpoint) {
+        if credential == super::model_auth::Credential::GoogleAiUltra {
+            super::google_ai_ultra_auth::access(
+                &super::config::agent_dir().join("auth.json"),
+                no_refresh,
+            )
+            .await?;
+            return Ok(Some(Resolved {
+                kind: AuthType::OAuth,
+                value: None,
+            }));
+        }
         if let super::model_auth::Credential::AnthropicFederation(federation) = &credential {
             if model.is_some_and(|id| {
                 args.model_profiles.model_adapter(provider, id)
@@ -611,6 +630,14 @@ pub(super) async fn run(mut args: Cli, command: AuthCommand) -> Result<i32> {
     }
     match matches.as_slice() {
         [(_, credential)] => emit(credential).map(|()| 0),
+        [] if kind == AuthType::OAuth
+            && candidates.iter().any(|candidate| candidate.provider.is_google_ai_ultra()) =>
+        {
+            Err(Error::Config(
+                "Google AI Ultra access tokens are reserved for the configured app's direct model route"
+                    .into(),
+            ))
+        }
         [] => Err(Error::Config(format!(
             "No usable {description} is configured for {name}"
         ))),

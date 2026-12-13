@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 struct Rpc {
     child: Child,
-    input: std::process::ChildStdin,
+    input: Option<std::process::ChildStdin>,
     events: mpsc::Receiver<Value>,
 }
 impl Rpc {
@@ -25,8 +25,20 @@ impl Rpc {
         mcp: bool,
         extra: &[&str],
     ) -> Self {
+        Self::start_with_gate(root, no_session, mcp, extra, None)
+    }
+    fn start_with_gate(
+        root: &std::path::Path,
+        no_session: bool,
+        mcp: bool,
+        extra: &[&str],
+        gate: Option<&std::path::Path>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
         command.current_dir(root).env("PI_RS_HOME", root);
+        if let Some(gate) = gate {
+            command.env("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE", gate);
+        }
         if no_session {
             command.arg("--no-session");
         }
@@ -56,13 +68,14 @@ impl Rpc {
         });
         Self {
             child,
-            input,
+            input: Some(input),
             events,
         }
     }
     fn send(&mut self, value: Value) {
-        writeln!(self.input, "{value}").unwrap();
-        self.input.flush().unwrap();
+        let input = self.input.as_mut().expect("RPC stdin is open");
+        writeln!(input, "{value}").unwrap();
+        input.flush().unwrap();
     }
     fn next(&self) -> Value {
         self.events.recv_timeout(Duration::from_secs(20)).unwrap()
@@ -401,7 +414,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     });
     let mut rpc = Rpc {
         child,
-        input,
+        input: Some(input),
         events,
     };
     rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
@@ -907,7 +920,7 @@ else:
     });
     let mut rpc = Rpc {
         child,
-        input,
+        input: Some(input),
         events,
     };
     rpc.send(json!({"type":"prompt","id":"prompt","message":"hello"}));
@@ -969,22 +982,43 @@ result = None
 root = pathlib.Path(os.environ["PI_RS_HOME"])
 boundary_gate = (root / "gate-boundary").exists()
 observer_gate = (root / "gate-observer").exists()
+settled_gate = (root / "gate-settled").exists()
 def wait_for_release():
-    (root / "turn-end-started").touch()
-    while not (root / "release-turn-end").exists():
+    (root / "callback-started").touch()
+    while not (root / "release-callback").exists():
         time.sleep(0.02)
 if request["type"] == "describe":
     result = {"id":"selection","dependencies":[],"commands":[],"tools":[],
               "lifecycle_hook":True,"model_selection_hook":True,
-              "turn_end_boundary_hook":boundary_gate}
+              "turn_end_boundary_hook":boundary_gate,
+              "before_agent_start_hook":(root / "gate-prestart").exists()}
+elif request["type"] == "before_agent_start":
+    (root / "active-started").touch()
+    while not (root / "release-active").exists():
+        time.sleep(0.02)
+    result = {}
 elif request["type"] in ("context", "before_request"):
     result = request["request"]
 elif request["type"] == "turn_end_boundary":
     if boundary_gate:
         wait_for_release()
     result = {}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start" and (root / "gate-auto-prestart").exists():
+    if not (root / "first-agent-start").exists():
+        (root / "first-agent-start").touch()
+    else:
+        (root / "active-started").touch()
+        while not (root / "release-active").exists():
+            time.sleep(0.02)
+elif request["type"] == "lifecycle" and request["event"]["type"] == "turn_start" and (root / "gate-active").exists():
+    (root / "active-started").touch()
+    while not (root / "release-active").exists():
+        time.sleep(0.02)
 elif request["type"] == "lifecycle" and request["event"]["type"] == "turn_end":
     if observer_gate:
+        wait_for_release()
+elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_settled":
+    if settled_gate:
         wait_for_release()
 elif request["type"] == "before_tool":
     result = {"allow":True,"reason":None}
@@ -1790,18 +1824,1230 @@ fn rpc_shutdown_cancels_a_blocked_structural_turn_end_hook() {
 }
 
 #[cfg(unix)]
-fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
+struct PausedWorker(i32);
+
+#[cfg(unix)]
+impl Drop for PausedWorker {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+#[cfg(unix)]
+fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+    let children = Command::new("pgrep")
+        .arg("-P")
+        .arg(rpc.child.id().to_string())
+        .output()
+        .unwrap();
+    assert!(children.status.success());
+    let pid: i32 = std::str::from_utf8(&children.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    PausedWorker(pid)
+}
+
+#[cfg(unix)]
+fn assert_abort_response(event: &Value, id: Value) {
+    let mut expected = json!({"type":"response","command":"abort","success":true});
+    if id != json!("missing") {
+        expected["id"] = id;
+    }
+    assert_eq!(*event, expected);
+}
+
+#[cfg(unix)]
+fn queue_active_aborts(rpc: &mut Rpc) {
+    let paused = pause_rpc_worker(rpc);
+    rpc.send(json!({"type":"abort","id":"first"}));
+    rpc.send(json!({"type":"abort","id":null}));
+    rpc.send(json!({"type":"abort"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["command"], "abort", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], false, "{event}");
+            break;
+        }
+    }
+    drop(paused);
+}
+
+#[cfg(unix)]
+#[test]
+fn aborts_during_active_run_wait_while_settled_hook_aborts_reply_immediately() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-active");
+    queue_active_aborts(&mut rpc);
+    wait_for_callback_file(
+        dir.path(),
+        "gate-settled",
+        "callback-started",
+        Duration::from_secs(45),
+    );
+
+    rpc.send(json!({"type":"abort","id":"during-settled"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["command"] == "abort" {
+            assert_abort_response(&event, json!("during-settled"));
+            break;
+        }
+    }
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+    let mut settled = false;
+    let mut replies = Vec::new();
+    loop {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            settled = true;
+        }
+        if event["command"] == "abort" {
+            assert!(settled, "{event}");
+            replies.push(event);
+            if replies.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_abort_response(&replies[0], json!("first"));
+    assert_abort_response(&replies[1], Value::Null);
+    assert_abort_response(&replies[2], json!("missing"));
+
+    rpc.send(json!({"type":"abort","id":"after-settled"}));
+    loop {
+        let event = rpc.next();
+        if event["command"] == "abort" {
+            assert_abort_response(&event, json!("after-settled"));
+            break;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[test]
+fn abort_cancels_automatically_resumed_queued_input() {
+    for kind in ["follow_up", "steer"] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({"providers":{"fixture":{
+                "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+                "models":[{"id":"fixture-model"}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let (started, starts) = mpsc::channel();
+        let (release_first, first) = mpsc::channel();
+        let (release_second, second) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for (turn, release) in [(1, first), (2, second)] {
+                let (mut socket, _) = read_loopback_request(&listener);
+                write!(socket, concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+                )).unwrap();
+                socket.flush().unwrap();
+                started.send(turn).unwrap();
+                release.recv_timeout(Duration::from_secs(40)).unwrap();
+                let _ = write!(
+                    socket,
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+            }
+        });
+        let session = dir.path().join("session.jsonl");
+        let mut rpc = Rpc::start_inner(
+            dir.path(),
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                session.to_str().unwrap(),
+            ],
+        );
+        rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+        assert_eq!(starts.recv_timeout(Duration::from_secs(40)).unwrap(), 1);
+        rpc.send(json!({"type":kind,"id":"queued","message":"queued input"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "queued" {
+                assert_eq!(event["success"], true, "{kind}: {event}");
+                break;
+            }
+        }
+        rpc.send(json!({"type":"abort","id":"first-abort"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "first-abort" {
+                assert_eq!(event["success"], true, "{kind}: {event}");
+                break;
+            }
+        }
+        release_first.send(()).unwrap();
+        assert_eq!(starts.recv_timeout(Duration::from_secs(40)).unwrap(), 2);
+        rpc.send(json!({"type":"abort","id":"second-abort"}));
+        let mut aborted = false;
+        loop {
+            let event = rpc.next();
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], true, "{kind}: {event}");
+                aborted = true;
+            }
+            if event["id"] == "second-abort" {
+                assert!(aborted, "{kind}: {event}");
+                assert_eq!(event["success"], true, "{kind}: {event}");
+                break;
+            }
+        }
+        // The server has not released the second response, so settlement
+        // proves cancellation interrupted the live model request.
+        release_second.send(()).unwrap();
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        while rpc.next()["id"] != "shutdown" {}
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn abort_cancels_queued_run_during_prestart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gate-auto-prestart"), "").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (started, starts) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = read_loopback_request(&listener);
+        write!(socket, concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+        )).unwrap();
+        socket.flush().unwrap();
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(40)).unwrap();
+    });
+    let extension = selection_hook(dir.path());
+    let session = dir.path().join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    starts.recv_timeout(Duration::from_secs(40)).unwrap();
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"queued input"}));
+    while rpc.next()["id"] != "queued" {}
+    rpc.send(json!({"type":"abort","id":"first-abort"}));
+    while rpc.next()["id"] != "first-abort" {}
+    release.send(()).unwrap();
+
+    wait_for_callback_file(
+        dir.path(),
+        "gate-auto-prestart",
+        "active-started",
+        Duration::from_secs(40),
+    );
+    rpc.send(json!({"type":"abort","id":"prestart-abort"}));
+    let mut settled = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "request", "{event}");
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], true, "{event}");
+            settled = true;
+        }
+        if event["id"] == "prestart-abort" {
+            assert!(settled, "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(!dir.path().join("release-active").exists());
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+fn startup_discovery_hook(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let extension = root.join("discovery.py");
+    std::fs::write(&extension, r##"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+if '--pi-rs-extension-v2' in sys.argv:
+    frame = json.loads(sys.stdin.readline())
+    assert frame['request']['type'] == 'discover_resources'
+    (root / 'discovery-started').touch()
+    while not (root / 'release-discovery').exists():
+        time.sleep(0.01)
+    print(json.dumps({'type':'send_message','delivery':'triggerTurn','message':{'customType':'startup','content':'discovery trigger','display':False}}),flush=True)
+    assert json.loads(sys.stdin.readline()) == {'Ok':None}
+    print(json.dumps({'type':'complete','response':{'Ok':{'skillPaths':[],'promptPaths':[],'themePaths':[]}}}),flush=True)
+else:
+    request = json.load(sys.stdin)
+    result = {'id':'discovery','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True,'resources_hook_host_calls':True} if request['type'] == 'describe' else request.get('request')
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+"##).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_discovery_preserves_reserved_prompt_and_compact_aborts() {
+    for (command, close_stdin) in [
+        ("prompt", false),
+        ("prompt", true),
+        ("compact", false),
+        ("compact", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let extension = startup_discovery_hook(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({"providers":{"fixture":{
+                "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+                "models":[{"id":"fixture-model"}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let (started, model_calls) = mpsc::channel();
+        let (stop_server, stop) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = read_loopback_request(&listener);
+            started.send(()).unwrap();
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trigger answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+            listener.set_nonblocking(true).unwrap();
+            while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                match listener.accept() {
+                    Ok(_) => {
+                        let _ = started.send(());
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("model listener: {error}"),
+                }
+            }
+        });
+        let session = dir.path().join("session.jsonl");
+        let mut rpc = Rpc::start_inner(
+            dir.path(),
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                session.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+        );
+        let request = if command == "prompt" {
+            json!({"type":"prompt","id":"operation","message":"must cancel"})
+        } else {
+            json!({"type":"compact","id":"operation"})
+        };
+        rpc.send(request);
+        wait_for_callback_file(
+            dir.path(),
+            "discovery",
+            "discovery-started",
+            Duration::from_secs(30),
+        );
+        rpc.send(json!({"type":"abort","id":"abort"}));
+        rpc.send(json!({"type":"probe","id":"barrier"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "abort", "{event}");
+            if event["id"] == "barrier" {
+                break;
+            }
+        }
+        // The worker reads its stdin in order, so this response proves the
+        // prompt or compact and its cancellation were accepted before release.
+        rpc.send(json!({"type":"abort_retry","id":"worker-barrier"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "abort", "{event}");
+            if event["id"] == "worker-barrier" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        if close_stdin {
+            drop(rpc.input.take());
+        } else {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        }
+        std::fs::write(dir.path().join("release-discovery"), "").unwrap();
+        model_calls
+            .recv_timeout(Duration::from_secs(30))
+            .expect("startup trigger did not call model");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut events = Vec::new();
+        loop {
+            match rpc
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(event)
+                    if matches!(
+                        event["type"].as_str(),
+                        Some(
+                            "response"
+                                | "agent_start"
+                                | "agent_settled"
+                                | "compaction_start"
+                                | "compaction_end"
+                        )
+                    ) =>
+                {
+                    events.push(event)
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(error) => panic!("{command} EOF={close_stdin}: {error}; events={events:?}"),
+            }
+        }
+        let position = |predicate: &dyn Fn(&Value) -> bool| {
+            events
+                .iter()
+                .position(predicate)
+                .unwrap_or_else(|| panic!("{command} EOF={close_stdin}; events={events:?}"))
+        };
+        let trigger_settled =
+            position(&|event| event["type"] == "agent_settled" && event["aborted"] == false);
+        let operation =
+            position(&|event| event["id"] == "operation" && event["command"] == command);
+        let abort = position(&|event| event["id"] == "abort" && event["command"] == "abort");
+        assert_eq!(events[operation]["success"], false, "{events:?}");
+        if command == "prompt" {
+            assert!(
+                events[operation]["error"]
+                    .as_str()
+                    .is_some_and(|error| error.to_lowercase().contains("cancel")),
+                "{events:?}"
+            );
+        } else {
+            assert_eq!(
+                events[operation]["error"],
+                "Nothing to compact (session too small)"
+            );
+        }
+        assert_eq!(events[abort]["success"], true, "{events:?}");
+        assert!(
+            trigger_settled < operation && operation < abort,
+            "{events:?}"
+        );
+        if command == "compact" {
+            let start = position(&|event| event["type"] == "compaction_start");
+            let end = position(&|event| event["type"] == "compaction_end");
+            assert!(
+                trigger_settled < start && start < end && end < operation,
+                "{events:?}"
+            );
+            assert_eq!(events[end]["aborted"], false, "{events:?}");
+        }
+        if !close_stdin {
+            let shutdown = position(&|event| event["id"] == "shutdown");
+            assert!(abort < shutdown, "{events:?}");
+            assert_eq!(events[shutdown]["success"], true);
+        }
+        assert!(rpc.child.wait().unwrap().success());
+        stop_server.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            model_calls.try_recv().is_err(),
+            "cancelled {command} reached the model"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_discovery_trigger_then_reserved_prompt_both_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let extension = startup_discovery_hook(dir.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        for turn in 0..2 {
+            let (socket, input) = read_loopback_request(&listener);
+            let text = input.to_string();
+            assert!(text.contains("discovery trigger"), "{input}");
+            if turn == 1 {
+                assert!(text.contains("must run"), "{input}");
+            }
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+        }
+    });
+    let session = dir.path().join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        dir.path(),
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"must run"}));
+    wait_for_callback_file(
+        dir.path(),
+        "discovery",
+        "discovery-started",
+        Duration::from_secs(30),
+    );
+    rpc.send(json!({"type":"abort_retry","id":"worker-barrier"}));
+    loop {
+        let event = rpc.next();
+        if event["id"] == "worker-barrier" {
+            assert_eq!(event["success"], true);
+            break;
+        }
+    }
+    std::fs::write(dir.path().join("release-discovery"), "").unwrap();
+    let mut settled = 0;
+    let mut accepted = false;
+    while settled < 2 {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], false, "{event}");
+            settled += 1;
+        }
+        if event["id"] == "prompt" {
+            assert_eq!(settled, 1, "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            accepted = true;
+        }
+    }
+    assert!(accepted);
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn reserved_operation_remains_busy_after_startup_trigger_settles() {
+    for (first_command, close_stdin, unread_event) in [
+        ("compact", false, false),
+        ("compact", true, false),
+        ("prompt", false, false),
+        ("prompt", true, false),
+        ("compact", false, true),
+        ("compact", true, true),
+        ("prompt", false, true),
+        ("prompt", true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let extension = startup_discovery_hook(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({"providers":{"fixture":{
+                "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+                "models":[{"id":"fixture-model"}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let (started, calls) = mpsc::channel();
+        let (stop_server, stop) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = read_loopback_request(&listener);
+            started.send(()).unwrap();
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trigger answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            );
+            listener.set_nonblocking(true).unwrap();
+            while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                match listener.accept() {
+                    Ok(_) => {
+                        let _ = started.send(());
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("model listener: {error}"),
+                }
+            }
+        });
+        let session = dir.path().join("session.jsonl");
+        let mut rpc = Rpc::start_with_gate(
+            dir.path(),
+            false,
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--endpoint",
+                &endpoint,
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                session.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+            Some(dir.path()),
+        );
+        let first = if first_command == "prompt" {
+            json!({"type":"prompt","id":"first","message":"reserved prompt"})
+        } else {
+            json!({"type":"compact","id":"first"})
+        };
+        rpc.send(first);
+        wait_for_callback_file(
+            dir.path(),
+            "discovery",
+            "discovery-started",
+            Duration::from_secs(30),
+        );
+        rpc.send(json!({"type":"abort_retry","id":"worker-barrier"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "worker-barrier" {
+                break;
+            }
+        }
+        let paused_controller = unread_event.then(|| {
+            let pid = rpc.child.id() as i32;
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            PausedWorker(pid)
+        });
+        std::fs::write(dir.path().join("release-discovery"), "").unwrap();
+        calls.recv_timeout(Duration::from_secs(30)).unwrap();
+        wait_for_callback_file(
+            dir.path(),
+            "trigger",
+            "trigger-settled",
+            Duration::from_secs(30),
+        );
+        if unread_event {
+            rpc.send(json!({"type":"abort","id":"abort"}));
+            drop(paused_controller);
+        }
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "first", "{event}");
+            assert_ne!(event["id"], "abort", "{event}");
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], false, "{event}");
+                break;
+            }
+        }
+        rpc.send(json!({"type":"compact","id":"second-compact"}));
+        rpc.send(json!({"type":"prompt","id":"second-prompt","message":"must reject"}));
+        if !unread_event {
+            rpc.send(json!({"type":"abort","id":"abort"}));
+        }
+        rpc.send(json!({"type":"probe","id":"barrier"}));
+        let mut rejects = Vec::new();
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["id"], "abort", "{event}");
+            if event["id"] == "second-compact" || event["id"] == "second-prompt" {
+                assert_eq!(event["success"], false, "{event}");
+                rejects.push(event["id"].clone());
+            }
+            if event["id"] == "barrier" {
+                break;
+            }
+        }
+        assert_eq!(rejects, [json!("second-compact"), json!("second-prompt")]);
+        if close_stdin {
+            drop(rpc.input.take());
+        } else {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        }
+        std::fs::write(dir.path().join("release-trigger"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut events = Vec::new();
+        loop {
+            match rpc
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(event)
+                    if matches!(
+                        event["type"].as_str(),
+                        Some("response" | "agent_settled" | "compaction_start" | "compaction_end")
+                    ) =>
+                {
+                    events.push(event)
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(error) => {
+                    panic!("{first_command} EOF={close_stdin}: {error}; events={events:?}")
+                }
+            }
+        }
+        let position = |id: &str| {
+            events
+                .iter()
+                .position(|event| event["id"] == id)
+                .unwrap_or_else(|| panic!("{first_command} EOF={close_stdin}; events={events:?}"))
+        };
+        let first = position("first");
+        let abort = position("abort");
+        assert_eq!(events[first]["command"], first_command, "{events:?}");
+        assert_eq!(events[first]["success"], false, "{events:?}");
+        assert_eq!(events[abort]["success"], true, "{events:?}");
+        assert!(first < abort, "{events:?}");
+        assert_eq!(
+            events.iter().filter(|event| event["id"] == "first").count(),
+            1
+        );
+        assert_eq!(
+            events.iter().filter(|event| event["id"] == "abort").count(),
+            1
+        );
+        if !close_stdin {
+            assert!(abort < position("shutdown"));
+        }
+        if first_command == "prompt" {
+            assert!(
+                events[first]["error"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("cancel")
+            );
+        }
+        assert!(rpc.child.wait().unwrap().success());
+        stop_server.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            calls.try_recv().is_err(),
+            "cancelled reserved operation reached model"
+        );
+    }
+}
+
+#[test]
+fn delayed_worker_cancel_does_not_cancel_next_operation() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let phase_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join("phase"))
+        .unwrap();
+    phase_file.set_len(16).unwrap();
+    // The file stays open and is not resized while both processes map it.
+    let phase = unsafe {
+        memmap2::MmapOptions::new()
+            .len(16)
+            .map_mut(&phase_file)
+            .unwrap()
+    };
+    // The page-aligned bytes are initialized to zero and accessed atomically.
+    let state = unsafe { &*phase.as_ptr().cast::<AtomicU64>() };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        dir.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (started, starts) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (first, _) = read_loopback_request(&listener);
+        write_loopback_response(
+            first,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        let (mut second, _) = read_loopback_request(&listener);
+        write!(second, concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+        )).unwrap();
+        second.flush().unwrap();
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    });
+    let session = dir.path().join("session.jsonl");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(dir.path())
+        .env("PI_RS_HOME", dir.path())
+        .env("PI_RS_RPC_WORKER_PHASE", dir.path().join("phase"))
+        .args([
+            "--no-trust",
+            "--no-mcp",
+            "--offline",
+            "--no-skills",
+            "--mode",
+            "rpc",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            session.to_str().unwrap(),
+            "serve",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, events) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(event) = serde_json::from_str(&line)
+                && send.send(event).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut rpc = Rpc {
+        child,
+        input: Some(input),
+        events,
+    };
+    while rpc.next()["type"] != "backend_ready" {}
+    state.store((1 << 2) | 1, Ordering::SeqCst);
+    rpc.send(json!({"type":"prompt","content":"first","rpc":true,"id":"first"}));
+    loop {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["_rpc_operation"], 1);
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+
+    state.store((2 << 2) | 1, Ordering::SeqCst);
+    rpc.send(json!({"type":"prompt","content":"second","rpc":true,"id":"second"}));
+    starts.recv_timeout(Duration::from_secs(30)).unwrap();
+    rpc.send(json!({"type":"cancel_rpc","operation":1}));
+    rpc.send(json!({"type":"get_commands","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    rpc.send(json!({"type":"cancel_rpc","operation":2}));
+    loop {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["_rpc_operation"], 2);
+            assert_eq!(event["aborted"], true, "{event}");
+            break;
+        }
+    }
+    release.send(()).unwrap();
+    rpc.send(json!({"type":"shutdown"}));
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn abort_after_worker_idle_waits_for_unread_settlement() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-active");
+    let paused_worker = pause_rpc_worker(&rpc);
+    let worker_pid = paused_worker.0;
+    rpc.send(json!({"type":"abort","id":"first-abort"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["command"], "abort", "{event}");
+        if event["id"] == "barrier" {
+            break;
+        }
+    }
+
+    let controller_pid = rpc.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(controller_pid, libc::SIGSTOP) }, 0);
+    let paused_controller = PausedWorker(controller_pid);
+    drop(paused_worker);
+    wait_for_callback_file(
+        dir.path(),
+        "gate-settled",
+        "callback-started",
+        Duration::from_secs(45),
+    );
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+
+    let info = Command::new("ps")
+        .args(["eww", "-p", &worker_pid.to_string(), "-o", "command="])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    let info = std::str::from_utf8(&info.stdout).unwrap();
+    let phase_path = info
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("PI_RS_RPC_WORKER_PHASE="))
+        .expect("worker phase file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let bytes = std::fs::read(phase_path).unwrap();
+        let state = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        if state & 3 == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not become idle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rpc.send(json!({"type":"abort","id":"after-idle"}));
+    rpc.send(json!({"type":"probe","id":"second-barrier"}));
+    drop(paused_controller);
+
+    let mut settled = false;
+    let mut aborts = Vec::new();
+    while aborts.len() < 2 {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            settled = true;
+        }
+        if event["command"] == "abort" {
+            assert!(settled, "{event}");
+            aborts.push(event);
+        }
+    }
+    assert_abort_response(&aborts[0], json!("first-abort"));
+    assert_abort_response(&aborts[1], json!("after-idle"));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn abort_during_settled_hook_does_not_wait_for_controller_notifications() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-arrival");
+    let pid = rpc.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let paused = PausedWorker(pid);
+    std::fs::write(dir.path().join("release-model"), "").unwrap();
+    wait_for_callback_file(
+        dir.path(),
+        "gate-settled",
+        "callback-started",
+        Duration::from_secs(45),
+    );
+    rpc.send(json!({"type":"abort","id":"late"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    drop(paused);
+
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["command"] == "abort" {
+            assert_abort_response(&event, json!("late"));
+            break;
+        }
+    }
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+    while rpc.next()["type"] != "agent_settled" {}
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn abort_cancels_new_prompt_after_worker_exits_in_settled_hook() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-settled");
+    let paused = pause_rpc_worker(&rpc);
+    assert_eq!(unsafe { libc::kill(paused.0, libc::SIGKILL) }, 0);
+    drop(paused);
+    while rpc.next()["type"] != "agent_settled" {}
+    // The killed worker may leave its fixture subprocess running.
+    std::fs::write(dir.path().join("release-callback"), "").unwrap();
+    std::fs::remove_file(dir.path().join("gate-settled")).unwrap();
+    std::fs::write(dir.path().join("gate-prestart"), "").unwrap();
+    rpc.send(json!({"type":"prompt","id":"new-prompt","message":"must cancel"}));
+    rpc.send(json!({"type":"abort","id":"new-abort"}));
+    rpc.send(json!({"type":"probe","id":"barrier"}));
+    let mut prompt = None;
+    let mut abort = None;
+    while prompt.is_none() || abort.is_none() {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "request", "{event}");
+        if event["id"] == "new-prompt" {
+            prompt = Some(event.clone());
+        }
+        if event["id"] == "new-abort" {
+            abort = Some(event);
+        }
+    }
+    assert_eq!(prompt.unwrap()["success"], false);
+    assert_abort_response(&abort.unwrap(), json!("new-abort"));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_and_eof_preserve_accepted_aborts() {
+    for close_stdin in [false, true] {
+        let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-active");
+        queue_active_aborts(&mut rpc);
+        wait_for_callback_file(
+            dir.path(),
+            "gate-settled",
+            "callback-started",
+            Duration::from_secs(45),
+        );
+        if close_stdin {
+            drop(rpc.input.take());
+        } else {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+            rpc.send(json!({"type":"abort","id":"shutdown-barrier"}));
+            loop {
+                let event = rpc.next();
+                assert_ne!(event["id"], "shutdown", "{event}");
+                if event["command"] == "abort" {
+                    assert_abort_response(&event, json!("shutdown-barrier"));
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(dir.path().join("release-callback"), "").unwrap();
+        let mut settled = false;
+        let mut replies = Vec::new();
+        let mut shutdown_seen = false;
+        while let Ok(event) = rpc.events.recv_timeout(Duration::from_secs(20)) {
+            if event["type"] == "agent_settled" {
+                settled = true;
+            }
+            if event["command"] == "abort" {
+                assert!(settled, "{event}");
+                replies.push(event.clone());
+            }
+            if event["id"] == "shutdown" {
+                assert_eq!(replies.len(), 3, "{event}");
+                shutdown_seen = true;
+            }
+        }
+        assert_eq!(replies.len(), 3, "EOF={close_stdin}");
+        assert_abort_response(&replies[0], json!("first"));
+        assert_abort_response(&replies[1], Value::Null);
+        assert_abort_response(&replies[2], json!("missing"));
+        assert_eq!(shutdown_seen, !close_stdin);
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn aborts_accepted_before_agent_start_receive_responses() {
+    let (dir, mut rpc, _, server) = rpc_at_gated_lifecycle_callback("gate-prestart");
+    queue_active_aborts(&mut rpc);
+    let mut replies = Vec::new();
+    loop {
+        let event = rpc.next();
+        if event["command"] == "abort" {
+            replies.push(event);
+            if replies.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_abort_response(&replies[0], json!("first"));
+    assert_abort_response(&replies[1], Value::Null);
+    assert_abort_response(&replies[2], json!("missing"));
+    std::fs::write(dir.path().join("release-active"), "").unwrap();
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+fn rpc_at_gated_lifecycle_callback(
+    gate: &str,
+) -> (
+    tempfile::TempDir,
+    Rpc,
+    std::path::PathBuf,
+    std::thread::JoinHandle<()>,
+) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(gate), "").unwrap();
+    let active_gate = gate == "gate-active" || gate == "gate-prestart";
+    if gate == "gate-active" || gate == "gate-arrival" {
+        std::fs::write(dir.path().join("gate-settled"), "").unwrap();
+    }
     let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
     std::fs::write(dir.path().join("models.json"), json!({"providers":{"fixture":{
             "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
             "models":[{"id":"fixture-thinking","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
         }}}).to_string()).unwrap();
+    let arrival_gate = gate == "gate-arrival";
+    let server_root = dir.path().to_path_buf();
     let server = std::thread::spawn(move || {
+        if active_gate {
+            return;
+        }
         let (socket, input) = read_loopback_request(&model);
         assert_eq!(input["reasoning_effort"], "low");
+        if arrival_gate {
+            wait_for_callback_file(
+                &server_root,
+                "gate-arrival",
+                "release-model",
+                Duration::from_secs(45),
+            );
+        }
         write_loopback_response(
             socket,
             "200 OK",
@@ -1836,14 +3082,35 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
         ],
     );
     rpc.send(json!({"type":"prompt","id":"prompt","message":"finish a turn"}));
-    let wait_file = |file: &str| {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while !dir.path().join(file).exists() {
-            assert!(Instant::now() < deadline, "{gate} did not create {file}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
-    wait_file("turn-end-started");
+    if arrival_gate {
+        while rpc.next()["type"] != "agent_start" {}
+    } else {
+        wait_for_callback_file(
+            dir.path(),
+            gate,
+            if active_gate {
+                "active-started"
+            } else {
+                "callback-started"
+            },
+            Duration::from_secs(45),
+        );
+    }
+    (dir, rpc, session, server)
+}
+
+#[cfg(unix)]
+fn wait_for_callback_file(root: &std::path::Path, gate: &str, file: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !root.join(file).exists() {
+        assert!(Instant::now() < deadline, "{gate} did not create {file}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
+    let (dir, mut rpc, session, server) = rpc_at_gated_lifecycle_callback(gate);
     rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut committed = false;
@@ -1865,10 +3132,10 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
             break;
         }
     }
-    wait_file("selections.jsonl");
+    wait_for_callback_file(dir.path(), gate, "selections.jsonl", Duration::from_secs(6));
     std::fs::write(dir.path().join("release-hook"), "").unwrap();
     if !shutdown_while_blocked {
-        std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
+        std::fs::write(dir.path().join("release-callback"), "").unwrap();
         loop {
             if rpc.next()["type"] == "agent_settled" {
                 break;
@@ -1882,7 +3149,7 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|error| {
-                std::fs::write(dir.path().join("release-turn-end"), "").unwrap();
+                std::fs::write(dir.path().join("release-callback"), "").unwrap();
                 panic!("{gate} delayed shutdown after acknowledging thinking: {error}");
             });
         if event["id"] == "shutdown" {
@@ -1895,7 +3162,7 @@ fn check_thinking_during_turn_end(gate: &str, shutdown_while_blocked: bool) {
     let saved = pi_rs::Session::snapshot(&session).unwrap();
     assert_eq!(saved.model_selection().unwrap().1.as_deref(), Some("high"));
     if shutdown_while_blocked {
-        assert!(!dir.path().join("release-turn-end").exists());
+        assert!(!dir.path().join("release-callback").exists());
         let plan = saved
             .records()
             .iter()
