@@ -778,6 +778,9 @@ Call `invoke('prompt', { text: 'Hello' })` or `invoke('abort')` from the
 frontend using `@tauri-apps/api/core`. Prompt calls are serialized by the async
 mutex. A separate `invoke('wait_for_idle')` can await settlement through the
 cloned control while the prompt owns that mutex. Abort also uses the control.
+In the supervised fixture, aborting a prompt lets a pending idle wait succeed
+once the run settles. Closing the host rejects that wait as soon as shutdown
+begins, even if the prompt still holds the session mutex.
 For streaming, subscribe before starting a prompt with `session.subscribe()`
 and forward only the events the frontend needs; slow receivers can lag, and
 request/record events may contain private context. Call `close().await` when
@@ -921,8 +924,9 @@ directly against a journal has its own activity.
 Use `SessionControl::wait_for_idle().await` when a host command needs to await
 settlement. The SDK shares the completion signal among concurrent waiters. A
 call that observes idle returns immediately, including during the settled hook.
-A call that observes a busy run waits through its settled callbacks. Dropping
-a waiter leaves the operation running. Cancelling or dropping the operation
+A call that observes a busy run waits through its settled callbacks. A waiter
+that starts during tree navigation also waits for a turn requested by the
+`session_tree` hook. Dropping a waiter leaves the operation running. Cancelling or dropping the operation
 releases its waiters. Closing the session reports a closed-session error to
 pending waiters. A callback that tries to await its own busy operation receives
 an error. This also applies to SDK-spawned callbacks and callbacks running in
