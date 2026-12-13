@@ -3692,6 +3692,62 @@ mod tests {
     }
 
     #[test]
+    fn any_wait_freezes_wait_list_order_across_reopen_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let mut parent = task(1, 3);
+        let first = owned(2, 1);
+        let second = owned(3, 1);
+        let last = owned(4, 1);
+        parent.start().unwrap();
+        parent
+            .wait(WaitFor::TasksAny(vec![last.id(), second.id(), first.id()]))
+            .unwrap();
+        let finish = |ts: &TaskStore<'_>, id| {
+            ts.reserve(&ts.load(id).unwrap().unwrap()).unwrap();
+            ts.update(&ts.load(id).unwrap().unwrap(), |t| t.succeed(json!(id)))
+                .unwrap();
+        };
+        {
+            let db = Store::open(&path).unwrap();
+            let ts = TaskStore::new(&db);
+            ts.save(&[
+                Save::Create(&parent),
+                Save::Create(&first),
+                Save::Create(&second),
+                Save::Create(&last),
+            ])
+            .unwrap();
+            finish(&ts, first.id());
+            let waiting = ts.load(parent.id()).unwrap().unwrap();
+            assert!(matches!(
+                ts.poll_wait(&waiting, 0).unwrap(),
+                WakeResult::Woken { .. }
+            ));
+            let ready = ts.load(parent.id()).unwrap().unwrap();
+            assert_eq!(ready.task.ended_children(), Some(&[first.id()][..]));
+            finish(&ts, second.id());
+        }
+        // The second completion preceded reservation. It precedes the first in the wait list.
+        let expected = [second.id(), first.id()];
+        {
+            let db = Store::open(&path).unwrap();
+            let ts = TaskStore::new(&db);
+            ts.reserve(&ts.load(parent.id()).unwrap().unwrap()).unwrap();
+            let running = ts.load(parent.id()).unwrap().unwrap();
+            assert_eq!(running.task.ended_children(), Some(expected.as_slice()));
+            finish(&ts, last.id());
+        }
+        // Replaying the reserved attempt must not add the late completion.
+        let db = Store::open(&path).unwrap();
+        let ts = TaskStore::new(&db);
+        ts.recover(&ts.load(parent.id()).unwrap().unwrap()).unwrap();
+        ts.reserve(&ts.load(parent.id()).unwrap().unwrap()).unwrap();
+        let replayed = ts.load(parent.id()).unwrap().unwrap();
+        assert_eq!(replayed.task.ended_children(), Some(expected.as_slice()));
+    }
+
+    #[test]
     fn child_wake_records_only_ended_children_and_abort_clears_it() {
         for all in [false, true] {
             let db = Store::memory().unwrap();
