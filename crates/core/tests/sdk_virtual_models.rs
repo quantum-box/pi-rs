@@ -984,6 +984,17 @@ async fn routed_overflow_summary_recovery_respects_the_compaction_hook_boundary(
         );
         drop(session.fork_at(records.last().unwrap().id).unwrap());
 
+        let mut branched = pi_rs_core::Session::from_records(records.clone()).unwrap();
+        branched.checkout(records[finished].id).unwrap();
+        branched
+            .append_user_with_images("new turn".into(), Vec::new(), None)
+            .unwrap();
+        let fork = branched.fork_session(branched.head()).unwrap();
+        assert!(
+            matches!(&fork.records().last().unwrap().event, Event::User { content, .. }
+            if content == "new turn")
+        );
+
         // Reopen the exact prefixes before and after the first callback could run.
         let reopen = |end, name| {
             let path = dir.path().join(name);

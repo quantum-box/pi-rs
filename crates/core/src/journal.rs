@@ -487,6 +487,30 @@ pub struct ForkMessage {
 }
 
 impl Record {
+    pub(crate) fn supersedes_overflow_summary(&self) -> bool {
+        matches!(
+            self.event,
+            Event::User { .. }
+                | Event::UserWithImages { .. }
+                | Event::UserImages { .. }
+                | Event::CustomMessage { .. }
+                | Event::CustomMessageDelivered { .. }
+                | Event::Assistant { .. }
+                | Event::ToolFinished { .. }
+                | Event::ToolReconciled { .. }
+                | Event::BashExecution { .. }
+                | Event::BranchSummary { .. }
+                | Event::CompactionSummaryMessage { .. }
+                | Event::ContextEdited { .. }
+                | Event::Compacted { .. }
+                | Event::SystemCheckpoint { .. }
+                | Event::ModelSelected { .. }
+                | Event::BranchModelSelected { .. }
+                | Event::Checkout { .. }
+                | Event::ModelRequested { .. }
+        )
+    }
+
     pub(crate) fn overflow_compaction_hooks_request(&self) -> Option<(Uuid, Uuid)> {
         match &self.event {
             Event::SourceEntry { format, entry } if format == OVERFLOW_COMPACTION_HOOKS_STARTED => {
@@ -3352,7 +3376,6 @@ impl Session {
         let target = self.validated_fork_target(target)?;
         self.conversation_at(target)?;
         let branch = self.path(target);
-        self.validate_fork_compaction_hooks(&branch)?;
         let pi_sources: Vec<_> = self.records.iter().filter(|record|
             matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi")).collect();
         let legacy_pi = pi_sources.first().is_some_and(|record| {
@@ -3879,6 +3902,7 @@ impl Session {
             });
         }
         validated_head(&records)?;
+        self.validate_fork_compaction_hooks(&records)?;
         Ok(records)
     }
 
@@ -3890,7 +3914,7 @@ impl Session {
         Self::from_records_with_metadata(records, metadata)
     }
 
-    fn validate_fork_compaction_hooks(&self, branch: &[&Record]) -> Result<()> {
+    fn validate_fork_compaction_hooks(&self, branch: &[Record]) -> Result<()> {
         // The source-wide marker guards against replay even when its branch is absent.
         let mut omitted: BTreeSet<_> = self
             .records
@@ -3906,7 +3930,9 @@ impl Session {
         {
             omitted.remove(&request);
         }
-        if branch.iter().any(|record| {
+        // Check the exported branch, after checkout markers have been removed.
+        // A superseded summary can no longer replay its hooks.
+        if branch.iter().rev().take_while(|record| !record.supersedes_overflow_summary()).any(|record| {
             matches!(
                 (&record.event, record.run_id),
                 (Event::ModelFinished { request_id, failure: None, reply: None, .. }, Some(run_id))

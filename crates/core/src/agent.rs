@@ -8183,29 +8183,10 @@ fn completed_overflow_summary(
     {
         return None;
     }
-    if following.iter().any(|record| {
-        matches!(
-            record.event,
-            Event::User { .. }
-                | Event::UserWithImages { .. }
-                | Event::UserImages { .. }
-                | Event::CustomMessage { .. }
-                | Event::CustomMessageDelivered { .. }
-                | Event::Assistant { .. }
-                | Event::ToolFinished { .. }
-                | Event::ToolReconciled { .. }
-                | Event::BashExecution { .. }
-                | Event::BranchSummary { .. }
-                | Event::CompactionSummaryMessage { .. }
-                | Event::ContextEdited { .. }
-                | Event::Compacted { .. }
-                | Event::SystemCheckpoint { .. }
-                | Event::ModelSelected { .. }
-                | Event::BranchModelSelected { .. }
-                | Event::Checkout { .. }
-                | Event::ModelRequested { .. }
-        )
-    }) {
+    if following
+        .iter()
+        .any(|record| record.supersedes_overflow_summary())
+    {
         return None;
     }
     let completed = following.iter().find(|record| record.run_id == Some(run_id)
