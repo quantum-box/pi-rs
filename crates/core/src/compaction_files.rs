@@ -228,21 +228,24 @@ fn imported_nested_calls<'a>(session: &'a Session, result: &Record) -> Option<(u
     }
     let record = |id: u64| session.records().get((id - 1) as usize);
     let parent = record(result.parent?)?;
-    // A Pi tool result with usage emits a completion before the tool result.
-    let source = if matches!(parent.event, Event::ModelFinished { .. }) {
-        record(parent.parent?)?
-    } else {
-        parent
-    };
-    let Event::SourceEntry { format, entry } = &source.event else {
-        return None;
-    };
-    if format != "pi" || entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
-        return None;
-    }
-    // Only arguments that Pi retained contribute, even for incomplete records or failed calls.
-    let calls = entry["message"]["nestedCalls"]["calls"].as_array()?;
-    (!calls.is_empty()).then_some((source.id, calls.as_slice()))
+    // With usage Pi emits a completion between the source and the result.
+    // Do not rely on its event kind: it is part of what we need to verify.
+    [Some(parent), parent.parent.and_then(record)]
+        .into_iter()
+        .flatten()
+        .find_map(|source| {
+            let Event::SourceEntry { format, entry } = &source.event else {
+                return None;
+            };
+            if format != "pi"
+                || entry["type"] != "message"
+                || entry["message"]["role"] != "toolResult"
+            {
+                return None;
+            }
+            let calls = entry["message"]["nestedCalls"]["calls"].as_array()?;
+            (!calls.is_empty()).then_some((source.id, calls.as_slice()))
+        })
 }
 
 #[cfg(test)]

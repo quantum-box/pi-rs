@@ -698,6 +698,7 @@ mod tests {
             ]}}),
             json!({"type":"message","id":"first-result","parentId":"script","message":{
                 "role":"toolResult","toolCallId":"first","toolName":"codemode","content":[],
+                "usage":{"input":2,"output":1},
                 "nestedCalls":{"complete":true,"calls":[{"id":"first/1","name":"write","arguments":{"path":"first.ts"},"status":"ok"}]}
             }}),
             json!({"type":"message","id":"second-result","parentId":"first-result","message":{
@@ -731,6 +732,27 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        // Usage adds a ModelFinished between the source and the result.
+        // Swapping just that event must not hide the source from validation.
+        let mut swapped = entries.clone();
+        let completion = session.records().iter()
+            .find(|record| matches!(record.event, Event::ModelFinished { .. })
+                && record.parent.is_some_and(|id| matches!(&session.records()[(id - 1) as usize].event,
+                    Event::SourceEntry { entry, .. } if entry["id"] == "first-result")))
+            .unwrap();
+        let event = swapped.iter_mut().find(|entry| entry["id"] == completion.id).unwrap();
+        event["event"] = serde_json::to_value(Event::SessionInfo {
+            name: Some("replacement".into()),
+            cwd: None,
+        }).unwrap();
+        write_jsonl(&path, &swapped);
+        let mut replaced = read(&path).unwrap();
+        let before = replaced.records().len();
+        let error = summarize_import(&mut replaced).await.unwrap_err();
+        assert!(matches!(error, Error::Session(message)
+            if message.starts_with("invalid imported Pi conversion provenance")));
+        assert_eq!(replaced.records().len(), before);
+
         let second = entries
             .iter_mut()
             .find(|entry| entry["id"].as_u64() == Some(second_source))
@@ -743,11 +765,78 @@ mod tests {
         let mut corrupted = read(&path).unwrap();
         let head = corrupted.head();
         let records = corrupted.records().len();
-        let error = summarize_import(&mut corrupted).await.unwrap_err();
+        let mut registry = pi_rs::Registry::default();
+        registry.register(std::sync::Arc::new(RejectMigration)).unwrap();
+        let agent = pi_rs::Agent {
+            model: &SummaryModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Default::default(),
+        };
+        let error = agent.summarize(&mut corrupted, 1, &pi_rs::CancellationToken::new(), &mut |_| {}).await.unwrap_err();
         assert!(matches!(error, Error::Session(message)
             if message == "invalid imported Pi conversion provenance"));
         assert_eq!(corrupted.head(), head);
         assert_eq!(corrupted.records().len(), records);
+
+        // A normal answer can reveal the overflow. The error must not be
+        // converted into a durable "skipped" result or a second model call.
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: &OverflowModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: pi_rs::Limits {
+                context_window: Some(100_000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(pi_rs::CompactionTokens {
+                    reserve_tokens: Some(0),
+                    keep_recent_tokens: None,
+                }),
+                ..Default::default()
+            },
+        };
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let error = agent.run(&mut corrupted, Some("next".into()), &mut rx,
+            &pi_rs::CancellationToken::new(), &mut |_| {}).await.unwrap_err();
+        assert!(matches!(error, Error::Session(ref message)
+            if message == "invalid imported Pi conversion provenance"), "{error:?}");
+        let appended = &corrupted.records()[records..];
+        assert_eq!(appended.iter().filter(|entry| matches!(entry.event,
+            Event::ModelRequested { .. })).count(), 1);
+        assert!(!appended.iter().any(|entry| matches!(&entry.event,
+            Event::SourceEntry { format, .. } if format.starts_with("pi-rs:silent-overflow"))));
+    }
+
+    struct RejectMigration;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Extension for RejectMigration {
+        fn id(&self) -> &str {
+            "unexpected-migration"
+        }
+        fn migrate(&self, _: Option<&pi_rs::ExtensionState>)
+            -> pi_rs::ExtensionResult<Option<pi_rs::ExtensionState>> {
+            Err("migration ran before journal verification".into())
+        }
+    }
+
+    struct OverflowModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for OverflowModel {
+        async fn stream(&self, _: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(pi_rs::ModelEvent::Text("answer".into())),
+                Ok(pi_rs::ModelEvent::Complete {
+                    calls: vec![],
+                    usage: Some(pi_rs::Usage {input_tokens: 100_001, output_tokens: 2}),
+                }),
+            ])))
+        }
     }
 
     #[test]

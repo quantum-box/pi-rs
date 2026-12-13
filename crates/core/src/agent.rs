@@ -2343,6 +2343,12 @@ impl Agent<'_> {
                         "interrupted overflow summary requires reconciliation".into(),
                     ));
                 }
+                let retention = configured_retention(
+                    session,
+                    active.compaction_tokens(session).keep_recent_tokens,
+                    1,
+                )?;
+                let prefix = retention.prepare_summary(session)?;
                 if !recovery.started {
                     commit(
                         session,
@@ -2353,11 +2359,6 @@ impl Agent<'_> {
                         observer,
                     )?;
                 }
-                let retention = configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )?;
                 let summary_limit = if next_request_index < active.limits.model_requests {
                     active
                         .limits
@@ -2373,7 +2374,7 @@ impl Agent<'_> {
                         &states,
                         SummaryScope {
                             prestart: None,
-                            retention,
+                            prefix,
                             instructions: None,
                             output_limit: summary_limit,
                             retry_budget: (
@@ -2745,6 +2746,7 @@ impl Agent<'_> {
                     } else {
                         0
                     };
+                    let prefix = retention.prepare_summary(session)?;
                     // Keep the existing durable callback boundary when a model
                     // summary is available or compaction is mandatory. For an
                     // optional extension-only attempt, defer abandonment until
@@ -2763,7 +2765,7 @@ impl Agent<'_> {
                         &states,
                         SummaryScope {
                             prestart: None,
-                            retention,
+                            prefix,
                             instructions: None,
                             output_limit: summary_limit,
                             retry_budget: (
@@ -3289,6 +3291,7 @@ impl Agent<'_> {
             return Ok(false);
         }
 
+        let prefix = retention.prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         commit(
             session,
@@ -3306,7 +3309,7 @@ impl Agent<'_> {
                     history_before,
                     tokens_before,
                 }),
-                retention,
+                prefix,
                 instructions: None,
                 output_limit: if model_summary_available {
                     summary_budget
@@ -3552,6 +3555,7 @@ impl Agent<'_> {
         if !has_summary_prefix(session, retention.boundary) {
             return Ok(());
         }
+        let prefix = retention.prepare_summary(session)?;
         if commit(
             session,
             Event::SourceEntry {
@@ -3579,7 +3583,7 @@ impl Agent<'_> {
                 states,
                 SummaryScope {
                     prestart: None,
-                    retention,
+                    prefix,
                     instructions: None,
                     output_limit,
                     retry_budget: (
@@ -6542,7 +6546,6 @@ impl Agent<'_> {
     ) -> Result<()> {
         let preparation = (|| {
             ensure_settled(session.operations())?;
-            let states = self.migrate(session, observer)?;
             let retention = match keep_turns {
                 Some(turns) => RetentionPlan::turns(session, turns),
                 None => configured_retention(
@@ -6551,9 +6554,11 @@ impl Agent<'_> {
                     1,
                 )?,
             };
-            Ok((states, retention))
+            let prefix = retention.prepare_summary(session)?;
+            let states = self.migrate(session, observer)?;
+            Ok((states, prefix))
         })();
-        let (states, retention) = match preparation {
+        let (states, prefix) = match preparation {
             Ok(preparation) => preparation,
             Err(error) => {
                 let event =
@@ -6589,7 +6594,7 @@ impl Agent<'_> {
             &states,
             SummaryScope {
                 prestart: None,
-                retention,
+                prefix,
                 instructions,
                 output_limit: limit,
                 retry_budget: (
@@ -6745,7 +6750,7 @@ impl Agent<'_> {
     ) -> Result<Option<(u32, bool)>> {
         let SummaryScope {
             prestart,
-            retention,
+            prefix,
             instructions,
             output_limit: limit,
             retry_budget,
@@ -6754,6 +6759,7 @@ impl Agent<'_> {
             will_retry,
             skip_without_model,
         } = scope;
+        let SummaryPrefix { retention, files } = *prefix;
         let has_pre_summary_hook = self
             .registry
             .extensions
@@ -6889,9 +6895,6 @@ impl Agent<'_> {
             progress.failure = SummaryFailure::Optional;
             return Err(Error::Budget);
         }
-        // Validate the imported prefix before a paid summary request. Keep the
-        // result so committing the summary does not have to scan it again.
-        let files = crate::compaction_files::FileOperations::collect(session, retention.boundary)?;
         abandon_turn_request_for_summary(session, observer)?;
         let (mut request, transformed, _, _) = self
             .request(
@@ -7805,7 +7808,21 @@ struct RetentionPlan {
     boundary: Option<u64>,
     split_turn: bool,
 }
+struct SummaryPrefix {
+    retention: RetentionPlan,
+    files: crate::compaction_files::FileOperations,
+}
+
 impl RetentionPlan {
+    // Validate imported conversions once, before hooks, markers or summary
+    // requests. An inconsistent journal is not an optional model failure.
+    fn prepare_summary(self, session: &Session) -> Result<Box<SummaryPrefix>> {
+        Ok(Box::new(SummaryPrefix {
+            retention: self,
+            files: crate::compaction_files::FileOperations::collect(session, self.boundary)?,
+        }))
+    }
+
     fn turns(session: &Session, keep_turns: usize) -> Self {
         Self {
             keep_turns,
@@ -8002,7 +8019,7 @@ struct PrestartSummary {
 
 struct SummaryScope<'a> {
     prestart: Option<PrestartSummary>,
-    retention: RetentionPlan,
+    prefix: Box<SummaryPrefix>,
     instructions: Option<&'a str>,
     output_limit: u32,
     retry_budget: (usize, u32),
@@ -10587,6 +10604,7 @@ mod tree_tests {
                     }
                 }
                 let retention = RetentionPlan::turns(&session, 1);
+                let prefix = retention.prepare_summary(&session).unwrap();
                 let before = session.records().len();
                 let token = CancellationToken::new();
                 let result = if matches!(reason, crate::CompactionTrigger::Manual) {
@@ -10601,7 +10619,7 @@ mod tree_tests {
                             &ExtensionStates::new(),
                             SummaryScope {
                                 prestart: None,
-                                retention,
+                                prefix,
                                 instructions: None,
                                 output_limit: 0,
                                 retry_budget: (0, 0),
@@ -13442,6 +13460,7 @@ mod tree_tests {
                 })
                 .unwrap();
             let retention = RetentionPlan::turns(&session, 1);
+            let prefix = retention.prepare_summary(&session).unwrap();
             let mut updates = Vec::new();
             let mut observe = |event: AgentEvent<'_>| match event {
                 AgentEvent::AutoCompaction {
@@ -13481,7 +13500,7 @@ mod tree_tests {
                     &ExtensionStates::new(),
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 16,
                         retry_budget: (0, 0),
@@ -14226,13 +14245,14 @@ mod tree_tests {
                 token.cancel();
             }
             let retention = RetentionPlan::turns(&session, 0);
+            let prefix = retention.prepare_summary(&session).unwrap();
             let result = agent
                 .summarize_prefix::<AgentInput>(
                     &mut session,
                     &ExtensionStates::new(),
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 0,
                         retry_budget: (0, 0),
