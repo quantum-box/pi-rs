@@ -2404,7 +2404,9 @@ impl<'agent> Agent<'agent> {
             .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
         // An interrupted pre-start attempt also spends this run's bounded
         // pre-request compaction attempt. It may already have called a provider.
-        let mut compacted = crate::before_agent_start::compaction_start(&branch, run_id).is_some()
+        let (threshold_aborted, mut threshold_route) = recovered_threshold_abort(&branch, run_id);
+        let mut compacted = threshold_aborted
+            || crate::before_agent_start::compaction_start(&branch, run_id).is_some()
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let retry_control = session.retry_control();
         let reported_attempt = retry_control.track_response_attempt();
@@ -2533,7 +2535,7 @@ impl<'agent> Agent<'agent> {
                                 cancel,
                                 observer,
                                 followups,
-                                OverflowAbort::Explicit(recovery.request_id),
+                                CompactionAbort::Explicit(recovery.request_id),
                                 summary_id,
                                 cancellation,
                             )
@@ -2598,7 +2600,7 @@ impl<'agent> Agent<'agent> {
                             cancellation: cancel,
                             reason: crate::CompactionTrigger::Overflow,
                             will_retry: true,
-                            recovery_abort: Some(OverflowAbort::Explicit(recovery.request_id)),
+                            abort_checkpoint: Some(CompactionAbort::Explicit(recovery.request_id)),
                             skip_without_model: false,
                         },
                         observer,
@@ -2712,6 +2714,20 @@ impl<'agent> Agent<'agent> {
                 let route = if let Some(model) = selected_agent.virtual_model() {
                     if let Some(plan) = previous_route.filter(|plan| plan.matches(model)) {
                         Some(plan)
+                    } else if let Some(dispatch) = threshold_route.take().filter(|route| {
+                        route.selected.provider == model.info.provider
+                            && route.selected.model == model.info.id
+                    }) {
+                        let models = &active.registry.virtual_models;
+                        let client = models.resolve(&dispatch.target)?;
+                        let mut limits = active.limits.clone();
+                        models.apply_limits(&dispatch.target, &mut limits);
+                        Some(RoutePlan {
+                            model: client,
+                            dispatch,
+                            state: None,
+                            limits,
+                        })
                     } else {
                         let overflow = overflow_recovery_state(session, run_id)
                             .filter(|state| state.compacted);
@@ -2731,6 +2747,7 @@ impl<'agent> Agent<'agent> {
                     }
                 } else {
                     failed_route = None;
+                    threshold_route = None;
                     None
                 };
                 if let Some(plan) = &route {
@@ -3036,7 +3053,11 @@ impl<'agent> Agent<'agent> {
                                 cancellation: cancel,
                                 reason: crate::CompactionTrigger::Threshold,
                                 will_retry: false,
-                                recovery_abort: None,
+                                abort_checkpoint: (!exceeds).then(|| {
+                                    CompactionAbort::OptionalThreshold(
+                                        route.as_ref().map(|plan| &plan.dispatch),
+                                    )
+                                }),
                                 skip_without_model: !exceeds && !model_summary_available,
                             },
                             observer,
@@ -3633,7 +3654,7 @@ impl<'agent> Agent<'agent> {
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Threshold,
                 will_retry: false,
-                recovery_abort: None,
+                abort_checkpoint: None,
                 skip_without_model: !model_summary_available,
             },
             observer,
@@ -3707,7 +3728,7 @@ impl<'agent> Agent<'agent> {
                     cancel,
                     observer,
                     followups,
-                    OverflowAbort::Silent(request_id),
+                    CompactionAbort::Silent(request_id),
                     summary_id,
                     cancellation,
                 )
@@ -3919,7 +3940,7 @@ impl<'agent> Agent<'agent> {
                     cancellation: cancel,
                     reason: crate::CompactionTrigger::Overflow,
                     will_retry: false,
-                    recovery_abort: Some(OverflowAbort::Silent(request_id)),
+                    abort_checkpoint: Some(CompactionAbort::Silent(request_id)),
                     skip_without_model: false,
                 },
                 observer,
@@ -3967,11 +3988,11 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         followups: &mut mpsc::Receiver<T>,
-        recovery: OverflowAbort,
+        recovery: CompactionAbort<'_>,
         summary_id: Uuid,
         mut cancellation: CompactionCancellation,
     ) -> Result<bool> {
-        let will_retry = matches!(recovery, OverflowAbort::Explicit(_));
+        let will_retry = matches!(recovery, CompactionAbort::Explicit(_));
         let reason = crate::CompactionTrigger::Overflow;
         crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
         notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
@@ -7044,7 +7065,7 @@ impl<'agent> Agent<'agent> {
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Manual,
                 will_retry: false,
-                recovery_abort: None,
+                abort_checkpoint: None,
                 skip_without_model: false,
             },
             observer,
@@ -7088,7 +7109,7 @@ impl<'agent> Agent<'agent> {
         let _activity = (!matches!(reason, crate::CompactionTrigger::Manual))
             .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
-        let recovery_abort = scope.recovery_abort;
+        let abort_checkpoint = scope.abort_checkpoint;
         let before_summary = session.records().len();
         let parent = scope.cancellation;
         let token = cancellation.token.clone();
@@ -7113,7 +7134,7 @@ impl<'agent> Agent<'agent> {
         if targeted_abort {
             let resolution = abandon_request_callback(session, RequestPurpose::Summary, observer)
                 .and_then(|()| {
-                    let Some(recovery) = recovery_abort else {
+                    let Some(recovery) = abort_checkpoint else {
                         return Ok(());
                     };
                     let summary_id =
@@ -7270,7 +7291,7 @@ impl<'agent> Agent<'agent> {
             cancellation: cancel,
             reason,
             will_retry,
-            recovery_abort: _,
+            abort_checkpoint: _,
             skip_without_model,
         } = scope;
         let has_pre_summary_hook = self
@@ -7973,14 +7994,61 @@ struct OverflowRecoveryState {
 
 const OVERFLOW_RECOVERY_ABORTED_FORMAT: &str = "pi-rs:overflow-recovery-aborted-v1";
 const OVERFLOW_RECOVERY_ABORTED_MESSAGE: &str = "context overflow recovery was cancelled";
+const OPTIONAL_THRESHOLD_ABORTED_FORMAT: &str = "pi-rs:threshold-compaction-aborted-v1";
 
-#[derive(Clone, Copy)]
-enum OverflowAbort {
-    Explicit(Uuid),
-    Silent(Uuid),
+pub(crate) fn threshold_abort_checkpoint<'a>(
+    branch: &[&'a Record],
+    run_id: Uuid,
+) -> Option<&'a Record> {
+    let activity = branch.iter().rposition(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == crate::extension_boundary::ACTIVITY_FORMAT)
+    });
+    let activity = &branch[activity.map_or(0, |index| index + 1)..];
+    // A cancelled summary and an abandoned callback alone are ambiguous:
+    // a required compaction has the same sequence. Only an acknowledged
+    // optional skip permits another request.
+    activity.iter().rev().copied().find(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == OPTIONAL_THRESHOLD_ABORTED_FORMAT)
+    })
 }
 
-impl OverflowAbort {
+fn recovered_threshold_abort(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> (bool, Option<virtual_model::RouteDispatch>) {
+    let Some(checkpoint) = threshold_abort_checkpoint(branch, run_id) else {
+        return (false, None);
+    };
+    let route_superseded = branch
+        .iter()
+        .rev()
+        .take_while(|record| record.id > checkpoint.id)
+        .any(|record| match record.event {
+            Event::ModelSelected { .. } | Event::BranchModelSelected { .. } => true,
+            Event::ModelRequested { .. } => record.run_id == Some(run_id),
+            _ => false,
+        });
+    let route = match &checkpoint.event {
+        Event::SourceEntry { entry, .. } if !route_superseded => {
+            serde_json::from_value(entry["route"].clone()).ok()
+        }
+        _ => None,
+    };
+    (true, route)
+}
+
+#[derive(Clone, Copy)]
+enum CompactionAbort<'a> {
+    Explicit(Uuid),
+    Silent(Uuid),
+    OptionalThreshold(Option<&'a virtual_model::RouteDispatch>),
+}
+
+impl CompactionAbort<'_> {
     fn record(
         self,
         session: &mut Session,
@@ -7999,6 +8067,14 @@ impl OverflowAbort {
             Self::Silent(request_id) => {
                 skip_silent_overflow(session, request_id, summary_id, observer)
             }
+            Self::OptionalThreshold(route) => commit(
+                session,
+                Event::SourceEntry {
+                    format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
+                    entry: serde_json::json!({ "route": route }),
+                },
+                observer,
+            ),
         }
     }
 }
@@ -8080,6 +8156,10 @@ fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&
             record.run_id == Some(run_id)
                 && match &record.event {
                     Event::User { .. } | Event::UserWithImages { .. } => true,
+                    // An extension continuation starts before it sends a request.
+                    Event::SourceEntry { format, .. } => {
+                        format == crate::extension_boundary::ACTIVITY_FORMAT
+                    }
                     Event::ModelFinished {
                         metadata,
                         failure: None,
@@ -8793,7 +8873,7 @@ struct SummaryScope<'a> {
     cancellation: &'a CancellationToken,
     reason: crate::CompactionTrigger,
     will_retry: bool,
-    recovery_abort: Option<OverflowAbort>,
+    abort_checkpoint: Option<CompactionAbort<'a>>,
     skip_without_model: bool,
 }
 
@@ -11642,7 +11722,7 @@ mod tree_tests {
                                 cancellation: &token,
                                 reason,
                                 will_retry: false,
-                                recovery_abort: None,
+                                abort_checkpoint: None,
                                 skip_without_model: false,
                             },
                             &mut |_| {},
@@ -12654,6 +12734,356 @@ mod tree_tests {
         );
         let run_id = session.records().last().unwrap().run_id.unwrap();
         assert!(crate::before_agent_start::compaction_start(&session.branch(), run_id).is_none());
+    }
+
+    const COMPACTION_CONTINUATION: &str = "continue after compaction";
+
+    struct CompactionContinuation;
+
+    #[async_trait::async_trait]
+    impl crate::Extension for CompactionContinuation {
+        fn id(&self) -> &str {
+            "compaction-continuation"
+        }
+
+        fn handles_agent_before_settle(&self) -> bool {
+            true
+        }
+
+        async fn agent_before_settle(
+            &self,
+            event: &crate::AgentBeforeSettle,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::BoundaryDecision> {
+            if event.context.context_messages.iter().any(|entry| {
+                matches!(&entry.message, Message::User { content } if content == COMPACTION_CONTINUATION)
+            }) {
+                return Ok(crate::BoundaryDecision::default());
+            }
+            Ok(crate::BoundaryDecision {
+                entries: Some(vec![crate::BoundaryDraft::CustomMessage {
+                    message: crate::CustomMessage {
+                        custom_type: self.id().into(),
+                        content: crate::ContextContent::Text(COMPACTION_CONTINUATION.into()),
+                        display: false,
+                        details: None,
+                    },
+                }]),
+                should_continue: Some(true),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CompactionRouter(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::VirtualModelRouter for CompactionRouter {
+        async fn route(&self, request: crate::ModelRouteRequest<'_>) -> Result<crate::ModelRoute> {
+            assert_eq!(
+                (&*request.selected.provider, &*request.selected.id),
+                ("router", "auto")
+            );
+            let model = if request.reason == crate::ModelRouteReason::Direct {
+                "summary"
+            } else if request.messages.iter().any(|message| {
+                matches!(message, Message::User { content } if content == COMPACTION_CONTINUATION)
+            }) {
+                "continuation"
+            } else {
+                "initial"
+            };
+            self.0.lock().unwrap().push(model.into());
+            Ok(crate::ModelRoute {
+                target: crate::ModelRouteTarget {
+                    model: crate::ResolvedModelIdentity {
+                        provider: "faux".into(),
+                        model: model.into(),
+                    },
+                    thinking_level: None,
+                },
+                state: None,
+            })
+        }
+    }
+
+    struct CompactionProvider {
+        model: &'static str,
+        overflow: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for CompactionProvider {
+        fn estimate_request_tokens(&self, _: &ModelRequest) -> u64 {
+            if self.model == "continuation" {
+                850
+            } else {
+                100
+            }
+        }
+
+        async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+            use futures_util::StreamExt as _;
+
+            assert_eq!(request.model, self.model);
+            if self.overflow.load(Ordering::SeqCst) {
+                return Err(Error::Model("prompt is too long".into()));
+            }
+            if self.model == "summary" {
+                return Ok(Box::pin(
+                    futures_util::stream::once(async {
+                        Ok(ModelEvent::Text("summary started".into()))
+                    })
+                    .chain(futures_util::stream::pending()),
+                ));
+            }
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text(self.model.into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_explicit_overflow_allows_a_new_routed_activity() {
+        assert_routed_compaction_abort_resumes(crate::CompactionTrigger::Overflow).await;
+    }
+
+    #[tokio::test]
+    async fn aborted_threshold_resumes_the_routed_continuation_after_reopen() {
+        assert_routed_compaction_abort_resumes(crate::CompactionTrigger::Threshold).await;
+    }
+
+    async fn assert_routed_compaction_abort_resumes(reason: crate::CompactionTrigger) {
+        let overflow = matches!(reason, crate::CompactionTrigger::Overflow);
+        let router = Arc::new(CompactionRouter::default());
+        let mut registry = Registry::default();
+        let mut catalog = crate::ModelCatalogBuilder::new();
+        let continuation = Arc::new(CompactionProvider {
+            model: "continuation",
+            overflow: overflow.into(),
+        });
+        catalog
+            .register("faux", "continuation", continuation.clone())
+            .unwrap();
+        for model in ["initial", "summary"] {
+            catalog
+                .register(
+                    "faux",
+                    model,
+                    Arc::new(CompactionProvider {
+                        model,
+                        overflow: (overflow && model == "initial").into(),
+                    }),
+                )
+                .unwrap();
+        }
+        registry.virtual_models.catalog = Some(catalog.build());
+        registry
+            .virtual_models
+            .register(
+                "compaction-continuation",
+                crate::VirtualModel {
+                    info: crate::VirtualModelInfo {
+                        provider: "router".into(),
+                        id: "auto".into(),
+                        name: "Auto".into(),
+                        thinking_levels: vec![],
+                        context_window: Some(1000),
+                    },
+                    router: router.clone(),
+                },
+            )
+            .unwrap();
+        registry.register(Arc::new(CompactionContinuation)).unwrap();
+        let agent = Agent {
+            model: registry
+                .virtual_models
+                .get("router", "auto")
+                .unwrap()
+                .as_ref(),
+            model_name: "auto",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(1000),
+                model_requests: 5,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(if overflow { 0 } else { 200 }),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compaction.jsonl");
+        let restart = dir.path().join("interrupted.jsonl");
+        let later_overflow = dir.path().join("later-overflow.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        seed_compaction_history(&mut session);
+        session
+            .append(Event::ModelSelected {
+                model: "auto".into(),
+                thinking: None,
+                provider: Some("router".into()),
+            })
+            .unwrap();
+        let status = session.compaction_status.clone();
+        let cancel = CancellationToken::new();
+        let run_id = Uuid::new_v4();
+        let (_sender, mut inputs) = mpsc::channel::<String>(1);
+        let mut aborted = 0;
+        let mut continuation_started = false;
+        let result = agent
+            .run_correlated_with_events(
+                &mut session, run_id, Some("new request".into()), &mut inputs, &cancel,
+                &mut |event| match event {
+                    AgentEvent::Notification(Notification::Text("summary started")) => {
+                        status.abort_compaction();
+                    }
+                    AgentEvent::AutoCompaction {
+                        reason: actual,
+                        update: AutoCompactionUpdate::Failed { aborted: true, .. },
+                    } => {
+                        assert!(matches!((actual, reason),
+                            (crate::CompactionTrigger::Overflow, crate::CompactionTrigger::Overflow)
+                            | (crate::CompactionTrigger::Threshold, crate::CompactionTrigger::Threshold)
+                        ));
+                        aborted += 1;
+                        if !overflow {
+                            std::fs::copy(&path, &restart).unwrap();
+                        }
+                    }
+                    AgentEvent::Notification(Notification::Committed(record))
+                        if overflow && matches!(&record.event, Event::SourceEntry { format, .. }
+                            if format == "pi-rs:before-settle-activity-v1") =>
+                    {
+                        continuation_started = true;
+                        std::fs::copy(&path, &restart).unwrap();
+                    }
+                    AgentEvent::Notification(Notification::Committed(record))
+                        if overflow && continuation_started && matches!(&record.event,
+                            Event::ModelFinished { metadata, .. }
+                                if metadata.finish_reason.as_deref() == Some("pi-rs:context-overflow")) =>
+                    {
+                        std::fs::copy(&path, &later_overflow).unwrap();
+                    }
+                    _ => {}
+                },
+            )
+            .await;
+        assert!(!cancel.is_cancelled());
+        let routing = std::mem::take(&mut *router.0.lock().unwrap());
+        if overflow {
+            assert_eq!(aborted, 2);
+            assert!(matches!(result, Err(Error::Model(message))
+                if message == OVERFLOW_RECOVERY_ABORTED_MESSAGE));
+            assert_eq!(routing, ["initial", "summary", "continuation", "summary"]);
+
+            let failed = Session::open(&later_overflow).unwrap();
+            let (resumed_run, model, completed) = resumable_compaction_run(&failed).unwrap();
+            assert_eq!(resumed_run, run_id);
+            let model = model.unwrap();
+            assert_eq!(model.name, "auto");
+            assert_eq!(model.provider.as_deref(), Some("router"));
+            assert!(!completed);
+            continuation.overflow.store(false, Ordering::SeqCst);
+        } else {
+            assert_eq!(aborted, 1);
+            assert_eq!(result.unwrap(), "continuation");
+            assert_eq!(routing, ["initial", "continuation", "summary"]);
+        }
+
+        let mut restored = Session::open(&restart).unwrap();
+        assert_eq!(restored.pending_extension_boundary_run(), Some(run_id));
+        let branch = restored.branch();
+        let legacy = if overflow {
+            None
+        } else {
+            let (checkpoint, records) = restored.records().split_last().unwrap();
+            assert!(
+                matches!(&checkpoint.event, Event::SourceEntry { format, .. }
+                if format == OPTIONAL_THRESHOLD_ABORTED_FORMAT)
+            );
+            Some(Session::from_records(records.to_vec()).unwrap())
+        };
+        let summary_id = branch
+            .iter()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested {
+                    model, request_id, ..
+                } if model == "summary" => *request_id,
+                _ => None,
+            })
+            .unwrap();
+        assert!(branch.iter().any(|record| matches!(record.event,
+            Event::ModelFinished { request_id, failure: Some(ModelFailure::Cancelled), .. }
+                if request_id == summary_id)));
+        let summary_route = virtual_model::recorded_route(&branch, summary_id).unwrap();
+        assert_eq!(summary_route.selected.model, "auto");
+        assert_eq!(summary_route.target.model.provider, "faux");
+        assert!(!branch.iter().any(|record| matches!(&record.event,
+            Event::ModelRequested { model, .. } if model == "continuation")));
+        let before = restored.records().len();
+        let result = agent
+            .run_correlated(
+                &mut restored,
+                run_id,
+                None,
+                &mut inputs,
+                &cancel,
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(result.unwrap(), "continuation");
+        let requests: Vec<_> = restored.records()[before..]
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::ModelRequested {
+                    model,
+                    request_id: Some(id),
+                    ..
+                } => {
+                    assert_eq!(record.run_id, Some(run_id));
+                    Some((model.as_str(), *id))
+                }
+                _ => None,
+            })
+            .collect();
+        let [(model, id)] = requests.as_slice() else {
+            panic!("expected one resumed turn request, got {requests:?}");
+        };
+        assert_eq!(*model, "continuation");
+        let route = virtual_model::recorded_route(&restored.branch(), *id).unwrap();
+        assert_eq!(route.selected.provider, "router");
+        assert_eq!(route.selected.model, "auto");
+        assert_eq!(route.target.model.provider, "faux");
+        assert_eq!(route.target.model.model, "continuation");
+        let routed_again = std::mem::take(&mut *router.0.lock().unwrap());
+        if let Some(mut legacy) = legacy {
+            assert!(routed_again.is_empty());
+            // A required threshold cancellation (or an older recording)
+            // has no optional skip marker. Never send a new request for it.
+            let boundary = legacy.records().len();
+            assert!(matches!(
+                agent
+                    .run_correlated(&mut legacy, run_id, None, &mut inputs, &cancel, &mut |_| {})
+                    .await,
+                Err(Error::Cancelled)
+            ));
+            assert!(router.0.lock().unwrap().is_empty());
+            assert!(
+                !legacy.records()[boundary..]
+                    .iter()
+                    .any(|r| matches!(r.event, Event::ModelRequested { .. }))
+            );
+        } else {
+            assert_eq!(routed_again, ["continuation"]);
+        }
     }
 
     #[tokio::test]
@@ -15337,7 +15767,7 @@ mod tree_tests {
                         cancellation: &CancellationToken::new(),
                         reason,
                         will_retry: matches!(reason, crate::CompactionTrigger::Overflow),
-                        recovery_abort: None,
+                        abort_checkpoint: None,
                         skip_without_model: false,
                     },
                     &mut |event| dispatch_agent_event(event, &mut observe),
@@ -16285,7 +16715,7 @@ mod tree_tests {
                         cancellation: &token,
                         reason: crate::CompactionTrigger::Threshold,
                         will_retry: false,
-                        recovery_abort: None,
+                        abort_checkpoint: None,
                         skip_without_model: false,
                     },
                     &mut |_| {},

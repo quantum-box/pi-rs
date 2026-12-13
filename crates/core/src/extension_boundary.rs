@@ -13,7 +13,7 @@ use crate::{
 
 const PLAN_FORMAT: &str = "pi-rs:before-settle-plan-v1";
 const TURN_PLAN_FORMAT: &str = "pi-rs:turn-end-plan-v1";
-const ACTIVITY_FORMAT: &str = "pi-rs:before-settle-activity-v1";
+pub(crate) const ACTIVITY_FORMAT: &str = "pi-rs:before-settle-activity-v1";
 
 pub(crate) fn is_marker(format: &str) -> bool {
     matches!(format, PLAN_FORMAT | TURN_PLAN_FORMAT | ACTIVITY_FORMAT)
@@ -146,9 +146,17 @@ pub(crate) fn recover_agent_before_settle(
     let mut terminal_failure = resolved_overflow.and_then(Result::err);
     let recovering_compaction =
         crate::agent::resumable_compaction_run(session).is_some_and(|(id, _, _)| id == run_id);
-    for record in session.branch().into_iter().rev() {
+    let branch = session.branch();
+    let threshold_abort =
+        crate::agent::threshold_abort_checkpoint(&branch, run_id).map(|record| record.id);
+    for record in branch.into_iter().rev() {
         if record.run_id != Some(run_id) {
             continue;
+        }
+        // A settled summary was skipped before compaction end was published.
+        // Only later completions can finish the continuation.
+        if threshold_abort == Some(record.id) {
+            observed_completion = true;
         }
         match &record.event {
             Event::Run {
