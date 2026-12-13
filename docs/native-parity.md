@@ -7801,7 +7801,10 @@ label. Openable links use the theme's link styling. The
 `markdown.showLinkUrls` boolean defaults to `false`. Turning on **Show link
 URLs** in `/settings` redraws existing messages and prints the original
 target after clickable labels when the label does not already show it.
-[Pinned Pi link rendering and setting](https://github.com/earendil-works/pi/commit/119d5c9e15f699bd17629f4d6e9dd666fffbd7b5).
+Full built-in and extension changelogs use this setting and the same
+session-relative link resolver.
+[Pinned Pi link rendering and setting](https://github.com/earendil-works/pi/commit/119d5c9e15f699bd17629f4d6e9dd666fffbd7b5)
+and [changelog rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2483-L2492).
 
 ### Terminal color capability
 

@@ -648,15 +648,7 @@ impl Entry {
                         title.bold = true;
                         lines.extend(wrap(&[title], inner));
                         lines.push(Line::default());
-                        lines.extend(markdown_at_depth(
-                            body,
-                            theme,
-                            inner,
-                            0,
-                            options.mermaid,
-                            options.hyperlinks,
-                            false,
-                        ));
+                        lines.extend(transcript_markdown(body, theme, inner, options, false));
                         lines.push(Line::default());
                     }
                     crate::changelog::Notice::ExtensionsCondensed(updates) => {
@@ -2561,6 +2553,7 @@ fn transcript_markdown_cached(
     )
 }
 
+#[cfg(test)]
 fn markdown_at_depth(
     text: &str,
     theme: &Theme,
@@ -8271,6 +8264,71 @@ mod tests {
                 && span.color == theme.color("userMessageText") && !span.underline));
             assert!(spans.iter().any(|span| span.text == " (missing.md)"
                 && span.color == theme.color("mdLinkUrl") && span.hyperlink.is_none()));
+        }
+    }
+
+    #[test]
+    fn changelog_markdown_uses_transcript_link_options_in_both_themes() {
+        use crate::changelog::Notice;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let source = cwd.join("source.md");
+        std::fs::write(&source, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(source).unwrap();
+        let notes = "[Release](https://pi.dev/changelog)\n\n[Source](source.md#L12-L14)";
+        let entries = [
+            Entry::Changelog(Notice::Full(notes.into())),
+            Entry::Changelog(Notice::ExtensionsFull(notes.into())),
+        ];
+
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for entry in &entries {
+                for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                    let options = TranscriptOptions {
+                        hyperlinks,
+                        link_cwd: Some(&cwd),
+                        show_link_urls,
+                        ..Default::default()
+                    };
+                    let rows = entry.render(&theme, 100, false, true, options);
+                    for (label, href, destination) in [
+                        (
+                            "Release",
+                            "https://pi.dev/changelog",
+                            "https://pi.dev/changelog",
+                        ),
+                        ("Source", "source.md#L12-L14", file_url.as_str()),
+                    ] {
+                        let label = rows
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text == label)
+                            .expect("changelog link label");
+                        assert_eq!(label.color, theme.color("mdLink"));
+                        assert!(label.underline);
+                        assert_eq!(
+                            label.hyperlink.as_deref(),
+                            hyperlinks.then_some(destination)
+                        );
+
+                        let target = format!(" ({href})");
+                        let suffix = rows
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text == target);
+                        assert_eq!(
+                            suffix.map(|span| (span.color, span.hyperlink.as_deref())),
+                            (!hyperlinks || show_link_urls)
+                                .then_some((theme.color("mdLinkUrl"), None)),
+                        );
+                    }
+                }
+            }
         }
     }
 
