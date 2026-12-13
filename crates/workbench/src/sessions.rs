@@ -335,11 +335,11 @@ fn billed_model_key(
             }
             if metadata.resolved_model.is_none() {
                 let records = session.records();
-                if let Some(requested) = projection
+                if let Some((provider, model)) = projection
                     .get_or_init(|| super::rpc_messages::Projection::new(records))
-                    .requested(records, *request_id)
+                    .requested_model_identity(records, *request_id)
                 {
-                    return model_key(requested.provider, requested.model);
+                    return model_key(provider, model);
                 }
             }
             metadata.resolved_model.as_ref()

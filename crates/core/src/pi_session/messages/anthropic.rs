@@ -1,5 +1,5 @@
 //! Safe display projection of an Anthropic replay; opaque replay data stays private.
-use pi_rs::{ModelApi, ProviderReplay, ToolCall};
+use crate::{ModelApi, ProviderReplay, ToolCall};
 use serde_json::{Value, json};
 
 pub(super) fn blocks(
@@ -44,7 +44,7 @@ pub(super) fn blocks(
                 {
                     return None;
                 }
-                result.push(super::super::rpc_events::tool_call_value(call));
+                result.push(super::super::wire::tool_call_value(call));
             }
             _ => return None,
         }
@@ -94,7 +94,7 @@ pub(super) fn display_blocks(
                 if call.id != *id {
                     return None;
                 }
-                result.push(super::super::rpc_events::tool_call_value(call));
+                result.push(super::super::wire::tool_call_value(call));
             }
         }
     }
@@ -104,7 +104,7 @@ pub(super) fn display_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_rs::ResolvedModelIdentity;
+    use crate::ResolvedModelIdentity;
 
     #[test]
     fn display_layout_requires_exact_text_and_surviving_calls() {
