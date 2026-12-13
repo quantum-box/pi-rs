@@ -154,7 +154,7 @@ impl Processor {
         content: &str,
         streaming_kind: Option<InputKind>,
         id: Option<Value>,
-    ) -> Result<()> {
+    ) -> Result<tokio::task::AbortHandle> {
         let unavailable = || {
             Error::Config(
                 if streaming_kind.is_some() {
@@ -193,14 +193,14 @@ impl Processor {
             .map_err(|_| Error::Config("too many active extension commands".into()))?;
         let processor = self.clone();
         let arguments = arguments.to_owned();
-        runtime.spawn(async move {
+        let task = runtime.spawn(async move {
             let _slot = slot;
             let result = processor
                 .rpc_command_response(run, admission, command, arguments, active_input)
                 .await;
             control_response("prompt", id, result);
         });
-        Ok(())
+        Ok(task.abort_handle())
     }
 
     async fn rpc_command_response(

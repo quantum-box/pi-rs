@@ -2468,7 +2468,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let release = |name: &str| std::fs::write(root.join(name), "").unwrap();
     let response = |rpc: &Rpc, events: &mut Vec<Value>, id: &str| {
         loop {
-            let event = rpc.next();
+            let event = rpc
+                .events
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|error| {
+                    let replies: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| event["id"].as_str())
+                        .collect();
+                    panic!("RPC did not acknowledge {id}: {error}. Replies received: {replies:?}")
+                });
             let is_response = event["type"] == "response" && event["id"] == id;
             events.push(event.clone());
             if is_response {

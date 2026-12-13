@@ -2913,6 +2913,7 @@ fn read_requests(
     };
     std::thread::spawn(move || {
         let mut autocomplete: Option<AutocompleteTask> = None;
+        let mut rpc_commands: Vec<tokio::task::AbortHandle> = Vec::new();
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -2934,14 +2935,16 @@ fn read_requests(
                     kind,
                     id,
                 } => {
-                    if let Err(error) =
-                        processor.start_command(&runtime, run, &content, kind, id.clone())
-                    {
-                        let mut request = json!({"type":"prompt"});
-                        if let Some(id) = id {
-                            request["id"] = id;
+                    rpc_commands.retain(|task| !task.is_finished());
+                    match processor.start_command(&runtime, run, &content, kind, id.clone()) {
+                        Ok(task) => rpc_commands.push(task),
+                        Err(error) => {
+                            let mut request = json!({"type":"prompt"});
+                            if let Some(id) = id {
+                                request["id"] = id;
+                            }
+                            output(super::rpc::response_value(&request, Err(error)));
                         }
-                        output(super::rpc::response_value(&request, Err(error)));
                     }
                 }
                 Request::RenderChrome {
@@ -3457,6 +3460,12 @@ fn read_requests(
             }
         }
         drop(autocomplete);
+        // The RPC parent has already waited for accepted inputs. Drop each
+        // remaining command's cancellation guard while the runtime can still
+        // stop its blocking callback, including commands from settled runs.
+        for task in rpc_commands {
+            task.abort();
+        }
         selection_task.abort();
         if let Some(queue) = queue {
             queue.abort();

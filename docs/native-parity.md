@@ -923,9 +923,9 @@ cancellation commands identify the corresponding operation, so a prior settlemen
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
 An explicit RPC shutdown gives accepted inputs up to five seconds to reply
-before stopping the worker. It forwards replies received during worker
-shutdown and reports any missing replies as errors before acknowledging
-shutdown.
+before stopping the worker. The worker cancels remaining extension commands,
+including callbacks from settled runs. RPC forwards buffered replies and
+reports any missing replies as errors before acknowledging shutdown.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
