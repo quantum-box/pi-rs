@@ -3840,7 +3840,10 @@ preview even if its rows match rows already in scrollback. During normal
 fullscreen transcript display, the frame shifts to an awaiting preview if
 later planned calls would otherwise push it out of view. The frame reserves
 transcript rows for the authorized heading together with the diff, diagnostic,
-or omission notice. In a short frame the heading can show just the end of the
+or omission notice. When a custom call renderer supplies the heading, the
+live frame includes its first rows and leaves space for both change markers
+when three or more rows fit. Settled calls use the full custom rendering.
+In a short frame the standard heading can show just the end of the
 authorized path, and the diagnostic or notice can be clipped to the rows below
 it. The edit can proceed when only part of the heading or preview fits.
 If the diff exceeds the space beneath its heading, the live frame shows a
