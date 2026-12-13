@@ -6994,11 +6994,12 @@ on success, failure, or cancellation. Reopening repairs an interrupted handoff.
 A trigger accepted by an `agent_settled` hook during a handoff starts a
 separate run on the same temporary branch after the hook finishes and any
 parent settlement is published. The SDK queues buffered steering and follow-up
-input on its original branch before each handoff checkout. Submissions still
-in an input hook or waiting for channel capacity receive a branch-change error
-if the handoff proceeds before admission. A resumed replay of a saved reply
-still drains the hook's triggers. The SDK publishes settlement for those new
-runs and suppresses the replay's duplicate.
+input on its original branch before each handoff checkout, including recovery
+after the caller drops a run future. Submissions still in an input hook, waiting
+for the idle session owner, or waiting for channel capacity receive a
+branch-change error if the handoff proceeds before admission. A resumed replay
+of a saved reply still drains the hook's triggers. The SDK publishes settlement
+for those new runs and suppresses the replay's duplicate.
 The native drain carries only the triggers queued by the settled hook and
 runs them in journal order. If a hook queues A and B and A's settled hook
 queues C, native runs A, B, C. Pi awaits each deferred action through its own
@@ -7007,7 +7008,9 @@ settles after an ordinary provider reply failure, the native drain still
 runs B and C without restarting A. Abort, pre-delivery errors, and unresolved
 work retain their usual stop behavior. Startup resumes an undelivered trigger
 on its temporary branch with the same ID after cancellation or an interruption
-between its entry checkout and first run record.
+between its entry checkout and first run record. Recovery includes inputs saved
+on that branch during the handoff. A later checkout to one of those inputs
+honors the trigger's recorded delivery on that branch.
 Pending ordinary triggers remain local to their journal branch. Journal failures
 entering or restoring a handoff reach the caller, and reopen repairs the
 interrupted handoff. If the entry checkout failed to persist, reopening restores

@@ -2240,7 +2240,9 @@ impl SessionControl {
         if !hooks.extensions.is_empty() {
             let active = self.active.lock().expect("session control").clone();
             let Some(active) = active.filter(|token| !token.is_cancelled()) else {
-                return self.enqueue_idle(message, source, hooks, order).await;
+                return self
+                    .enqueue_idle(message, source, hooks, order, branch)
+                    .await;
             };
             let event = crate::InputEvent {
                 text: message.input.content,
@@ -2324,6 +2326,7 @@ impl SessionControl {
         source: InputSource,
         hooks: InputHooks,
         order: InputPermit,
+        branch: BranchInput,
     ) -> Result<Uuid> {
         let id = message.input.id;
         let closed = &self.owner.closed;
@@ -2338,18 +2341,22 @@ impl SessionControl {
             .upgrade()
             .ok_or_else(|| Error::Config("session is closed".into()))?;
         let mut journal = tokio::select! {
+            biased;
             _ = closed.cancelled() => return Err(Error::Config("session is closed".into())),
+            _ = branch.token.cancelled() => return Err(BranchInput::changed()),
             journal = journal_owner.lock() => journal,
         };
         let mut inputs = tokio::select! {
+            biased;
             _ = closed.cancelled() => return Err(Error::Config("session is closed".into())),
+            _ = branch.token.cancelled() => return Err(BranchInput::changed()),
             inputs = input_owner.lock() => inputs,
         };
         if closed.is_cancelled() {
             return Err(Error::Config("session is closed".into()));
         }
+        branch.check()?;
         self.owner.publish_queue(&mut journal);
-        let active = ActiveRun::register(&self.active, self.shutdown.child_token());
         let events = self
             .events
             .upgrade()
@@ -2358,9 +2365,15 @@ impl SessionControl {
             self.observe(&event);
             emit(&events, &event);
         };
-        if let Some(record) = journal.recover_tree_trigger_handoff()?.cloned() {
-            observe(Notification::Committed(&record));
-            self.input_hooks.lock().expect("SDK input hooks").states = journal.extension_states();
+        if let Some((_, return_to)) = journal.pending_tree_trigger_handoff() {
+            crate::agent::finish_tree_handoff(
+                &mut journal,
+                &mut inputs,
+                return_to,
+                &mut observe,
+                Some(&events.runs),
+            )?;
+            branch.check()?;
         }
         if let Some((provider, name, _)) = journal.model_identity_at(journal.head()) {
             let mut config = self.owner.config.lock().expect("run config");
@@ -2399,6 +2412,7 @@ impl SessionControl {
                 )));
             }
         }
+        let active = ActiveRun::register(&self.active, self.shutdown.child_token());
         self.start_pending(&mut journal, &active.token, &mut observe)
             .await?;
         let (sender, mut incoming) = mpsc::channel(32);
@@ -5805,13 +5819,19 @@ impl AgentSession {
                 "pending run preflight must be resumed before startup".into(),
             ));
         }
-        let recovered = journal.recover_tree_trigger_handoff()?.cloned();
-        if let Some(record) = recovered {
-            if let Some(events) = &self.events {
-                emit(events, &Notification::Committed(&record));
-            }
-            *self.control.input_hooks.lock().expect("SDK input hooks") =
-                InputHooks::new(&self.registry, &journal);
+        if let Some((_, return_to)) = journal.pending_tree_trigger_handoff() {
+            let mut inputs = self.input.lock().await;
+            let events = self.events.as_ref().expect("open session");
+            crate::agent::finish_tree_handoff(
+                &mut journal,
+                &mut inputs,
+                return_to,
+                &mut |event| {
+                    self.control.observe(&event);
+                    emit(events, &event);
+                },
+                Some(&events.runs),
+            )?;
         }
         let mut replaced = None;
         let selected = journal.model_identity_at(journal.head());
@@ -19814,6 +19834,232 @@ mod tests {
                 .iter()
                 .any(|record| record.id == sibling || record.id == selected)
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_handoff_keeps_admitted_input_on_the_child_branch() {
+        use futures_util::FutureExt;
+
+        #[derive(Default)]
+        struct PauseChild {
+            parent: Uuid,
+            preflight: bool,
+            input_hooks: bool,
+            paused: std::sync::atomic::AtomicBool,
+            started: tokio::sync::Notify,
+            settling: tokio::sync::Notify,
+            finish: tokio::sync::Notify,
+            idle_inputs: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for PauseChild {
+            fn id(&self) -> &str {
+                "pause-child-handoff"
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                self.preflight
+            }
+
+            async fn before_agent_start(
+                &self,
+                event: &crate::BeforeAgentStartEvent,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::BeforeAgentStartResult> {
+                if matches!(&event.trigger, crate::AgentStartTrigger::Custom { message }
+                    if message.custom_type == "trigger")
+                    && !self.paused.swap(true, Ordering::SeqCst)
+                {
+                    self.started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(Default::default())
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                !self.preflight
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&crate::ExtensionState>,
+                _: Arc<dyn crate::ToolHost>,
+            ) -> crate::ExtensionResult<()> {
+                match event {
+                    crate::LifecycleEvent::AgentStart { run_id, .. }
+                        if *run_id != self.parent && !self.paused.swap(true, Ordering::SeqCst) =>
+                    {
+                        self.started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    crate::LifecycleEvent::AgentSettled { aborted: true } => {
+                        self.settling.notify_one();
+                        self.finish.notified().await;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn handles_input(&self) -> bool {
+                self.input_hooks
+            }
+
+            async fn input(
+                &self,
+                event: &crate::InputEvent,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::InputAction> {
+                if event.streaming_behavior.is_none() {
+                    self.idle_inputs.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(crate::InputAction::Continue)
+            }
+        }
+
+        let timeout = std::time::Duration::from_secs(3);
+        for (drop_start, input_hooks) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+            let (parent, selected) = seed_settled_handoff(&mut journal, None);
+            let hook = Arc::new(PauseChild {
+                parent,
+                preflight: drop_start,
+                input_hooks,
+                ..Default::default()
+            });
+            let mut session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+                .branch_model("model-A", Arc::new(NamedBranchModel("model-A")))
+                .unwrap()
+                .extension(Arc::new(TriggerFromLifecycle {
+                    settled: true,
+                    fired: false.into(),
+                }))
+                .unwrap()
+                .extension(hook.clone())
+                .unwrap()
+                .build(journal)
+                .unwrap();
+            let control = session.controls();
+            let accepted = platform_time::timeout(timeout, async {
+                let mut start = Box::pin(session.start());
+                tokio::select! {
+                    result = start.as_mut() => panic!("expected blocked child, got {result:?}"),
+                    _ = hook.started.notified() => {}
+                }
+                if drop_start {
+                    let accepted = control.steer("accepted child steering").await.unwrap();
+                    drop(start);
+                    if input_hooks {
+                        assert!(matches!(
+                            control.steer("idle after dropped start").await,
+                            Err(Error::Session(message))
+                                if message == "tree handoff interrupted input before it was queued"
+                        ));
+                    }
+                    return Some(accepted);
+                }
+
+                control.abort();
+                tokio::select! {
+                    result = start.as_mut() => panic!("expected blocked settlement, got {result:?}"),
+                    _ = hook.settling.notified() => {}
+                }
+                let mut steering = Box::pin(control.steer("steering during child settlement"));
+                let admission = tokio::task::unconstrained(steering.as_mut()).now_or_never();
+                hook.finish.notify_one();
+                assert!(matches!(start.await, Err(Error::Cancelled)));
+                if input_hooks {
+                    assert!(admission.is_none());
+                    assert!(matches!(
+                        steering.await,
+                        Err(Error::Session(message))
+                            if message == "tree handoff interrupted input before it was queued"
+                    ));
+                    None
+                } else {
+                    Some(admission.expect("steering fits in the channel").unwrap())
+                }
+            })
+            .await
+            .unwrap();
+            platform_time::timeout(timeout, session.start())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hook.idle_inputs.load(Ordering::SeqCst), 0);
+
+            let (child, input_record) = {
+                let journal = session.journal().unwrap();
+                assert_eq!(journal.head(), selected);
+                assert!(journal.pending_custom_trigger().is_none());
+                assert!(journal.queued_inputs().is_empty());
+                let child = journal
+                    .records()
+                    .iter()
+                    .find_map(|record| match &record.event {
+                        crate::Event::CustomMessageQueued { input }
+                            if record.run_id == Some(parent) =>
+                        {
+                            Some(input.id)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let input_record =
+                    accepted.map(|id| {
+                        let records = journal.records();
+                        let queued = records
+                        .iter()
+                        .find(|record| matches!(
+                            &record.event, crate::Event::InputQueued { input } if input.id == id
+                        ))
+                        .unwrap();
+                        let delivered = records
+                        .iter()
+                        .find(|record| matches!(
+                            record.event, crate::Event::User { input_id: Some(input_id), .. }
+                                if input_id == id
+                        ))
+                        .unwrap();
+                        assert_eq!(delivered.run_id, Some(child));
+                        assert!(
+                            journal
+                                .path(delivered.id)
+                                .iter()
+                                .any(|record| record.id == queued.id)
+                        );
+                        queued.id
+                    });
+                (child, input_record)
+            };
+
+            if let Some(input_record) = input_record {
+                session.checkout(input_record).unwrap();
+                platform_time::timeout(timeout, session.start())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    session.run(None, child, &mut |_| {}).await,
+                    Err(Error::DuplicateRun(id)) if id == child
+                ));
+            }
+            let journal = session.journal().unwrap();
+            assert_eq!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| matches!(
+                        record.event, crate::Event::CustomMessageDelivered { id, .. } if id == child
+                    ))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

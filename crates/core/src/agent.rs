@@ -588,7 +588,7 @@ fn begin_tree_handoff<T: Into<AgentInput>>(
     }))
 }
 
-fn finish_tree_handoff<T: Into<AgentInput>>(
+pub(crate) fn finish_tree_handoff<T: Into<AgentInput>>(
     session: &mut Session,
     followups: &mut mpsc::Receiver<T>,
     return_to: u64,
@@ -596,6 +596,9 @@ fn finish_tree_handoff<T: Into<AgentInput>>(
     run_events: Option<&crate::sdk::RunEventSinks>,
 ) -> Result<u64> {
     let _paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+    // Dropping a run future can leave its ID set. The buffered inputs belong
+    // to this branch, and will be delivered by whichever run resumes it.
+    session.set_run_id(None);
     if run_events.is_some() {
         queue_inputs(session, followups, observer)?;
     }
@@ -1038,6 +1041,7 @@ impl Agent<'_> {
         if recorded {
             let branch = session.branch();
             let invalid = input.is_some()
+                || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
                 || (branch.iter().rev().find_map(|record| match record.event {
                     Event::Run { .. } => record.run_id,

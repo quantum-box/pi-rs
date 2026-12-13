@@ -806,6 +806,40 @@ impl TreeTriggerHandoff<'_> {
         // Only the adjacent entry checkout identifies an automatic retry target.
         Self::checkout(self.following.first()?).filter(|&(_, target)| target != self.return_to)
     }
+
+    fn temporary_records(&self) -> &[Record] {
+        if self.entry_checkout().is_none() {
+            return &[];
+        }
+        let records = &self.following[1..];
+        let end = records
+            .iter()
+            .position(|record| {
+                matches!(
+                    record.event,
+                    Event::Checkout { .. } | Event::TreeTriggerHandoff { .. }
+                )
+            })
+            .unwrap_or(records.len());
+        &records[..end]
+    }
+
+    fn head_with_inputs(&self, head: u64) -> u64 {
+        // Inputs flushed during restoration are unscoped. Extend the resume
+        // point along this attempt's ancestry, including queue controls.
+        let mut tip = head;
+        for record in self
+            .temporary_records()
+            .iter()
+            .skip_while(|record| record.id <= head)
+        {
+            if record.parent != Some(tip) || record.run_id.is_some_and(|id| id != self.run_id) {
+                break;
+            }
+            tip = record.id;
+        }
+        tip
+    }
 }
 
 pub struct Session {
@@ -2718,11 +2752,13 @@ impl Session {
                 _ => None,
             });
             let delivered = entries.iter().any(|entry| matches!(entry.event, Event::CustomMessageDelivered { id, .. } if id == input.id));
-            match last_state {
-                None | Some(RunState::Running | RunState::WaitingForOperation | RunState::WaitingForReconciliation) => Some(input.id),
-                Some(RunState::Cancelled) if !delivered => Some(input.id),
-                _ => None,
-            }
+            let pending = match last_state {
+                None | Some(RunState::Running | RunState::WaitingForOperation | RunState::WaitingForReconciliation) => true,
+                Some(RunState::Cancelled) => !delivered,
+                _ => false,
+            };
+            (pending && (global || !self.delivered_on_handoff_descendant(input.id)))
+                .then_some(input.id)
         })
     }
 
@@ -2750,6 +2786,39 @@ impl Session {
         })
     }
 
+    pub(crate) fn delivered_on_handoff_descendant(&self, run_id: Uuid) -> bool {
+        // Checking out an earlier input on this attempt must not redeliver
+        // the trigger that already ran from that input's branch.
+        self.tree_trigger_handoffs().any(|handoff| {
+            handoff.run_id == run_id
+                && handoff.temporary_records().iter().any(|record| {
+                    record.id > self.head
+                        && record.run_id == Some(run_id)
+                        && matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == run_id)
+                        && self.path(record.id).iter().any(|ancestor| ancestor.id == self.head)
+                })
+        })
+    }
+
+    fn tree_trigger_recovery_head(&self, run_id: Uuid) -> Option<u64> {
+        let head = self.tree_trigger_run_head(run_id)?;
+        Some(
+            self.tree_trigger_handoffs()
+                .rev()
+                .find(|handoff| {
+                    handoff.run_id == run_id
+                        && handoff.entry_checkout().is_some_and(|(_, target)| {
+                            target == head
+                                || handoff
+                                    .temporary_records()
+                                    .iter()
+                                    .any(|record| record.id == head)
+                        })
+                })
+                .map_or(head, |handoff| handoff.head_with_inputs(head)),
+        )
+    }
+
     // A settled-hook trigger has a branch-local queue entry. Its own handoff
     // marker and checkout identify the attempt that startup can resume.
     fn pending_local_trigger_handoffs(
@@ -2761,13 +2830,13 @@ impl Session {
             if only_id.is_some_and(|id| id != run_id) {
                 return None;
             }
-            let (checkout, target) = handoff.entry_checkout()?;
+            let (_, target) = handoff.entry_checkout()?;
 
             let mut head = None;
             let mut state = None;
-            for record in self.records[checkout as usize..]
+            for record in handoff
+                .temporary_records()
                 .iter()
-                .take_while(|record| !matches!(record.event, Event::Checkout { .. }))
                 .filter(|record| record.run_id == Some(run_id))
             {
                 head = Some(record.id);
@@ -2781,8 +2850,7 @@ impl Session {
             {
                 return None;
             }
-            // With no child records, the entry checkout is the resume point.
-            let head = head.unwrap_or(target);
+            let head = handoff.head_with_inputs(head.unwrap_or(target));
             let branch = self.path(head);
             if !branch.iter().any(|record| record.id == target)
                 || !branch.iter().any(|record| {
@@ -2811,7 +2879,7 @@ impl Session {
     /// Branches with recorded work that startup may resume in a tree handoff.
     pub(crate) fn pending_tree_trigger_heads(&self) -> impl Iterator<Item = u64> + '_ {
         self.pending_custom_triggers(false, None)
-            .filter_map(|id| self.tree_trigger_run_head(id))
+            .filter_map(|id| self.tree_trigger_recovery_head(id))
             .chain(
                 self.pending_local_trigger_handoffs(None)
                     .map(|(_, head)| head),
@@ -2832,7 +2900,7 @@ impl Session {
         if !is_tree_trigger {
             return None;
         }
-        self.tree_trigger_run_head(run_id)
+        self.tree_trigger_recovery_head(run_id)
             .filter(|target| *target != self.head)
     }
 
@@ -6970,6 +7038,63 @@ mod session_metadata_tests {
         );
         assert_eq!(session.head(), head);
         assert_eq!(session.pending_custom_trigger(), Some(trigger));
+    }
+
+    #[test]
+    fn tree_trigger_recovery_head_is_limited_to_its_handoff_and_run() {
+        for (global, foreign_run) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut session = Session::with_store(MemoryStore::default()).unwrap();
+            let trigger = Uuid::new_v4();
+            let input = crate::QueuedCustomMessage {
+                id: trigger,
+                message: crate::CustomMessage {
+                    custom_type: "tree".into(),
+                    content: crate::ContextContent::Text("trigger".into()),
+                    display: false,
+                    details: None,
+                },
+                delivery: crate::CustomMessageDelivery::TriggerTurn,
+            };
+            session
+                .append(if global {
+                    Event::TreeMessageQueued { input }
+                } else {
+                    Event::CustomMessageQueued { input }
+                })
+                .unwrap();
+            let temporary = session.head();
+            session.checkout(1).unwrap();
+            session.set_name("selected branch").unwrap();
+            let (return_to, _) = session
+                .begin_tree_trigger_handoff(trigger, Some(temporary), |_| Ok(()))
+                .unwrap()
+                .unwrap();
+
+            session.set_run_id(Some(trigger));
+            session
+                .append(Event::Run {
+                    state: RunState::Cancelled,
+                    initial: None,
+                })
+                .unwrap();
+            session.set_run_id(None);
+            let input = |text: &str| Event::InputQueued {
+                input: crate::QueuedInput::from(text.to_owned()),
+            };
+            let accepted = session.append(input("accepted steering")).unwrap().id;
+
+            if foreign_run {
+                session.set_run_id(Some(Uuid::new_v4()));
+                session.append(input("other run")).unwrap();
+                session.set_run_id(None);
+                session.append(input("after other run")).unwrap();
+            }
+            session.finish_tree_trigger_handoff(return_to).unwrap();
+            session.append(input("selected branch")).unwrap();
+
+            assert_eq!(session.pending_custom_trigger(), Some(trigger));
+            assert_eq!(session.tree_trigger_handoff_target(trigger), Some(accepted));
+        }
     }
 
     #[test]
