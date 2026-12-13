@@ -528,13 +528,18 @@ when no outstanding child has a running handler. The timer-aware parent wait
 also releases the worker while children are queued, so they can acquire an
 ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
 replays the saved deliveries. Each result advances its
-logical clock before settling the corresponding promise. Finishing the script
-cancels unfinished direct task children. Ordinary hosts still use the live
-invocation path.
+logical clock before settling the corresponding promise. The journal records
+child admission failures and the host's absolute deadline for each nested
+tool call. A rejected or timed-out child rejects its own promise, so the script
+can catch the error or keep running other calls after a restart. A namespace
+lookup uses its own connection deadline while the catalog is pending.
+Finishing the script cancels unfinished direct task children. Ordinary hosts
+use the live invocation path.
 A macOS standalone-host exercise killed the process after the first result was
 journalled, reopened the same SQLite store, and verified the result order and
-clock in QuickJS. The production conversation entry point still needs
-coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+clock in QuickJS. Conversation-host tests exercise generic task results and
+foreground submissions after a reopen. Verification with live providers is
+still pending. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
 cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.

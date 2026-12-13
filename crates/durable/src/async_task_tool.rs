@@ -554,6 +554,10 @@ pub enum AsyncTaskResult {
     Cancelled,
 }
 impl AsyncTaskCall {
+    pub(crate) fn with_admission_key(self, key: String) -> Self {
+        Self(self.0.with_admission_key(key))
+    }
+
     pub(crate) fn belongs_to(&self, parent: uuid::Uuid) -> bool {
         self.0.belongs_to(parent)
     }
@@ -901,8 +905,8 @@ pub fn read_raw_outcome_for_reconciliation(
 pub enum DurableWait {
     All(Vec<AsyncTaskCall>),
     Any(Vec<AsyncTaskCall>),
-    /// Wait for a child result or for the original deadline saved at Code Mode
-    /// startup. A timeout completes the tool without another VM invocation.
+    /// Wait for a child result, a nested-call deadline, or the original
+    /// script deadline. Reaching the script deadline completes the tool.
     CodeMode(Vec<AsyncTaskCall>),
     /// Resume for a child or a change to the registry catalog the script used.
     CodeModeRegistry {
@@ -1170,15 +1174,6 @@ pub trait DurableTaskHost: Send + Sync {
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String>;
 
-    #[doc(hidden)]
-    async fn code_mode_child_result(
-        &self,
-        _call_key: &str,
-        child: &AsyncTaskCall,
-    ) -> Result<Option<AsyncTaskResult>, String> {
-        self.child_result(child).await
-    }
-
     /// Read which committed direct children have settled in one snapshot.
     /// Supply calls in call-ID order to break ties within one commit. Read
     /// their authenticated outcomes using `child_result` before delivering them.
@@ -1193,6 +1188,11 @@ pub trait DurableTaskHost: Send + Sync {
     #[doc(hidden)]
     fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
         Err("durable Code Mode child settlement is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        None
     }
 
     #[doc(hidden)]
@@ -1740,7 +1740,8 @@ impl CheckpointableTool {
                             if dispatch.is_none() {
                                 let start = script_start.as_ref().ok_or("missing Code Mode startup")?;
                                 host.cancel_code_mode_children_on_completion()?;
-                                dispatch = Some(CodeModeDispatch::load(host, start).await?);
+                                let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
+                                dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
                             }
                             match dispatch.as_mut().expect("initialized dispatch").advance(host, self.foreground.as_ref().zip(self.child_timeout), round).await? {
                                 DispatchNext::Vm(next) => Ok(next),

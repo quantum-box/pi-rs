@@ -1775,7 +1775,7 @@ async fn exercise_foreground_delegation(
             .unwrap();
 
             let input = json!({"key": "delegate", "prompt": "child input"});
-            let mut calls = [
+            let mut calls: Vec<_> = [
                 input.clone(),
                 input,
                 json!({"key": "delegate", "prompt": "conflict"}),
@@ -1786,13 +1786,20 @@ async fn exercise_foreground_delegation(
                 arguments,
             })
             .collect();
+            if self.mode == ForegroundFixture::CodeModeDeadline {
+                calls.push(CodeModeCall {
+                    name: "wait_forever".into(),
+                    arguments: json!({}),
+                });
+            }
+            let expected_deliveries = calls.len();
             let mut delivered = Vec::new();
             loop {
                 let round = host
                     .advance_code_mode(CodeModeRound {
                         delivered: delivered.len(),
                         calls: std::mem::take(&mut calls),
-                        finished: delivered.len() == 3,
+                        finished: delivered.len() == expected_deliveries,
                     })
                     .await;
                 match round {
@@ -1803,21 +1810,31 @@ async fn exercise_foreground_delegation(
                     Err(reason) => return Outcome::Failed(reason),
                 }
             }
+            if self.mode == ForegroundFixture::CodeModeDeadline {
+                delivered.sort_by_key(|(id, _)| *id);
+                assert!(matches!(delivered[2], (3, Outcome::Failed(_))));
+                assert_eq!(delivered[0].1, delivered[1].1);
+                assert_eq!(
+                    delivered[0].1,
+                    Outcome::Unknown(
+                        "foreground subagent did not settle before its deadline".into()
+                    )
+                );
+                assert_eq!(
+                    delivered[3],
+                    (
+                        4,
+                        Outcome::Unknown("nested tool did not settle before its deadline".into())
+                    )
+                );
+                return Outcome::Succeeded("caught child deadline".into());
+            }
             assert_eq!(
                 delivered.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
                 [3, 1, 2]
             );
             assert!(matches!(delivered[0].1, Outcome::Failed(_)));
             assert_eq!(delivered[1].1, delivered[2].1);
-            if self.mode == ForegroundFixture::CodeModeDeadline {
-                assert_eq!(
-                    delivered[1].1,
-                    Outcome::Unknown(
-                        "foreground subagent did not settle before its deadline".into(),
-                    )
-                );
-                return Outcome::Succeeded("caught child deadline".into());
-            }
             assert!(matches!(
                 delivered[1].1,
                 Outcome::SucceededWithDetails { .. }
@@ -1851,7 +1868,11 @@ async fn exercise_foreground_delegation(
                     .iter()
                     .map(|tool| tool.name.as_str())
                     .collect::<Vec<_>>(),
-                ["foreground_subagent"]
+                if self.mode == ForegroundFixture::CodeModeDeadline {
+                    vec!["wait_forever", "foreground_subagent"]
+                } else {
+                    vec!["foreground_subagent"]
+                }
             );
             if self.mode.code_mode() {
                 return self.run_code_mode(host.as_ref()).await;
@@ -1988,12 +2009,43 @@ async fn exercise_foreground_delegation(
     } else {
         delegate
     };
+    let child_tools = if mode == ForegroundFixture::CodeModeDeadline {
+        use pi_rs_durable::{
+            task::{Checkpoint, Task, WaitFor},
+            task_scheduler::{Handler, Step},
+            task_tool::TaskTool,
+        };
+        let handler: Arc<dyn Handler> = Arc::new(|_: &Task| {
+            Ok(Step::Wait {
+                checkpoint: Checkpoint {
+                    phase: "waiting".into(),
+                    data: Value::Null,
+                },
+                condition: WaitFor::Signal("never_sent".into()),
+                children: vec![],
+            })
+        });
+        assert!(registry.register_shared("wait-forever", true, handler.clone()));
+        vec![Arc::new(TaskTool::new(
+            ToolSpec {
+                name: "wait_forever".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            },
+            "wait-forever",
+            true,
+            1,
+            handler,
+        ))]
+    } else {
+        vec![]
+    };
     let tool = register_conversation_replay_safe_durable_tool(
         &mut registry,
         delegate,
         "delegate-v1",
         1,
-        vec![],
+        child_tools,
         ReplaySafeAuthorization::host_attests_replay_safe(),
     )
     .unwrap();
@@ -2075,7 +2127,8 @@ async fn exercise_foreground_delegation(
                                 && matches!(stored.task.state(), TaskState::Waiting(WaitFor::CodeModeWork {
                                     submissions, children,
                                     submission_until_millis: Some(_), ..
-                                }) if submissions.len() == 1 && children.is_empty())
+                                }) if submissions.len() == 1
+                                    && children.len() == usize::from(mode == ForegroundFixture::CodeModeDeadline))
                         }) {
                             break;
                         }

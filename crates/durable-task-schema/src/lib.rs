@@ -71,7 +71,7 @@ macro_rules! declare_task_schema {
                 until_millis: i64,
             },
             /// Resume for a completed direct child, a registry publication,
-            /// a namespace lookup deadline, or the script's own deadline.
+            /// a namespace lookup deadline, or a call or script deadline.
             TasksAnyOrRegistry {
                 children: Vec<Uuid>,
                 observed: Uuid,
@@ -83,6 +83,7 @@ macro_rules! declare_task_schema {
             CodeModeWork {
                 children: Vec<Uuid>,
                 submissions: Vec<$signal_key>,
+                /// Earliest per-call deadline, including a nested task call.
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 submission_until_millis: Option<i64>,
                 registry: Option<(Uuid, i64)>,
@@ -98,7 +99,7 @@ macro_rules! declare_task_schema {
             Signal($signal_key),
             /// A Code Mode submission receipt stays unconsumed for replay.
             Submission($signal_key),
-            /// The earliest foreground call reached its own deadline.
+            /// A pending call in a mixed task and submission wait reached its deadline.
             SubmissionDeadline(i64),
             Expired,
             Time,
