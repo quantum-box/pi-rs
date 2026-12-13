@@ -384,7 +384,8 @@ A companion observing a manual compaction admitted by a foreground SDK host read
 Only an authorized provider adapter exposes version 1. An interrupted text
 CLI run resumes on its saved route before an adapter can be selected. During
 that recovery the capability is absent. If the text route has no supported
-adapter, the run can still finish, the capability remains absent, and deferred
+adapter, the run can still finish and ordinary text prompts continue to work
+after reopening the conversation. The capability stays absent and deferred
 requests report that the foreground provider route is unavailable. A saved
 adapter or deferred batch still requires its matching route.
 

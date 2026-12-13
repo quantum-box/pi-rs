@@ -367,12 +367,10 @@ impl RpcInputContext {
         let state = prepare_input_adapter(scheduler, id, self.has_image_adapter)?;
         #[cfg(feature = "experimental-compaction-deferred")]
         if matches!(self.deferred, DeferredInputs::WaitingForAdapter) {
-            // Recover an interrupted text-only conversation on its original route.
-            // Never substitute a route for a saved adapter or a deferred batch.
-            if state.provider_adapter.is_none()
-                && state.deferred_input_compaction().is_none()
-                && (state.input_run_active() || state.retryable_manual_compaction().is_some())
-            {
+            // prepare_input_adapter selects a supported adapter as soon as the
+            // conversation is idle. Keep text-only routes usable across restarts
+            // without ever substituting a saved adapter or deferred batch.
+            if state.provider_adapter.is_none() && state.deferred_input_compaction().is_none() {
                 if !self.has_image_adapter {
                     self.deferred = DeferredInputs::RouteUnavailable;
                 }
