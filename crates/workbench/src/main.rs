@@ -3354,12 +3354,7 @@ async fn execute(
     }
     let requested_workspace = args.workspace.clone();
     if let Some(cwd) = session.working_directory() {
-        args.workspace = PathBuf::from(cwd);
-        if !args.workspace.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     } else if !matches!(
         command,
         Command::Inspect

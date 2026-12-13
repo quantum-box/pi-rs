@@ -17,8 +17,7 @@ struct SavedToolDeclaration {
 
 fn registered_mcp_origin(registry: &Registry, spec: &ToolSpec) -> Option<bool> {
     registry
-        .tools
-        .get(&spec.name)
+        .tool(&spec.name)
         .filter(|registered| registered.spec == *spec)
         .map(|registered| registered.tool.is_mcp_tool())
 }
@@ -74,7 +73,8 @@ pub(crate) fn replay(
     let retained_sources: BTreeSet<_> = message_sources.iter().copied().collect();
     // Allow an imported declaration to explain a retained call even when the
     // current registry no longer has that tool. Execution uses the live loadout.
-    let mut permitted: BTreeSet<&str> = registry.tools.keys().map(String::as_str).collect();
+    let tools = registry.tool_snapshot();
+    let mut permitted: BTreeSet<&str> = tools.keys().map(String::as_str).collect();
     for record in branch {
         if let Event::Assistant { invocations, .. } = &record.event
             && retained_sources.contains(&record.id)
