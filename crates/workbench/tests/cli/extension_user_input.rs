@@ -1,21 +1,18 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
-#[test]
-fn rpc_executable_extension_submits_user_input_when_idle_and_active() {
-    let root = tempfile::tempdir().unwrap();
-    let journal = root.path().join("session.jsonl");
-    let extension = root.path().join("input.py");
+fn write_usage_input_extension(root: &std::path::Path) -> std::path::PathBuf {
+    let extension = root.join("input.py");
     std::fs::write(
         &extension,
         r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 if '--pi-rs-extension-v2' in sys.argv:
     frame = json.loads(sys.stdin.readline())
     request = frame['request']
     assert request['type'] == 'input'
     event = request['event']
-    assert event['source'] == 'extension'
+    assert event['source'] == os.environ['PI_RS_TEST_INPUT_SOURCE']
     assert frame['has_usage_records']
     usage = {'kind':'classifier','provider':'fixture','model':'input-check','note':event['text'],
              'usage':{'input':2,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':2,
@@ -44,11 +41,20 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     )
     .unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[test]
+fn rpc_executable_extension_submits_user_input_when_idle_and_active() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("session.jsonl");
+    let extension = write_usage_input_extension(root.path());
     let (release, gate) = std::sync::mpsc::channel();
     let (endpoint, fixture) = model_fixture_with_gate(None, "stop", None, Some(gate));
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path().join("home"))
+        .env("PI_RS_TEST_INPUT_SOURCE", "extension")
         .arg("--session")
         .arg(&journal)
         .args([
@@ -160,4 +166,87 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         })
         .collect::<Vec<_>>();
     assert_eq!(notes, ["same input", "queued by extension"]);
+}
+
+#[test]
+fn replayed_cli_run_id_skips_usage_recording_input_hook() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("session.jsonl");
+    let extension = write_usage_input_extension(root.path());
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (endpoint, fixture) = model_fixture_with_gate_timeout(
+        None,
+        "stop",
+        None,
+        None,
+        Duration::from_secs(15),
+        Some(stop.clone()),
+    );
+    std::fs::write(
+        home.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions",
+            "baseUrl":endpoint.strip_suffix("/chat/completions").unwrap(),
+            "apiKey":"fixture",
+            "models":[{"id":"fixture","contextWindow":65536,"maxTokens":4096}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", home)
+        .env("PI_RS_TEST_INPUT_SOURCE", "interactive")
+        .args([
+            "--offline",
+            "--no-mcp",
+            "--no-trust",
+            "--no-tools",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture",
+            "--mode",
+            "json",
+            "--run-id",
+            &run_id,
+            "--session",
+        ])
+        .arg(&journal)
+        .arg("--extension")
+        .arg(&extension)
+        .arg("same input");
+    let first = command.output();
+    let replay = command.output();
+    stop.store(true, Ordering::Relaxed);
+    fixture.join().unwrap();
+
+    let first = first.unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let replay = replay.unwrap();
+    assert!(!replay.status.success(), "{replay:?}");
+    assert!(
+        String::from_utf8_lossy(&replay.stderr)
+            .contains(&format!("run {run_id} is already recorded")),
+        "{replay:?}"
+    );
+    let journal = Session::snapshot(&journal).unwrap();
+    let notes = journal
+        .records()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            pi_rs::Event::UsageRecorded { record } => record.note.as_deref(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(notes, ["same input"]);
 }

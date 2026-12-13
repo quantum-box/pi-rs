@@ -9792,8 +9792,12 @@ breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
 new entry through `entry_appended`. RPC dispatches startup hooks when its first
 worker-backed request starts the worker. Workbench input hooks can record usage
-for queued inputs and inputs submitted by extensions. Executable extensions that
-do not advertise support for usage entries receive a source-entry placeholder
+for queued inputs and inputs submitted by extensions. A queued input hook can
+record usage as its branch advances. The Workbench rejects a pending usage write
+when a checkout or another branch transition changes the selected branch, even
+if another process made the change. A CLI prompt replay with an already
+recorded `--run-id` is rejected before its input hooks run. Executable extensions
+that do not advertise support for usage entries receive a source-entry placeholder
 in tree and compaction hooks, with the journal IDs and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
 selection or session shutdown. The native footer and `/session` include totals

@@ -402,6 +402,7 @@ impl ControlState {
 
 struct SessionSnapshot {
     records: Vec<pi_rs::Record>,
+    input_usage: Option<queue::InputUsageWatch>,
     record_metadata: std::collections::BTreeMap<u64, serde_json::Value>,
     verified_metadata: std::collections::BTreeMap<u64, serde_json::Value>,
     share_records: Vec<Arc<pi_rs::Record>>,
@@ -439,6 +440,7 @@ impl SessionSnapshot {
         let share_records = records.iter().cloned().map(Arc::new).collect();
         Self {
             records,
+            input_usage: None,
             record_metadata: Default::default(),
             verified_metadata: Default::default(),
             share_records,
@@ -670,6 +672,9 @@ impl SessionSnapshot {
     }
 
     fn refresh(&mut self, session: &Session) -> Vec<serde_json::Value> {
+        if let Some(usage) = &self.input_usage {
+            usage.refresh(session);
+        }
         let preserve_deferred = self.deferred_from.zip(self.deferred_until).is_some_and(|(start, _)| {
             session.records().len() >= self.records.len()
                 && self.records.iter().zip(session.records()).all(|(old, new)|
@@ -813,6 +818,9 @@ impl SessionSnapshot {
         record: &pi_rs::Record,
         metadata: Option<serde_json::Value>,
     ) -> Vec<serde_json::Value> {
+        if let Some(usage) = &self.input_usage {
+            usage.observe(&self.records, record);
+        }
         self.revision = self.revision.wrapping_add(1);
         let metadata_changed = metadata
             .as_ref()
@@ -2484,6 +2492,8 @@ fn apply_idle_inputs(
         if session.host_binding().is_some() {
             return Err(Error::Session("managed session queue controls require its host".into()));
         }
+        // Validate pending hook usage against this locked journal before applying
+        // input. The terminal can have checked out a branch since the last refresh.
         refresh_snapshot(snapshot, &session);
         let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
         let mut starts_run = false;
