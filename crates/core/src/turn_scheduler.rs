@@ -23,17 +23,23 @@ enum TurnNormalized {
     ArgumentRejected(String),
 }
 
-impl TurnNormalized {
+impl TurnPreparation {
     fn with_refreshed_tool(
         self,
         registry: &Registry,
         decision: Option<&crate::ToolDecisionSnapshot>,
     ) -> Result<Self> {
-        let Self::Ready { tool, args } = self else {
+        let Self::Ready {
+            tool,
+            args,
+            context,
+            state,
+            guard,
+        } = self
+        else {
             return Ok(self);
         };
-        // Apply argument preparation only once. The catalog may replace the
-        // implementation, but the validated and advertised contract must match.
+        // Preserve the prepared and authorized arguments when swapping the catalog.
         let Some(replacement) = registry.tools.get(&tool.spec.name).filter(|replacement| {
             replacement.owner == tool.owner
                 && replacement.spec == tool.spec
@@ -54,6 +60,9 @@ impl TurnNormalized {
         Ok(Self::Ready {
             tool: replacement.clone(),
             args,
+            context,
+            state,
+            guard,
         })
     }
 }
@@ -2278,12 +2287,11 @@ enum TurnEvent {
         usize,
         Result<TurnNormalized>,
         Vec<(String, &'static str, String)>,
-        Option<Box<crate::RegistryUpdate>>,
     ),
     Prepared(
         usize,
         Result<TurnPreparation>,
-        Vec<(String, &'static str, String)>,
+        Option<Box<crate::RegistryUpdate>>,
     ),
     Begin(usize, TurnPreparation),
     Ran(
@@ -2645,8 +2653,6 @@ impl Agent<'_> {
                     if !parallel {
                         writes.insert(index);
                     }
-                    let refresh = lane_id.is_none()
-                        && root_groups.front().is_some_and(|(_, refresh)| *refresh);
                     let registry = dispatch_registry.clone();
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
@@ -2689,25 +2695,8 @@ impl Agent<'_> {
                             let mut collect = |event: Notification<'_>| if let Notification::ExtensionLifecycleError { extension, event, message } = event { errors.push((extension.to_owned(), event, message.to_owned())); };
                             tokio::select! { biased; _ = cancel.cancelled() => {}, _ = crate::lifecycle::notify_with_host(&registry, event, &state_snapshot, model_timeout, &mut collect, hook_host) => {} }
                         }
-                        let mut result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
-                        let mut catalog = None;
-                        if refresh && matches!(&result, Ok(TurnNormalized::Ready { .. })) {
-                            match tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => Err(Error::Cancelled),
-                                update = registry.refreshed_before_call(model_timeout) => update,
-                            } {
-                                Ok(Some(update)) => {
-                                    result = result.and_then(|normalized| {
-                                        normalized.with_refreshed_tool(&update.registry, decision.as_deref())
-                                    });
-                                    catalog = Some(Box::new(update));
-                                }
-                                Ok(None) => {}
-                                Err(error) => result = Err(error),
-                            }
-                        }
-                        TurnEvent::Normalized(index, result, errors, catalog)
+                        let result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
+                        TurnEvent::Normalized(index, result, errors)
                     }.boxed());
                     if !parallel {
                         break;
@@ -2975,14 +2964,8 @@ impl Agent<'_> {
                     }
                 },
                 Some(event) = futures.next() => match event {
-                    TurnEvent::Normalized(index, normalized, errors, update) => {
+                    TurnEvent::Normalized(index, normalized, errors) => {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
-                        if let Some(update) = update {
-                            all_tools = update.registry.tools.keys().cloned().collect();
-                            specs = Arc::new(update.registry.tool_specs());
-                            script_output_schemas = Arc::new(update.registry.script_output_schemas());
-                            catalog_update = Some(*update);
-                        }
                         match normalized {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
                             Ok(normalized) => {
@@ -2990,17 +2973,43 @@ impl Agent<'_> {
                                 let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
+                                let refresh = calls[index].lane.is_none()
+                                    && root_groups.front().is_some_and(|(_, refresh)| *refresh);
+                                let model_timeout = self.limits.model_timeout;
+                                let decision = turn_decision.clone();
                                 let future = async move {
-                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host)).await;
-                                    TurnEvent::Prepared(index, result, Vec::new())
+                                    let mut result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host)).await;
+                                    let mut catalog = None;
+                                    if refresh && let Ok(TurnPreparation::Ready { args, .. }) = &result {
+                                        match tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => Err(Error::Cancelled),
+                                            update = registry.refreshed_before_call(&invocation.call.name, args, model_timeout) => update,
+                                        } {
+                                            Ok(Some(update)) => {
+                                                result = result.and_then(|prepared| {
+                                                    prepared.with_refreshed_tool(&update.registry, decision.as_deref())
+                                                });
+                                                catalog = Some(Box::new(update));
+                                            }
+                                            Ok(None) => {}
+                                            Err(error) => result = Err(error),
+                                        }
+                                    }
+                                    TurnEvent::Prepared(index, result, catalog)
                                 }.boxed();
                                 let started = start_turn_future(future).await;
                                 futures.push(started);
                             }
                         }
                     }
-                    TurnEvent::Prepared(index, prepared, errors) => {
-                        for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
+                    TurnEvent::Prepared(index, prepared, update) => {
+                        if let Some(update) = update {
+                            all_tools = update.registry.tools.keys().cloned().collect();
+                            specs = Arc::new(update.registry.tool_specs());
+                            script_output_schemas = Arc::new(update.registry.script_output_schemas());
+                            catalog_update = Some(*update);
+                        }
                         match prepared {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
                             Ok(prepared) => { calls[index].phase = TurnPhase::Prepared(prepared); }
@@ -3157,7 +3166,14 @@ impl Agent<'_> {
                     TurnEvent::Transformed(index, reply, duration, errors, replaced) => {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
                         let allow_event_metadata = !calls[index].argument_rejected && !replaced;
-                        let finished = reply.and_then(|reply| self.finish_tool(session, &calls[index].invocation, reply, states, observer, Some(&snapshots), allow_event_metadata, duration));
+                        let dispatcher = Agent {
+                            registry: dispatch_registry,
+                            system_prompt: self.system_prompt,
+                            model: self.model,
+                            model_name: self.model_name,
+                            limits: self.limits.clone(),
+                        };
+                        let finished = reply.and_then(|reply| dispatcher.finish_tool(session, &calls[index].invocation, reply, states, observer, Some(&snapshots), allow_event_metadata, duration));
                         let outcome = session.operations().into_iter().find_map(|(invocation,state)| if invocation.operation_id == calls[index].invocation.operation_id { if let OperationState::Finished(outcome) = state { Some(outcome) } else { None } } else { None }).unwrap_or_else(|| Outcome::Unknown("tool produced no durable result".into()));
                         if matches!(&finished, Err(Error::PendingOperation(_)))
                             && let Outcome::Pending { reference } = &outcome

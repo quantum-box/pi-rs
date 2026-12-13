@@ -590,16 +590,49 @@ pub(super) struct BackgroundDiscovery {
 
 impl BackgroundDiscovery {
     fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
-        let (sender, outcome) = tokio::sync::watch::channel(None);
         let task_config = config.clone();
-        let task = tokio::spawn(async move {
+        Self::spawn(config, async move {
             let result = connect(&args, &name, &task_config).await;
             if let Err(error) = &result
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
             {
                 eprintln!("MCP {name}: {}", startup_diagnostic(&name, error));
             }
-            sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+            result
+        })
+    }
+
+    pub(super) fn reconnect(
+        args: Cli,
+        name: String,
+        config: ServerConfig,
+        registry: pi_rs::Registry,
+    ) -> Self {
+        let task_config = config.clone();
+        Self::spawn(config, async move {
+            let result = connect(&args, &name, &task_config).await;
+            if let Err(error) = check_manager_connection(
+                &args,
+                &registry.registered_mcp_servers(),
+                &name,
+                &task_config,
+            ) {
+                if let Ok(server) = result {
+                    server.close().await;
+                }
+                return Err(error);
+            }
+            result
+        })
+    }
+
+    fn spawn(
+        config: ServerConfig,
+        connect: impl std::future::Future<Output = Result<McpExtension>> + Send + 'static,
+    ) -> Self {
+        let (sender, outcome) = tokio::sync::watch::channel(None);
+        let task = tokio::spawn(async move {
+            sender.send_replace(Some(connect.await.map(Arc::new).map_err(Arc::new)));
         });
         Self {
             config,
@@ -1984,7 +2017,7 @@ async fn show_inspection(
     }
     let can_edit = entry.is_some_and(|entry| entry.scope != InspectionScope::Extension);
     if enabled == Some(true) {
-        if entry.is_some_and(|entry| entry.status != "disabled") {
+        if entry.is_some_and(|entry| !matches!(entry.status, "disabled" | "connecting")) {
             actions.push(UiComponentAction {
                 key: "r".into(),
                 value: "reconnect".into(),

@@ -59,6 +59,16 @@ fn mcp_invalid_tool_search_does_not_wait_for_pending_discovery() {
 }
 
 #[test]
+fn mcp_blank_tool_search_does_not_wait_for_pending_discovery() {
+    run_fixture("blank-search");
+}
+
+#[test]
+fn mcp_startup_auth_notice_is_safe_and_emitted_once_after_discovery() {
+    run_fixture("startup-auth-notice");
+}
+
+#[test]
 fn mcp_tool_search_runs_between_preceding_and_following_tools() {
     run_fixture("ordered-search");
 }
@@ -80,6 +90,6 @@ fn mcp_manager_shows_failure_details_without_transport_secrets() {
 }
 
 #[test]
-fn mcp_failed_reconnect_preserves_diagnostic_and_discovery_tool() {
+fn mcp_failed_reconnect_replaces_diagnostic_and_preserves_discovery_tool() {
     run_fixture("manager-reconnect-failure");
 }

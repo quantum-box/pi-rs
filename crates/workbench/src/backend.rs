@@ -1245,6 +1245,33 @@ async fn run_worker(
     } else {
         output(json!({"type":"backend_ready"}));
     }
+    let mcp_notice_cancel = CancellationToken::new();
+    let _mcp_notice_guard = mcp_notice_cancel.clone().drop_guard();
+    if args.terminal_managed_worker {
+        let notice = runtime.mcp_startup_auth_notice();
+        let ui = ui.clone();
+        let cancel = mcp_notice_cancel.clone();
+        tokio::spawn(async move {
+            let message = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                message = notice => message,
+            };
+            if !cancel.is_cancelled()
+                && let Some(message) = message
+            {
+                let _ = pi_rs::ExtensionUi::request(
+                    ui.as_ref(),
+                    pi_rs::UiRequest::Notify {
+                        message,
+                        level: Some("warning".into()),
+                    },
+                    cancel,
+                )
+                .await;
+            }
+        });
+    }
     let mut continue_queue = false;
     let mut pending_discovery_trigger = startup_trigger;
     let cache = super::cache_warming::Controller::default();
@@ -2241,6 +2268,7 @@ async fn run_worker(
             );
         }
     }
+    mcp_notice_cancel.cancel();
     while let Ok(request) = requests.try_recv() {
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
