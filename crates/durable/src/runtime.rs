@@ -5965,6 +5965,12 @@ pub(crate) fn validate_task_submissions(
     cross_conversation: bool,
 ) -> Result<(), crate::document::Error> {
     let state: Conversation = serde_json::from_slice(bytes)?;
+    #[cfg(feature = "experimental-compaction-deferred")]
+    let state = {
+        let mut state = state;
+        normalize_selective_run(&mut state).map_err(task_input_admission_error)?;
+        state
+    };
     let mut tx = crate::session_transaction::SessionTransaction::new(
         store,
         state,
@@ -7464,39 +7470,7 @@ impl Harness {
             return Err(Error::Invalid("nested deferred compaction fence".into()));
         }
         #[cfg(feature = "experimental-compaction-deferred")]
-        if let Some(scope) = &state.selective_run {
-            let unique: HashSet<_> = scope.ids.iter().copied().collect();
-            if scope.run.is_nil()
-                || scope.operation.is_nil()
-                || scope.ids.is_empty()
-                || scope.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
-                || unique.len() != scope.ids.len()
-                || unique.contains(&Uuid::nil())
-                || scope.ids.iter().any(|id| {
-                    let mut matches = state.submissions.iter().filter(|s| s.id == *id);
-                    !matches.next().is_some_and(|s| {
-                        s.kind
-                            == SubmissionKind::DeferredCompactionInputV1 {
-                                run: scope.run,
-                                operation: scope.operation,
-                            }
-                    }) || matches.next().is_some()
-                })
-                || state.active.is_some_and(|id| !unique.contains(&id))
-                || state
-                    .submissions
-                    .iter()
-                    .any(|s| s.status == Status::Running && !unique.contains(&s.id))
-            {
-                return Err(Error::Invalid("invalid selective run scope".into()));
-            }
-        }
-        // Older withdrawals could settle the last selected input without
-        // releasing its scope. A pending abort will settle its own scope.
-        #[cfg(feature = "experimental-compaction-deferred")]
-        if !state.abort_requested {
-            clear_exhausted_selective_run(state);
-        }
+        normalize_selective_run(state)?;
         if let Phase::ToolFinished { operation_id, .. } = &state.phase {
             let key = format!("runtime/tool-result-pending/{}/{}", state.id, operation_id);
             state.pending_tool_result = self
@@ -32522,6 +32496,43 @@ fn finish_answer(c: &mut Conversation, answer: String) {
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
+fn normalize_selective_run(state: &mut Conversation) -> Result<(), Error> {
+    if let Some(scope) = &state.selective_run {
+        let unique: HashSet<_> = scope.ids.iter().copied().collect();
+        if scope.run.is_nil()
+            || scope.operation.is_nil()
+            || scope.ids.is_empty()
+            || scope.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            || unique.len() != scope.ids.len()
+            || unique.contains(&Uuid::nil())
+            || scope.ids.iter().any(|id| {
+                let mut matches = state.submissions.iter().filter(|s| s.id == *id);
+                !matches.next().is_some_and(|s| {
+                    s.kind
+                        == SubmissionKind::DeferredCompactionInputV1 {
+                            run: scope.run,
+                            operation: scope.operation,
+                        }
+                }) || matches.next().is_some()
+            })
+            || state.active.is_some_and(|id| !unique.contains(&id))
+            || state
+                .submissions
+                .iter()
+                .any(|s| s.status == Status::Running && !unique.contains(&s.id))
+        {
+            return Err(Error::Invalid("invalid selective run scope".into()));
+        }
+    }
+    // Older withdrawals could settle the last selected input without
+    // releasing its scope. A pending abort will settle its own scope.
+    if !state.abort_requested {
+        clear_exhausted_selective_run(state);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
 fn selective_scope_exhausted(c: &Conversation, scope: &SelectiveRunScope) -> bool {
     c.active.is_none()
         && !c.submissions.iter().any(|s| {
@@ -32929,10 +32940,14 @@ mod scheduler_tests {
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
-    fn assert_selective_scope_retired_on_disk(h: &Harness, id: Uuid) {
+    fn persisted_selective_fixture(h: &Harness, id: Uuid) -> Conversation {
         let entry = h.owner.store().get(&Harness::key(id)).unwrap().unwrap();
-        let c: Conversation = serde_json::from_slice(&entry.value).unwrap();
-        assert!(c.selective_run.is_none());
+        serde_json::from_slice(&entry.value).unwrap()
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn assert_selective_scope_retired_on_disk(h: &Harness, id: Uuid) {
+        assert!(persisted_selective_fixture(h, id).selective_run.is_none());
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -33048,11 +33063,7 @@ mod scheduler_tests {
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
-    #[test]
-    fn reopening_an_exhausted_legacy_scope_releases_it_and_protects_held_inputs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+    fn exhausted_legacy_scope_fixture() -> (Conversation, Uuid, Uuid, Uuid) {
         let (mut c, steer, follow, selected) = selective_fixture();
         c.submissions
             .iter_mut()
@@ -33061,6 +33072,16 @@ mod scheduler_tests {
             .status = Status::Unanswered {
             reason: "aborted".into(),
         };
+        (c, steer, follow, selected)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn reopening_an_exhausted_legacy_scope_releases_it_and_protects_held_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (c, steer, follow, _) = exhausted_legacy_scope_fixture();
         let id = persist_selective_fixture(&mut h, c);
         drop(h);
 
@@ -33071,6 +33092,74 @@ mod scheduler_tests {
         assert!(!c.has_runnable_input());
         h.submit_continue(id, None).unwrap();
         assert_selective_scope_retired_on_disk(&h, id);
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn conversation_task_can_continue_an_exhausted_legacy_scope_after_reopen() {
+        use crate::document::TaskDocuments;
+        use crate::task::scheduler::{Handler, Registry, Step};
+        use crate::task::{Checkpoint, Task, TaskOwner, TaskState};
+
+        struct Continue;
+        impl Handler for Continue {
+            fn run(&self, _: &Task) -> Result<Step, String> {
+                unreachable!()
+            }
+
+            fn run_with_documents(
+                &self,
+                _: &Task,
+                docs: &mut TaskDocuments<'_>,
+            ) -> Result<Step, String> {
+                docs.submit_continue("resume".into(), None)
+                    .map_err(|error| error.to_string())?;
+                Ok(Step::Succeed(serde_json::Value::Null))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (c, steer, follow, selected) = exhausted_legacy_scope_fixture();
+        let id = persist_selective_fixture(&mut h, c);
+        drop(h);
+
+        let h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        assert!(persisted_selective_fixture(&h, id).selective_run.is_some());
+        let mut registry = Registry::default();
+        registry.register("resume-legacy", true, Continue);
+        let mut tasks = h.attach_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(id),
+            Checkpoint {
+                phase: "start".into(),
+                data: serde_json::Value::Null,
+            },
+            3,
+        )
+        .unwrap()
+        .registered("resume-legacy".into(), true);
+        tasks.submit(&task).unwrap();
+        assert!(tasks.tick(0).unwrap());
+        let settled = tasks.get(task.id()).unwrap().unwrap();
+        assert!(
+            matches!(settled.state(), TaskState::Succeeded(_)),
+            "{settled:?}"
+        );
+
+        assert_selective_scope_retired_on_disk(&h, id);
+        let state = h.conversation(id).unwrap();
+        let continuation = state.running_submission().unwrap();
+        assert_eq!(continuation.kind, SubmissionKind::Continue);
+        assert_eq!(continuation.request_id.as_deref(), Some("resume"));
+        assert_eq!(state.held_inputs, BTreeSet::from([steer, follow]));
+        let withdrawn = state.submissions.iter().find(|s| s.id == selected).unwrap();
+        assert!(matches!(
+            &withdrawn.status,
+            Status::Unanswered { reason } if reason == "aborted"
+        ));
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
