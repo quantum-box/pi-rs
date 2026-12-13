@@ -4756,6 +4756,9 @@ mod tests {
                     "web-search",
                     "web__search",
                     "mcp__docs__list",
+                    "mcp__docs__list_users",
+                    "mcp__docs__v2__up_date",
+                    "mcp__docs__v2__update",
                     "mcp__docs__deep__count",
                     "mcp__docs__v2__search",
                     "mcp__lab__info",
@@ -4774,6 +4777,9 @@ mod tests {
             fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
                 [
                     ("mcp__docs__list", "mcp__docs"),
+                    ("mcp__docs__list_users", "mcp__docs"),
+                    ("mcp__docs__v2__up_date", "mcp__docs"),
+                    ("mcp__docs__v2__update", "mcp__docs__v2"),
                     ("mcp__docs__deep__count", "mcp__docs"),
                     ("mcp__docs__v2__search", "mcp__docs__v2"),
                     ("mcp__lab__info", "mcp__lab"),
@@ -4799,7 +4805,8 @@ mod tests {
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
                     () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
-                    () => tools.mcp.Lab.Info,
+                    () => tools.mcp.Lab.Info, () => tools.mcp.docs__v2.Update,
+                    () => tools.MCP__Docs__V2.Update, () => tools.mcp.docs__v2__Update,
                 ]) {
                     let error;
                     try { read(); } catch (e) { error = e; }
@@ -4807,6 +4814,9 @@ mod tests {
                 }
                 if (await tools["web-search"]() !== "web-search" ||
                     await tools.web__search() !== "web__search" ||
+                    await tools.McpDocs__ListUsers() !== "mcp__docs__list_users" ||
+                    await tools.mcp__docs__v2__up_date() !== "mcp__docs__v2__up_date" ||
+                    await tools.mcp__docs__v2__update() !== "mcp__docs__v2__update" ||
                     await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||
                     await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
                     await tools.mcp.lab.Info() !== "mcp__lab__info" ||

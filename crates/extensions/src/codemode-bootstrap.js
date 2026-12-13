@@ -81,7 +81,7 @@
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
-                const split = prefix === undefined ? -1 : key.lastIndexOf("__");
+                const split = prefix === undefined ? -1 : key.indexOf("__");
                 // A flat tool such as web-search may be spelled Web__Search.
                 // Resolve that spelling before traversing a coincidental web
                 // namespace, but never choose between two matching tools.
@@ -96,7 +96,7 @@
                 if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
-                if ((flat || split === -1) && matches.length === 1 &&
+                if ((flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     return object[matches[0].name];
                 }
@@ -126,6 +126,7 @@
     // Reserve aliases relative to each real parent. Flattening the entire
     // path could shadow an unrelated server such as docs__v2 vs docsv2.
     const exactOnly = new Set();
+    const embeddedServers = new Set();
     const identifiers = [];
     const namespaces = new Set();
     for (const name of aliases.keys()) {
@@ -135,6 +136,7 @@
         if (owner?.startsWith("mcp__")) {
             const server = owner.slice(5);
             if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
+                if (server.includes("__")) embeddedServers.add(owner);
                 exactOnly.add(comparable(name));
                 exactOnly.add("mcp__" + comparable(name.slice(5)));
                 exactOnly.add("mcp__" + comparable(server));
@@ -188,7 +190,16 @@
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
             }
         }
-        const prefix = candidates[0].slice(0, parts.length).join("__");
+        // A nested tool prefix like docs.v2 can spell the registered
+        // server docs__v2. A namespace view cannot disambiguate that
+        // path, so require an exact flat tool name before dispatch.
+        const resolved = candidates[0].slice(0, parts.length);
+        for (let i = 3; i <= resolved.length && embeddedServers.size; i++) {
+            if (embeddedServers.has(resolved.slice(0, i).join("__"))) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+        const prefix = resolved.join("__");
         if (groups.has(prefix)) return groups.get(prefix);
         const label = "tools." + prefix;
         const keys = candidates.map(path => path.slice(parts.length).join("__"));
