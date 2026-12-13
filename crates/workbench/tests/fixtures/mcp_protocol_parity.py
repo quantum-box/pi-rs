@@ -123,8 +123,8 @@ def run_cli(cli, root, entries):
 
 
 def assert_case(reports, name, observed, expected, connected):
-    assert observed == expected, (name, observed, expected)
     report = reports[name]
+    assert observed == expected, (name, observed, expected, report)
     assert report["state"] == ("connected" if connected else "failed"), report
     assert report["tools"] == (["hello"] if connected else []), report
 
@@ -389,7 +389,12 @@ def check_http(cli, root):
         def log_message(self, *_args):
             pass
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    class ProtocolServer(http.server.ThreadingHTTPServer):
+        # All cases now connect concurrently. Leave room for follow-up requests
+        # while the server thread dispatches the initial burst (Python default: 5).
+        request_queue_size = max(64, 2 * len(cases))
+
+    with ProtocolServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

@@ -81,6 +81,18 @@ fn mcp_cli_input_hook_runs_before_first_prompt_wait() {
     run_fixture("handled-cli");
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_rpc_thinking_change_is_committed_during_input_hook() {
+    run_fixture("live-thinking-prompt");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_rpc_thinking_change_is_committed_during_extension_input_hook() {
+    run_fixture("live-thinking-extension");
+}
+
 #[test]
 fn mcp_disabling_pending_startup_withdraws_prompt_and_codemode() {
     run_fixture("disable");

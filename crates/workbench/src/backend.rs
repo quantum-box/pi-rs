@@ -1828,7 +1828,12 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
+                                        if let Some(input) = agent
+                                            .prepare_extension_user_input_with_live_model(
+                                                session, input, &cancel, &mut observer,
+                                            )
+                                            .await?
+                                        {
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
@@ -1866,7 +1871,10 @@ async fn run_worker(
                         let prepared = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = runtime.registry.prepare_input(event, &states) => result?,
+                            result = session.wait_with_live_model(
+                                &mut observer,
+                                runtime.registry.prepare_input(event, &states),
+                            ) => result?,
                         };
                         let Some(prepared) = prepared else {
                             return Ok(());

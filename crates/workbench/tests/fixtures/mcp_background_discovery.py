@@ -185,10 +185,10 @@ def configure(root, exposure="codemode", mode="ok", overrides=None, extra_server
     (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
 
 
-def command(cli, root, endpoint):
+def command(cli, root, endpoint, provider="ollama", model="fixture"):
     return [
         cli, "--agent-dir", str(root), "--no-trust", "--offline",
-        "--provider", "ollama", "--model", "fixture", "--endpoint", endpoint,
+        "--provider", provider, "--model", model, "--endpoint", endpoint,
     ]
 
 
@@ -623,9 +623,11 @@ def input_extension(root):
 import json
 from pathlib import Path
 import sys
+import time
 
 request = json.load(sys.stdin)
 kind = request["type"]
+path = Path(__file__)
 if kind == "describe":
     result = {"id": "startup-input", "dependencies": [], "tools": [],
               "commands": ["ask"], "command_effects": True, "input_hook": True}
@@ -633,11 +635,23 @@ elif kind == "command_effects":
     result = {"actions": [{"type": "send_user_message",
                            "message": {"content": request["arguments"]}}]}
 elif kind == "input":
-    if request["event"]["text"] == "handled":
-        Path(__file__).with_suffix(".handled").touch()
+    text = request["event"]["text"]
+    if text == "handled":
+        path.with_suffix(".handled").touch()
         result = {"action": "handled"}
     else:
-        result = {"action": "continue"}
+        with path.with_suffix(".continued").open("a") as calls:
+            print(json.dumps(text), file=calls)
+        if text == "hold input":
+            release = path.with_name("release-input")
+            deadline = time.monotonic() + 20
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("input hook was not released")
+                time.sleep(0.01)
+            result = {"action": "transform", "text": "transformed input"}
+        else:
+            result = {"action": "continue"}
 elif kind in ("before_request", "context"):
     result = request["request"]
 else:
@@ -707,6 +721,7 @@ def check_handled_input(cli, scenario):
                             worker.send(type="prompt", content=prompt)
                             worker.expect("agent_started")
 
+                    wait_for(root / "input.continued", 3)
                     assert not first_request.wait(0.5), requests
                     (root / "release").touch()
                     if cli_prompt:
@@ -735,6 +750,70 @@ def check_handled_input(cli, scenario):
                         process.wait()
                     if worker is not None:
                         worker.reader.join()
+
+
+def check_live_thinking_during_input(cli, via_command):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct", mode="list")
+        extension = input_extension(root)
+        with model_fixture(root) as (endpoint, requests, first_request, _, _):
+            (root / "models.json").write_text(json.dumps({"providers": {"fixture": {
+                "api": "openai-completions", "baseUrl": endpoint, "apiKey": "loopback-fixture",
+                "models": [{"id": "fixture-thinking", "reasoning": True,
+                            "thinkingLevelMap": {"low": "low", "high": "high"}}],
+            }}}))
+            args = command(cli, root, endpoint, provider="fixture", model="fixture-thinking") + [
+                "--session", str(root / "session.jsonl"), "--mode", "rpc",
+                "--thinking", "low", "--extension", str(extension),
+            ]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            ) as process:
+                worker = Worker(process)
+                try:
+                    worker.send(type="get_commands", id="ready")
+                    assert worker.expect("response", lambda event: event.get("id") == "ready")["success"]
+                    wait_for(root / "gated", 8)
+
+                    prompt = "/ask hold input" if via_command else "hold input"
+                    worker.send(type="prompt", id="first", message=prompt)
+                    wait_for(root / "input.continued", 5)
+                    worker.send(type="set_thinking_level", id="thinking", level="high")
+                    worker.expect("entry_appended", lambda event: (
+                        event["entry"]["type"] == "thinking_level_change"
+                        and event["entry"]["thinkingLevel"] == "high"
+                    ))
+                    reply = worker.expect("response", lambda event: event.get("id") == "thinking")
+                    assert reply["success"], reply
+                    assert not first_request.is_set(), requests
+
+                    (root / "release-input").touch()
+                    (root / "release").touch()
+                    reply = worker.expect("response", lambda event: event.get("id") == "first")
+                    assert reply["success"], reply
+                    assert reply["data"]["disposition"] == ("handled" if via_command else "started"), reply
+                    assert not worker.expect("agent_settled")["aborted"]
+                    worker.send(type="shutdown", id="stop")
+                    assert worker.expect("response", lambda event: event.get("id") == "stop")["success"]
+                    assert process.wait(timeout=5) == 0
+
+                    assert len(requests) == 1, requests
+                    released, request = requests[0]
+                    assert released and "mcp__slow__hello" in offered(request), request
+                    assert request["reasoning_effort"] == "high", request
+                    users = [message["content"] for message in request["messages"]
+                             if message["role"] == "user"]
+                    assert users == ["transformed input"], request
+                    assert (root / "input.continued").read_text().splitlines() == [json.dumps("hold input")]
+                finally:
+                    (root / "release-input").touch()
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    worker.reader.join()
 
 
 def assert_failure_detail(detail, after_reconnect=False):
@@ -975,5 +1054,7 @@ if __name__ == "__main__":
             check_late_first_prompt(cli)
         elif scenario.startswith("handled-"):
             check_handled_input(cli, scenario)
+        elif scenario in ("live-thinking-prompt", "live-thinking-extension"):
+            check_live_thinking_during_input(cli, via_command=scenario == "live-thinking-extension")
         else:
             check(cli, scenario)
