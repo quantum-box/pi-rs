@@ -58,13 +58,17 @@ pub(super) fn run(
             eprintln!("{warning}");
         }
     }
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let (sender, receiver) = mpsc::channel();
+    let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+    let input_count = accepted.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
         loop {
             match read_rpc_line(&mut input) {
                 Ok(Some(line)) => {
+                    input_count.fetch_add(1, Ordering::Release);
                     if sender.send(Ok(line)).is_err() {
                         break;
                     }
@@ -96,6 +100,8 @@ pub(super) fn run(
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
     let mut transition: Option<(Value, mpsc::Receiver<Result<Cli>>)> = None;
     let mut deferred = std::collections::VecDeque::<Value>::new();
+    let mut received = 0usize;
+    let mut startup_boundary = 0usize;
     let mut stream = super::rpc_events::Stream::default();
     'run: loop {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -107,7 +113,10 @@ pub(super) fn run(
         // Drain accepted input before committing a completed transition. This
         // gives abort/shutdown priority over prompts queued while it was pending.
         if transition.is_some() {
-            while let Ok(line) = receiver.try_recv() {
+            let boundary = accepted.load(Ordering::Acquire);
+            while received < boundary {
+                let Ok(line) = receiver.recv() else { break; };
+                received += 1;
                 let request = match parse_request(&line?) {
                     Ok(request) => request,
                     Err(error) => {
@@ -154,7 +163,7 @@ pub(super) fn run(
                     if request["type"] == "new_session" {
                         finish_new_session(&mut next, request["parentSession"].as_str().filter(|path| !path.is_empty()))?;
                     }
-                    let replaced = Worker::transition(&mut worker, &next, reason)?;
+                    let replaced = Worker::transition_rpc(&mut worker, &args, &next, reason)?;
                     let prior = std::mem::replace(&mut args, next);
                     if replaced {
                         previous = Some(Box::new(prior));
@@ -183,6 +192,7 @@ pub(super) fn run(
                 Err(mpsc::TryRecvError::Empty) => index += 1,
             }
         }
+        let starting = pending_start.is_some();
         if let Some(active) = &mut worker {
             if mode_worker_pid != Some(active.child.id()) {
                 if let Ok(session) = Session::snapshot(&args.session) {
@@ -353,6 +363,13 @@ pub(super) fn run(
                 }
             }
         }
+        // The ready event and stdin travel on different channels. Inspect
+        // commands already accepted at readiness for an abort, but do not
+        // let new input keep the deferred queue waiting indefinitely.
+        if starting && pending_start.is_none() && !deferred.is_empty() {
+            startup_boundary = accepted.load(Ordering::Acquire);
+        }
+        let drain_startup_input = received < startup_boundary;
         if pending_aborts.is_empty()
             && let Some(request) = pending_shutdown.take()
         {
@@ -375,7 +392,7 @@ pub(super) fn run(
         {
             deferred.push_front(pending_thinking.take().expect("pending thinking").request);
         }
-        let from_deferred = transition.is_none()
+        let from_deferred = !drain_startup_input && transition.is_none()
             && pending_start.is_none()
             && pending_thinking.is_none()
             && !pending_modes.iter().any(|pending| !pending.applied)
@@ -388,7 +405,10 @@ pub(super) fn run(
             deferred.pop_front().expect("deferred request")
         } else {
             let line = match receiver.recv_timeout(Duration::from_millis(20)) {
-                Ok(line) => line?,
+                Ok(line) => {
+                    received += 1;
+                    line?
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
@@ -429,7 +449,7 @@ pub(super) fn run(
             )?;
             continue;
         }
-        if pending_start.is_some() && matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
+        if (pending_start.is_some() || drain_startup_input) && matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
             cancel_startup_operations(&mut deferred, response)?;
         }
         if transition.is_none()
@@ -853,8 +873,8 @@ pub(super) fn run(
                 if data.as_ref().is_some_and(|data| data["cancelled"] == true) {
                     return Ok(data);
                 }
-                if previous.is_some() {
-                    replaced = Worker::transition(&mut worker, &args, pi_rs::SessionStartReason::Fork)?;
+                if let Some(prior) = &previous {
+                    replaced = Worker::transition_rpc(&mut worker, prior, &args, pi_rs::SessionStartReason::Fork)?;
                 }
                 Ok(data)
             });

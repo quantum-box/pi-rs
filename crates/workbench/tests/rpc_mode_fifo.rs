@@ -42,8 +42,11 @@ impl Rpc {
         if no_session {
             command.arg("--no-session");
         }
+        if !extra.contains(&"--trust") {
+            command.arg("--no-trust");
+        }
         let mut child = command
-            .args(["--no-trust", "--mode", "rpc"])
+            .args(["--mode", "rpc"])
             .args((!mcp).then_some("--no-mcp"))
             .args(extra)
             .stdin(Stdio::piped())
@@ -2315,6 +2318,83 @@ else:
 
 #[cfg(unix)]
 #[test]
+fn rpc_worker_start_finds_extensions_only_in_the_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("destination");
+    let extensions = project.join(".pi/extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    let source = root.path().join("source.jsonl");
+    let target = root.path().join("target.jsonl");
+    for (path, workspace) in [(&source, root.path()), (&target, project.as_path())] {
+        pi_rs::Session::open(path)
+            .unwrap()
+            .set_working_directory(workspace)
+            .unwrap();
+    }
+    let extension = extensions.join("marker");
+    std::fs::write(&extension,r#"#!/usr/bin/env python3
+import json, sys
+if '--pi-rs-extension-v1' in sys.argv:
+    request = json.load(sys.stdin)
+    result = dict(id='marker',dependencies=[],tools=[],commands=[],lifecycle_hook=True,
+                  session_lifecycle_hook=True,lifecycle_host_calls=True) if request['type']=='describe' else None
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    event=json.loads(sys.stdin.readline())['request']['event']
+    if event['type']=='session_start':
+        assert event['reason']=='resume' and event['previousSessionFile'].endswith('source.jsonl')
+        print(json.dumps({'type':'append_entry','entry':{'customType':'destination','data':True}}),flush=True)
+        assert json.loads(sys.stdin.readline())=={'Ok':None}
+    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut rpc = Rpc::start_inner(
+        root.path(),
+        false,
+        &[
+            "--trust",
+            "--offline",
+            "--no-skills",
+            "--session",
+            source.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"switch_session","sessionPath":target,"id":"switch"}));
+    rpc.send(json!({"type":"get_entries","id":"entries"}));
+    let mut markers = Vec::new();
+    let mut switched = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "extension_error", "{event}");
+        if event["type"] == "entry_appended" && event["entry"]["customType"] == "destination" {
+            markers.push(event["entry"].clone());
+        }
+        if event["id"] == "switch" {
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(markers.len(), 1);
+            switched = true;
+        }
+        if event["id"] == "entries" {
+            assert!(switched);
+            assert_eq!(markers.len(), 1);
+            assert!(
+                event["data"]["entries"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&markers[0]),
+                "{event}"
+            );
+            break;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2344,11 +2424,16 @@ elif kind == 'discover_resources':
 if (root / 'hold').exists():
     stage = (root / 'hold').read_text()
     if stage == kind and (kind == 'discover_resources' or request['event']['type'] == 'session_start'):
-        (root / 'waiting').touch()
-        deadline = time.monotonic() + 35
-        while not (root / 'release').exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
+        if kind == 'lifecycle':
+            # Deterministically remove the destination from its original path
+            # before discovery takes a fresh snapshot. Keep the journal intact.
+            (root / 'target.jsonl').rename(root / 'moved.jsonl')
+        else:
+            (root / 'waiting').touch()
+            deadline = time.monotonic() + 35
+            while not (root / 'release').exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
 print(json.dumps({'version':1,'response':{'Ok':result}}))
 "#).unwrap();
         std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2372,30 +2457,30 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         };
         std::fs::write(root.path().join("hold"), hook).unwrap();
         rpc.send(json!({"type":"switch_session","sessionPath":target,"id":"replace"}));
-        wait_for_callback_file(root.path(), hook, "waiting", Duration::from_secs(30));
-
-        // An initial hook runs without owning the writer. Holding it while
-        // discovery reopens the journal makes the worker fail before ready.
-        let held = fail_start.then(|| pi_rs::Session::open_existing(&target).unwrap());
-        rpc.send(json!({"type":"get_state","id":"queued","includeNative":true}));
-        rpc.send(json!({"type":"prompt","id":"cancelled","message":"must not run"}));
-        rpc.send(json!({"type":"abort","id":"abort"}));
-        let mut cancelled = false;
-        loop {
-            let event = rpc.next();
-            assert_ne!(event["id"], "replace", "{event}");
-            assert_ne!(event["id"], "queued", "{event}");
-            if event["id"] == "cancelled" {
-                assert_eq!(event["success"], false, "{event}");
-                cancelled = true;
-            }
-            if event["id"] == "abort" {
-                assert_eq!(event["success"], true, "{event}");
-                assert!(cancelled);
-                break;
-            }
+        if !fail_start {
+            wait_for_callback_file(root.path(), hook, "waiting", Duration::from_secs(30));
         }
-        std::fs::write(root.path().join("release"), "").unwrap();
+        rpc.send(json!({"type":"get_state","id":"queued","includeNative":true}));
+        if !fail_start {
+            rpc.send(json!({"type":"prompt","id":"cancelled","message":"must not run"}));
+            rpc.send(json!({"type":"abort","id":"abort"}));
+            let mut cancelled = false;
+            loop {
+                let event = rpc.next();
+                assert_ne!(event["id"], "replace", "{event}");
+                assert_ne!(event["id"], "queued", "{event}");
+                if event["id"] == "cancelled" {
+                    assert_eq!(event["success"], false, "{event}");
+                    cancelled = true;
+                }
+                if event["id"] == "abort" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert!(cancelled);
+                    break;
+                }
+            }
+            std::fs::write(root.path().join("release"), "").unwrap();
+        }
         let mut replaced = false;
         loop {
             let event = rpc.next();
@@ -2411,7 +2496,9 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 break;
             }
         }
-        drop(held);
+        if fail_start {
+            assert!(root.path().join("moved.jsonl").is_file());
+        }
         rpc.send(json!({"type":"get_state","id":"current","includeNative":true}));
         loop {
             let event = rpc.next();

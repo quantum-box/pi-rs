@@ -856,20 +856,38 @@ impl Worker {
         slot: &'a mut Option<Self>,
         args: &Cli,
     ) -> Result<Option<&'a mut Self>> {
-        if slot.is_none() {
-            let explicit = args
-                .extensions
-                .iter()
-                .any(|extension| !super::resource_paths::named_extension(extension));
-            if explicit
-                || !super::resources::Resources::load(args)?
-                    .extensions
-                    .is_empty()
-            {
-                *slot = Some(Self::start(args, &["serve"])?);
-            }
+        if slot.is_none() && Self::has_extensions(args)? {
+            *slot = Some(Self::start(args, &["serve"])?);
         }
         Ok(slot.as_mut())
+    }
+
+    fn has_extensions(args: &Cli) -> Result<bool> {
+        let explicit = args
+            .extensions
+            .iter()
+            .any(|extension| !super::resource_paths::named_extension(extension));
+        Ok(explicit || !super::resources::Resources::load(args)?.extensions.is_empty())
+    }
+
+    pub(super) fn transition_rpc(
+        slot: &mut Option<Self>,
+        previous: &Cli,
+        next: &Cli,
+        reason: SessionStartReason,
+    ) -> Result<bool> {
+        // A switch can enter a workspace with its own extensions even though
+        // no worker was needed in the source workspace.
+        if slot.is_none() && previous.session != next.session && Self::has_extensions(next)? {
+            *slot = Some(Self::start_with_transition(
+                next,
+                &["serve"],
+                Some((reason, Some(previous.session.clone()))),
+                None,
+            )?);
+            return Ok(true);
+        }
+        Self::transition(slot, next, reason)
     }
 
     pub(super) fn request_share_context(slot: &mut Option<Self>, args: &Cli) -> Result<uuid::Uuid> {
