@@ -957,7 +957,7 @@ impl Profiles {
         Ok(profiles)
     }
 
-    fn add_llama_router(
+    pub(super) fn add_llama_router(
         &mut self,
         configured: Option<(reqwest::Url, Option<Credential>)>,
     ) -> Result<()> {
