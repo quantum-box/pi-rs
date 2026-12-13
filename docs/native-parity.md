@@ -7006,13 +7006,15 @@ access to scoped startup and idle input callbacks through their session owner.
 Terminal and RPC workers also expose both operations to `session_start`
 callbacks. When RPC has configured extensions, it starts their worker before
 the first session read. Each request uses the current branch, and a write
-holds the journal lock only while the worker commits it. RPC publishes the new `entry_appended`
-event before acknowledging the append. When RPC replaces a worker for
-`new_session`, `switch_session`, `fork` or `clone`, it delivers those startup
-entries and releases the resource discovery writer before the command
-succeeds and before a following session read. If the replacement exits
-during startup, RPC restores the previous selection and rejects buffered
-requests. Aborting during startup cancels buffered prompts and compactions.
+holds the journal lock only while the worker commits it. When RPC replaces a
+worker for `new_session`, `switch_session`, `fork` or `clone`, it publishes the
+destination's startup `entry_appended` events in order after resource
+discovery releases its journal writer. The events precede the command
+response and the next session read. If startup fails, RPC restores the
+previous selection, suppresses those events and rejects destination
+requests accepted through the failure boundary.
+Aborting during startup cancels accepted prompts and compactions waiting for
+dispatch, including those still in the stdin queue at readiness.
 Existing terminal UI actions remain available. Managed journals stay with their host. Persistent workers do not
 offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered

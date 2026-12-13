@@ -402,6 +402,7 @@ impl Worker {
             LIVE_CONTROLS_ENV,
             serde_json::to_string(&args.settings.live_controls())?,
         );
+        let rpc_replacement = rpc_phase.is_some() && transition.is_some();
         if let Some(transition) = transition {
             command.env(SESSION_TRANSITION_ENV, serde_json::to_string(&transition)?);
         }
@@ -580,10 +581,32 @@ impl Worker {
         let errors = sender.clone();
         let readers = vec![
             std::thread::spawn(move || {
+                // These events describe the destination journal. Publish them
+                // only after the replacement finishes starting. Keep UI and
+                // diagnostics live so startup callbacks can still progress.
+                let mut startup_events = rpc_replacement.then(Vec::new);
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
-                    if let Ok(event) = serde_json::from_str(&line) {
-                        let _ = sender.send(event);
+                    let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if event["type"] == "worker_session_started" {
+                        for pending in startup_events.take().into_iter().flatten() {
+                            if sender.send(pending).is_err() {
+                                return;
+                            }
+                        }
+                    } else if let Some(pending) = &mut startup_events
+                        && matches!(
+                            event["type"].as_str(),
+                            Some("record" | "entry_appended" | "session_info_changed")
+                        )
+                    {
+                        pending.push(event);
+                        continue;
+                    }
+                    if sender.send(event).is_err() {
+                        break;
                     }
                 }
             }),
@@ -867,7 +890,10 @@ impl Worker {
             .extensions
             .iter()
             .any(|extension| !super::resource_paths::named_extension(extension));
-        Ok(explicit || !super::resources::Resources::load(args)?.extensions.is_empty())
+        Ok(explicit
+            || !super::resources::Resources::load(args)?
+                .extensions
+                .is_empty())
     }
 
     pub(super) fn transition_rpc(

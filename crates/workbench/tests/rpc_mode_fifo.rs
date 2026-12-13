@@ -2338,14 +2338,24 @@ import json, sys
 if '--pi-rs-extension-v1' in sys.argv:
     request = json.load(sys.stdin)
     result = dict(id='marker',dependencies=[],tools=[],commands=[],lifecycle_hook=True,
-                  session_lifecycle_hook=True,lifecycle_host_calls=True) if request['type']=='describe' else None
+                  session_lifecycle_hook=True,lifecycle_host_calls=True,
+                  dynamic_tool_registration_v1=True) if request['type']=='describe' else None
     print(json.dumps({'version':1,'response':{'Ok':result}}))
 else:
-    event=json.loads(sys.stdin.readline())['request']['event']
+    frame = json.loads(sys.stdin.readline())
+    def call(**data):
+        print(json.dumps(data), flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok': None}
+    event = frame['request']['event']
     if event['type']=='session_start':
         assert event['reason']=='resume' and event['previousSessionFile'].endswith('source.jsonl')
-        print(json.dumps({'type':'append_entry','entry':{'customType':'destination','data':True}}),flush=True)
-        assert json.loads(sys.stdin.readline())=={'Ok':None}
+        assert frame['has_custom_entries'] and frame['has_tool_registration']
+        call(type='append_entry',entry={'customType':'destination','data':1})
+        call(type='register_tool',tool={
+            'spec':{'name':'destination_echo','description':'Fixture tool','parameters':{'type':'object'}},
+            'execution':'sequential',
+        })
+        call(type='append_entry',entry={'customType':'destination','data':2})
     print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
 "#).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2372,19 +2382,20 @@ else:
         }
         if event["id"] == "switch" {
             assert_eq!(event["success"], true, "{event}");
-            assert_eq!(markers.len(), 1);
+            let values: Vec<_> = markers.iter().map(|entry| entry["data"].clone()).collect();
+            assert_eq!(values, vec![json!(1), json!(2)]);
             switched = true;
         }
         if event["id"] == "entries" {
             assert!(switched);
-            assert_eq!(markers.len(), 1);
-            assert!(
-                event["data"]["entries"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&markers[0]),
-                "{event}"
-            );
+            let entries: Vec<_> = event["data"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["customType"] == "destination")
+                .cloned()
+                .collect();
+            assert_eq!(entries, markers);
             break;
         }
     }
@@ -2413,28 +2424,38 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         std::fs::write(&extension, r#"#!/usr/bin/env python3
 import json, pathlib, sys, time
 root = pathlib.Path(__file__).parent
-request = json.load(sys.stdin)
-kind = request["type"]
-result = None
-if kind == 'describe':
-    result = dict(id="gate", dependencies=[], commands=[], tools=[],
-                  lifecycle_hook=True, session_lifecycle_hook=True, resource_discovery_hook=True)
-elif kind == 'discover_resources':
-    result = dict(skillPaths=[], promptPaths=[], themePaths=[])
-if (root / 'hold').exists():
-    stage = (root / 'hold').read_text()
-    if stage == kind and (kind == 'discover_resources' or request['event']['type'] == 'session_start'):
-        if kind == 'lifecycle':
-            # Deterministically remove the destination from its original path
-            # before discovery takes a fresh snapshot. Keep the journal intact.
-            (root / 'target.jsonl').rename(root / 'moved.jsonl')
-        else:
-            (root / 'waiting').touch()
-            deadline = time.monotonic() + 35
-            while not (root / 'release').exists():
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
-print(json.dumps({'version':1,'response':{'Ok':result}}))
+
+def wait_for_release():
+    (root / 'waiting').touch()
+    deadline = time.monotonic() + 10
+    while not (root / 'release').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+stage = (root / 'hold').read_text() if (root / 'hold').exists() else None
+if '--pi-rs-extension-v2' in sys.argv:
+    frame = json.loads(sys.stdin.readline())
+    event = frame['request']['event']
+    if stage == 'lifecycle' and event['type'] == 'session_start' and event['reason'] == 'resume':
+        entry = {'customType':'failed-start', 'data':'committed to destination'}
+        print(json.dumps({'type':'append_entry','entry':entry}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+        wait_for_release()
+        # Fail after the append and before discovery takes its fresh snapshot.
+        (root / 'target.jsonl').rename(root / 'moved.jsonl')
+    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+else:
+    request = json.load(sys.stdin)
+    kind = request['type']
+    result = None
+    if kind == 'describe':
+        result = dict(id='gate', dependencies=[], commands=[], tools=[], lifecycle_hook=True,
+                      session_lifecycle_hook=True, lifecycle_host_calls=True, resource_discovery_hook=True)
+    elif kind == 'discover_resources':
+        result = dict(skillPaths=[], promptPaths=[], themePaths=[])
+        if stage == kind:
+            wait_for_release()
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
 "#).unwrap();
         std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut rpc = Rpc::start_inner(
@@ -2449,7 +2470,13 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             ],
         );
         rpc.send(json!({"type":"get_entries","id":"initial"}));
-        while rpc.next()["id"] != "initial" {}
+        let initial_entries = loop {
+            let event = rpc.next();
+            if event["id"] == "initial" {
+                assert_eq!(event["success"], true, "{event}");
+                break event["data"]["entries"].clone();
+            }
+        };
         let hook = if fail_start {
             "lifecycle"
         } else {
@@ -2457,11 +2484,26 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         };
         std::fs::write(root.path().join("hold"), hook).unwrap();
         rpc.send(json!({"type":"switch_session","sessionPath":target,"id":"replace"}));
-        if !fail_start {
-            wait_for_callback_file(root.path(), hook, "waiting", Duration::from_secs(30));
-        }
+        wait_for_callback_file(root.path(), hook, "waiting", Duration::from_secs(30));
         rpc.send(json!({"type":"get_state","id":"queued","includeNative":true}));
-        if !fail_start {
+        if fail_start {
+            rpc.send(json!({"type":"set_session_name","id":"write","name":"destination only"}));
+            // This acknowledgement confirms the preceding commands were
+            // received while startup was still pending.
+            rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+            loop {
+                let event = rpc.next();
+                assert_ne!(event["type"], "entry_appended", "{event}");
+                assert_ne!(event["type"], "record", "{event}");
+                assert_ne!(event["id"], "replace", "{event}");
+                assert_ne!(event["id"], "queued", "{event}");
+                assert_ne!(event["id"], "write", "{event}");
+                if event["id"] == "barrier" {
+                    assert_eq!(event["success"], true, "{event}");
+                    break;
+                }
+            }
+        } else {
             rpc.send(json!({"type":"prompt","id":"cancelled","message":"must not run"}));
             rpc.send(json!({"type":"abort","id":"abort"}));
             let mut cancelled = false;
@@ -2479,13 +2521,18 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                     break;
                 }
             }
-            std::fs::write(root.path().join("release"), "").unwrap();
         }
+        std::fs::write(root.path().join("release"), "").unwrap();
         let mut replaced = false;
+        let mut read_replied = false;
         loop {
             let event = rpc.next();
             assert_ne!(event["type"], "worker_session_started", "{event}");
             assert_ne!(event["type"], "agent_start", "{event}");
+            if fail_start {
+                assert_ne!(event["type"], "entry_appended", "{event}");
+                assert_ne!(event["type"], "record", "{event}");
+            }
             if event["id"] == "replace" {
                 assert_eq!(event["success"], !fail_start, "{event}");
                 replaced = true;
@@ -2493,11 +2540,34 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             if event["id"] == "queued" {
                 assert!(replaced);
                 assert_eq!(event["success"], !fail_start, "{event}");
+                if !fail_start {
+                    break;
+                }
+                read_replied = true;
+            }
+            if event["id"] == "write" {
+                assert!(replaced && read_replied, "{event}");
+                assert_eq!(event["success"], false, "{event}");
+                assert_eq!(event["error"], "session startup failed", "{event}");
                 break;
             }
         }
         if fail_start {
-            assert!(root.path().join("moved.jsonl").is_file());
+            let moved = pi_rs::Session::snapshot(root.path().join("moved.jsonl")).unwrap();
+            assert!(moved.branch().iter().any(|record| matches!(
+                &record.event,
+                pi_rs::Event::CustomEntry { entry } if entry.custom_type == "failed-start"
+            )));
+            rpc.send(json!({"type":"get_entries","id":"source-entries"}));
+            loop {
+                let event = rpc.next();
+                assert_ne!(event["type"], "entry_appended", "{event}");
+                if event["id"] == "source-entries" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(event["data"]["entries"], initial_entries);
+                    break;
+                }
+            }
         }
         rpc.send(json!({"type":"get_state","id":"current","includeNative":true}));
         loop {
