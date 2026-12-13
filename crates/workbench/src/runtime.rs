@@ -433,7 +433,7 @@ impl Runtime {
     }
 
     async fn sync_mcp_startups(&mut self) -> Result<()> {
-        if let Some(update) = self.catalog.publish_startups(&self.registry).await? {
+        if let Some(update) = self.catalog.publish_startups(&self.registry, false).await? {
             self.registry = update.registry;
             if let Some(prompt) = update.system_prompt {
                 self.system_prompt = prompt;
@@ -1759,25 +1759,38 @@ impl LiveMcpCatalog {
         )
     }
 
-    async fn publish_startups(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
+    async fn publish_startups(
+        &self,
+        current: &Registry,
+        include_published: bool,
+    ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
         self.retire_changed_servers(&previous, &self.declared_configs(current));
-        self.publish_ready_startups(current, &previous, None)
+        self.publish_ready_startups(current, &previous, None, include_published)
     }
 
-    // The caller holds the refresh mutex. This only adopts completed attempts.
+    // The caller holds the refresh mutex. Only completed attempts are adopted.
     fn publish_ready_startups(
         &self,
         current: &Registry,
         previous: &McpCatalogState,
         namespace: Option<&PendingToolNamespace>,
+        include_published: bool,
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let mut ready = PendingMcpConnections {
             catalog: self,
             servers: self.take_ready_startups(current, namespace),
         };
-        if ready.servers.is_empty() {
+        // Codemode can adopt an attempt without updating the turn's dispatch registry.
+        let newer_startup_catalog = include_published
+            && previous.servers.iter().any(|server| {
+                let extension: Arc<dyn Extension> = server.clone();
+                server.startup_namespace().is_some()
+                    && !server.is_retired()
+                    && !current.contains_extension_instance(&extension)
+            });
+        if ready.servers.is_empty() && !newer_startup_catalog {
             return Ok(None);
         }
         let servers = previous
@@ -1816,7 +1829,7 @@ impl LiveMcpCatalog {
                     && previous.declarations.get(name) == declarations.get(name)
             });
         if publish {
-            self.publish_ready_startups(current, &previous, Some(namespace))
+            self.publish_ready_startups(current, &previous, Some(namespace), false)
                 .map_err(|error| error.to_string())?;
         }
         self.published_tool_namespace(current, namespace)
@@ -2059,10 +2072,18 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     }
 
     fn refreshes_before_call(&self, current: &Registry, name: &str) -> bool {
-        let reaches_catalog = match name {
+        match name {
             "codemode" => {
-                current.tool_reaches_tools(name) && !current.tool_resolves_pending_namespaces(name)
+                current.tool_reaches_tools(name)
+                    && !current.tool_resolves_pending_namespaces(name)
+                    && !self
+                        .startups
+                        .lock()
+                        .expect("MCP startups")
+                        .pending
+                        .is_empty()
             }
+            // An earlier call in the same reply may publish tools before search starts.
             "tool_search" => {
                 self.builtin_tool_search
                     && current
@@ -2070,14 +2091,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
                         .is_some_and(|tool| tool.extension_id == "tool-search")
             }
             _ => false,
-        };
-        reaches_catalog
-            && !self
-                .startups
-                .lock()
-                .expect("MCP startups")
-                .pending
-                .is_empty()
+        }
     }
 
     async fn refresh_before_call(
@@ -2096,7 +2110,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         }
         self.wait_for_startups(current, budget.min(mcp_config::STARTUP_WAIT_LIMIT))
             .await;
-        self.publish_startups(current).await
+        self.publish_startups(current, name == "tool_search").await
     }
 }
 

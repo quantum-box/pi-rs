@@ -160,8 +160,8 @@ impl Discovery {
                 .call_pending_tool(handle, name, args, cancellation)
                 .await;
         }
-        // A dotted access has already chosen an owner. A leading underscore
-        // in the member must not become part of a neighboring server name.
+        // Dotted access and published exact names already have an owner.
+        // Compare candidate catalogs only for unresolved flat paths.
         let handle = if flat && owners.len() > 1 {
             match self.flat_owner(name, &owners, &cancellation).await {
                 Ok(handle) => handle,
@@ -311,7 +311,7 @@ impl Discovery {
         let mut schemas = self.schemas.clone();
         let mut connecting = Vec::new();
         let mut known = BTreeSet::new();
-        let mut detached_names = BTreeMap::new();
+        let mut published_owners = BTreeMap::new();
         if !self.pending.is_empty() {
             known.extend(self.documents.iter().map(|doc| doc.tool.name.clone()));
         }
@@ -337,9 +337,7 @@ impl Discovery {
                 {
                     continue;
                 }
-                if detached {
-                    detached_names.insert(tool.name.clone(), ns.name.clone());
-                }
+                published_owners.insert(tool.name.clone(), ns.name.clone());
                 if let Some(schema) = catalog.output_schemas.get(&tool.name) {
                     Arc::make_mut(&mut schemas).insert(tool.name.clone(), schema.clone());
                 }
@@ -412,7 +410,7 @@ impl Discovery {
             }
             _ => return Err("unknown discovery operation".into()),
         };
-        Ok((answer, detached_names))
+        Ok((answer, published_owners))
     }
 }
 
@@ -1229,6 +1227,63 @@ mod tests {
         "#).await;
         assert_eq!(*host.waits.lock().unwrap(), ["mcp__pi", "mcp__builtin"]);
         assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn published_exact_tool_name_takes_precedence_over_a_generated_alias() {
+        let host = Late::with_ready_tool(&["docs"], Some(("mcp--docs--v2--up_date", "builtin")));
+        host.run(
+            r#"
+            const key = "mcp__docs__v2__up_date";
+            if (await tools[key]() !== "static") throw Error("missing alias before discovery");
+            const answer = await api("docs");
+            if (!answer.includes("tools." + key)) throw Error(answer);
+            if (await tools[key]() !== "arrived") throw Error("alias shadowed discovery");
+            if (await tools["mcp--docs--v2--up_date"]() !== "static") throw Error("lost exact extension key");
+            if (!Object.isFrozen(tools)) throw Error("unfrozen tools");
+        "#,
+        )
+        .await;
+        host.run(
+            r#"
+            const key = "mcp__docs__v2__up_date";
+            if (!ALL_TOOLS.some(tool => tool.name === key)) throw Error("missing arrival");
+            if (await tools[key]() !== "arrived") throw Error("alias shadowed startup catalog");
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            vec![("mcp__docs".into(), "v2__up_date".into(), json!({})); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exact_tool_from_a_previous_script_skips_other_possible_owners() {
+        let host = Late::with_servers(&["failed", "failed__v2"]);
+        host.run(
+            r#"
+            const answer = await api("failed__v2");
+            if (!answer.includes("tools.mcp__failed__v2__lookup")) throw Error(answer);
+        "#,
+        )
+        .await;
+        host.run(
+            r#"
+            const key = "mcp__failed__v2__lookup";
+            if (!ALL_TOOLS.some(tool => tool.name === key)) throw Error("missing arrival");
+            if (await tools[key]() !== "arrived") throw Error("published tool failed");
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__failed__v2", "mcp__failed__v2"]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__failed__v2".into(), "lookup".into(), json!({}))]
+        );
     }
 
     #[tokio::test]

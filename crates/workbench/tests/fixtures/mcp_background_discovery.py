@@ -166,7 +166,7 @@ def model_fixture(root, calls=(), stdio_gates=(), follow_up_calls=()):
             thread.join()
 
 
-def configure(root, exposure="codemode", mode="ok", overrides=None, extra_servers=()):
+def configure(root, exposure="codemode", mode="ok", overrides=None, extra_servers=(), server_name="slow"):
     server = {
         "command": sys.executable,
         "args": [__file__, "--stdio", str(root), mode],
@@ -177,7 +177,7 @@ def configure(root, exposure="codemode", mode="ok", overrides=None, extra_server
         server["protocol"] = "auto"
     if overrides:
         server["toolExposure"] = overrides
-    servers = {"slow": server}
+    servers = {server_name: server}
     for name, extra_mode in extra_servers:
         server_root = root / name
         server_root.mkdir()
@@ -233,10 +233,17 @@ def check_codemode_pending(cli, scenario):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         has_docs = scenario != "codemode-unscoped"
-        doc_name = "docs__v2" if scenario == "codemode-embedded-server" else "docs"
+        embedded = scenario == "codemode-embedded-server"
+        doc_name = "docs__v2" if embedded else "docs"
+        waiting_server = "docs" if embedded else "slow"
         docs = root / doc_name
         gates = [root / "gated"]
-        configure(root, mode="list", extra_servers=[(doc_name, "list")] if has_docs else ())
+        configure(
+            root,
+            mode="list",
+            extra_servers=[(doc_name, "list")] if has_docs else (),
+            server_name=waiting_server,
+        )
         if has_docs:
             gates.append(docs / "gated")
 
@@ -256,8 +263,10 @@ const before = await Promise.race([
     pending.then(() => {{ throw Error("named operation finished before docs was released"); }}),
     api({{query: "hello"}}),
 ]);
-const waiting = before.split("\\n").find(line => line.startsWith("// not searched, still connecting:"));
-if (!waiting?.includes("mcp__{doc_name}") || !waiting.includes("mcp__slow")) throw Error(before);
+const prefix = "// not searched, still connecting: ";
+const waiting = before.split("\\n").find(line => line.startsWith(prefix));
+const connecting = waiting?.slice(prefix.length).split(";")[0].split(", ") ?? [];
+if (!connecting.includes("mcp__{doc_name}") || !connecting.includes("mcp__{waiting_server}")) throw Error(before);
 const [result] = await Promise.all([
     pending,
     tools.write({{ path: "{doc_name}/release", content: "requested from QuickJS" }}),
@@ -267,7 +276,7 @@ return {value};
             expected.append("late MCP greeting" if call_tool else f"mcp__{doc_name}__hello")
 
             # The named operation has finished installing docs before either
-            # later script starts, while slow still has no tools/list response.
+            # later script starts, while the other server still has no tools/list response.
             if scenario == "codemode-arrived":
                 follow_up.append(("codemode", {"code": '''
 const matches = await searchTools("hello");
@@ -278,15 +287,17 @@ if (!signatures.includes("mcp__docs__hello") || !signatures.includes("still conn
 return "found arrived docs";
 '''}))
                 expected.append("found arrived docs")
-            elif scenario == "codemode-embedded-server":
-                # A server that appeared mid-turn keeps its full namespace.
-                # Its embedded separator must not invent a nested server alias.
+            elif embedded:
+                # docs is still blocked and could also own the flat key.
+                # The published docs__v2 declaration already identifies its owner.
                 follow_up.append(("codemode", {"code": '''
 let rejected = false;
 try { await tools.mcp.docs.v2.Hello({}); }
 catch (err) { rejected = err instanceof TypeError; }
 if (!rejected) throw Error("accepted an invented namespace for docs__v2");
-return (await tools.mcp__docs__v2__hello({})).content[0].text;
+const key = "mcp__docs__v2__hello";
+if (ALL_TOOLS.filter(tool => tool.name === key).length !== 1) throw Error("missing or duplicate arrived tool");
+return (await tools[key]({})).content[0].text;
 '''}))
                 expected.append("late MCP greeting")
             elif scenario == "codemode-next-script":
@@ -317,7 +328,7 @@ return (await tools.mcp__docs__hello({})).content[0].text;
                         assert not any(name.startswith("mcp__") for name in offered(request)), request
                     first, second = (request for _, request in requests[:2])
                     assert "codemode" in offered(first), first
-                    assert "slow: connecting" in json.dumps(first["messages"]), first
+                    assert f"{waiting_server}: connecting" in json.dumps(first["messages"]), first
                     assert_script_results(second, 0, [
                         "calculated 1102",
                         "// not searched, still connecting:",

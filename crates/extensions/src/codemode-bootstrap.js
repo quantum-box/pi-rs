@@ -52,7 +52,7 @@
     const tools = Object.create(null);
     const aliases = new Map();
     const registered = new Map();
-    const detachedPendingNames = new Map();
+    const publishedOwners = new Map();
     // Only namespace names reach JavaScript. The Rust host retains the
     // original connection attempt across awaits, replacement and cancellation.
     const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
@@ -80,6 +80,14 @@
     };
     const flatMember = (name, member) => exposedTools[name + "__" + member];
     const flatPrefix = (name, call) => memberPath((args = {}) => call(args), key => flatMember(name, key));
+    const publishedTool = name => {
+        const owner = publishedOwners.get(name);
+        if (owner === undefined) return undefined;
+        // The catalog selected an owner. Only detached names still need the
+        // host's flat-name validation for provider-shortened keys.
+        const detached = !name.startsWith(owner + "__");
+        return flatPrefix(name, args => invoke(name, args, owner, detached));
+    };
     const pendingTool = (owner, member, flat = false) => {
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
@@ -93,7 +101,7 @@
         // Published attempts are listed at startup and still use their captured
         // pending routes for calls and namespace resolution.
         if (tool.arrived) {
-            if (tool.detached) detachedPendingNames.set(tool.name, tool.namespace);
+            publishedOwners.set(tool.name, tool.namespace);
             continue;
         }
         tools[tool.name] = (args = {}) => invoke(tool.name, args);
@@ -102,8 +110,11 @@
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
+    const generatedAliases = [];
     for (const [alias, original] of aliases) {
-        if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
+        if (alias in tools) continue;
+        tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
+        generatedAliases.push(alias);
     }
     const comparablePath = name => name.split("__").map(comparable).join("__");
     const checkEmbeddedNamespace = (parts, label, flatOwner) => {
@@ -139,8 +150,8 @@
                     return Reflect.get(object, key, receiver);
                 }
                 if (prefix === "" && pending.size) {
-                    const detachedOwner = detachedPendingNames.get(key);
-                    if (detachedOwner) return (args = {}) => invoke(key, args, detachedOwner, true);
+                    const published = publishedTool(key);
+                    if (published) return published;
                     const owner = pendingOwner(key);
                     if (owner) {
                         return pendingTool(owner, key.slice(owner.length + 2), true);
@@ -341,6 +352,15 @@
             if (flatTools === tools) flatTools = Object.assign(Object.create(null), tools);
             flatTools[key] = flatPrefix(key, tools[key]);
         }
+        // A discovered exact flat key can supersede a generated alias on the
+        // frozen view. Exact startup keys keep their original callables.
+        if (generatedAliases.length && flatTools === tools) {
+            flatTools = Object.assign(Object.create(null), tools);
+        }
+        for (const key of generatedAliases) {
+            const fallback = flatTools[key];
+            Object.defineProperty(flatTools, key, { get: () => publishedTool(key) ?? fallback });
+        }
     }
     const exposedTools = members(flatTools, identifiers, "tools", "");
     globalThis.tools = exposedTools;
@@ -348,8 +368,8 @@
     const discover = async (operation, args) => {
         const reply = JSON.parse(await __discover(operation, JSON.stringify(args)));
         if (!reply.ok) throw new Error(reply.error);
-        for (const [name, owner] of Object.entries(reply.detachedNames)) {
-            detachedPendingNames.set(name, owner);
+        for (const [name, owner] of Object.entries(reply.publishedOwners)) {
+            publishedOwners.set(name, owner);
         }
         return reply.value;
     };

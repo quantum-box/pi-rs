@@ -883,6 +883,150 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
     assert_eq!(result.unwrap().unwrap(), "done");
 }
 
+#[tokio::test]
+async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
+    use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    const REMOTE: &str = "mcp__docs__shared";
+
+    struct FixtureModel(Mutex<Option<oneshot::Sender<()>>>);
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let declares = |name| request.tools.iter().any(|tool| tool.name == name);
+            let result = |id: &str| {
+                request.messages.iter().find_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                        ..
+                    } if call_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
+                })
+            };
+            let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            };
+            let release = self.0.lock().unwrap().take();
+            let mut events = Vec::new();
+            let calls = if let Some(release) = release {
+                assert!(declares("codemode"));
+                assert!(declares("tool_search"));
+                assert!(!declares(REMOTE));
+                release.send(()).unwrap();
+                vec![
+                    call(
+                        "script",
+                        "codemode",
+                        json!({"code":r#"
+                            const declaration = await api("docs");
+                            if (!declaration.includes("mcp__docs__shared")) throw Error(declaration);
+                            text("docs published");
+                        "#}),
+                    ),
+                    call("load", "tool_search", json!({"query":"shared"})),
+                    call("repeat", "tool_search", json!({"query":"shared"})),
+                    call("guessed", REMOTE, json!({})),
+                ]
+            } else if let Some((output, is_error)) = result("actual") {
+                assert!(!is_error && output.contains("received"), "{output}");
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                let (script, is_error) = result("script").unwrap();
+                assert!(!is_error && script.contains("docs published"), "{script}");
+                for (id, expected) in [("load", json!([REMOTE])), ("repeat", json!([]))] {
+                    let (output, is_error) = result(id).unwrap();
+                    assert!(!is_error, "{output}");
+                    let output: serde_json::Value = serde_json::from_str(output).unwrap();
+                    assert_eq!(output["data"]["loaded"], expected);
+                }
+                let (output, is_error) = result("guessed").unwrap();
+                assert!(
+                    is_error && output.contains("not registered or advertised"),
+                    "{output}"
+                );
+                assert!(declares(REMOTE));
+                vec![call("actual", REMOTE, json!({}))]
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/docs", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--tools",
+        "+codemode,+tool_search",
+    ])
+    .unwrap();
+    args.workspace = workspace.path().into();
+
+    let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(json!({
+        "url":url, "oauth":false, "exposure":"codemode"
+    }))
+    .unwrap();
+    let (release, gate) = oneshot::channel();
+    let startup = mcp_config::BackgroundDiscovery::spawn("docs".into(), config.clone(), false, {
+        let args = args.clone();
+        async move {
+            gate.await.unwrap();
+            mcp_config::connect(&args, "docs", &config).await
+        }
+    });
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: true,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Mutex::new(McpStartups {
+            pending: [("docs".into(), startup)].into(),
+            ..Default::default()
+        }),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+            vec![],
+        )))
+        .unwrap();
+    let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
+    registry.set_refresher(catalog.clone());
+    let mut session =
+        SessionBuilder::new(Arc::new(FixtureModel(Mutex::new(Some(release)))), "fixture")
+            .registry(registry)
+            .system_prompt(system_prompt)
+            .in_memory()
+            .unwrap();
+    let result =
+        tokio::time::timeout(Duration::from_secs(8), session.prompt("Find the tool")).await;
+    catalog.close().await;
+    peer.abort();
+    assert_eq!(result.unwrap().unwrap(), "done");
+}
+
 #[tokio::test(start_paused = true)]
 async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failures() {
     use mcp_config::BackgroundDiscovery;

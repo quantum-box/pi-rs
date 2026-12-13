@@ -1788,6 +1788,8 @@ model's catalog. Native gives the outstanding catalog up to ten seconds
 `tool_search` or a script host that needs a complete catalog. Blank search
 queries skip this wait, using the query after extension changes. Earlier calls
 settle before this wait, and following calls run after the discovery call.
+A later `tool_search` in the same model reply can discover tools that Codemode
+published. The search results become model-callable on the next request.
 Native Codemode starts while MCP servers connect. Reading a member or
 performing a calculation does not start a wait. As in
 [Pi's discovery helpers](https://github.com/earendil-works/pi/blob/e89292e28adaaff5d033bd1e0bbc4d258d65dcc9/packages/codemode/src/discovery.ts),
@@ -1800,12 +1802,14 @@ prefix, the alias stays associated with the server that published it. After
 discovery, scripts can call it by that exact registered name.
 Disabling the built-in tool search leaves script-only and deferred tools
 available to nested calls without adding their schemas to model requests.
-Calling a pending tool waits for its server. If a flat name such as
-`mcp__docs__v2__update` can belong to both `docs` and `docs__v2`, native
+An exact tool name listed in `ALL_TOOLS` or returned by discovery calls its
+registered owner without waiting for other possible owners. It takes precedence
+over a generated alias. For an unresolved flat name such as
+`mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
 compares those two catalogs before dispatch. It requires a single exact
-declaration and rejects incomplete or ambiguous matches. Dotted members appended
-to a flat tool prefix use the same comparison. Crossing an embedded `__` in a
-server name this way requires its exact spelling and a pending connection.
+declaration and rejects incomplete or ambiguous matches. Unresolved dotted
+members appended to a flat tool prefix use the same comparison. Crossing an
+embedded `__` in a server name this way requires its exact spelling.
 Selecting a server namespace explicitly keeps that server for nested members.
 Exact namespace names take precedence over aliases. Native accepts a
 case-insensitive namespace only when it identifies one server. Calls use normal

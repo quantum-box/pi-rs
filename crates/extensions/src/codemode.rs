@@ -1043,7 +1043,6 @@ fn install_globals(
                         "description": tool.description,
                         "namespace": namespace.name,
                         "arrived": true,
-                        "detached": detached,
                     }));
                 }
             }
@@ -1259,8 +1258,8 @@ fn install_globals(
             async move {
                 let reply = match serde_json::from_str::<Vec<Value>>(&arguments) {
                     Ok(args) => match discovery.lookup(&op, &args).await {
-                        Ok((value, detached_names)) => {
-                            json!({"ok":true,"value":value,"detachedNames":detached_names})
+                        Ok((value, published_owners)) => {
+                            json!({"ok":true,"value":value,"publishedOwners":published_owners})
                         }
                         Err(error) => json!({"ok":false,"error":error}),
                     },
