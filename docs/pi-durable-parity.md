@@ -556,7 +556,9 @@ attempt. The keyed child transaction records both the request spelling and
 the resolved definition, so later catalog changes do not redirect the call.
 Native Code Mode saves the authorized namespace catalog in its startup
 snapshot. A script can call a declared member by its flat name or through
-its namespace object. An undeclared member of a connecting namespace is
+its namespace object. Member lookup also handles tool names such as `name`
+and `call` that are properties of JavaScript functions. An undeclared member
+of a connecting namespace is
 resolved through that namespace's catalog when it publishes. The journal
 keeps the first lookup deadline even across another registry update or a
 process restart. The parent can wait on both registered children and the
