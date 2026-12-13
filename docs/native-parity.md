@@ -3314,8 +3314,12 @@ has no separate default timeout, while the caller's configured tool deadline
 continues to apply. A shell that exits while descendants hold its output pipes
 returns after both pipes close or 100 ms without further output. Output from
 an active descendant resets that idle period. Unlike Pi, pi-rs also caps the
-post-exit drain at two seconds to bound continuously writing descendants. Unit and CLI fixtures cover line/byte
-limits, file recovery, Unicode boundaries, timeout output and inherited pipes.
+post-exit drain at two seconds to bound continuously writing descendants.
+Paused-clock tests exercise that cap with ready readers and with output
+backpressure. A gated real-process fixture checks post-exit output on both
+pipes, idle deadline reset, explicit timeout and process-group cleanup.
+Unit and CLI fixtures also cover line and byte limits, file recovery and
+Unicode boundaries.
 
 If a local model shell exits before its timeout while background processes
 hold the output pipes open, the diagnostic includes the shell's exit code
