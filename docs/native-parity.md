@@ -2266,10 +2266,9 @@ eligible route, and key commands remain outside this factory.
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
 Matching rows are retained when the turn completes. The bounded Markdown
-fallback preserves blank runs around recognized reference definitions between
-top-level paragraphs, including repeated labels and unused definitions. When
-comment-only blocks share the gap, the fallback preserves the same spacing
-as the normal renderer. An indented comment immediately following paragraph
+fallback preserves blank runs from a top-level paragraph to the next visible
+block, including gaps with repeated or unused reference definitions and
+comment-only blocks. An indented comment immediately following paragraph
 text retains its line break in both paths.
 Crossing the render deadline alone does not shrink that part of the transcript.
 A complete image can move to scrollback with following live text. A partially

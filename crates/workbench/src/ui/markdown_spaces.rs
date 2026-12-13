@@ -86,15 +86,25 @@ fn reference_definition_range(source: &str, range: Range<usize>) -> Range<usize>
     start..end + trailing
 }
 
-// Recover spacing between top-level paragraphs without retrying the block inventory.
-pub(super) fn reference_gap_blank_rows(
+// Bound the extra parsing needed for duplicate definitions and hidden comments
+// across all paragraph gaps in one pass, even after the frame deadline.
+pub(super) const PARAGRAPH_GAP_REPARSE_BYTES: usize = 64 * 1024;
+
+// Recover spacing from a top-level paragraph to the next visible block.
+pub(super) fn paragraph_gap_blank_rows(
     source: &str,
     gap: Range<usize>,
     definitions: &[Range<usize>],
+    next_is_list: bool,
+    remaining_reparse_bytes: &mut usize,
 ) -> Option<usize> {
     let source_gap = source.get(gap.clone())?;
     let start = source_gap.trim_start_matches([' ', '\t', '\n']);
-    if !(start.starts_with('[') || start.starts_with("<!--") && start.contains('[')) {
+    if start.is_empty() {
+        // The parser includes the paragraph's final newline in its range.
+        return Some(usize::from(!next_is_list || source_gap.contains('\n')));
+    }
+    if !(start.starts_with('[') || start.starts_with("<!--")) {
         return None;
     }
     let first = definitions.partition_point(|definition| definition.start < gap.start);
@@ -123,13 +133,13 @@ pub(super) fn reference_gap_blank_rows(
         return Some(spaces + usize::from(margin));
     }
 
-    // Parse the disjoint paragraph gap once. With all other blocks ruled out,
-    // any source outside comments and blank lines belongs to definitions.
+    // Parse each disjoint gap at most once, within the shared budget. With all
+    // other blocks ruled out, nonblank lines outside comments are definitions.
+    *remaining_reparse_bytes = remaining_reparse_bytes.checked_sub(source_gap.len())?;
     let parser = Parser::new_ext(
         source_gap,
         Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
     );
-    parser.reference_definitions().iter().next()?;
     let mut comments = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         match event {
@@ -154,13 +164,19 @@ pub(super) fn reference_gap_blank_rows(
         }
     }
     let definitions = definitions.map(|definition| definition.start - gap.start);
-    Some(verified_gap_blank_rows(source_gap, comments, definitions))
+    Some(verified_gap_blank_rows(
+        source_gap,
+        comments,
+        definitions,
+        next_is_list,
+    ))
 }
 
 fn verified_gap_blank_rows(
     source: &str,
     comments: Vec<Range<usize>>,
     definitions: impl Iterator<Item = usize>,
+    next_is_list: bool,
 ) -> usize {
     use BlockTokenKind::{Block, Definition, Space};
     const COMMENT: BlockTokenKind = Block(BlockFlavor::Html);
@@ -203,9 +219,13 @@ fn verified_gap_blank_rows(
             remaining.push(token);
         }
     }
-    // The preceding paragraph supplies its own margin when no space follows it.
-    remaining.iter().filter(|&&token| token == Space).count()
-        + usize::from(remaining.last() != Some(&Space))
+    // Only a direct paragraph-to-list transition suppresses the implicit margin.
+    let margin = match remaining.last() {
+        Some(Space) => false,
+        None => !next_is_list,
+        _ => true,
+    };
+    remaining.iter().filter(|&&token| token == Space).count() + usize::from(margin)
 }
 
 pub(super) fn strip_html_comments(html: &str) -> Cow<'_, str> {
@@ -613,6 +633,40 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paragraph_gap_reparse_respects_shared_budget() {
+        let gap = "[r]: /guide\n\n<!-- note -->\n\n";
+        let source = format!("{gap}{gap}");
+        let definition = 0..gap.find('\n').unwrap();
+        let definitions = std::slice::from_ref(&definition);
+        let mut remaining = gap.len();
+        assert_eq!(
+            paragraph_gap_blank_rows(&source, 0..gap.len(), definitions, false, &mut remaining),
+            Some(2)
+        );
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            paragraph_gap_blank_rows(
+                &source,
+                gap.len()..source.len(),
+                definitions,
+                false,
+                &mut remaining,
+            ),
+            None
+        );
+        assert_eq!(
+            paragraph_gap_blank_rows(
+                &source,
+                0..definition.end + 2,
+                definitions,
+                false,
+                &mut remaining,
+            ),
+            Some(2)
+        );
+    }
 
     #[test]
     fn inventory_rejects_excessive_block_work() {
