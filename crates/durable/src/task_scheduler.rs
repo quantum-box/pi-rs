@@ -8968,16 +8968,22 @@ impl AdmissionHandle<'_> {
     pub(crate) fn admit_namespaced_child(
         &self,
         tool: &crate::task_tool::TaskTool,
-        key: &str,
-        namespace: String,
-        name: String,
-        input: Value,
+        request: crate::async_task_tool::NamespacedChildRequest,
+        child_deadline_millis: Option<i64>,
     ) -> Result<Uuid, Error> {
-        let binding = crate::keyed_child::NamespacedBinding {
-            namespace,
-            requested: name,
+        let admission = crate::keyed_child::NamespacedAdmission {
+            binding: crate::keyed_child::NamespacedBinding {
+                namespace: request.namespace,
+                requested: request.name,
+            },
+            child_deadline_millis,
         };
-        self.admit_child(tool, ChildAdmission::Namespaced(&binding), key, input)
+        self.admit_child(
+            tool,
+            ChildAdmission::Namespaced(&admission),
+            &request.key,
+            request.input,
+        )
     }
 
     pub(crate) fn admit_sealed_child(
@@ -9078,12 +9084,14 @@ impl AdmissionHandle<'_> {
             ChildAdmission::Checkpointable | ChildAdmission::Namespaced(_) => {
                 let registry = &definitions.registry;
                 let parent_kind = parent.task.kind().ok_or(Error::Registration)?;
-                if let ChildAdmission::Namespaced(binding) = mode
+                if let ChildAdmission::Namespaced(admission) = mode
                     && (!parent.task.replay_safe()
                         || !registry
                             .entries
                             .get(parent_kind)
-                            .and_then(|entry| entry.child_namespaces.get(&binding.namespace))
+                            .and_then(|entry| {
+                                entry.child_namespaces.get(&admission.binding.namespace)
+                            })
                             .is_some_and(|namespace| {
                                 namespace.tools.iter().any(|candidate| {
                                     candidate.identity().as_ref() == Some(&tool_identity)
@@ -9135,7 +9143,7 @@ impl AdmissionHandle<'_> {
             child.input(),
             &child,
             match mode {
-                ChildAdmission::Namespaced(binding) => Some(binding.clone()),
+                ChildAdmission::Namespaced(admission) => Some(admission.clone()),
                 _ => None,
             },
         )
@@ -9229,7 +9237,7 @@ enum ChildAdmission<'a> {
     Ordinary,
     Sealed(&'a crate::async_task_tool::ToolIdentity),
     Checkpointable,
-    Namespaced(&'a crate::keyed_child::NamespacedBinding),
+    Namespaced(&'a crate::keyed_child::NamespacedAdmission),
 }
 
 impl ChildAdmission<'_> {

@@ -568,7 +568,9 @@ and `call` that are properties of JavaScript functions. An undeclared member
 of a connecting namespace is
 resolved through that namespace's catalog when it publishes. The journal
 keeps the first lookup deadline even across another registry update or a
-process restart. The parent can wait on both registered children and the
+process restart. Once a call is admitted, its execution deadline is committed
+with the child. The saved key lets Code Mode recover the child and its outcome
+even when the tool has since left the catalog. The parent can wait on both registered children and the
 catalog in one durable wait. When the script's own deadline passes, it
 takes precedence over either wake. If the namespace closes with no matching
 tool, or is still connecting at the lookup deadline, the resulting script

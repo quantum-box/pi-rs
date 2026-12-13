@@ -1287,48 +1287,15 @@ impl DurableTaskHost for Host<'_, '_> {
         &self,
         request: super::NamespacedChildRequest,
     ) -> Result<super::NamespacedChild, String> {
-        use super::NamespacedChild;
-        use crate::task_scheduler::NamespacedToolResolution;
+        self.admit_namespaced_child(request, None)
+    }
 
-        let docs = self.docs.lock().map_err(|error| error.to_string())?;
-        self.check_immediate_child_key(&docs, &request.key)?;
-        match self
-            .admission
-            .resolve_namespaced_child(
-                &request,
-                self.task.registry_wait_deadline().filter(|_| {
-                    self.task.registry_wake() == Some(crate::task::RegistryWake::Deadline)
-                }),
-            )
-            .map_err(|error| error.to_string())?
-        {
-            NamespacedToolResolution::Registered(tool) => {
-                let name = tool.spec_ref().name.clone();
-                let id = self
-                    .admission
-                    .admit_namespaced_child(
-                        &tool,
-                        &request.key,
-                        request.namespace,
-                        request.name,
-                        request.input,
-                    )
-                    .map_err(|error| error.to_string())?;
-                let call = self.record_immediate_child(id)?;
-                let call = call.with_admission_key(request.key);
-                Ok(NamespacedChild::Started { name, call })
-            }
-            NamespacedToolResolution::Pending {
-                observed,
-                until_millis,
-            } => Ok(NamespacedChild::Pending {
-                observed,
-                until_millis,
-            }),
-            NamespacedToolResolution::Unavailable(reason) => {
-                Ok(NamespacedChild::Unavailable { reason })
-            }
-        }
+    async fn start_code_mode_namespaced_child_now(
+        &self,
+        request: super::NamespacedChildRequest,
+        deadline_millis: i64,
+    ) -> Result<super::NamespacedChild, String> {
+        self.admit_namespaced_child(request, Some(deadline_millis))
     }
 
     fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
@@ -1487,12 +1454,18 @@ impl DurableTaskHost for Host<'_, '_> {
             .filter(|_| self.task.child_wait_timed_out())
     }
 
-    fn admitted_code_mode_child(&self, key: &str) -> Result<Option<AsyncTaskCall>, String> {
+    fn admitted_code_mode_child(
+        &self,
+        key: &str,
+        namespace: Option<&str>,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<Option<(AsyncTaskCall, Option<i64>)>, String> {
         let docs = self.docs.lock().map_err(|error| error.to_string())?;
-        docs.admitted_tool_child(key)?
-            .map(|id| {
+        docs.admitted_tool_child(key, namespace, name, arguments)?
+            .map(|(id, deadline)| {
                 self.record_immediate_child(id)
-                    .map(|call| call.with_admission_key(key.into()))
+                    .map(|call| (call.with_admission_key(key.into()), deadline))
             })
             .transpose()
     }
@@ -1735,6 +1708,49 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 }
 impl Host<'_, '_> {
+    fn admit_namespaced_child(
+        &self,
+        request: super::NamespacedChildRequest,
+        deadline_millis: Option<i64>,
+    ) -> Result<super::NamespacedChild, String> {
+        use super::NamespacedChild;
+        use crate::task_scheduler::NamespacedToolResolution;
+
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        self.check_immediate_child_key(&docs, &request.key)?;
+        match self
+            .admission
+            .resolve_namespaced_child(
+                &request,
+                self.task.registry_wait_deadline().filter(|_| {
+                    self.task.registry_wake() == Some(crate::task::RegistryWake::Deadline)
+                }),
+            )
+            .map_err(|error| error.to_string())?
+        {
+            NamespacedToolResolution::Registered(tool) => {
+                let name = tool.spec_ref().name.clone();
+                let key = request.key.clone();
+                let id = self
+                    .admission
+                    .admit_namespaced_child(&tool, request, deadline_millis)
+                    .map_err(|error| error.to_string())?;
+                let call = self.record_immediate_child(id)?.with_admission_key(key);
+                Ok(NamespacedChild::Started { name, call })
+            }
+            NamespacedToolResolution::Pending {
+                observed,
+                until_millis,
+            } => Ok(NamespacedChild::Pending {
+                observed,
+                until_millis,
+            }),
+            NamespacedToolResolution::Unavailable(reason) => {
+                Ok(NamespacedChild::Unavailable { reason })
+            }
+        }
+    }
+
     fn check_immediate_child_key(
         &self,
         documents: &crate::document::TaskDocuments<'_>,
