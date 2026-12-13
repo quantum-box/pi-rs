@@ -2839,7 +2839,7 @@ for line in sys.stdin:
         ));
 
         for (command, name, expected) in [
-            ("checkout_entry", json!("Earlier title"), "Earlier title"),
+            ("navigate_entry", json!("Earlier title"), "Earlier title"),
             ("fork_at_entry", Value::Null, session.as_str()),
         ] {
             let mut data = json!({"sessionId":session,"messages":[]});
