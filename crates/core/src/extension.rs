@@ -3936,7 +3936,7 @@ impl Registry {
     }
 
     pub(crate) fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
-        self.tools
+        self.tool_snapshot()
             .iter()
             .filter_map(|(name, registered)| {
                 registered
@@ -5344,6 +5344,44 @@ mod replacement_tests {
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             Outcome::Succeeded(String::new())
         }
+    }
+
+    #[test]
+    fn script_namespaces_follow_runtime_registration_and_reset() {
+        struct Namespaced;
+        #[async_trait::async_trait]
+        impl Tool for Namespaced {
+            fn spec(&self) -> ToolSpec {
+                TestTool("bridge__read").spec()
+            }
+
+            fn script_tool_namespace(&self) -> Option<String> {
+                Some("bridge".into())
+            }
+
+            async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+                Outcome::Succeeded(String::new())
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(TestExtension("bridge", "plain")))
+            .unwrap();
+        let scope = super::RegistrationScope::new(&registry, "bridge").unwrap();
+        let before = registry.script_tool_namespaces();
+        scope
+            .host(None)
+            .register_tool(Arc::new(Namespaced))
+            .unwrap();
+        drop(scope);
+        assert!(before.is_empty());
+        assert_eq!(
+            registry.script_tool_namespaces(),
+            std::collections::BTreeMap::from([("bridge__read".into(), "bridge".into())])
+        );
+        registry.clear_dynamic_tools();
+        assert!(registry.script_tool_namespaces().is_empty());
     }
 
     #[test]
