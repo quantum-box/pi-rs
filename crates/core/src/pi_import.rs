@@ -55,12 +55,47 @@ fn imported_cost(value: &Value) -> Option<serde_json::Number> {
         Value::Number(number)
             if number
                 .as_f64()
-                .is_some_and(|value| value >= 0.0 && value.is_finite()) =>
+                .is_some_and(|total| total >= 0.0 && total.is_finite()) =>
         {
             Some(number.clone())
         }
         _ => None,
     }
+}
+
+/// Price components from a Pi source entry, pending conversion validation.
+pub(crate) fn legacy_imported_completion_cost(
+    session: &crate::Session,
+    completion: &crate::Record,
+) -> Option<(u64, f64)> {
+    let parent = completion.parent?;
+    let source = session.records().get(parent.checked_sub(1)? as usize)?;
+    let Event::SourceEntry { format, entry } = &source.event else {
+        return None;
+    };
+    // A native run can follow a Pi source entry. Recover pricing only for
+    // a completion emitted as part of that entry's import conversion.
+    if format != "pi" || completion.run_id.is_some() || parent.checked_add(1) != Some(completion.id)
+    {
+        return None;
+    }
+    let usage = match (entry["type"].as_str()?, entry["message"]["role"].as_str()) {
+        ("message", Some("assistant" | "toolResult")) => &entry["message"]["usage"],
+        ("usage" | "compaction" | "branch_summary", _) => &entry["usage"],
+        _ => return None,
+    };
+    let cost = usage.get("cost")?;
+    if cost.get("total").is_some()
+        || !["input", "output", "cacheRead", "cacheWrite"]
+            .iter()
+            .any(|part| cost.get(part).is_some())
+    {
+        return None;
+    }
+    let cost = crate::UsageCostBreakdown::from_value(cost)?
+        .total()?
+        .as_f64()?;
+    Some((parent, cost))
 }
 
 fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage> {

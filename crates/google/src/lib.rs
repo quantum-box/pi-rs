@@ -1,4 +1,17 @@
-//! Native Google Gemini Generate Content and model catalog support.
+//! Native Google Gemini Generate Content, Interactions and model catalog support.
+
+mod ai_ultra;
+mod interactions;
+mod interactions_errors;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod oauth;
+
+pub use ai_ultra::{
+    AI_ULTRA_CONTEXT_WINDOW, AI_ULTRA_DEFAULT_MODEL, AI_ULTRA_MAX_IMAGES,
+    AI_ULTRA_MAX_REQUEST_BYTES, AI_ULTRA_MAX_TOKENS, AI_ULTRA_PROVIDER_ID, AI_ULTRA_PROVIDER_NAME,
+    AiUltraModel, ai_ultra_models,
+};
+pub use interactions::interactions_thinking_levels;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -45,7 +58,9 @@ pub struct Google {
     provider_retry: pi_rs_core::ProviderRetry,
     endpoint: Url,
     vertex: bool,
-    vertex_bearer: Option<HeaderValue>,
+    interactions: bool,
+    ai_ultra: bool,
+    bearer: Option<HeaderValue>,
     api_key: HeaderValue,
     provider: Arc<str>,
     replay_scope: Arc<str>,
@@ -99,7 +114,9 @@ impl Google {
             provider_retry: pi_rs_core::ProviderRetry::default(),
             endpoint,
             vertex: false,
-            vertex_bearer: None,
+            interactions: false,
+            ai_ultra: false,
+            bearer: None,
             api_key,
             provider: Arc::from("google"),
             replay_scope: Arc::from("google"),
@@ -120,9 +137,41 @@ impl Google {
         })
     }
 
+    /// Use a Google AI Ultra plan access token and the approved app's `app/version` identity.
+    /// The model catalog and Google endpoint are fixed for this provider.
+    pub fn new_ai_ultra(access_token: &str, client_identity: &str) -> Result<Self> {
+        if access_token.is_empty() || access_token.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err(Error::Config("invalid Google AI Ultra access token".into()));
+        }
+        if !client_identity
+            .split_once('/')
+            .is_some_and(|(app, version)| http_token(app) && http_token(version))
+        {
+            return Err(Error::Config(
+                "Google AI Ultra client identity must use app/version".into(),
+            ));
+        }
+        let user_agent = HeaderValue::from_str(client_identity)
+            .map_err(|_| Error::Config("invalid Google AI Ultra client identity".into()))?;
+        let mut client = Self::new(DEFAULT_ENDPOINT, access_token)?.with_interactions(true)?;
+        client.ai_ultra = true;
+        client.provider = Arc::from(AI_ULTRA_PROVIDER_ID);
+        client.replay_scope = Arc::from(AI_ULTRA_PROVIDER_ID);
+        client
+            .headers
+            .insert(reqwest::header::USER_AGENT, user_agent);
+        Ok(client)
+    }
+
     /// Use Vertex AI's publisher model collection with a Cloud API key or access token.
     pub fn with_vertex(mut self, bearer: bool) -> Result<Self> {
+        if self.ai_ultra {
+            return Err(Error::Config(
+                "Google AI Ultra requires per-user quota".into(),
+            ));
+        }
         self.vertex = true;
+        self.interactions = false;
         self.probe_context = false;
         if self.provider.as_ref() == "google" {
             self.provider = Arc::from("google-vertex");
@@ -131,28 +180,59 @@ impl Google {
             self.replay_scope =
                 pi_rs_core::endpoint_replay_scope("google-vertex", self.endpoint.as_str()).into();
         }
-        if bearer {
+        self.with_bearer(bearer)
+    }
+
+    /// Use the stateless Gemini Interactions API. With per-user quota enabled,
+    /// the constructor credential is a caller-supplied OAuth access token.
+    pub fn with_interactions(mut self, per_user_quota: bool) -> Result<Self> {
+        if self.ai_ultra && !per_user_quota {
+            return Err(Error::Config(
+                "Google AI Ultra requires per-user quota".into(),
+            ));
+        }
+        self.vertex = false;
+        self.interactions = true;
+        self.probe_context = false;
+        self.with_bearer(per_user_quota)
+    }
+
+    pub fn uses_interactions(&self) -> bool {
+        self.interactions
+    }
+
+    fn with_bearer(mut self, bearer: bool) -> Result<Self> {
+        self.bearer = if bearer {
             let mut auth = HeaderValue::from_str(&format!(
                 "Bearer {}",
                 self.api_key.to_str().unwrap_or_default(),
             ))
-            .map_err(|_| Error::Config("invalid Google Vertex access token".into()))?;
+            .map_err(|_| Error::Config("invalid Google access token".into()))?;
             auth.set_sensitive(true);
-            self.vertex_bearer = Some(auth);
-        }
+            Some(auth)
+        } else {
+            None
+        };
         Ok(self)
     }
 
     fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let request = match &self.vertex_bearer {
+        let request = match &self.bearer {
             Some(bearer) => request.header(reqwest::header::AUTHORIZATION, bearer.clone()),
             None => request.header("x-goog-api-key", self.api_key.clone()),
         };
-        request.headers(self.headers.clone())
+        let mut headers = self.headers.clone();
+        if self.interactions {
+            headers.remove(reqwest::header::AUTHORIZATION);
+            headers.remove("x-goog-api-key");
+        }
+        request.headers(headers)
     }
 
     fn api(&self) -> ModelApi {
-        if self.vertex {
+        if self.interactions {
+            ModelApi::GoogleInteractions
+        } else if self.vertex {
             ModelApi::GoogleVertex
         } else {
             ModelApi::GoogleGenerativeAi
@@ -170,6 +250,11 @@ impl Google {
         timeout: Option<Duration>,
         proxies: &[reqwest::Proxy],
     ) -> Result<Self> {
+        if self.ai_ultra && !proxies.is_empty() {
+            return Err(Error::Config(
+                "Google AI Ultra requires a direct connection".into(),
+            ));
+        }
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -195,8 +280,10 @@ impl Google {
 
     /// Bind signed Gemini parts to a named provider and its model route.
     pub fn with_provider(mut self, provider: &str, replay_scope: impl Into<Arc<str>>) -> Self {
-        self.provider = Arc::from(provider);
-        self.replay_scope = replay_scope.into();
+        if !self.ai_ultra {
+            self.provider = Arc::from(provider);
+            self.replay_scope = replay_scope.into();
+        }
         self
     }
 
@@ -207,28 +294,35 @@ impl Google {
 
     #[doc(hidden)]
     pub async fn prepare_header_override(&self, headers: &HeaderMap) -> Option<HeaderMap> {
+        if self.ai_ultra {
+            return None;
+        }
         pi_rs_core::provider_header_session_id()?;
         let secrets = [self.api_key.to_str().unwrap_or_default().to_owned()];
         pi_rs_core::prepare_provider_headers(headers, &secrets).await
     }
 
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
-        self.headers = headers;
+        if !self.ai_ultra {
+            self.headers = headers;
+        }
         self
     }
 
     /// Add request defaults while preserving explicitly configured headers.
     pub fn with_default_headers(mut self, headers: &HeaderMap) -> Self {
-        for (name, value) in headers {
-            self.headers
-                .entry(name.clone())
-                .or_insert_with(|| value.clone());
+        if !self.ai_ultra {
+            for (name, value) in headers {
+                self.headers
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
         }
         self
     }
 
     pub fn with_context_probe(mut self, enabled: bool) -> Self {
-        self.probe_context = enabled && !self.vertex;
+        self.probe_context = enabled && !self.vertex && !self.interactions;
         self
     }
     pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
@@ -298,6 +392,11 @@ impl Google {
         declarations: &[pi_rs_core::ToolDeclaration],
         context: &pi_rs_core::ToolDispatchContext,
     ) -> Result<Box<dyn pi_rs_core::PreparedToolDispatch>> {
+        if self.interactions {
+            return Err(Error::Config(
+                "Google Interactions does not support prepared tool dispatch".into(),
+            ));
+        }
         if request.tools.len() != declarations.len()
             || request
                 .tools
@@ -390,6 +489,10 @@ impl Google {
         declarations: &[pi_rs_core::ToolDeclaration],
         context: pi_rs_core::ToolDispatchContext,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        if self.interactions {
+            pi_rs_core::validate_legacy_tool_declarations(&request, declarations)?;
+            return self.stream_interactions(request).await;
+        }
         let prepared = self.prepare_bound_tool_dispatch(&request, declarations, &context)?;
         pi_rs_core::validate_prepared_tool_dispatch(
             prepared.as_ref(),
@@ -466,6 +569,16 @@ impl Google {
     }
 
     pub fn cached_model(&self, id: &str) -> Option<CatalogEntry> {
+        if self.ai_ultra {
+            let id = self.interactions_model_id(id);
+            return ai_ultra_models()
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(ultra_catalog_entry);
+        }
+        if self.interactions {
+            return None;
+        }
         self.catalog
             .read()
             .expect("Google catalog")
@@ -474,6 +587,9 @@ impl Google {
     }
 
     pub async fn model(&self, id: &str) -> Option<CatalogEntry> {
+        if self.interactions {
+            return self.cached_model(id);
+        }
         let id = model_id(id);
         if !valid_model_id(id) {
             return None;
@@ -494,6 +610,12 @@ impl Google {
     }
 
     pub async fn models(&self) -> Result<Vec<CatalogEntry>> {
+        if self.ai_ultra {
+            return Ok(ai_ultra_models().iter().map(ultra_catalog_entry).collect());
+        }
+        if self.interactions {
+            return Ok(Vec::new());
+        }
         let mut entries = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut page = None::<String>;
@@ -536,6 +658,27 @@ impl Google {
 
 fn model_id(model: &str) -> &str {
     model.strip_prefix("models/").unwrap_or(model)
+}
+
+fn http_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn ultra_catalog_entry(model: &AiUltraModel) -> CatalogEntry {
+    CatalogEntry {
+        id: model.id.into(),
+        context_window: Some(AI_ULTRA_CONTEXT_WINDOW),
+        max_output_tokens: Some(AI_ULTRA_MAX_TOKENS),
+        reasoning: true,
+        thinking_levels: model
+            .thinking_levels
+            .iter()
+            .map(|&level| level.into())
+            .collect(),
+    }
 }
 
 fn valid_model_id(id: &str) -> bool {
@@ -1146,6 +1289,10 @@ impl Model for Google {
         declarations: &[pi_rs_core::ToolDeclaration],
         context: &pi_rs_core::ToolDispatchContext,
     ) -> Result<Option<Box<dyn pi_rs_core::PreparedToolDispatch + 'a>>> {
+        if self.interactions {
+            pi_rs_core::validate_legacy_tool_declarations(request, declarations)?;
+            return Ok(None);
+        }
         Ok(Some(self.prepare_bound_tool_dispatch(
             request,
             declarations,
@@ -1225,7 +1372,13 @@ impl Model for Google {
         }
         pi_rs_core::protected_model_fingerprint(&(
             headers,
-            if self.vertex_bearer.is_some() {
+            if self.interactions {
+                if self.bearer.is_some() {
+                    "google-interactions-quota-v1"
+                } else {
+                    "google-interactions-v1"
+                }
+            } else if self.bearer.is_some() {
                 "google-vertex-adc-v3"
             } else if self.vertex {
                 "google-vertex-v3"
@@ -1244,6 +1397,9 @@ impl Model for Google {
     }
 
     fn estimate_message_tokens(&self, request: &ModelRequest, message: &Message) -> u64 {
+        if self.interactions {
+            return self.estimate_interactions_message_tokens(request, message);
+        }
         let edited_scope =
             pi_rs_core::endpoint_replay_scope(&self.replay_scope, self.endpoint.as_str());
         match message {
@@ -1297,6 +1453,9 @@ impl Google {
         &self,
         mut request: ModelRequest,
     ) -> Result<pi_rs_core::DetailedModelStream> {
+        if self.interactions {
+            return self.stream_interactions(request).await;
+        }
         let tool_call_boundaries = pi_rs_core::model_tool_call_boundaries_requested();
         let model = model_id(&request.model).to_owned();
         if !valid_model_id(&model) {
@@ -1600,6 +1759,76 @@ fn report_progress(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ai_ultra_binds_the_fixed_catalog_and_per_user_route() {
+        use reqwest::header::{AUTHORIZATION, HOST, USER_AGENT};
+
+        let mut attempted_headers = HeaderMap::new();
+        attempted_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        attempted_headers.insert(HOST, HeaderValue::from_static("elsewhere.example"));
+        attempted_headers.insert(USER_AGENT, HeaderValue::from_static("different-app/1"));
+        let client = Google::new_ai_ultra("test-ultra-token", "approved-fixture/1.0")
+            .unwrap()
+            .with_default_headers(&attempted_headers)
+            .with_headers(attempted_headers)
+            .with_provider("other-provider", "other-scope");
+        assert_eq!(client.provider.as_ref(), AI_ULTRA_PROVIDER_ID);
+        assert!(client.clone().with_vertex(true).is_err());
+        assert!(client.clone().with_interactions(false).is_err());
+        let proxy = reqwest::Proxy::all("http://localhost:1234").unwrap();
+        assert!(client.clone().with_http_options(None, &[proxy]).is_err());
+
+        let post = client
+            .authenticate(client.client.post(client.interactions_url()))
+            .build()
+            .unwrap();
+        assert_eq!(
+            post.url().as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"
+        );
+        assert_eq!(post.headers()[USER_AGENT], "approved-fixture/1.0");
+        assert_eq!(post.headers()[AUTHORIZATION], "Bearer test-ultra-token");
+        assert!(post.headers()[AUTHORIZATION].is_sensitive());
+        assert!(!post.headers().contains_key(HOST));
+        assert!(!post.headers().contains_key("x-goog-api-key"));
+
+        let catalog = client.models().await.unwrap();
+        assert_eq!(catalog.len(), 4);
+        for (entry, model) in catalog.into_iter().zip(ai_ultra_models()) {
+            assert_eq!(entry.id, model.id);
+            let qualified = format!("{AI_ULTRA_PROVIDER_ID}/{}", model.id);
+            assert_eq!(
+                client.context_window(&qualified).await,
+                Some(AI_ULTRA_CONTEXT_WINDOW)
+            );
+            assert_eq!(entry.max_output_tokens, Some(AI_ULTRA_MAX_TOKENS));
+            assert_eq!(entry.thinking_levels, model.thinking_levels);
+        }
+        assert!(client.model("gemini-2.5-pro").await.is_none());
+        let result = client
+            .stream(ModelRequest {
+                model: "gemini-2.5-pro".into(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                max_output_tokens: 128,
+            })
+            .await;
+        assert!(
+            matches!(result, Err(Error::Config(message)) if message.contains("outside the Google AI Ultra catalog"))
+        );
+
+        let generic = Google::new(DEFAULT_ENDPOINT, "test-key")
+            .unwrap()
+            .with_interactions(false)
+            .unwrap();
+        assert!(generic.models().await.unwrap().is_empty());
+        assert!(Google::new_ai_ultra("test token", "approved-fixture/1.0").is_err());
+        assert!(Google::new_ai_ultra("test-ultra-token", "approved-fixture").is_err());
+    }
+
     #[test]
     fn prepared_google_strict_decision_and_wire_projection() {
         use pi_rs_core::{
