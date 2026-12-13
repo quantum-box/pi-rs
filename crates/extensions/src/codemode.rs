@@ -4617,6 +4617,8 @@ mod tests {
                     "mcp__docs_v2__search",
                     "mcp__docsv2__search",
                     "mcp__docsv2__unique",
+                    "mcp__lab__info",
+                    "mcp___lab__info",
                     "mcp__wiki__list",
                     "mcp__wiki___search",
                     "mcp__wiki____edit",
@@ -4666,6 +4668,11 @@ mod tests {
                 ]) {
                     if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
                 }
+                if (tools.mcp.lab.info !== tools.mcp__lab__info ||
+                    tools.mcp.lab.info === tools.mcp___lab__info ||
+                    tools.Web__Search !== tools.WebSearch || tools.Web___Search !== tools.WebSearch) {
+                    throw new Error("wrong delimiter handling");
+                }
                 if (tools.mcp.changes.update.preview !== tools.mcp__changes__update__preview ||
                     tools.mcp.changes.up_date !== tools.mcp__changes__up_date ||
                     await tools.mcp.docsv2.Search() !== "mcp__docsv2__search") {
@@ -4684,6 +4691,9 @@ mod tests {
                 }
                 for (const [read, hint] of [
                     [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.Lab.Info, "Ambiguous namespace"],
+                    [() => tools.mcp._lab.info, "Ambiguous namespace"],
+                    [() => tools.mcp__LAB__INFO, "Ambiguous namespace"],
                     [() => tools.mcp.changes.update(), "is a namespace"],
                     [() => tools.mcp.wiki__Search, "Ambiguous namespace"],
                     [() => tools.mcp__wiki__Search, "Ambiguous namespace"],

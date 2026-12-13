@@ -76,14 +76,11 @@
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
-                if (prefix !== undefined && key.includes("___")) {
-                    throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
-                }
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 // A mixed spelling such as tools.mcp.docs_v2__Search
                 // must select the server before looking up the leaf.
                 const split = prefix === undefined ? -1 : key.lastIndexOf("__");
-                if (split !== -1) {
+                if (split !== -1 && !key.includes("___")) {
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
@@ -91,9 +88,15 @@
                 if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
-                const matches = split === -1 ? candidates.filter(item => item.key === wanted) : [];
+                // With no such namespace, Web__Search is still a spelling of
+                // web-search. Do not fall back to a different nested path.
+                const matches = candidates.filter(item =>
+                    item.key === wanted && (split === -1 || !item.name.includes("__")));
                 if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     return object[matches[0].name];
+                }
+                if (prefix !== undefined && key.includes("___")) {
+                    throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if (prefix !== undefined) {
                     const group = namespace(prefix + key);
@@ -129,13 +132,17 @@
             }
             continue;
         }
+        const parts = name.split(/_{2,}/);
         let parent = "";
-        for (const part of name.slice(0, boundary).split("__")) {
-            exactOnly.add(parent + comparable(name.slice(parent.length)));
-            if (parent.length + part.length === boundary) exactOnly.add(parent + comparable(part));
+        for (const [i, part] of parts.entries()) {
+            exactOnly.add(parent + comparable(parts.slice(i).join("")));
+            // Either side of the delimiter may carry extra underscores.
+            // The registered MCP prefix itself is always literal.
+            if (parent.length + part.length >= boundary && !(i === 0 && name.startsWith("mcp__"))) {
+                exactOnly.add(parent + comparable(part));
+            }
             parent += part + "__";
         }
-        exactOnly.add(parent + comparable(name.slice(boundary + 2)));
     }
     const paths = identifiers.map(name => name.split("__"));
     const groups = new Map();
