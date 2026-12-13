@@ -42,7 +42,7 @@ impl Model for FixtureModel {
 }
 
 #[derive(Default)]
-struct InputExtension(Mutex<Vec<InputEvent>>);
+struct InputExtension(Mutex<Vec<InputEvent>>, Mutex<Option<Arc<dyn ToolHost>>>);
 
 fn image() -> ImageContent {
     ImageContent {
@@ -153,6 +153,26 @@ impl Extension for InputExtension {
         })
     }
 
+    async fn input_with_host(
+        &self,
+        event: &InputEvent,
+        state: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> ExtensionResult<InputAction> {
+        if event.source == InputSource::Extension
+            && matches!(
+                event.text.as_str(),
+                "steering" | "/ask literal\nsecond line"
+            )
+        {
+            assert!(!host.supports_user_messages());
+            host.append_usage(fixture_usage("prepared extension input"))
+                .await?;
+            *self.1.lock().unwrap() = Some(host);
+        }
+        self.input(event, state).await
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(InputTool)]
     }
@@ -212,7 +232,7 @@ impl Tool for InputTool {
     }
 }
 
-fn assert_fixture_usage(session: &pi_rs_core::Session, note: &str) {
+fn assert_fixture_usage(session: &pi_rs_core::Session, notes: &[&str]) {
     let usage = session
         .records()
         .iter()
@@ -221,7 +241,8 @@ fn assert_fixture_usage(session: &pi_rs_core::Session, note: &str) {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(usage, [&fixture_usage(note)]);
+    let expected: Vec<_> = notes.iter().map(|note| fixture_usage(note)).collect();
+    assert_eq!(usage, expected.iter().collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -276,7 +297,10 @@ async fn idle_extension_user_input_is_literal_and_persists_as_user_with_images()
             .as_deref(),
         Some("answer")
     );
-    assert_fixture_usage(&session.journal().unwrap(), "command input");
+    assert_fixture_usage(
+        &session.journal().unwrap(),
+        &["command input", "prepared extension input"],
+    );
     let requests = model.0.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].iter().any(|message| matches!(message,
@@ -317,7 +341,18 @@ async fn active_extension_user_input_reuses_user_queues_and_input_hooks() {
     assert_eq!(user_texts(1), ["start!", "steering!"]);
     assert_eq!(user_texts(2), ["start!", "steering!", "follow-up!"]);
     let journal = session.journal().unwrap();
-    assert_fixture_usage(&journal, "active input");
+    assert_fixture_usage(&journal, &["active input", "prepared extension input"]);
+    let expired = hook.1.lock().unwrap().take().expect("prepared input host");
+    assert!(
+        expired
+            .append_usage(fixture_usage("too late"))
+            .await
+            .is_err()
+    );
+    assert_fixture_usage(
+        &session.journal().unwrap(),
+        &["active input", "prepared extension input"],
+    );
     let queued = journal
         .records()
         .iter()

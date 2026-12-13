@@ -9668,7 +9668,10 @@ breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
 new entry through `entry_appended`. RPC dispatches startup hooks when its first
 worker-backed request starts the worker. Workbench input hooks can record usage
-for queued inputs, and lifecycle hooks can record usage during model and thinking
+for queued inputs and inputs submitted by extensions. Executable extensions that
+do not advertise support for usage entries receive a source-entry placeholder
+in tree and compaction hooks, with the journal IDs and parent links preserved.
+Lifecycle hooks can record usage during model and thinking
 selection or session shutdown. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
 Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries

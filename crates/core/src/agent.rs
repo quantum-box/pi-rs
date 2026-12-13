@@ -5467,6 +5467,28 @@ impl Agent<'_> {
             _ = cancel.cancelled() => Err(Error::Cancelled),
             prepared = self.registry.prepare_input(event, &states) => prepared,
         }?;
+        Self::validate_extension_user_input(prepared)
+    }
+
+    /// Run extension-origin input through hooks that can append session records.
+    pub async fn prepare_extension_user_input_in_session(
+        &self,
+        session: &mut Session,
+        event: crate::InputEvent,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Option<crate::InputEvent>> {
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            prepared = self.registry.prepare_input_in_session(event, session, observer) => prepared,
+        }?;
+        Self::validate_extension_user_input(prepared)
+    }
+
+    fn validate_extension_user_input(
+        prepared: Option<crate::InputEvent>,
+    ) -> Result<Option<crate::InputEvent>> {
         if let Some(input) = &prepared {
             Session::user_input_event(input.text.clone(), input.images.clone(), None)?;
         }

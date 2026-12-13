@@ -129,7 +129,10 @@ impl Processor {
             (state.operation_generation, cancellation.clone())
         };
         let records = self.snapshot.lock().expect("session snapshot").records.clone();
-        let states = Session::from_records(records)?.extension_states();
+        let snapshot = Session::from_records(records)?;
+        let session_id = snapshot.session_id();
+        let managed = snapshot.host_binding().is_some();
+        let states = snapshot.extension_states();
         let registry = self.registry.clone();
         let command_states = states.clone();
         let content = content.to_owned();
@@ -147,10 +150,23 @@ impl Processor {
         let mut submissions = Vec::with_capacity(events.len());
         for event in events {
             let kind = event.streaming_behavior.expect("active command delivery");
+            let prepare = async {
+                if managed {
+                    self.registry.prepare_input(event, &states).await
+                } else {
+                    self.registry.prepare_queued_input(
+                        event,
+                        &states,
+                        self.inputs.clone(),
+                        session_id,
+                        cancellation.clone(),
+                    ).await
+                }
+            };
             let prepared = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(Error::Cancelled),
-                result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
+                result = tokio::time::timeout(self.lifecycle_timeout, prepare) => result
                     .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
             };
             if let Some(input) = prepared {

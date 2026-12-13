@@ -1891,7 +1891,7 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
+                                        if let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? {
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
@@ -2032,7 +2032,7 @@ async fn run_worker(
                         let run_id = Uuid::new_v4();
                         let mut text = None;
                         if let Submission::UserMessage(input) = submission {
-                            let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
+                            let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? else {
                                 return Ok(());
                             };
                             if input.images.is_empty() {

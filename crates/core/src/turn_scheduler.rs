@@ -3376,6 +3376,7 @@ impl Agent<'_> {
                         self.registry.clone(),
                         session.extension_states(),
                         self.limits.model_timeout,
+                        lifecycle_host.clone(),
                     ));
                 },
                 Some(prepared) = user_preparation.next(), if !user_preparation.is_empty() => {

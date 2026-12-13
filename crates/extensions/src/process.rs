@@ -51,6 +51,7 @@ struct Endpoint {
     flags: Option<Arc<str>>,
     pi_lifecycle_fields: bool,
     compaction_overflow_reason_v1: bool,
+    usage_records_v1: bool,
     text_result_v2: bool,
     structured_text_result: bool,
     dynamic_tool_registration_v1: bool,
@@ -573,6 +574,8 @@ struct Description {
     #[serde(default)]
     compaction_overflow_reason_v1: bool,
     #[serde(default)]
+    usage_records_v1: bool,
+    #[serde(default)]
     compaction_lifecycle_v1: bool,
     #[serde(default)]
     resources_hook_host_calls: bool,
@@ -951,6 +954,7 @@ impl ExecutableExtension {
             flags: None,
             pi_lifecycle_fields: false,
             compaction_overflow_reason_v1: false,
+            usage_records_v1: false,
             text_result_v2: false,
             structured_text_result: false,
             dynamic_tool_registration_v1: false,
@@ -984,6 +988,7 @@ impl ExecutableExtension {
         extension.endpoint.pi_lifecycle_fields = extension.description.pi_lifecycle_fields;
         extension.endpoint.compaction_overflow_reason_v1 =
             extension.description.compaction_overflow_reason_v1;
+        extension.endpoint.usage_records_v1 = extension.description.usage_records_v1;
         extension.endpoint.text_result_v2 = extension.description.text_result_v2;
         extension.endpoint.structured_text_result = extension.description.structured_text_result;
         extension.endpoint.dynamic_tool_registration_v1 =
@@ -3578,6 +3583,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
     mcp: Option<Arc<dyn pi_rs_core::McpRegistryHost>>,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
+    project_usage_records(&mut request, endpoint.usage_records_v1);
     if let ProtocolRequest::Lifecycle {
         event: LifecycleEvent::ToolExecutionEnd { result, .. },
         ..
@@ -4353,6 +4359,27 @@ fn project_overflow_reason(request: &mut ProtocolRequest, supported: bool) {
     }
 }
 
+// Older clients deserialize a closed Event enum. Keep the journal links intact
+// when giving them a placeholder for an accounting entry.
+fn project_usage_records(request: &mut ProtocolRequest, supported: bool) {
+    if supported {
+        return;
+    }
+    let records = match request {
+        ProtocolRequest::BeforeTree { preparation, .. } => &mut preparation.entries_to_summarize,
+        ProtocolRequest::BeforeSummaryCompaction { preparation, .. } => &mut preparation.branch_entries,
+        _ => return,
+    };
+    for record in records {
+        if matches!(&record.event, pi_rs_core::Event::UsageRecorded { .. }) {
+            record.event = pi_rs_core::Event::SourceEntry {
+                format: "pi-rs:usage-record".into(),
+                entry: Value::Null,
+            };
+        }
+    }
+}
+
 fn wire_request(request: &ProtocolRequest, pi_fields: bool) -> ExtensionResult<Value> {
     let mut value = serde_json::to_value(request).map_err(|error| error.to_string())?;
     if pi_fields {
@@ -4433,6 +4460,7 @@ fn call<T: serde::de::DeserializeOwned>(
     cancel: Option<&CancellationToken>,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
+    project_usage_records(&mut request, endpoint.usage_records_v1);
     let presence_response = matches!(
         &request,
         ProtocolRequest::ToolResult {
@@ -4799,6 +4827,7 @@ async fn dispatch_inner(
             compaction_hook_host_calls: true,
             before_summary_compaction_v1: extension.handles_before_summary_compaction(),
             compaction_overflow_reason_v1: true,
+            usage_records_v1: true,
             compaction_lifecycle_v1: true,
             resources_hook_host_calls: true,
             user_bash_hook_host_calls: true,
@@ -5609,6 +5638,7 @@ mod tests {
             flags: None,
             pi_lifecycle_fields: false,
             compaction_overflow_reason_v1: false,
+            usage_records_v1: false,
             text_result_v2: false,
             structured_text_result: false,
             dynamic_tool_registration_v1: false,
@@ -5711,6 +5741,7 @@ mod tests {
         assert!(!description.pi_lifecycle_fields);
         assert!(!description.before_summary_compaction_v1);
         assert!(!description.compaction_overflow_reason_v1);
+        assert!(!description.usage_records_v1);
         assert!(!description.compaction_lifecycle_v1);
     }
 
@@ -6099,6 +6130,7 @@ mod tests {
         .unwrap();
         assert!(descriptor.before_summary_compaction_v1);
         assert!(descriptor.compaction_overflow_reason_v1);
+        assert!(descriptor.usage_records_v1);
         let result = dispatch_with_host(
             fixture,
             ProtocolRequest::BeforeSummaryCompaction {
@@ -6137,6 +6169,7 @@ mod tests {
                 flags: None,
                 pi_lifecycle_fields: false,
                 compaction_overflow_reason_v1: false,
+                usage_records_v1: false,
                 text_result_v2: false,
                 structured_text_result: false,
                 dynamic_tool_registration_v1: false,

@@ -3813,7 +3813,7 @@ async fn execute(
             }
         }
         if let Some(event) = command_input {
-            let Some(event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
+            let Some(event) = agent.prepare_extension_user_input_in_session(&mut session, event, &cancel, &mut observer).await? else {
                 continue;
             };
             input = Some(event.text);
