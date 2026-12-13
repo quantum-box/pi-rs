@@ -2323,6 +2323,8 @@ if request["type"] == "describe":
               "message_lifecycle_hook":True}
 elif request["type"] in ("context", "before_request"):
     result = request["request"]
+elif request["type"] == "before_compaction":
+    result = [request["summary"], request["keep_turns"], {"allow": True, "reason": None}]
 elif request["type"] == "message_lifecycle":
     event = request["event"]
     if event["type"] == "message_start" and event["message"] == {"role":"user","content":"queued follow-up"}:
@@ -2343,7 +2345,8 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     rpc.send(json!({"type":"follow_up","id":"queued","message":"queued follow-up"}));
     assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
     release_summary.send(()).unwrap();
-    assert_eq!(rpc.response("compact")["data"]["summary"], "manual summary");
+    let compact = rpc.response("compact");
+    assert_eq!(compact["data"]["summary"], "manual summary", "{compact}");
     wait_for_callback_file(
         root,
         "message_start",
