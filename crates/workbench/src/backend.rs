@@ -1832,7 +1832,10 @@ async fn run_worker(
             &request,
             Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
         );
-        let operation = async {
+        // The worker operation carries the complete command state. Pin it
+        // before entering the activity scope so wrapping and polling it cannot
+        // copy that state through several Windows debug stack frames.
+        let operation = Box::pin(async {
             if matches!(&request, Request::McpStatus { inspect: false }) {
                 prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, false).await?;
             }
@@ -2313,7 +2316,7 @@ async fn run_worker(
                 _ => return Err(Error::Config("invalid worker operation".into())),
             }
             Ok::<(), Error>(())
-        };
+        });
         let operation_phase = rpc_phase.clone();
         let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
