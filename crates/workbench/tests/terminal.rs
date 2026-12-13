@@ -7128,12 +7128,17 @@ def autocomplete(request):
 }
 
 fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
-    for (mode, same_command) in ["regular", "fullscreen"]
-        .into_iter()
-        .flat_map(|mode| [(mode, false), (mode, true)])
+    for (mode, same_command, select_command) in
+        ["regular", "fullscreen"].into_iter().flat_map(|mode| {
+            [
+                (mode, false, false),
+                (mode, true, false),
+                (mode, true, true),
+            ]
+        })
     {
         let root = tempfile::tempdir().unwrap();
-        let (mut master, _process) = start_ui_extension(
+        let (mut master, mut process) = start_ui_extension(
             root.path(),
             &["--tui-mode", mode],
             r#"
@@ -7168,7 +7173,9 @@ def autocomplete(request):
             command = call['result']['items'][0]
             assert command['value'] == 'quit'
             saved = call['state']
-            saved['items'][0]['label'] = 'Retained quit path'
+            # Identical metadata forces the distinction to use the two values.
+            saved['items'][0]['label'] = command['label'] = 'Retained quit path'
+            assert saved['items'][0].get('description') == command.get('description')
             saved['items'].append(command)
             return saved
         assert call['result'] == {'type':'suggestions', 'prefix':'/he', 'items':[
@@ -7188,8 +7195,25 @@ def autocomplete(request):
         };
         master.write_all(draft).unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Retained quit path");
-        master.write_all(b"\rX").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");
+        if select_command {
+            master.write_all(b"\x1b[B\r").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = process.0.try_wait().unwrap() {
+                    assert!(status.success(), "{mode} quit failed: {status}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode} did not execute the second row"
+                );
+                let _ = master.read(&mut [0; 8192]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            master.write_all(b"\rX").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");
+        }
     }
 }
 
