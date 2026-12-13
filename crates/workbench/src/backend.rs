@@ -362,29 +362,45 @@ impl LiveModelRun {
 struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
+    agent_active: bool,
     queued: usize,
     pending_cancel: bool,
     pending_rpc_cancels: std::collections::HashSet<u64>,
     queued_rpc_operations: std::collections::HashSet<u64>,
     rpc_operation: Option<u64>,
-    rpc_model_run: Option<RpcModelRun>,
+    model_run: Option<ActiveModelRun>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
 }
 
 #[derive(Clone)]
-struct RpcModelRun {
+struct ActiveModelRun {
     generation: u64,
     id: Uuid,
     scope: pi_rs::ActiveExtensionCommandScope,
 }
 
 impl ControlState {
-    fn rpc_model_run(&self, generation: u64) -> Option<&RpcModelRun> {
-        self.rpc_model_run
+    fn rpc_model_run(&self, generation: u64) -> Option<&ActiveModelRun> {
+        self.model_run
             .as_ref()
-            .filter(|run| run.generation == generation)
+            .filter(|run| generation != 0 && run.generation == generation)
+    }
+
+    fn interactive_model_run(&self) -> Option<&ActiveModelRun> {
+        self.model_run
+            .as_ref()
+            .filter(|run| run.generation == 0 && self.agent_active)
+    }
+
+    fn command_run_is_active(&self, run: &ActiveModelRun) -> bool {
+        let current = if run.generation == 0 {
+            self.interactive_model_run()
+        } else {
+            self.rpc_model_run(run.generation)
+        };
+        current.is_some_and(|current| current.id == run.id)
     }
 
     fn start_rpc_model_run(
@@ -393,16 +409,18 @@ impl ControlState {
         id: Uuid,
         scope: pi_rs::ActiveExtensionCommandScope,
     ) {
-        self.rpc_model_run = Some(RpcModelRun {
+        self.model_run = Some(ActiveModelRun {
             generation: phase.begin_model_run(),
             id,
             scope,
         });
     }
 
-    fn clear_rpc_model_run(&mut self, phase: &super::process::RpcPhase) {
-        self.rpc_model_run = None;
-        phase.clear_model_run();
+    fn clear_model_run(&mut self, phase: Option<&super::process::RpcPhase>) {
+        self.model_run = None;
+        if let Some(phase) = phase {
+            phase.clear_model_run();
+        }
     }
 
     fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
@@ -1644,6 +1662,7 @@ async fn run_worker(
         let (live_model, rpc_operation) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
+            state.agent_active = false;
             let reserved = request.rpc_operation();
             state.rpc_operation = rpc_phase.as_ref().map(|phase| {
                 if let Some(operation) = reserved {
@@ -1699,6 +1718,10 @@ async fn run_worker(
             matches!(&request, Request::Prompt { .. }),
             cache.clone(),
         );
+        let extension_input_enabled = matches!(
+            &request,
+            Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
+        );
         let operation = async {
             if !rpc_agent
                 && matches!(
@@ -1711,8 +1734,8 @@ async fn run_worker(
                 prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
             }
             let session = run_session.insert(args.open_session()?);
-            let command_scope =
-                rpc_operation.map(|_| session.active_extension_command_scope(cancel.clone()));
+            let command_scope = extension_input_enabled
+                .then(|| session.active_extension_command_scope(cancel.clone()));
             let register_command_run = |id: Uuid| {
                 if let (Some(scope), Some(phase)) = (&command_scope, &rpc_phase) {
                     active.lock().expect("worker control").start_rpc_model_run(
@@ -1766,17 +1789,28 @@ async fn run_worker(
                 .map(|_| runtime.live_tool_model_context(&args, session));
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
-                if let (pi_rs::Notification::RunEnded { run_id, .. }, Some(phase)) =
-                    (&event, &rpc_phase)
-                {
-                    let mut control = active.lock().expect("worker control");
-                    if control
-                        .rpc_model_run
-                        .as_ref()
-                        .is_some_and(|run| run.id == *run_id)
-                    {
-                        control.clear_rpc_model_run(phase);
+                match &event {
+                    pi_rs::Notification::RunStarted { run_id } if rpc_phase.is_none() => {
+                        if let Some(scope) = &command_scope {
+                            active.lock().expect("worker control").model_run =
+                                Some(ActiveModelRun {
+                                    generation: 0,
+                                    id: *run_id,
+                                    scope: scope.clone(),
+                                });
+                        }
                     }
+                    pi_rs::Notification::RunEnded { run_id, .. } => {
+                        let mut control = active.lock().expect("worker control");
+                        if control
+                            .model_run
+                            .as_ref()
+                            .is_some_and(|run| run.id == *run_id)
+                        {
+                            control.clear_model_run(rpc_phase.as_ref());
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(update) = tool_model_context.as_mut()
                     && let pi_rs::Notification::Committed(record) = &event
@@ -1844,46 +1878,65 @@ async fn run_worker(
                     {
                         return Ok(());
                     }
-                    let command = if let Some(input) = content.as_deref() {
-                        if rpc {
-                            match agent.try_extension_command_rpc(session, input, &mut observer) {
-                                Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
-                                    let name = input
-                                        .split_once(char::is_whitespace)
-                                        .map_or(input, |(name, _)| name)
-                                        .strip_prefix('/')
-                                        .unwrap_or(input);
-                                    output(
-                                        json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}),
+                    use pi_rs::ExtensionCommandSubmission as Submission;
+                    let mut extension_input = false;
+                    if let Some(input) = content.as_deref() {
+                        match agent.try_extension_command_with_submission(
+                            session,
+                            input,
+                            rpc,
+                            &mut observer,
+                        ) {
+                            Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
+                                let name = input
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or(input)
+                                    .trim_start_matches('/');
+                                output(
+                                    json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}),
+                                );
+                                return Ok(());
+                            }
+                            Err(pi_rs::CommandDispatchError::Other(error)) => return Err(error),
+                            Ok(Some(submission)) => {
+                                let starts_run = match submission {
+                                    Submission::Handled => false,
+                                    Submission::TriggerCustomMessage => {
+                                        content = None;
+                                        images.clear();
+                                        true
+                                    }
+                                    Submission::UserMessage(input) => {
+                                        if let Some(input) = agent
+                                            .prepare_extension_user_input(session, input, &cancel)
+                                            .await?
+                                        {
+                                            content = Some(input.text);
+                                            images = input.images;
+                                            extension_input = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                };
+                                if let Some(id) = prompt_response.take() {
+                                    control_response(
+                                        "prompt",
+                                        id,
+                                        Ok(json!({"disposition":"handled"})),
                                     );
+                                }
+                                if !starts_run {
                                     return Ok(());
                                 }
-                                Err(pi_rs::CommandDispatchError::Other(error)) => {
-                                    return Err(error);
-                                }
-                                Ok(result) => result,
                             }
-                        } else {
-                            agent.try_extension_command_with_trigger(
-                                session,
-                                input,
-                                &mut observer,
-                            )?
+                            Ok(None) => {}
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(trigger) = command {
-                        if !trigger {
-                            return Ok(());
-                        }
-                        if let Some(id) = prompt_response.take() {
-                            control_response("prompt", id, Ok(json!({"disposition":"handled"})));
-                        }
-                        content = None;
-                        images.clear();
                     }
-                    if runtime.registry.has_input_hooks()
+                    if !extension_input
+                        && runtime.registry.has_input_hooks()
                         && (content.is_some() || !images.is_empty())
                     {
                         let event = pi_rs::InputEvent {
@@ -1910,6 +1963,9 @@ async fn run_worker(
                     }
                     let mut content = content
                         .map(|input| {
+                            if extension_input {
+                                return Ok(input);
+                            }
                             let expanded = runtime.resources.expand(&input);
                             if require_command && expanded.is_none() {
                                 return Err(Error::Config("Unknown command. Use /help.".into()));
@@ -1984,13 +2040,15 @@ async fn run_worker(
                     command,
                     arguments,
                 } => {
-                    if agent.extension_command_with_trigger(
+                    use pi_rs::ExtensionCommandSubmission as Submission;
+                    let submission = agent.extension_command_with_submission(
                         session,
                         &extension_id,
                         &command,
                         &arguments,
                         &mut observer,
-                    )? {
+                    )?;
+                    if !matches!(submission, Submission::Handled) {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
@@ -2000,10 +2058,37 @@ async fn run_worker(
                             } => result?,
                         }
                         let agent = runtime.agent(&args, session);
+                        let run_id = Uuid::new_v4();
+                        let mut text = None;
+                        if let Submission::UserMessage(input) = submission {
+                            let Some(input) = agent
+                                .prepare_extension_user_input(session, input, &cancel)
+                                .await?
+                            else {
+                                return Ok(());
+                            };
+                            if input.images.is_empty() {
+                                text = Some(input.text);
+                            } else {
+                                agent
+                                    .append_prompt_with_images(
+                                        session,
+                                        input.text,
+                                        input.images,
+                                        run_id,
+                                        &cancel,
+                                        &mut observer,
+                                    )
+                                    .await?;
+                                observer(pi_rs::Notification::Committed(
+                                    session.records().last().expect("appended user input"),
+                                ));
+                            }
+                        }
                         let answer = Box::pin(agent.run_correlated_with_events(
                             session,
-                            Uuid::new_v4(),
-                            None,
+                            run_id,
+                            text,
                             &mut queued,
                             &cancel,
                             &mut |event| match event {
@@ -2185,13 +2270,12 @@ async fn run_worker(
         let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
+                let mut control = operation_control.lock().expect("worker control");
+                control.agent_active = extension_input_enabled && active;
+                if !active {
+                    control.clear_model_run(operation_phase.as_ref());
+                }
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
-                    if !active {
-                        operation_control
-                            .lock()
-                            .expect("worker control")
-                            .clear_rpc_model_run(phase);
-                    }
                     phase.set_phase(operation, if active { 1 } else { 2 });
                 }
             },
@@ -2225,12 +2309,13 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.agent_active = false;
             state.rpc_operation = None;
-            if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation) {
-                state.clear_rpc_model_run(phase);
-                if compact_response.is_none() {
-                    phase.set_phase(operation, 0);
-                }
+            state.clear_model_run(rpc_phase.as_ref());
+            if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
+                && compact_response.is_none()
+            {
+                phase.set_phase(operation, 0);
             }
             state.live_model.take()
         };
@@ -2771,8 +2856,9 @@ fn read_requests(
     let tool_renderers = registry.tool_renderers();
     let tool_cwd = shell.cwd.clone();
     let markdown_transformers = registry.markdown_transformers();
-    let prepare_in_background =
-        registry.has_input_hooks() || registry.has_resource_discovery_hooks();
+    let prepare_in_background = registry.has_input_hooks()
+        || registry.has_resource_discovery_hooks()
+        || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
         commands: commands.clone(),
         inputs,
@@ -3290,11 +3376,12 @@ fn read_requests(
                 | Request::SetSessionLabel { .. }
                 | Request::SetQueueMode { .. }) => {
                     if prepare_in_background {
-                        if let Err(error) = queue_requests.try_send(request) {
-                            queue::reject(error.into_inner());
+                        let active_input = processor.admit_interactive_command(&request);
+                        if let Err(error) = queue_requests.try_send((request, active_input)) {
+                            queue::reject(error.into_inner().0);
                         }
                     } else {
-                        runtime.block_on(processor.handle(request));
+                        runtime.block_on(processor.handle(request, None));
                     }
                 }
                 Request::Cancel => {

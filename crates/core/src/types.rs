@@ -84,6 +84,13 @@ pub enum AgentInput {
         message: QueuedMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Queue extension input through the owner of the run that admitted its command.
+    #[doc(hidden)]
+    EnqueueExtensionInput {
+        admission: crate::ActiveExtensionCommandAdmission,
+        message: QueuedMessage,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     EnqueueCustom {
         message: crate::QueuedCustomMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,

@@ -644,6 +644,7 @@ async fn respond(
                 "durableCompaction": {"version": 1, "operationId": state.retryable_manual_compaction(), "cancelWaiting": true},
                 "steeringMode": state.queue_modes.steering_mode,
                 "followUpMode": state.queue_modes.follow_up_mode,
+                "durablePendingInputs": 1,
                 "messageCount": messages(&state).len(),
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             });
@@ -659,6 +660,9 @@ async fn respond(
             }
             Some(data)
         }).map_err(|error| error.to_string()),
+        "durable_get_pending_inputs" => scheduler.conversation(id)
+            .map(|state| Some(pending_inputs::snapshot(&state)))
+            .map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
             // The last partial was already emitted on this RPC stream. Check that
@@ -825,6 +829,8 @@ fn set_queue_mode(
         .map_err(|e| e.to_string())?;
     Ok(None)
 }
+
+mod pending_inputs;
 
 fn foreground_subagent_view(
     scheduler: &Scheduler,

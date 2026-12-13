@@ -1899,6 +1899,164 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
 
 #[cfg(unix)]
 #[test]
+fn rpc_active_extension_commands_and_opted_in_user_input_share_one_dispatch() {
+    use pi_rs::{Event, InputKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    let extension = root.join("active.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+r = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+result = None
+if r["type"] == "describe":
+    result = {"id":"active", "dependencies":[], "tools":[], "commands":["state","send"],
+              "active_input_commands":["send"], "input_hook":True, "command_effects":True,
+              "command_failure_classification_v1":True}
+elif r["type"] in ("command_effects_classified_v1", "command_effects"):
+    name, argument = r["name"], r["arguments"]
+    with (root / "commands").open("a") as log:
+        log.write(f"{name} {argument} {r['type']}\n")
+    if name == "state" and argument == "set":
+        result = {"state":{"version":1,"data":"current"},
+                  "actions":[{"type":"entry","entry":{"customType":"active-state"}}]}
+    else:
+        result = {"actions":[{"type":"send_user_message",
+                              "message":{"content":"/state " + argument, "deliverAs":"followUp"}}]}
+        if argument == "mixed":
+            result["state"] = {"version":1,"data":"must not commit"}
+    if r["type"] == "command_effects_classified_v1":
+        result = {"Ok":result}
+elif r["type"] == "input":
+    event = r["event"]
+    result = {"action":"continue"}
+    if event["source"] == "extension":
+        assert event["streamingBehavior"] == "follow_up"
+        assert r["state"]["data"] == "current"
+        result = {"action":"transform","text":event["text"] + " literal"}
+elif r["type"] in ("context", "before_request"):
+    result = r["request"]
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = loopback_model(root);
+    let (send_request, requests) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for turn in 0..2 {
+            let (socket, request) = read_loopback_request(&listener);
+            send_request.send(request).unwrap();
+            if turn == 0 {
+                gate.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":null}]});
+            let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                &format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
+            );
+        }
+    });
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"start","message":"start run"}));
+    assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+    requests.recv_timeout(Duration::from_secs(15)).unwrap();
+
+    rpc.send(json!({"type":"prompt","id":"state","message":"/state set"}));
+    assert_eq!(rpc.response("state")["data"]["disposition"], "handled");
+    for kind in ["steer", "follow_up"] {
+        rpc.send(json!({"type":kind,"id":kind,"message":"/send direct"}));
+        let rejected = rpc.response(kind);
+        assert_eq!(rejected["success"], false, "{rejected}");
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be queued")
+        );
+    }
+    for (id, message, error) in [
+        (
+            "unopted",
+            "/state unopted",
+            "supports user input submission",
+        ),
+        ("mixed", "/send mixed", "cannot update extension state"),
+    ] {
+        rpc.send(json!({"type":"prompt","id":id,"message":message}));
+        let rejected = rpc.response(id);
+        assert_eq!(rejected["success"], false, "{rejected}");
+        assert!(rejected["error"].as_str().unwrap().contains(error));
+    }
+    rpc.send(json!({
+        "type":"prompt","id":"send","message":"/send accepted","streamingBehavior":"steer"
+    }));
+    assert_eq!(rpc.response("send")["data"]["disposition"], "handled");
+
+    let snapshot = pi_rs::Session::snapshot(&journal).unwrap();
+    assert_eq!(snapshot.extension_states()["active"].data, "current");
+    assert!(snapshot.records().iter().any(|record| matches!(
+        &record.event,
+        Event::CustomEntry { entry } if entry.custom_type == "active-state"
+    )));
+    let queued = snapshot.queued_inputs();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].input.kind, InputKind::FollowUp);
+    assert_eq!(queued[0].input.content, "/state accepted literal");
+
+    release.send(()).unwrap();
+    let next = requests.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        next["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == "/state accepted literal"
+        }),
+        "{next}"
+    );
+    while rpc.next()["type"] != "agent_settled" {}
+    let calls = std::fs::read_to_string(root.join("commands")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "state set command_effects_classified_v1",
+            "state unopted command_effects_classified_v1",
+            "send mixed command_effects_classified_v1",
+            "send accepted command_effects_classified_v1",
+        ]
+    );
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_active_extension_commands_bypass_queue_without_interrupting_the_turn() {
     use pi_rs::Event;
     use std::net::TcpListener;

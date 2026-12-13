@@ -5,14 +5,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_rs::{
-    AgentInput, Error, InputEvent, InputKind, InputSource, QueueMode, QueuedInput, QueuedMessage,
-    Registry, Result, Session,
+    ActiveExtensionCommandAdmission, AgentInput, CommandDispatchError, Error, InputEvent,
+    InputKind, InputSource, QueueMode, QueuedInput, QueuedMessage, RegisteredCommand, Registry,
+    Result, Session,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{ControlState, Request, RpcSelectionHooks, SessionSnapshot, control_response, output};
+use super::{
+    ActiveModelRun, ControlState, Request, RpcSelectionHooks, SessionSnapshot, control_response,
+    output,
+};
+
+pub(super) struct PendingActiveInput {
+    run: ActiveModelRun,
+    admission: Result<ActiveExtensionCommandAdmission>,
+    command: RegisteredCommand,
+    arguments: String,
+}
 
 pub(super) struct Processor {
     pub commands: mpsc::Sender<Request>,
@@ -29,18 +40,21 @@ pub(super) struct Processor {
 }
 
 impl Processor {
-    pub async fn run(self: Arc<Self>, mut requests: mpsc::Receiver<Request>) {
+    pub async fn run(
+        self: Arc<Self>,
+        mut requests: mpsc::Receiver<(Request, Option<PendingActiveInput>)>,
+    ) {
         let mut coordinator = None;
-        while let Some(request) = requests.recv().await {
+        while let Some((request, active_input)) = requests.recv().await {
             if let Request::SetQueueMode { kind, mode, id } = request {
                 self.set_mode(kind, mode, id, &mut coordinator);
             } else {
-                self.handle(request).await;
+                self.handle(request, active_input).await;
             }
         }
     }
 
-    pub async fn handle(&self, request: Request) {
+    pub async fn handle(&self, request: Request, active_input: Option<PendingActiveInput>) {
         let steering = matches!(&request, Request::Steer { .. });
         match request {
             Request::Steer { content, images } | Request::Followup { content, images } => {
@@ -57,6 +71,12 @@ impl Processor {
                     images,
                 };
                 let result = async {
+                    if let Some(active_input) = active_input {
+                        return self
+                            .submit_active_input(active_input, false)
+                            .await
+                            .map_err(CommandDispatchError::into_error);
+                    }
                     if let Some(message) = self.prepare(message, InputSource::Interactive).await? {
                         self.inputs
                             .try_send(message.into())
@@ -97,8 +117,37 @@ impl Processor {
         }
     }
 
-    pub(super) fn start_command(
+    pub(super) fn admit_interactive_command(
         &self,
+        request: &Request,
+    ) -> Option<PendingActiveInput> {
+        let (Request::Steer { content, images } | Request::Followup { content, images }) = request
+        else {
+            return None;
+        };
+        if !images.is_empty() || !content.starts_with('/') {
+            return None;
+        }
+        let run = self
+            .active
+            .lock()
+            .expect("worker control")
+            .interactive_model_run()?
+            .clone();
+        let admission = run.scope.admit(run.id);
+        let (command, arguments) = self.registry.resolve_extension_command(content)?;
+        self.registry
+            .command_accepts_active_input(&command)
+            .then(|| PendingActiveInput {
+                run,
+                admission,
+                command,
+                arguments: arguments.into(),
+            })
+    }
+
+    pub(super) fn start_command(
+        self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
         run_generation: u64,
         content: &str,
@@ -113,10 +162,11 @@ impl Processor {
         let Some(run) = run else {
             return false;
         };
-        let Some((command, arguments)) = self.registry.resolve_command(content) else {
+        let admission = run.scope.admit(run.id);
+        let Some((command, arguments)) = self.registry.resolve_extension_command(content) else {
             return false;
         };
-        let admission = match run.scope.admit(run.id) {
+        let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
                 control_response("prompt", id, Err(error));
@@ -131,54 +181,27 @@ impl Processor {
             );
             return true;
         };
-        let snapshot = self.snapshot.clone();
-        let registry = self.registry.clone();
+        let processor = self.clone();
         let arguments = arguments.to_owned();
         let invocation = command.invocation_name.clone();
-        let active = self.active.clone();
-        let inputs = self.inputs.clone();
         runtime.spawn(async move {
             let _slot = slot;
-            let control = active.clone();
-            let settled = || Error::Session("extension command's model run has settled".into());
-            let callback = tokio::task::spawn_blocking(move || {
-                let records = snapshot.lock().expect("session snapshot").records.clone();
-                let previous = Session::from_records(records)?
-                    .extension_states()
-                    .remove(&command.extension_id);
-                registry.active_extension_command(&command, &arguments, admission, previous, || {
-                    control.lock().expect("worker control").rpc_model_run(run_generation).is_some()
-                })
-            })
-            .await;
-            let result = match callback {
-                Ok(Ok(Some(command))) => {
-                    let (reply, receiver) = oneshot::channel();
-                    let delivery = {
-                        let state = active.lock().expect("worker control");
-                        if state.rpc_model_run(run_generation).is_some() {
-                            inputs
-                                .try_send(AgentInput::ApplyExtensionCommand { command, reply })
-                                .map_err(|_| queue_full())
-                        } else {
-                            Err(settled())
-                        }
-                    };
-                    match delivery {
-                        Ok(()) => receiver
-                            .await
-                            .map_err(|_| channel_closed())
-                            .and_then(|result| result),
-                        Err(error) => Err(error),
-                    }
-                }
-                Ok(Ok(None)) => Ok(()),
-                Ok(Err(pi_rs::CommandDispatchError::Callback { id, message })) => {
+            let result = if processor.registry.command_accepts_active_input(&command) {
+                processor.submit_active_input(PendingActiveInput {
+                    run,
+                    admission: Ok(admission),
+                    command,
+                    arguments,
+                }, true).await
+            } else {
+                processor.apply_rpc_command(run, admission, command, arguments).await
+            };
+            let result = match result {
+                Err(CommandDispatchError::Callback { id, message }) => {
                     output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{invocation}"),"event":"command","message":message}));
                     Ok(())
                 }
-                Ok(Err(pi_rs::CommandDispatchError::Other(error))) => Err(error),
-                Err(error) => Err(Error::Session(format!("extension command task failed: {error}"))),
+                result => result.map_err(CommandDispatchError::into_error),
             };
             control_response(
                 "prompt",
@@ -187,6 +210,151 @@ impl Processor {
             );
         });
         true
+    }
+
+    async fn apply_rpc_command(
+        &self,
+        run: ActiveModelRun,
+        admission: ActiveExtensionCommandAdmission,
+        command: RegisteredCommand,
+        arguments: String,
+    ) -> std::result::Result<(), CommandDispatchError> {
+        let snapshot = self.snapshot.clone();
+        let registry = self.registry.clone();
+        let control = self.active.clone();
+        let callback_run = run.clone();
+        let command = tokio::task::spawn_blocking(move || {
+            let records = snapshot.lock().expect("session snapshot").records.clone();
+            let previous = Session::from_records(records)?
+                .extension_states()
+                .remove(&command.extension_id);
+            registry.active_extension_command(&command, &arguments, admission, previous, || {
+                control
+                    .lock()
+                    .expect("worker control")
+                    .command_run_is_active(&callback_run)
+            })
+        })
+        .await
+        .map_err(|error| Error::Session(format!("extension command task failed: {error}")))??;
+        let Some(command) = command else {
+            return Ok(());
+        };
+        let (reply, receiver) = oneshot::channel();
+        {
+            let state = self.active.lock().expect("worker control");
+            if !state.command_run_is_active(&run) {
+                return Err(settled().into());
+            }
+            self.inputs
+                .try_send(AgentInput::ApplyExtensionCommand { command, reply })
+                .map_err(|_| queue_full())?;
+        }
+        receiver.await.map_err(|_| channel_closed())??;
+        Ok(())
+    }
+
+    async fn submit_active_input(
+        &self,
+        pending: PendingActiveInput,
+        rpc: bool,
+    ) -> std::result::Result<(), CommandDispatchError> {
+        let PendingActiveInput {
+            run,
+            admission,
+            command,
+            arguments,
+        } = pending;
+        let admission = admission?;
+        let cancellation = admission.cancellation();
+        let snapshot = self.snapshot.clone();
+        let registry = self.registry.clone();
+        let control = self.active.clone();
+        let callback_run = run.clone();
+        let callback_admission = admission.clone();
+        let callback = tokio::task::spawn_blocking(move || {
+            let records = snapshot.lock().expect("session snapshot").records.clone();
+            let states = Session::from_records(records)?.extension_states();
+            callback_admission.check()?;
+            if !control
+                .lock()
+                .expect("worker control")
+                .command_run_is_active(&callback_run)
+            {
+                return Err(settled().into());
+            }
+            let events = registry
+                .dispatch_active_input_command(&command, &arguments, &states, rpc)?
+                .ok_or_else(|| {
+                    Error::Config("extension command does not accept active user input".into())
+                })?;
+            Ok::<_, CommandDispatchError>((events, states))
+        });
+        let (events, states) = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(Error::Cancelled.into()),
+            result = tokio::time::timeout(self.lifecycle_timeout, callback) => result
+                .map_err(|_| Error::Config("active input command timed out".into()))?
+                .map_err(|error| Error::Config(format!("active input command failed: {error}")))??,
+        };
+        let mut submissions = Vec::with_capacity(events.len());
+        for event in events {
+            admission.check()?;
+            if !self
+                .active
+                .lock()
+                .expect("worker control")
+                .command_run_is_active(&run)
+            {
+                return Err(settled().into());
+            }
+            let kind = event.streaming_behavior.expect("active command delivery");
+            let prepared = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(Error::Cancelled.into()),
+                result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
+                    .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
+            };
+            if let Some(input) = prepared {
+                let message = QueuedMessage {
+                    input: QueuedInput {
+                        id: Uuid::new_v4(),
+                        kind,
+                        content: input.text,
+                    },
+                    images: input.images,
+                };
+                message.validate()?;
+                submissions.push(message);
+            }
+        }
+        let replies = {
+            let state = self.active.lock().expect("worker control");
+            admission.check()?;
+            if !state.command_run_is_active(&run) {
+                return Err(settled().into());
+            }
+            let permits = self
+                .inputs
+                .try_reserve_many(submissions.len())
+                .map_err(|_| queue_full())?;
+            permits
+                .zip(submissions)
+                .map(|(permit, message)| {
+                    let (reply, response) = oneshot::channel();
+                    permit.send(AgentInput::EnqueueExtensionInput {
+                        admission: admission.clone(),
+                        message,
+                        reply,
+                    });
+                    response
+                })
+                .collect::<Vec<_>>()
+        };
+        for reply in replies {
+            reply.await.map_err(|_| channel_closed())??;
+        }
+        Ok(())
     }
 
     async fn prepare(
@@ -487,6 +655,10 @@ fn queue_full() -> Error {
     Error::Config("queue control channel is full or closed".into())
 }
 
+fn settled() -> Error {
+    Error::Session("extension command's model run has settled".into())
+}
+
 fn channel_closed() -> Error {
     Error::Config("queue control channel closed".into())
 }
@@ -540,7 +712,7 @@ mod tests {
         control.start_rpc_model_run(&phase, Uuid::new_v4(), scope.clone());
         // Capture the generation carried by a prompt before the worker reads it.
         let previous = phase.model_run_generation();
-        control.clear_rpc_model_run(&phase);
+        control.clear_model_run(Some(&phase));
         assert_eq!(phase.model_run_generation(), 0);
         control.start_rpc_model_run(&phase, Uuid::new_v4(), scope);
         let current = phase.model_run_generation();
@@ -550,7 +722,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.register(Arc::new(ProbeCommand)).unwrap();
         let (inputs, mut receive) = mpsc::channel(1);
-        let processor = Processor {
+        let processor = Arc::new(Processor {
             commands: mpsc::channel(1).0,
             inputs,
             active: Arc::new(Mutex::new(control)),
@@ -565,7 +737,7 @@ mod tests {
             lifecycle_timeout: Duration::from_secs(5),
             rpc_selection_hooks: None,
             trace: false,
-        };
+        });
         let runtime = tokio::runtime::Handle::current();
         assert!(!processor.start_command(&runtime, previous, "/probe stale", None));
         assert!(!processor.start_command(&runtime, 0, "/probe preflight", None));

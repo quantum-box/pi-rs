@@ -265,6 +265,10 @@ pub enum ExtensionCommandAction {
     TriggerMessage {
         message: CustomMessage,
     },
+    /// Submit an idle command's input as a user prompt.
+    SendUserMessage {
+        message: crate::ExtensionUserMessage,
+    },
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -606,6 +610,18 @@ pub trait ToolHost: Send + Sync {
         _delivery: CustomMessageDelivery,
     ) -> ExtensionResult<()> {
         Err("custom message delivery is unavailable".into())
+    }
+    /// Whether this host can submit user input during the current run.
+    fn supports_user_messages(&self) -> bool {
+        false
+    }
+    /// Submit text and images as user input at the selected queue boundary.
+    /// The delivery mode is required during a run.
+    async fn send_user_message(
+        &self,
+        _message: crate::ExtensionUserMessage,
+    ) -> ExtensionResult<()> {
+        Err("user message delivery is unavailable".into())
     }
     /// Whether this callback can persist non-message custom entries.
     fn supports_custom_entries(&self) -> bool {
@@ -1537,6 +1553,12 @@ pub trait Extension: Send + Sync {
 
     /// Opt in to returning ordered entries and messages from commands.
     fn supports_command_effects(&self) -> bool {
+        false
+    }
+
+    /// Whether this command can be invoked while an agent run owns the session.
+    /// While active it may only return user input effects with explicit delivery.
+    fn command_accepts_active_input(&self, _name: &str) -> bool {
         false
     }
 
@@ -3601,6 +3623,96 @@ impl Registry {
             Some(refresher) => refresher.refresh_for_dispatch(self).await,
             None => Ok(None),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_extension_command<'a>(
+        &self,
+        input: &'a str,
+    ) -> Option<(RegisteredCommand, &'a str)> {
+        let (name, arguments) = crate::split_extension_command(input)?;
+        let command = self
+            .registered_commands()
+            .into_iter()
+            .find(|command| command.invocation_name == name)?;
+        Some((command, arguments))
+    }
+
+    /// Whether the host needs to process active user input commands off its input reader.
+    pub fn has_active_input_commands(&self) -> bool {
+        self.extensions.iter().any(|extension| {
+            extension
+                .command_names()
+                .into_iter()
+                .any(|name| extension.command_accepts_active_input(name))
+        })
+    }
+
+    /// Dispatch an opted-in user input command against a snapshot of branch state.
+    /// The caller submits the resulting inputs through the session owner.
+    pub fn active_input_command(
+        &self,
+        input: &str,
+        states: &ExtensionStates,
+    ) -> crate::Result<Option<Vec<InputEvent>>> {
+        let Some((command, arguments)) = self.resolve_extension_command(input) else {
+            return Ok(None);
+        };
+        self.dispatch_active_input_command(&command, arguments, states, false)
+            .map_err(crate::CommandDispatchError::into_error)
+    }
+
+    fn active_input_extension(&self, command: &RegisteredCommand) -> Option<&dyn Extension> {
+        self.extensions
+            .iter()
+            .find(|extension| {
+                extension.id() == command.extension_id
+                    && extension.command_accepts_active_input(&command.name)
+            })
+            .map(AsRef::as_ref)
+    }
+
+    #[doc(hidden)]
+    pub fn command_accepts_active_input(&self, command: &RegisteredCommand) -> bool {
+        self.active_input_extension(command).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_active_input_command(
+        &self,
+        command: &RegisteredCommand,
+        arguments: &str,
+        states: &ExtensionStates,
+        rpc: bool,
+    ) -> std::result::Result<Option<Vec<InputEvent>>, crate::CommandDispatchError> {
+        let Some(extension) = self.active_input_extension(command) else {
+            return Ok(None);
+        };
+        let effects = crate::agent::command_effects_for_host(
+            extension,
+            &command.name,
+            arguments,
+            states.get(&command.extension_id),
+            rpc,
+        )?;
+        if effects.state.is_some() {
+            return Err(Error::Config(
+                "active input commands cannot update extension state".into(),
+            )
+            .into());
+        }
+        effects
+            .actions
+            .into_iter()
+            .map(|action| match action {
+                ExtensionCommandAction::SendUserMessage { message } => message.into_input(true),
+                _ => Err(Error::Config(
+                    "active input commands can only submit user messages".into(),
+                )),
+            })
+            .collect::<crate::Result<_>>()
+            .map(Some)
+            .map_err(Into::into)
     }
 
     /// Resolve command collisions in extension registration order, as Pi does.
