@@ -3329,11 +3329,13 @@ fn delayed_worker_cancel_does_not_cancel_next_operation() {
         .create_new(true)
         .open(dir.path().join("phase"))
         .unwrap();
-    phase_file.set_len(16).unwrap();
+    // Match the worker's shared operation, ID counter, and model run words.
+    let phase_len = 3 * std::mem::size_of::<u64>();
+    phase_file.set_len(phase_len as u64).unwrap();
     // The file stays open and is not resized while both processes map it.
     let phase = unsafe {
         memmap2::MmapOptions::new()
-            .len(16)
+            .len(phase_len)
             .map_mut(&phase_file)
             .unwrap()
     };

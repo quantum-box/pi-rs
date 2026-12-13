@@ -179,7 +179,7 @@ enum Request {
         images: Vec<pi_rs::ImageContent>,
     },
     ActivePrompt {
-        operation: u64,
+        run_generation: u64,
         content: String,
         kind: Option<InputKind>,
         id: Option<serde_json::Value>,
@@ -367,19 +367,42 @@ struct ControlState {
     pending_rpc_cancels: std::collections::HashSet<u64>,
     queued_rpc_operations: std::collections::HashSet<u64>,
     rpc_operation: Option<u64>,
-    rpc_model_run: Option<(Uuid, pi_rs::ActiveExtensionCommandScope)>,
+    rpc_model_run: Option<RpcModelRun>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
 }
 
+#[derive(Clone)]
+struct RpcModelRun {
+    generation: u64,
+    id: Uuid,
+    scope: pi_rs::ActiveExtensionCommandScope,
+}
+
 impl ControlState {
-    fn has_rpc_model_run(&self, operation: u64, run_id: Uuid) -> bool {
-        self.rpc_operation == Some(operation)
-            && self
-                .rpc_model_run
-                .as_ref()
-                .is_some_and(|(active, _)| *active == run_id)
+    fn rpc_model_run(&self, generation: u64) -> Option<&RpcModelRun> {
+        self.rpc_model_run
+            .as_ref()
+            .filter(|run| run.generation == generation)
+    }
+
+    fn start_rpc_model_run(
+        &mut self,
+        phase: &super::process::RpcPhase,
+        id: Uuid,
+        scope: pi_rs::ActiveExtensionCommandScope,
+    ) {
+        self.rpc_model_run = Some(RpcModelRun {
+            generation: phase.begin_model_run(),
+            id,
+            scope,
+        });
+    }
+
+    fn clear_rpc_model_run(&mut self, phase: &super::process::RpcPhase) {
+        self.rpc_model_run = None;
+        phase.clear_model_run();
     }
 
     fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
@@ -1690,6 +1713,15 @@ async fn run_worker(
             let session = run_session.insert(args.open_session()?);
             let command_scope =
                 rpc_operation.map(|_| session.active_extension_command_scope(cancel.clone()));
+            let register_command_run = |id: Uuid| {
+                if let (Some(scope), Some(phase)) = (&command_scope, &rpc_phase) {
+                    active.lock().expect("worker control").start_rpc_model_run(
+                        phase,
+                        id,
+                        scope.clone(),
+                    );
+                }
+            };
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
             session.set_retry_control(runtime.retry.clone());
             if let Some(control) = &live_model {
@@ -1734,6 +1766,18 @@ async fn run_worker(
                 .map(|_| runtime.live_tool_model_context(&args, session));
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
+                if let (pi_rs::Notification::RunEnded { run_id, .. }, Some(phase)) =
+                    (&event, &rpc_phase)
+                {
+                    let mut control = active.lock().expect("worker control");
+                    if control
+                        .rpc_model_run
+                        .as_ref()
+                        .is_some_and(|run| run.id == *run_id)
+                    {
+                        control.clear_rpc_model_run(phase);
+                    }
+                }
                 if let Some(update) = tool_model_context.as_mut()
                     && let pi_rs::Notification::Committed(record) = &event
                 {
@@ -1759,10 +1803,7 @@ async fn run_worker(
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            if let Some(scope) = &command_scope {
-                                active.lock().expect("worker control").rpc_model_run =
-                                    Some((run_id, scope.clone()));
-                            }
+                            register_command_run(run_id);
                             if rpc_agent && !started {
                                 started = true;
                                 output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
@@ -1910,10 +1951,7 @@ async fn run_worker(
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            if let Some(scope) = &command_scope {
-                                active.lock().expect("worker control").rpc_model_run =
-                                    Some((run_id, scope.clone()));
-                            }
+                            register_command_run(run_id);
                             if rpc_agent && !started {
                                 if let Some(id) = prompt_response.take() {
                                     control_response(
@@ -2148,13 +2186,13 @@ async fn run_worker(
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
-                    phase.set_phase(operation, if active { 1 } else { 2 });
                     if !active {
                         operation_control
                             .lock()
                             .expect("worker control")
-                            .rpc_model_run = None;
+                            .clear_rpc_model_run(phase);
                     }
+                    phase.set_phase(operation, if active { 1 } else { 2 });
                 }
             },
             operation,
@@ -2188,11 +2226,11 @@ async fn run_worker(
             let mut state = active.lock().expect("worker control");
             state.token = None;
             state.rpc_operation = None;
-            state.rpc_model_run = None;
-            if compact_response.is_none()
-                && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
-            {
-                phase.set_phase(operation, 0);
+            if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation) {
+                state.clear_rpc_model_run(phase);
+                if compact_response.is_none() {
+                    phase.set_phase(operation, 0);
+                }
             }
             state.live_model.take()
         };
@@ -2791,16 +2829,18 @@ fn read_requests(
             };
             match request {
                 Request::ActivePrompt {
-                    operation,
+                    run_generation,
                     content,
                     kind,
                     id,
                 } => {
-                    if !processor.start_command(&runtime, operation, &content, id.clone()) {
+                    if !processor.start_command(&runtime, run_generation, &content, id.clone()) {
                         // This was classified as a command in the frontend.
                         // A run that just settled must not redirect it through
                         // the input queue or into the next run.
-                        let error = if kind.is_some() {
+                        let error = if run_generation != 0 {
+                            "extension command's model run has settled"
+                        } else if kind.is_some() {
                             "an extension command cannot be queued"
                         } else {
                             super::rpc::STREAMING_BEHAVIOR_REQUIRED

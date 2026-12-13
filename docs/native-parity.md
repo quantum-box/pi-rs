@@ -763,9 +763,12 @@ RPC `prompt` dispatches a registered extension command before input hooks and
 queue handling, with or without `streamingBehavior`. The response follows the
 callback and acceptance of its effects. Direct `steer` and `follow_up` reject
 registered commands. A command's explicit custom messages can steer the current
-run (`TriggerMessage`) or add context after the tool results (`Message`). Native
-rechecks the run and compaction state after migration, before invoking the
-command callback. It also rejects unapplied effects when the originating run
+run (`TriggerMessage`) or add context after the tool results (`Message`). When
+a run would otherwise finish successfully, steering accepted by the final
+input drain can continue that run. Native binds each command to the model run
+active at submission, including when one RPC operation drives multiple runs.
+It rechecks the run and compaction state after migration, before invoking the
+command callback, and rejects unapplied effects when the originating run
 has ended or was cancelled, or when the command overlaps session compaction.
 State writes require settled tools and an unchanged extension state.
 Commands submitted during other busy operations retain the native admission

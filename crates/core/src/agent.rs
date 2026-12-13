@@ -1480,11 +1480,15 @@ impl Agent<'_> {
         };
         let mut settled_previous_pass = false;
         let mut in_process_continuation = false;
+        let mut activity_head = session.head();
         loop {
+            let continuing_activity = in_process_continuation && !start_new_activity;
             if start_new_activity {
                 commit(session, activity_marker(), observer)?;
             }
-            let activity_head = session.head();
+            if !continuing_activity {
+                activity_head = session.head();
+            }
             let resuming_failed_activity = recovered_failure.is_some();
             let start = if let Some(error) = recovered_failure.take() {
                 let records = durable_recovery_usage(session, run_id);
@@ -1492,7 +1496,7 @@ impl Agent<'_> {
                     .wait_with_live_model(observer, self.settle_recorded_recovery(records))
                     .await
                     .and(Err(error))
-            } else if prior_result.is_ok() && lifecycle {
+            } else if prior_result.is_ok() && lifecycle && !continuing_activity {
                 let states = session.extension_states();
                 self.observe_active_lifecycle_with_inputs(
                     session,
@@ -1576,6 +1580,7 @@ impl Agent<'_> {
                     }),
                 }));
             }
+            let before_drain = session.records().len();
             if let Err(error) = queue_inputs(session, followups, observer)
                 && result.is_ok()
             {
@@ -1587,6 +1592,29 @@ impl Agent<'_> {
                 && !preflight_failed
             {
                 return Err(error);
+            }
+            // The final turn can finish its last queue poll before a command
+            // returns. Give newly accepted steering a turn in this activity.
+            if result.is_ok()
+                && settled
+                && !cancel.is_cancelled()
+                && session.records()[before_drain..].iter().any(|record| {
+                    matches!(&record.event, Event::CustomMessageQueued { input }
+                        if input.delivery == crate::CustomMessageDelivery::Steer)
+                })
+                && session
+                    .queued_custom_messages()
+                    .iter()
+                    .any(|(record, input)| {
+                        *record > before_drain as u64
+                            && input.delivery == crate::CustomMessageDelivery::Steer
+                    })
+            {
+                force_request = true;
+                start_new_activity = false;
+                in_process_continuation = true;
+                settled_previous_pass = true;
+                continue;
             }
             let mut ended = false;
             if boundary
@@ -14215,6 +14243,142 @@ mod tree_tests {
                 .is_ok()
         );
         receiver
+    }
+
+    #[derive(Default)]
+    struct LateCommandModel {
+        requests: std::sync::Mutex<Vec<ModelRequest>>,
+        hold_capacity: std::sync::atomic::AtomicBool,
+        capacity_started: tokio::sync::Notify,
+        release_capacity: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for LateCommandModel {
+        async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+            self.requests.lock().unwrap().push(request);
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text("answer".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: Some(Usage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    }),
+                }),
+            ])))
+        }
+
+        async fn context_window(&self, _: &str) -> Option<u32> {
+            if self.hold_capacity.swap(false, Ordering::SeqCst) {
+                self.capacity_started.notify_one();
+                self.release_capacity.notified().await;
+            }
+            Some(100_000)
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_late_extension_trigger_is_delivered_in_the_same_run() {
+        let model = LateCommandModel::default();
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                context_window: None,
+                model_requests: 2,
+                ..Limits::default()
+            },
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut first_turn_finished = false;
+        let mut observer = |event: Notification<'_>| {
+            if let Notification::Committed(record) = event
+                && matches!(record.event, Event::TurnFinished { .. })
+                && !first_turn_finished
+            {
+                first_turn_finished = true;
+                model.hold_capacity.store(true, Ordering::SeqCst);
+            }
+        };
+
+        let (result, acknowledgement) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                agent.run_correlated(
+                    &mut session,
+                    run_id,
+                    Some("initial prompt".into()),
+                    &mut inputs,
+                    &cancel,
+                    &mut observer,
+                ),
+                async {
+                    // The silent overflow check polls capacity after both input queues.
+                    model.capacity_started.notified().await;
+                    let (registered, arguments) = registry.resolve_command("/write").unwrap();
+                    let mut command = registry
+                        .active_extension_command(
+                            &registered,
+                            arguments,
+                            scope.admit(run_id).unwrap(),
+                            None,
+                            || true,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    command
+                        .effects
+                        .actions
+                        .push(crate::ExtensionCommandAction::TriggerMessage {
+                            message: crate::CustomMessage {
+                                custom_type: "late-command".into(),
+                                content: crate::ContextContent::Text(
+                                    "late steering sentinel".into(),
+                                ),
+                                display: false,
+                                details: None,
+                            },
+                        });
+                    let acknowledgement = buffer_extension_command(&sender, command);
+                    model.release_capacity.notify_one();
+                    acknowledgement.await.unwrap()
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "answer");
+        acknowledgement.unwrap();
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            serde_json::to_string(&requests[1].messages)
+                .unwrap()
+                .contains("late steering sentinel")
+        );
+        assert!(session.queued_custom_messages().is_empty());
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| {
+                    record.run_id == Some(run_id)
+                        && matches!(&record.event, Event::CustomMessageDelivered { message, .. }
+                    if message.custom_type == "late-command")
+                })
+                .count(),
+            1
+        );
     }
 
     #[test]

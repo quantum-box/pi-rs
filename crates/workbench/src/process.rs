@@ -162,20 +162,23 @@ const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
 /// Shared state lets the controller observe the worker's lifecycle
 /// boundary without waiting for its stdout reader to deliver an event.
 /// The first word stores the current operation and its phase. The second
-/// allocates unique IDs independently of the order operations start.
+/// allocates unique operation and model run IDs. The third identifies the
+/// model run accepting commands, including runs within the same operation.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
     _file: Option<tempfile::NamedTempFile>,
 }
 
 impl RpcPhase {
-    fn create() -> Result<Self> {
+    const LENGTH: usize = 3 * std::mem::size_of::<u64>();
+
+    pub(super) fn create() -> Result<Self> {
         let file = tempfile::NamedTempFile::new()?;
-        file.as_file().set_len(16)?;
+        file.as_file().set_len(Self::LENGTH as u64)?;
         // The file remains open and is never resized while either process maps it.
         let mapping = unsafe {
             memmap2::MmapOptions::new()
-                .len(16)
+                .len(Self::LENGTH)
                 .map_mut(file.as_file())?
         };
         Ok(Self {
@@ -192,41 +195,43 @@ impl RpcPhase {
             .read(true)
             .write(true)
             .open(path)?;
-        if file.metadata()?.len() != 16 {
+        if file.metadata()?.len() != Self::LENGTH as u64 {
             return Err(Error::Config("invalid RPC worker phase file".into()));
         }
         // The controller owns the file and does not resize it during this worker's lifetime.
-        let mapping = unsafe { memmap2::MmapOptions::new().len(16).map_mut(&file)? };
+        let mapping = unsafe {
+            memmap2::MmapOptions::new()
+                .len(Self::LENGTH)
+                .map_mut(&file)?
+        };
         Ok(Some(Self {
             mapping,
             _file: None,
         }))
     }
 
-    fn state(&self) -> &std::sync::atomic::AtomicU64 {
-        // The mapping is page-aligned, initialized to zero, and both
-        // processes access it exclusively through AtomicU64.
-        unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU64>() }
-    }
-
-    fn counter(&self) -> &std::sync::atomic::AtomicU64 {
-        // Both mapped words are aligned and accessed atomically.
+    fn word(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        // The three words are aligned, zero-initialized, and both processes
+        // access them exclusively through AtomicU64.
         unsafe {
             &*self
                 .mapping
                 .as_ptr()
-                .add(8)
                 .cast::<std::sync::atomic::AtomicU64>()
+                .add(index)
         }
     }
 
-    pub(super) fn reserve(&self) -> u64 {
-        let operation = self
-            .counter()
+    fn next_id(&self) -> u64 {
+        self.word(1)
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+            + 1
+    }
+
+    pub(super) fn reserve(&self) -> u64 {
+        let operation = self.next_id();
         // A concurrently starting automatic run must keep its own active state.
-        let _ = self.state().fetch_update(
+        let _ = self.word(0).fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |state| ((state & 3) == 0).then_some((operation << 2) | 1),
@@ -235,23 +240,20 @@ impl RpcPhase {
     }
 
     pub(super) fn begin(&self) -> u64 {
-        let operation = self
-            .counter()
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        let operation = self.next_id();
         self.activate(operation);
         operation
     }
 
     pub(super) fn activate(&self, operation: u64) {
-        self.counter()
+        self.word(1)
             .fetch_max(operation, std::sync::atomic::Ordering::SeqCst);
-        self.state()
+        self.word(0)
             .store((operation << 2) | 1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn set_phase(&self, operation: u64, phase: u64) {
-        let _ = self.state().fetch_update(
+        let _ = self.word(0).fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |state| ((state >> 2) == operation).then_some((operation << 2) | phase),
@@ -259,8 +261,23 @@ impl RpcPhase {
     }
 
     pub(super) fn snapshot(&self) -> (u64, u64) {
-        let state = self.state().load(std::sync::atomic::Ordering::SeqCst);
+        let state = self.word(0).load(std::sync::atomic::Ordering::SeqCst);
         (state >> 2, state & 3)
+    }
+
+    pub(super) fn begin_model_run(&self) -> u64 {
+        let generation = self.next_id();
+        self.word(2)
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
+        generation
+    }
+
+    pub(super) fn clear_model_run(&self) {
+        self.word(2).store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn model_run_generation(&self) -> u64 {
+        self.word(2).load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1087,6 +1104,17 @@ impl Worker {
     pub(super) fn recognizes_extension_command(&self, input: &str) -> bool {
         pi_rs::split_extension_command(input)
             .is_some_and(|(name, _)| self.extension_commands.contains(name))
+    }
+
+    pub(super) fn rpc_model_run_generation(&self) -> u64 {
+        self.rpc_phase
+            .as_ref()
+            .map_or(0, RpcPhase::model_run_generation)
+    }
+
+    pub(super) fn send_active_prompt(&mut self, args: &Cli, mut request: Value) -> Result<()> {
+        prepare_images(args, &mut request)?;
+        self.send(request)
     }
 
     pub(super) fn rpc_pending_submission(&self) -> Option<u64> {

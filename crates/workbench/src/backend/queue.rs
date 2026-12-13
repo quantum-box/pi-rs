@@ -100,25 +100,23 @@ impl Processor {
     pub(super) fn start_command(
         &self,
         runtime: &tokio::runtime::Handle,
-        operation: u64,
+        run_generation: u64,
         content: &str,
         id: Option<Value>,
     ) -> bool {
-        let run = {
-            let state = self.active.lock().expect("worker control");
-            state
-                .rpc_model_run
-                .as_ref()
-                .filter(|_| state.rpc_operation == Some(operation))
-                .cloned()
-        };
-        let Some((run_id, scope)) = run else {
+        let run = self
+            .active
+            .lock()
+            .expect("worker control")
+            .rpc_model_run(run_generation)
+            .cloned();
+        let Some(run) = run else {
             return false;
         };
         let Some((command, arguments)) = self.registry.resolve_command(content) else {
             return false;
         };
-        let admission = match scope.admit(run_id) {
+        let admission = match run.scope.admit(run.id) {
             Ok(admission) => admission,
             Err(error) => {
                 control_response("prompt", id, Err(error));
@@ -149,7 +147,7 @@ impl Processor {
                     .extension_states()
                     .remove(&command.extension_id);
                 registry.active_extension_command(&command, &arguments, admission, previous, || {
-                    control.lock().expect("worker control").has_rpc_model_run(operation, run_id)
+                    control.lock().expect("worker control").rpc_model_run(run_generation).is_some()
                 })
             })
             .await;
@@ -158,7 +156,7 @@ impl Processor {
                     let (reply, receiver) = oneshot::channel();
                     let delivery = {
                         let state = active.lock().expect("worker control");
-                        if state.has_rpc_model_run(operation, run_id) {
+                        if state.rpc_model_run(run_generation).is_some() {
                             inputs
                                 .try_send(AgentInput::ApplyExtensionCommand { command, reply })
                                 .map_err(|_| queue_full())
@@ -491,4 +489,94 @@ fn queue_full() -> Error {
 
 fn channel_closed() -> Error {
     Error::Config("queue control channel closed".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::RpcPhase;
+
+    struct ProbeCommand;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Extension for ProbeCommand {
+        fn id(&self) -> &str {
+            "probe"
+        }
+
+        fn command_names(&self) -> Vec<&str> {
+            vec!["probe"]
+        }
+
+        fn command_effects(
+            &self,
+            _: &str,
+            arguments: &str,
+            _: Option<&pi_rs::ExtensionState>,
+        ) -> pi_rs::ExtensionResult<pi_rs::ExtensionCommandEffects> {
+            assert_eq!(arguments, "current");
+            Ok(pi_rs::ExtensionCommandEffects {
+                state: None,
+                actions: vec![pi_rs::ExtensionCommandAction::Entry {
+                    entry: pi_rs::CustomEntry {
+                        custom_type: "probe".into(),
+                        data: None,
+                    },
+                }],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_active_prompt_rejects_the_previous_run_in_the_same_operation() {
+        let session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        let phase = RpcPhase::create().unwrap();
+        let operation = phase.begin();
+        let scope = session.active_extension_command_scope(pi_rs::CancellationToken::new());
+        let mut control = ControlState {
+            rpc_operation: Some(operation),
+            ..Default::default()
+        };
+        control.start_rpc_model_run(&phase, Uuid::new_v4(), scope.clone());
+        // Capture the generation carried by a prompt before the worker reads it.
+        let previous = phase.model_run_generation();
+        control.clear_rpc_model_run(&phase);
+        assert_eq!(phase.model_run_generation(), 0);
+        control.start_rpc_model_run(&phase, Uuid::new_v4(), scope);
+        let current = phase.model_run_generation();
+        assert_ne!(previous, current);
+        assert_eq!(phase.snapshot(), (operation, 1));
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(ProbeCommand)).unwrap();
+        let (inputs, mut receive) = mpsc::channel(1);
+        let processor = Processor {
+            commands: mpsc::channel(1).0,
+            inputs,
+            active: Arc::new(Mutex::new(control)),
+            snapshot: Arc::new(Mutex::new(SessionSnapshot::new(
+                session.records().to_vec(),
+                false,
+            ))),
+            resources: Arc::default(),
+            resources_ready: tokio::sync::watch::channel(true).1,
+            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            registry,
+            lifecycle_timeout: Duration::from_secs(5),
+            rpc_selection_hooks: None,
+            trace: false,
+        };
+        let runtime = tokio::runtime::Handle::current();
+        assert!(!processor.start_command(&runtime, previous, "/probe stale", None));
+        assert!(!processor.start_command(&runtime, 0, "/probe preflight", None));
+        assert!(processor.start_command(&runtime, current, "/probe current", None));
+        let input = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let AgentInput::ApplyExtensionCommand { reply, .. } = input else {
+            panic!("expected current run's command effects");
+        };
+        reply.send(Ok(())).unwrap();
+    }
 }
