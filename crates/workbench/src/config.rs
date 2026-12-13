@@ -564,6 +564,10 @@ impl Settings {
             .unwrap_or("streaming")
     }
 
+    pub fn show_link_urls(&self) -> bool {
+        self.value["markdown"]["showLinkUrls"] == true
+    }
+
     pub fn clear_terminal_on_shrink(&self) -> bool {
         self.value["terminal"]["clearOnShrink"] == true
     }
@@ -3180,6 +3184,27 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("/markdown/codeBlockIndent")
+        );
+    }
+
+    #[test]
+    fn markdown_show_link_urls_defaults_off_and_requires_a_boolean() {
+        let path = Path::new("settings.json");
+        assert!(!Settings::default().show_link_urls());
+        for show in [false, true] {
+            let settings = Settings {
+                value: json!({"markdown":{"showLinkUrls":show}}),
+                ..Settings::default()
+            };
+            validate_settings(settings.value(), path).unwrap();
+            assert_eq!(settings.show_link_urls(), show);
+        }
+        let invalid = json!({"markdown":{"showLinkUrls":"true"}});
+        assert!(
+            validate_settings(&invalid, path)
+                .unwrap_err()
+                .to_string()
+                .contains("/markdown/showLinkUrls")
         );
     }
 
