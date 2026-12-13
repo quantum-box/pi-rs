@@ -16436,7 +16436,6 @@ exit {exit}
     #[test]
     fn radius_redirect_remapped_copy_failure_shows_retry_key_at_compact_widths() {
         let mut keys = super::Keys::default();
-        keys.set_test_binding("app.message.copy", "ctrl+shift+x");
         let theme = super::Theme::system();
         let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
         let mut view = super::View::default();
@@ -16448,14 +16447,23 @@ exit {exit}
         sender.send(false).unwrap();
         assert!(dialog.poll_authorization_url_copy(false, false));
 
-        for width in [20, 24] {
+        for (binding, width, label) in [
+            ("ctrl+shift+x", 20, "✗ Ctrl+Shift+X retry"),
+            ("ctrl+shift+x", 24, "✗ Ctrl+Shift+X retry"),
+            ("ctrl+shift+delete", 18, "Copy failed"),
+            ("ctrl+shift+delete", 19, "✗ Ctrl+Shift+Delete"),
+            ("ctrl+shift+delete", 20, "✗ Ctrl+Shift+Delete"),
+            ("ctrl+shift+delete", 24, "✗ Ctrl+Shift+Delete"),
+            ("ctrl+shift+delete", 25, "✗ Ctrl+Shift+Delete retry"),
+        ] {
+            keys.set_test_binding("app.message.copy", binding);
             let mut frame = Vec::new();
             for row in dialog.render(&theme, width, 3, &keys) {
                 row.draw(&mut frame, width, super::ColorMode::TrueColor)
                     .unwrap();
             }
             let frame = String::from_utf8(frame).unwrap();
-            assert!(frame.contains("✗ Ctrl+Shift+X retry"));
+            assert!(frame.contains(label), "{binding} at {width}: {frame:?}");
             assert!(frame.contains("Esc cancel"));
         }
     }

@@ -620,8 +620,12 @@ impl Dialog {
                     if heading.spans.is_empty() {
                         let mut feedback = Cow::Borrowed(feedback.trim_start_matches(" · "));
                         if !copying && sign_in.copy_result == Some(BrowserUrlCopy::Failed) {
-                            let retry = format!("✗ {binding} retry");
-                            if text_width(&retry) <= width {
+                            let mut retry = format!("✗ {binding}");
+                            let needed = text_width(&retry);
+                            if needed <= width {
+                                if needed + text_width(" retry") <= width {
+                                    retry.push_str(" retry");
+                                }
                                 feedback = Cow::Owned(retry);
                             }
                         }
