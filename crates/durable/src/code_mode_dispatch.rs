@@ -8,7 +8,10 @@ use crate::code_mode_journal::{
     CodeModeAcknowledgement, CodeModeDelivery, CodeModeDeliveryResult, CodeModeJournal,
     CodeModeJournalBatch,
 };
-use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Outcome};
+use pi_rs_core::{
+    CODE_MODE_INFERENCE_LIMIT, CODE_MODE_MODEL_OPERATION, CodeModeCall, CodeModeNext,
+    CodeModeRound, CodeModeStart, Outcome,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,6 +27,7 @@ pub(crate) struct CodeModeDispatch {
     fingerprints: Vec<String>,
     delivered: HashSet<u32>,
     active: BTreeMap<u32, CodeModeChild>,
+    model_inference: HashSet<u32>,
     expired_foreground: HashSet<u32>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
@@ -57,6 +61,7 @@ impl CodeModeDispatch {
             fingerprints: Vec::new(),
             delivered: HashSet::new(),
             active: BTreeMap::new(),
+            model_inference: HashSet::new(),
             expired_foreground,
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
@@ -213,10 +218,24 @@ impl CodeModeDispatch {
             }
             let key = format!("code-mode-{id}");
             let Some(namespace) = self.namespace_for(&call.name) else {
+                let inference = call.name == CODE_MODE_MODEL_OPERATION
+                    && matches!(
+                        call.arguments["action"].as_str(),
+                        Some("classify" | "generateImages")
+                    );
+                if inference && self.model_inference.len() >= CODE_MODE_INFERENCE_LIMIT {
+                    // Keep later discovery and resolution calls eligible while
+                    // this inference waits for an earlier delivery.
+                    self.staged.insert(id, call);
+                    continue;
+                }
                 let child = host
                     .start_child_now(&key, &call.name, call.arguments)
                     .await?;
                 self.active.insert(id, CodeModeChild::Task(child));
+                if inference {
+                    self.model_inference.insert(id);
+                }
                 continue;
             };
             let saved_deadline = self.journal.namespace_deadline(id);
@@ -391,6 +410,7 @@ impl CodeModeDispatch {
         self.delivered.insert(id);
         self.staged.remove(&id);
         self.active.remove(&id);
+        self.model_inference.remove(&id);
         self.last_clock = delivery.at_millis;
         Ok(DispatchNext::Vm(CodeModeNext::Deliver {
             id,

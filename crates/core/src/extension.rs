@@ -559,6 +559,10 @@ pub enum ToolExecution {
 #[doc(hidden)]
 pub const CODE_MODE_MODEL_OPERATION: &str = "pi_model_operation";
 
+/// Concurrent inference calls available to one Code Mode script.
+#[doc(hidden)]
+pub const CODE_MODE_INFERENCE_LIMIT: usize = 4;
+
 /// Initial inputs to a Code Mode VM. A replay host returns the snapshot it
 /// committed for the first invocation of this operation.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

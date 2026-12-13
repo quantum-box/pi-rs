@@ -584,8 +584,10 @@ or recorded foreground delivery need a version that supports those records.
 A Rust host can register the internal `pi_model_operation` as a durable
 child. In that configuration the Code Mode model APIs admit their calls through
 the same durable journal as other children. Discovery, resolution, classification
-and image generation keep their existing JavaScript interfaces. The internal
-tool stays out of `tools`, `ALL_TOOLS` and tool discovery. Model results use the
+and image generation keep their existing JavaScript interfaces. Each script
+admits up to four classifier or image requests at a time. Discovery and
+resolution remain eligible for admission while those slots are full. The
+internal tool stays out of `tools`, `ALL_TOOLS` and tool discovery. Model results use the
 registered child's replay policy and result limits. The VM restores model
 usage and generated-image accounting from the result it delivers. Existing
 live model scripts keep their original invocation path on resume. Upstream

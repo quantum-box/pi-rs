@@ -937,6 +937,162 @@ mod tests {
         }
     }
 
+    struct ModelCapacityTool;
+
+    #[async_trait::async_trait]
+    impl Tool for ModelCapacityTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "model_capacity".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the fixture must use the checkpointable host")
+        }
+
+        async fn invoke_with_host(
+            &self,
+            _: Value,
+            _: ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            host: Arc<dyn pi_rs_core::ToolHost>,
+        ) -> Outcome {
+            use pi_rs_core::{
+                CODE_MODE_MODEL_OPERATION, CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart,
+            };
+
+            host.code_mode_start(CodeModeStart {
+                fingerprint: "model-capacity".into(),
+                started_at_millis: 0,
+                random_seed: 1,
+                timeout_millis: None,
+                max_output_tokens: 100,
+                tools: host.tools(),
+                namespaces: Vec::new(),
+                output_schemas: Default::default(),
+                store: json!({}),
+            })
+            .await
+            .unwrap();
+            let mut calls = [
+                "classify",
+                "generateImages",
+                "classify",
+                "generateImages",
+                "classify",
+                "list",
+                "resolve",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| CodeModeCall {
+                name: CODE_MODE_MODEL_OPERATION.into(),
+                arguments: json!({"index": index, "action": action}),
+            })
+            .collect();
+            let mut delivered = 0;
+            loop {
+                match host
+                    .advance_code_mode(CodeModeRound {
+                        delivered,
+                        calls: std::mem::take(&mut calls),
+                        finished: delivered == 7,
+                    })
+                    .await
+                {
+                    Ok(CodeModeNext::Deliver { .. }) => delivered += 1,
+                    Ok(CodeModeNext::Finished) => {
+                        return Outcome::Succeeded("all model results".into());
+                    }
+                    Ok(CodeModeNext::Parked) => return Outcome::Skipped("parked".into()),
+                    Ok(CodeModeNext::Running) => panic!("expected a durable wait or delivery"),
+                    Err(reason) => return Outcome::Failed(reason),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_mode_defers_fifth_model_inference_without_holding_discovery() {
+        use crate::async_task_tool::checkpointable_tool;
+        use pi_rs_core::CODE_MODE_MODEL_OPERATION;
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        fn drive(scheduler: &mut Scheduler, now: i64) {
+            for _ in 0..64 {
+                if !scheduler.tick(now).unwrap() {
+                    return;
+                }
+            }
+            panic!("model fixture kept running without a durable boundary");
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.sqlite");
+        let mut host = StandaloneNoHooksHost::open(
+            &path,
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let model = host
+            .register_replay_safe_durable_tool(
+                Arc::new(DeadlineFixture {
+                    name: CODE_MODE_MODEL_OPERATION,
+                    child: None,
+                    timeout_millis: 100,
+                    invocations: invocations.clone(),
+                }),
+                "model-capacity-child",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let parent = host
+            .register_replay_safe_durable_tool(
+                checkpointable_tool(Arc::new(ModelCapacityTool), Duration::from_secs(1)),
+                "model-capacity-parent",
+                1,
+                vec![model],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let root = host.start_replay_safe_root(&parent, json!({}), 4).unwrap();
+        let mut scheduler = host.into_scheduler_for_test();
+        drive(&mut scheduler, 0);
+        let mut admitted: Vec<_> = scheduler
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|task| task.owner() == &crate::task::TaskOwner::Task(root))
+            .map(|task| task.input()["index"].as_u64().unwrap())
+            .collect();
+        admitted.sort_unstable();
+        assert_eq!(admitted, [0, 1, 2, 3, 5, 6]);
+        assert_eq!(invocations.load(Ordering::SeqCst), 6);
+
+        let registry = scheduler.registry_snapshot();
+        drop(scheduler);
+        let mut scheduler = Scheduler::open(&path, registry).unwrap();
+        drive(&mut scheduler, 100);
+        assert_eq!(
+            scheduler.get(root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("all model results".into())).unwrap()
+            )
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 7);
+        assert_eq!(scheduler.list().unwrap().len(), 8);
+    }
+
     #[test]
     fn code_mode_releases_worker_capacity_before_admitted_children_can_run() {
         use crate::async_task_tool::checkpointable_tool;

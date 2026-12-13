@@ -1462,7 +1462,9 @@ fn install_globals(
         .tools()
         .iter()
         .any(|tool| tool.name == MODEL_OPERATION);
-    let model_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let model_slots = Arc::new(tokio::sync::Semaphore::new(
+        pi_rs_core::CODE_MODE_INFERENCE_LIMIT,
+    ));
     globals.set(
         "__call_model_operation",
         Func::from(Async(move |arguments: String| {
