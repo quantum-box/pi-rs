@@ -4,15 +4,16 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pi_rs_workbench::package_filter::FilterVote;
 use pi_rs_workbench::package_pattern::{has_extglob, has_path_glob};
 use serde_json::{Map, Value, json};
 
 use super::{
-    BTreeSet, CARGO_BINARY_PATTERN, Cli, Declaration, Error, Installed, ResourceFilter, ResourceSelections, Result,
-    cargo_binary_name, collect_package_resources, collect_package_themes, config,
-    configured_resource_declarations, display_source, has_resource_fields, index, key,
-    local_startup_manifest, manifest_pi, matches_source, remote, revalidate_cached_package,
-    source_field, source_identity,
+    BTreeSet, CARGO_BINARY_PATTERN, Cli, Declaration, Error, Installed, ResourceFilter,
+    ResourceSelections, ResourceVote, Result, cargo_binary_name, collect_package_resources,
+    collect_package_themes, config, configured_resource_declarations, display_source,
+    has_resource_fields, index, key, local_startup_manifest, manifest_pi, matches_source, remote,
+    revalidate_cached_package, source_field, source_identity,
 };
 use crate::resource_paths;
 use crate::ui::{config_picker, keys::Keys, theme::Theme};
@@ -79,6 +80,7 @@ pub(crate) struct Item {
     pub(crate) name: String,
     pub(crate) enabled: bool,
     pub(crate) inherited: bool,
+    pub(crate) project_filtered: bool,
     pub(crate) project_override: Override,
     base_enabled: bool,
     writable: bool,
@@ -172,29 +174,24 @@ pub(crate) fn run(mut args: Cli, local: bool) -> Result<()> {
 }
 
 fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
-    let global_items = if scope == Scope::Project {
-        discover(args, Scope::User)?
-    } else {
-        Vec::new()
-    };
-    let global_states: BTreeMap<_, _> = global_items
-        .iter()
-        .map(|item| ((item.kind, item.path.as_path()), item.enabled))
-        .collect();
     let installed = index()?;
     let excluded = BTreeSet::new();
     let plan = configured_resource_declarations(args, scope == Scope::Project, &excluded)?;
-    let mut direct_extensions = BTreeMap::new();
+    let mut votes = BTreeMap::<Kind, Vec<(usize, ResourceVote)>>::new();
     let mut items = Vec::new();
     for (order, entry) in plan.iter().enumerate() {
-        if !remote(&entry.source) && Path::new(&entry.source).is_file() {
-            // A direct executable claims its path before any later package vote.
-            direct_extensions.entry(Path::new(&entry.source)).or_insert(order);
+        let identity = source_identity(&entry.source);
+        let source_path = Path::new(&entry.source);
+        if !remote(&entry.source) && source_path.is_file() {
+            let root = source_path.parent().expect("normalized local file");
+            votes.entry(Kind::Extensions).or_default().push((
+                order,
+                ResourceVote::new(source_path, true, &identity, root, true),
+            ));
             continue;
         }
 
         let inherited = scope == Scope::Project && entry.scope_order == 1;
-        let identity = source_identity(&entry.source);
         let project_delta = if inherited {
             plan.iter().enumerate().find(|(_, project)| {
                 project.scope_order == 0
@@ -206,12 +203,11 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
         };
         // The matching user row represents both votes from the project delta
         // and its base installation.
-        if entry.scope_order == 0
+        let represented_by_user = entry.scope_order == 0
             && entry.value["autoload"] == false
-            && plan.iter().any(|user| user.scope_order == 1 && user.source == entry.source)
-        {
-            continue;
-        }
+            && plan
+                .iter()
+                .any(|user| user.scope_order == 1 && user.source == entry.source);
         let Some(package) = inspect(entry, &installed)? else {
             continue;
         };
@@ -242,7 +238,25 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
             (Kind::Themes, package.resources.themes),
         ] {
             let filter = ResourceFilter::for_package(&entry.value, kind.key(), &entry.source)?;
-            let states = resource_states(&paths, &package.root, &filter)?;
+            let mut states = vec![None; paths.len()];
+            let claims = votes.entry(kind).or_default();
+            for (index, vote) in filter.votes(&paths, &package.root)? {
+                states[index] = Some(vote);
+                claims.push((
+                    order,
+                    ResourceVote::new(
+                        &paths[index],
+                        vote.enabled,
+                        &identity,
+                        &package.root,
+                        kind == Kind::Extensions,
+                    ),
+                ));
+            }
+            if represented_by_user {
+                continue;
+            }
+
             let delta = project_delta
                 .filter(|(_, delta)| delta.source == entry.source)
                 .map(|(order, delta)| {
@@ -252,7 +266,7 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                 .transpose()?;
             let delta_states = delta
                 .as_ref()
-                .map(|(_, filter)| resource_states(&paths, &package.root, filter))
+                .map(|(_, filter)| filter_votes(&paths, &package.root, filter))
                 .transpose()?;
             let override_filter = match scope {
                 Scope::User => None,
@@ -265,7 +279,9 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                     continue;
                 }
                 let delta_state = delta_states.as_ref().and_then(|states| states[index]);
-                let enabled = delta_state.or(states[index]).unwrap_or(false);
+                let enabled = delta_state
+                    .or(states[index])
+                    .is_some_and(|vote| vote.enabled);
                 let priority = if delta_state.is_some() {
                     delta.as_ref().expect("delta vote").0
                 } else if states[index].is_some() {
@@ -274,72 +290,96 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                     usize::MAX
                 };
 
-                let (project_override, base_enabled) = match override_filter {
-                    Some(filter) => {
-                        let state = project_override(path, &package.root, &paths, filter)?;
-                        let base = if state == Override::Inherit {
-                            enabled
-                        } else {
-                            let patterns = patterns_without_override(
-                                path, &package.root, &paths, filter, Scope::Project,
-                            )?;
-                            let baseline = filter.states_with_patterns(
-                                std::slice::from_ref(path),
-                                &package.root,
-                                (!patterns.is_empty()).then_some(patterns.as_slice()),
-                            )?;
-                            baseline
-                                .first()
-                                .map(|(_, enabled)| *enabled)
-                                // A project delta can win over a different global package.
-                                .or_else(|| global_states.get(&(kind, path.as_path())).copied())
-                                .or(if inherited { states[index] } else { None })
-                                .unwrap_or(false)
-                        };
-                        (state, base)
-                    }
-                    None => (Override::Inherit, enabled),
+                let project_vote = if inherited {
+                    delta_state
+                } else {
+                    states[index]
                 };
-                items.push((priority, Item {
-                    group: group.clone(),
-                    kind,
-                    name: display_name(kind, path),
-                    path: path.clone(),
-                    enabled,
-                    inherited,
-                    project_override,
-                    base_enabled,
-                    writable,
-                    source: entry.source.clone(),
-                    settings_source: target
-                        .and_then(|entry| source_field(&entry.value))
-                        .map(str::to_owned),
-                    root: package.root.clone(),
-                    paths: paths.clone(),
-                }));
+                let project_override = if let Some(filter) = override_filter {
+                    project_override(path, &package.root, &paths, filter, project_vote)?
+                } else {
+                    Override::Inherit
+                };
+                let baseline = if project_override == Override::Inherit {
+                    Some(enabled)
+                } else {
+                    let filter = override_filter.expect("individual project override");
+                    let patterns = patterns_without_override(
+                        path,
+                        &package.root,
+                        &paths,
+                        filter,
+                        Scope::Project,
+                    )?;
+                    filter
+                        .states_with_patterns(
+                            std::slice::from_ref(path),
+                            &package.root,
+                            (!patterns.is_empty()).then_some(patterns.as_slice()),
+                        )?
+                        .first()
+                        .map(|(_, enabled)| *enabled)
+                };
+                items.push((
+                    priority,
+                    baseline,
+                    Item {
+                        group: group.clone(),
+                        kind,
+                        name: display_name(kind, path),
+                        path: path.clone(),
+                        enabled,
+                        inherited,
+                        project_filtered: override_filter.is_some_and(|filter| !filter.autoload)
+                            && project_vote.is_some(),
+                        project_override,
+                        base_enabled: false,
+                        writable,
+                        source: entry.source.clone(),
+                        settings_source: target
+                            .and_then(|entry| source_field(&entry.value))
+                            .map(str::to_owned),
+                        root: package.root.clone(),
+                        paths: paths.clone(),
+                    },
+                ));
             }
         }
     }
 
-    // Use the same first-vote rule as package loading before sorting for display.
-    // An autoload-disabled package with no vote can offer an editable candidate
-    // only when another declaration has not already claimed the resource.
-    items.sort_by_key(|(priority, _)| *priority);
+    // Claim resources in startup order before adding editable candidates that cast no vote.
     let mut selected = BTreeMap::<Kind, ResourceSelections>::new();
+    let mut winners = BTreeSet::new();
+    for (kind, claims) in &votes {
+        let selections = selected.entry(*kind).or_default();
+        for (order, claim) in claims {
+            if selections.insert_vote(claim.clone()) {
+                winners.insert((*kind, *order, claim.path.clone()));
+            }
+        }
+    }
     let mut items: Vec<_> = items
         .into_iter()
-        .filter_map(|(priority, item)| {
-            let extension = item.kind == Kind::Extensions;
-            if extension && direct_extensions.get(item.path.as_path()).is_some_and(|order| *order < priority) {
-                return None;
-            }
-            selected.entry(item.kind).or_default().insert(
+        .filter_map(|(order, baseline, mut item)| {
+            let claim = ResourceVote::new(
                 &item.path,
                 item.enabled,
                 &source_identity(&item.source),
                 &item.root,
-                extension,
-            ).then_some(item)
+                item.kind == Kind::Extensions,
+            );
+            if order == usize::MAX {
+                if !selected.entry(item.kind).or_default().insert_vote(claim) {
+                    return None;
+                }
+            } else {
+                if !winners.remove(&(item.kind, order, item.path.clone())) {
+                    return None;
+                }
+                item.base_enabled =
+                    baseline.unwrap_or_else(|| inherited_vote(&votes[&item.kind], order, &claim));
+            }
+            Some(item)
         })
         .collect();
     items.sort_by_cached_key(|item| {
@@ -352,6 +392,17 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
         )
     });
     Ok(items)
+}
+
+// Returning to inherit can expose another project declaration, a global package,
+// or a directly registered file. Use the same first accepted vote as startup.
+fn inherited_vote(claims: &[(usize, ResourceVote)], order: usize, current: &ResourceVote) -> bool {
+    let mut selected = ResourceSelections::default();
+    claims
+        .iter()
+        .filter(|(other_order, vote)| *other_order != order || vote.path != current.path)
+        .find(|(_, vote)| selected.insert_vote(vote.clone()) && vote.overlaps(current))
+        .is_some_and(|(_, vote)| vote.enabled)
 }
 
 fn inspect(entry: &Declaration, installed: &Map<String, Value>) -> Result<Option<Installed>> {
@@ -383,16 +434,16 @@ fn inspect(entry: &Declaration, installed: &Map<String, Value>) -> Result<Option
     }))
 }
 
-fn resource_states(
+fn filter_votes(
     paths: &[PathBuf],
     root: &Path,
     filter: &ResourceFilter,
-) -> Result<Vec<Option<bool>>> {
-    let mut states = vec![None; paths.len()];
-    for (index, enabled) in filter.states(paths, root)? {
-        states[index] = Some(enabled);
+) -> Result<Vec<Option<FilterVote>>> {
+    let mut votes = vec![None; paths.len()];
+    for (index, vote) in filter.votes(paths, root)? {
+        votes[index] = Some(vote);
     }
-    Ok(states)
+    Ok(votes)
 }
 
 fn project_override(
@@ -400,50 +451,37 @@ fn project_override(
     root: &Path,
     paths: &[PathBuf],
     filter: &ResourceFilter,
+    vote: Option<FilterVote>,
 ) -> Result<Override> {
-    let Some(patterns) = &filter.patterns else {
+    let (Some(patterns), Some(vote)) = (&filter.patterns, vote) else {
         return Ok(Override::Inherit);
     };
-    let mut state = Override::Inherit;
-    let mut priority = 0;
-    for pattern in patterns {
-        // Keep the autoload resolver's precedence even when the settings file
-        // lists conflicting votes. Deltas instead keep the last matching vote.
-        let rank = if filter.autoload {
-            match pattern.as_bytes().first() {
-                Some(b'-') => 4,
-                Some(b'+') => 3,
-                Some(b'!') => 2,
-                _ => 1,
-            }
-        } else {
-            1
-        };
-        if rank >= priority
-            && let Some(vote) =
-                override_pattern(path, root, paths, filter, pattern, Scope::Project)?
-        {
-            state = vote;
-            priority = rank;
+    // A delta's winning rule can be a broad filter after an individual selector.
+    // For autoload, an individual selector can restate the package's default.
+    let applicable = vote
+        .delta_pattern
+        .map_or(patterns.as_slice(), |index| &patterns[index..=index]);
+    for pattern in applicable {
+        if is_individual_pattern(path, root, paths, filter, pattern, Scope::Project)? {
+            return Ok(if vote.enabled {
+                Override::Load
+            } else {
+                Override::Unload
+            });
         }
     }
-    Ok(state)
+    Ok(Override::Inherit)
 }
 
-fn override_pattern(
+fn is_individual_pattern(
     path: &Path,
     root: &Path,
     paths: &[PathBuf],
     filter: &ResourceFilter,
     pattern: &str,
     scope: Scope,
-) -> Result<Option<Override>> {
-    let (target, vote) = match pattern.as_bytes().first() {
-        Some(b'+') => (&pattern[1..], Override::Load),
-        Some(b'-') => (&pattern[1..], Override::Unload),
-        Some(b'!') => (&pattern[1..], Override::Unload),
-        _ => (pattern, Override::Load),
-    };
+) -> Result<bool> {
+    let target = pattern.strip_prefix(['+', '-', '!']).unwrap_or(pattern);
     let signed = pattern.starts_with(['+', '-']);
     if !signed
         && (scope == Scope::User
@@ -451,21 +489,21 @@ fn override_pattern(
             || has_path_glob(target)
             || has_extglob(target))
     {
-        return Ok(None);
+        return Ok(false);
     }
     if !filter.matches(path, root, target, true)? {
-        return Ok(None);
+        return Ok(false);
     }
     // An ordinary basename pattern can affect more than one row. Keep it as
     // a package filter even if it also exactly names a file at the root.
     if !signed {
         for other in paths {
             if other != path && filter.matches(other, root, target, false)? {
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
-    Ok(Some(vote))
+    Ok(true)
 }
 
 fn display_name(kind: Kind, path: &Path) -> String {
@@ -630,8 +668,7 @@ fn patterns_without_override(
     });
     let mut patterns = Vec::new();
     for pattern in original.unwrap_or_default() {
-        if override_pattern(path, root, paths, filter, pattern, scope)?.is_none()
-        {
+        if !is_individual_pattern(path, root, paths, filter, pattern, scope)? {
             patterns.push(pattern.clone());
         }
     }
@@ -675,6 +712,7 @@ mod tests {
             name: "fixture".into(),
             enabled: false,
             inherited: false,
+            project_filtered: false,
             project_override: Override::Inherit,
             base_enabled: false,
             writable: true,
@@ -683,6 +721,18 @@ mod tests {
             root: root.to_path_buf(),
             paths: Arc::new([]),
         }
+    }
+
+    fn resource_states(
+        paths: &[PathBuf],
+        root: &Path,
+        filter: &ResourceFilter,
+    ) -> Result<Vec<Option<bool>>> {
+        let mut states = vec![None; paths.len()];
+        for (index, enabled) in filter.states(paths, root)? {
+            states[index] = Some(enabled);
+        }
+        Ok(states)
     }
 
     #[test]
@@ -848,8 +898,14 @@ mod tests {
             }]});
             for next in expected {
                 let filter = ResourceFilter::new(&document["packages"][0], "themes").unwrap();
-                item.project_override =
-                    project_override(&item.path, &root, &item.paths, &filter).unwrap();
+                item.project_override = project_override(
+                    &item.path,
+                    &root,
+                    &item.paths,
+                    &filter,
+                    filter_votes(&item.paths, &root, &filter).unwrap()[0],
+                )
+                .unwrap();
                 assert_eq!(item.next_override(), next);
                 edit_settings(
                     document.as_object_mut().unwrap(),
@@ -894,9 +950,135 @@ mod tests {
             [Some(false)]
         );
         assert_eq!(
-            project_override(&path, &root, &paths, &filter).unwrap(),
+            project_override(
+                &path,
+                &root,
+                &paths,
+                &filter,
+                filter_votes(&paths, &root, &filter).unwrap()[0]
+            )
+            .unwrap(),
             Override::Unload
         );
+    }
+
+    #[test]
+    fn package_config_project_overrides_follow_winning_filter_rules() {
+        let root = Path::new("package");
+        let paths = [root.join("themes/a.json"), root.join("themes/b.json")];
+        for (autoload, rules, expected, marker) in [
+            (
+                false,
+                ["-themes/a.json", "themes/*.json"],
+                [Some(true), Some(true)],
+                Override::Inherit,
+            ),
+            (
+                false,
+                ["themes/*.json", "-themes/a.json"],
+                [Some(false), Some(true)],
+                Override::Unload,
+            ),
+            (
+                false,
+                ["+themes/a.json", "!themes/*.json"],
+                [Some(false), Some(false)],
+                Override::Inherit,
+            ),
+            (
+                false,
+                ["!themes/*.json", "+themes/a.json"],
+                [Some(true), Some(false)],
+                Override::Load,
+            ),
+            (
+                false,
+                ["-themes/a.json", "+themes/a.json"],
+                [Some(true), None],
+                Override::Load,
+            ),
+            (
+                false,
+                ["+themes/a.json", "-themes/a.json"],
+                [Some(false), None],
+                Override::Unload,
+            ),
+            (
+                true,
+                ["-themes/a.json", "themes/*.json"],
+                [Some(false), Some(true)],
+                Override::Unload,
+            ),
+            (
+                true,
+                ["themes/*.json", "-themes/a.json"],
+                [Some(false), Some(true)],
+                Override::Unload,
+            ),
+            (
+                true,
+                ["-themes/a.json", "+themes/a.json"],
+                [Some(false), Some(true)],
+                Override::Unload,
+            ),
+            (
+                true,
+                ["+themes/a.json", "-themes/a.json"],
+                [Some(false), Some(true)],
+                Override::Unload,
+            ),
+            (
+                true,
+                ["!themes/*.json", "+themes/a.json"],
+                [Some(true), Some(false)],
+                Override::Load,
+            ),
+            (
+                true,
+                ["+themes/a.json", "!themes/*.json"],
+                [Some(true), Some(false)],
+                Override::Load,
+            ),
+        ] {
+            let filter =
+                ResourceFilter::new(&json!({"autoload": autoload, "themes": rules}), "themes")
+                    .unwrap();
+            let runtime = resource_states(&paths, root, &filter).unwrap();
+            let votes = filter_votes(&paths, root, &filter).unwrap();
+            assert_eq!(runtime, expected, "{rules:?}");
+            assert_eq!(
+                votes
+                    .iter()
+                    .map(|vote| vote.map(|vote| vote.enabled))
+                    .collect::<Vec<_>>(),
+                runtime,
+                "{rules:?}"
+            );
+            let state = project_override(&paths[0], root, &paths, &filter, votes[0]).unwrap();
+            assert_eq!(state, marker, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn package_config_inheritance_replays_first_remaining_vote() {
+        let path = Path::new("outer/inner/themes/shared.json");
+        let delta = ResourceVote::new(path, true, "inner", Path::new("outer/inner"), false);
+        let other_project = ResourceVote::new(path, false, "other", Path::new("outer"), false);
+        let global = ResourceVote::new(path, true, "outer", Path::new("outer"), false);
+        assert!(!inherited_vote(
+            &[
+                (0, delta.clone()),
+                (1, other_project.clone()),
+                (2, global.clone())
+            ],
+            0,
+            &delta,
+        ));
+        assert!(inherited_vote(
+            &[(0, delta.clone()), (1, global), (2, other_project)],
+            0,
+            &delta,
+        ));
     }
 
     #[cfg(unix)]

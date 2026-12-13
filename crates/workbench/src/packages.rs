@@ -321,9 +321,33 @@ fn resources_for(args: &Cli, transient: bool) -> Result<PackageResources> {
     resolve_package_resources(args, transient, false)
 }
 
+#[derive(Clone)]
+struct ResourceVote {
+    path: PathBuf,
+    enabled: bool,
+    identity: String,
+    location: ResourceLocation,
+}
+
+impl ResourceVote {
+    fn new(path: &Path, enabled: bool, identity: &str, root: &Path, extension: bool) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            enabled,
+            identity: identity.to_owned(),
+            location: ResourceLocation::from_path(path, path.strip_prefix(root).ok(), extension),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.path == other.path
+            || (self.identity == other.identity && self.location == other.location)
+    }
+}
+
 #[derive(Default)]
 struct ResourceSelections {
-    entries: Vec<(PathBuf, bool, String, ResourceLocation)>,
+    entries: Vec<ResourceVote>,
 }
 impl ResourceSelections {
     fn insert(
@@ -334,24 +358,21 @@ impl ResourceSelections {
         root: &Path,
         extension: bool,
     ) -> bool {
-        let relative = ResourceLocation::from_path(path, path.strip_prefix(root).ok(), extension);
-        if !self
-            .entries
-            .iter()
-            .any(|(existing, _, prior_identity, prior_relative)| {
-                existing == path || (prior_identity == identity && prior_relative == &relative)
-            })
-        {
-            self.entries
-                .push((path.to_path_buf(), enabled, identity.to_owned(), relative));
-            return true;
-        }
-        false
+        self.insert_vote(ResourceVote::new(path, enabled, identity, root, extension))
     }
+
+    fn insert_vote(&mut self, vote: ResourceVote) -> bool {
+        if self.entries.iter().any(|prior| prior.overlaps(&vote)) {
+            return false;
+        }
+        self.entries.push(vote);
+        true
+    }
+
     fn enabled(self) -> Vec<PathBuf> {
         self.entries
             .into_iter()
-            .filter_map(|(path, enabled, _, _)| enabled.then_some(path))
+            .filter_map(|vote| vote.enabled.then_some(vote.path))
             .collect()
     }
 }
@@ -750,6 +771,19 @@ impl ResourceFilter {
         package_filter::states(paths, patterns, self.autoload, |path, pattern, exact| {
             self.matches(path, root, pattern, exact)
         })
+    }
+
+    fn votes(
+        &self,
+        paths: &[PathBuf],
+        root: &Path,
+    ) -> Result<Vec<(usize, package_filter::FilterVote)>> {
+        package_filter::votes(
+            paths,
+            self.patterns.as_deref(),
+            self.autoload,
+            |path, pattern, exact| self.matches(path, root, pattern, exact),
+        )
     }
 
     fn matches(&self, path: &Path, root: &Path, pattern: &str, exact: bool) -> Result<bool> {

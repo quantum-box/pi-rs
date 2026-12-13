@@ -5768,15 +5768,22 @@ when clipped labels would make an edit ambiguous.
 
 With project trust, Tab switches scope and `pi config --local` starts in
 project scope. Project overrides cycle through inherited, load, and unload.
-When a project delta yields to global settings, the cycle uses the winning
-global declaration for that resource path. Returning to inherited removes the
-individual override and any empty override-only project entry. An empty
-allowlist is the inherited baseline for individual resources in that project
-declaration. Returning to it leaves all
-siblings and future resources disabled, including when removing the last exact
-override. Upstream can remove the filter property in that case, which enables
-the other resources. `--approve` and `--no-approve` apply to this invocation
-and leave the saved trust decision alone.
+The cycle uses the first remaining declaration in startup order after removing
+the individual override. This includes other project packages and directly
+registered global extensions. The selected resource keeps focus by kind and
+path when its winning package changes and it still matches the search. A project
+delta uses the last matching pattern, including a glob after an exact selector.
+The picker shows the resulting load state and identifies when a project filter
+applies to the package as a whole. Upstream also loads resources using the last
+match in a delta, while its picker derives the override marker from exact
+entries. Autoloading declarations use
+the include, exclude, force-include, and force-exclude stages in both hosts.
+Returning to inherited removes the individual override and any empty
+override-only project entry. An empty allowlist remains the inherited baseline
+for individual resources in that declaration, keeping siblings and future
+resources disabled when the last exact override is removed. Upstream can remove
+the filter property in that case, enabling the other resources. `--approve` and
+`--no-approve` apply to this invocation and leave the saved trust decision alone.
 
 The native picker inspects local directories and installed package caches.
 Package installation and updates remain explicit operations. The picker opens
@@ -5784,9 +5791,10 @@ before session or model setup and requires terminal stdin and stdout.
 Standalone resource paths are managed through settings. The picker follows
 native package manifest and executable rules, including theme-only discovery
 from explicit Pi `package.json` resource lists. Single-file native extensions
-bypass package filters. Global mode writes the active profile's `packages`
-array. Project mode writes the approved workspace's `.pi/settings.json`
-package filters. The picker refuses to save through a symbolic link at
+bypass package filters, as direct local files do upstream. An earlier package
+declaration can still claim that path. Global mode writes the active profile's
+`packages` array. Project mode writes the approved workspace's
+`.pi/settings.json` package filters. The picker refuses to save through a symbolic link at
 `settings.json` or its lock path and displays an error. Upstream writes
 through a linked settings file. Filters for Cargo-built extensions use the
 native exact selectors `+cargo-bin:<filename>` and `-cargo-bin:<filename>`,

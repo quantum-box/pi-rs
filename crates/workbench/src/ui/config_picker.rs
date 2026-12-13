@@ -149,9 +149,7 @@ impl Picker {
                 let selected = if self.scope == scope {
                     self.selected_item().and_then(|previous| {
                         items.iter().position(|item| {
-                            item.group == previous.group
-                                && item.kind == previous.kind
-                                && item.path == previous.path
+                            item.kind == previous.kind && item.path == previous.path
                         })
                     })
                 } else {
@@ -352,6 +350,11 @@ impl Picker {
                 let (checkbox, role, suffix) = match item.project_override {
                     Override::Load => ("[+]", "success", "  project load"),
                     Override::Unload => ("[-]", "warning", "  project unload"),
+                    Override::Inherit if item.project_filtered => (
+                        if item.enabled { "[x]" } else { "[ ]" },
+                        "dim",
+                        "  project filter",
+                    ),
                     Override::Inherit if item.inherited => (
                         if item.enabled { "[x]" } else { "[ ]" },
                         "dim",
@@ -368,7 +371,9 @@ impl Picker {
                     ),
                     Override::Inherit => ("[ ]", "dim", ""),
                 };
-                let dimmed = item.inherited && item.project_override == Override::Inherit;
+                let dimmed = item.inherited
+                    && !item.project_filtered
+                    && item.project_override == Override::Inherit;
                 let mut name = Span::themed(
                     format!(" {}", resource_label(item, compact || selected)),
                     theme,
