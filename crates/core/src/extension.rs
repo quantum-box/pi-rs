@@ -653,6 +653,18 @@ pub trait ToolHost: Send + Sync {
         None
     }
     async fn call(&self, name: &str, arguments: Value) -> Outcome;
+    /// Call or reattach to a registered child under a key scoped to this tool
+    /// invocation. A host that cannot persist this identity must skip the call.
+    /// Pass a token derived from the invoking tool's `ToolContext`.
+    async fn call_with_key(
+        &self,
+        _key: &str,
+        _name: &str,
+        _arguments: Value,
+        _cancellation: CancellationToken,
+    ) -> Outcome {
+        Outcome::Skipped("keyed nested tool calls are unavailable".into())
+    }
     /// Opt in only when dropping a pending `call` future prevents any work
     /// that has not already begun from starting later.
     fn cancellation_safe_calls(&self) -> bool {
@@ -3698,6 +3710,26 @@ impl Registry {
     }
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         self.tools.values().map(|tool| tool.spec.clone()).collect()
+    }
+
+    /// Names offered to nested tool calls, ordered by name. Inactive tools
+    /// remain registered for orchestration. Host policies still apply at dispatch.
+    pub fn callable_tool_names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
+
+    /// Output schemas declared for programmatic calls, keyed by registered name.
+    /// Queries each tool just as the scheduler does when preparing a turn.
+    pub fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        self.tools
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_output_schema()
+                    .map(|schema| (name.clone(), schema))
+            })
+            .collect()
     }
 
     /// Return each registered tool's owner and model-advertisement status.

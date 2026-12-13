@@ -1483,13 +1483,20 @@ async fn run_worker(
             }
             let model_changed = args.model != model;
             args.model = model;
-            if model_changed && args.provider.id() == "llama.cpp" {
-                args.load_llama_chat_catalog(LlamaCachePolicy::ReadWrite)
-                    .await;
+            if args.uses_llama_chat_router() {
+                let cache_policy = if model_changed && args.llama_chat_model().is_none() {
+                    LlamaCachePolicy::ReadWrite
+                } else {
+                    LlamaCachePolicy::ReadOnly
+                };
+                args.refresh_llama_chat_catalog(cache_policy).await;
             }
             args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
                 .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
             args.thinking = thinking;
+            if args.uses_llama_chat_router() {
+                super::thinking::adjust(&mut args);
+            }
             args.session = session;
             runtime.configure_model_options(&args, reported_thinking)?;
             model_reports_thinking = reported_thinking;
@@ -3332,24 +3339,33 @@ async fn select_live_model(
         let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
         };
-        live.args.clone()
+        let mut args = live.args.clone();
+        if let Some(adopted) = &live.rpc_adopted
+            && let Some((accepted, _, _)) = adopted.lock().expect("adopted RPC model").as_ref()
+        {
+            args.llama_chat_catalog
+                .clone_from(&accepted.llama_chat_catalog);
+        }
+        args
     };
     let provider = args
         .model_profiles
         .provider(&provider)
         .ok_or_else(|| Error::Config("Unknown model provider".into()))?;
-    let model_changed = args.provider != provider || args.model != model;
     args.activate_provider(provider, Some(&model))?;
     args.model = model;
-    if model_changed && args.provider.id() == "llama.cpp" {
+    if args.uses_llama_chat_router() {
         // The originating run can settle during discovery. Keep the result
         // local until its run ID is checked and leave the shared file alone.
-        args.load_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
+        args.refresh_llama_chat_catalog(LlamaCachePolicy::ReadOnly)
             .await;
     }
     args.thinking_profile = (reported_thinking || reported_reasoning.is_some())
         .then(|| (args.model.clone(), Vec::new(), reported_reasoning));
     args.thinking = thinking;
+    if args.uses_llama_chat_router() {
+        super::thinking::adjust(&mut args);
+    }
     let adapter = runtime::model_client(&args, reported_thinking, true)?;
     let selection = Arc::new(pi_rs::LiveModelSelection {
         adapter: Arc::new(adapter.clone()),
@@ -3404,15 +3420,19 @@ async fn select_live_model(
         })?;
         return Ok(true);
     }
+    let response = if args.uses_llama_chat_router() {
+        json!({
+            "thinking": args.thinking,
+            "reasoning": super::thinking::adopted_reasoning(&args),
+        })
+    } else {
+        serde_json::Value::Null
+    };
     live.control.select(selection.clone());
     live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
     // Keep the acknowledgement ordered before the run's settlement event.
-    control_response(
-        "select_live_model",
-        Some(json!(request_id)),
-        Ok(serde_json::Value::Null),
-    );
+    control_response("select_live_model", Some(json!(request_id)), Ok(response));
     Ok(true)
 }
 

@@ -9,6 +9,27 @@ use crate::package_pattern::ResourceMatcher;
 #[cfg(windows)]
 use crate::package_pattern::comparable_path;
 
+/// The location compared across installed generations of one package.
+#[doc(hidden)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceLocation {
+    WithinPackage(PathBuf),
+    BuiltExecutable(std::ffi::OsString),
+    External(PathBuf),
+}
+
+impl ResourceLocation {
+    pub fn from_path(path: &Path, relative: Option<&Path>, extension: bool) -> Self {
+        match relative {
+            Some(relative) => Self::WithinPackage(relative.to_path_buf()),
+            None if extension => {
+                Self::BuiltExecutable(path.file_name().unwrap_or(path.as_os_str()).to_os_string())
+            }
+            None => Self::External(path.to_path_buf()),
+        }
+    }
+}
+
 /// Return candidate indices and their enabled state in CLI selection order.
 /// Autoload applies include, exclude, force-include and force-exclude stages in
 /// candidate order. With autoload disabled, only matching candidates are

@@ -120,6 +120,45 @@ struct Conversation {
     history_pending_answers: HashSet<Uuid>,
     history_assistant_messages: HashSet<Uuid>,
     history_tool_invocations: HashSet<Uuid>,
+    copy_request: Option<CopyRequest>,
+}
+
+struct CopyRequest {
+    id: Uuid,
+    flash_confirmation: bool,
+}
+
+impl CopyRequest {
+    fn apply(
+        self,
+        view: &mut View,
+        mode: Option<TuiMode>,
+        event: &Value,
+        copy: impl FnOnce(&str) -> Result<()>,
+    ) {
+        if event["success"] != true {
+            view.append(
+                event["error"]
+                    .as_str()
+                    .unwrap_or("Could not retrieve the last assistant message"),
+            );
+            return;
+        }
+        let Some(text) = event["data"]["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        else {
+            view.append("No agent messages to copy yet.");
+            return;
+        };
+        match copy(text) {
+            Ok(()) if self.flash_confirmation && mode != Some(TuiMode::Regular) => {
+                view.flash = Some(("Copied!".into(), Instant::now()));
+            }
+            Ok(()) => view.show_status(mode, "Copied last agent message to clipboard".into()),
+            Err(error) => view.append(&error.to_string()),
+        }
+    }
 }
 
 impl Conversation {
@@ -138,6 +177,22 @@ impl Conversation {
         } else if view.phase == Some("Compacting") {
             view.phase = None;
         }
+    }
+
+    fn request_copy(&mut self, worker: &mut Companion, flash_confirmation: bool) -> Result<()> {
+        let id = Uuid::new_v4();
+        worker.send(json!({"type":"get_last_assistant_text","id":id}))?;
+        self.copy_request = Some(CopyRequest {
+            id,
+            flash_confirmation,
+        });
+        Ok(())
+    }
+
+    fn copy_selection(&mut self, view: &mut View, text: &str) {
+        // A newer clipboard action supersedes any pending assistant response.
+        self.copy_request = None;
+        view.copy_selected_text(text);
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
@@ -160,7 +215,9 @@ impl Conversation {
             if event["type"] == "durable_compaction_end"
                 && self.compaction_operation.is_none()
                 && self.compaction_request.is_none()
-                && let Some(id) = event["operationId"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+                && let Some(id) = event["operationId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
             {
                 self.startup_compaction_ends.insert(id);
             }
@@ -183,6 +240,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_pending_answers.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -194,6 +252,7 @@ impl Conversation {
                 .and_then(|value| Uuid::parse_str(value).ok())
             && self.history_assistant_messages.remove(&id)
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
@@ -209,21 +268,25 @@ impl Conversation {
                     .is_some_and(|id| self.history_tool_invocations.contains(&id))
             })
         {
+            view.clear_streaming_markdown_cache();
             view.streaming.clear();
             return;
         }
         match event["type"].as_str() {
             Some("response") => {
-                if event["command"] == "durable_compact_with_retry" {
-                    let id = event["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
-                    if id.is_none() || id != self.compaction_request {
-                        return;
+                let id = event["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                if event["command"] == "get_last_assistant_text" {
+                    if let Some(request) = self.copy_request.take_if(|copy| Some(copy.id) == id) {
+                        request.apply(view, args.tui_mode, &event, sessions::copy_text);
                     }
+                    return;
                 }
-                let pending = event["id"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .and_then(|id| self.submissions.remove(&id));
+                if event["command"] == "durable_compact_with_retry"
+                    && (id.is_none() || id != self.compaction_request)
+                {
+                    return;
+                }
+                let pending = id.and_then(|id| self.submissions.remove(&id));
                 if event["success"] != true {
                     if event["command"] == "durable_compact_with_retry" {
                         self.compaction_request = None;
@@ -241,11 +304,14 @@ impl Conversation {
                 match event["command"].as_str() {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
-                        self.compaction_capability = Some(event["data"]["durableCompaction"]["version"] == 1);
+                        self.compaction_capability =
+                            Some(event["data"]["durableCompaction"]["version"] == 1);
                         self.compaction_cancel_waiting = self.compaction_capability == Some(true)
                             && event["data"]["durableCompaction"]["cancelWaiting"] == true;
-                        self.compaction_operation = event["data"]["durableCompaction"]["operationId"]
-                            .as_str().and_then(|id| Uuid::parse_str(id).ok());
+                        self.compaction_operation =
+                            event["data"]["durableCompaction"]["operationId"]
+                                .as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok());
                         self.set_compaction_status(view);
                         let retry = if self.compaction_operation.is_some() {
                             "durableCompactionRetry"
@@ -259,6 +325,10 @@ impl Conversation {
                         if let Some(session) = event["data"]["sessionId"].as_str()
                             && view.session_name.as_deref() != Some(session)
                         {
+                            view.clear_streaming_markdown_cache();
+                            if view.session_name.is_some() {
+                                self.copy_request = None;
+                            }
                             view.session_name = Some(session.to_owned());
                             append_session_reference(view);
                         }
@@ -355,7 +425,9 @@ impl Conversation {
                     .and_then(|id| Uuid::parse_str(id).ok());
                 let tracked = id.is_some() && id == self.compaction_operation;
                 let was_startup = id.is_some_and(|id| self.startup_compaction_ends.remove(&id));
-                let startup = was_startup && self.compaction_operation.is_none() && self.compaction_request.is_none();
+                let startup = was_startup
+                    && self.compaction_operation.is_none()
+                    && self.compaction_request.is_none();
                 if tracked || startup {
                     if tracked {
                         self.compaction_operation = None;
@@ -403,10 +475,18 @@ impl Conversation {
                 append_message(view, &event["message"]);
                 view.viewport.follow();
             }
+            Some("message_start") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
+            }
             Some("message_update") if event["message"]["role"] == "assistant" => {
-                view.streaming = message_text(&event["message"]);
+                let text = message_text(&event["message"]);
+                if !text.starts_with(&view.streaming) {
+                    view.assistant_markdown_cache.get_mut().clear();
+                }
+                view.streaming = text;
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 append_message(view, &event["message"]);
                 if let Some(error) = event["message"]["errorMessage"].as_str() {
@@ -443,6 +523,7 @@ impl Conversation {
                 )
                 && sequence <= watermark
             {
+                view.clear_streaming_markdown_cache();
                 view.streaming.clear();
                 continue;
             }
@@ -647,8 +728,13 @@ fn restore_queue(view: &mut View, data: &Value) {
     let mut draft = view.draft_message("");
     draft.images.clear();
     let text = if let Some(inputs) = data["inputs"].as_array() {
-        draft.images = inputs.iter().flat_map(message_images).collect();
-        inputs.iter().map(message_text).collect::<Vec<_>>()
+        let mut inputs: Vec<_> = inputs.iter().collect();
+        inputs.sort_by_key(|input| input["inputMode"] == "followUp");
+        draft.images = inputs
+            .iter()
+            .flat_map(|input| message_images(input))
+            .collect();
+        inputs.into_iter().map(message_text).collect::<Vec<_>>()
     } else {
         [&data["steering"], &data["followUp"]]
             .into_iter()
@@ -658,20 +744,24 @@ fn restore_queue(view: &mut View, data: &Value) {
             .map(str::to_owned)
             .collect()
     };
-    if !text.is_empty() {
-        draft.input.content = text.join("\n\n");
-        restore_draft(view, draft);
-    }
+    draft.input.content = text
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    restore_draft(view, draft);
 }
 
 fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
-    let existing = view.editor.take();
-    let content = [input.input.content, existing]
-        .into_iter()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    view.editor.replace(content);
+    if !input.input.content.is_empty() {
+        let existing = view.editor.take();
+        let content = [input.input.content, existing]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        view.editor.replace(content);
+    }
     input.images.append(&mut view.draft_images);
     view.draft_images = input.images;
 }
@@ -867,6 +957,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 }
                 dirty = true;
             }
+            dirty |= view.expire_flash();
             dirty |= view.poll_clipboard();
             // The companion reports changes to the window, not each tick.
             let retry_seconds = view.durable_retry_seconds();
@@ -912,7 +1003,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         continue;
                     }
                     if copy_selection_if_requested(&mut view, &args, &keys, key, |view, text| {
-                        view.copy_selected_text(text)
+                        conversation.copy_selection(view, text)
                     }) {
                         continue;
                     }
@@ -931,6 +1022,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     }
                     match action {
                         "app.exit" => return Ok(()),
+                        "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
                             view.editor.take();
                             view.draft_images.clear();
@@ -944,6 +1036,13 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             conversation.interrupt(&mut view, |request| worker.send(request))?;
                         }
                         "tui.input.submit" if view.editor.continued_line() => {}
+                        "tui.input.submit"
+                            if view.editor.text.trim() == "/copy"
+                                && view.draft_images.is_empty() =>
+                        {
+                            view.editor.take();
+                            conversation.request_copy(&mut worker, false)?;
+                        }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
                                 && conversation.submit_compaction(&mut view, &args, |request| {
@@ -972,7 +1071,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 Some(InputEvent::Event(Event::Mouse(mouse)))
                     if args.tui_mode != Some(TuiMode::Regular) =>
                 {
-                    dirty = view.fullscreen_mouse(mouse, &args);
+                    dirty = view.fullscreen_mouse_with_copy(mouse, &args, |view, text| {
+                        conversation.copy_selection(view, text)
+                    });
                 }
                 Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
                 Some(InputEvent::Event(Event::Resize(_, _))) => {
@@ -1037,6 +1138,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assistant_copy_confirms_in_the_visible_terminal_region() {
+        let event = json!({"success":true,"data":{"text":"answer"}});
+        for (mode, shortcut, flash) in [
+            (TuiMode::Regular, true, false),
+            (TuiMode::Regular, false, false),
+            (TuiMode::Fullscreen, true, true),
+            (TuiMode::Fullscreen, false, false),
+        ] {
+            let mut view = View::default();
+            view.editor.type_character('x');
+            let request = CopyRequest {
+                id: Uuid::new_v4(),
+                flash_confirmation: shortcut,
+            };
+            request.apply(&mut view, Some(mode), &event, |text| {
+                assert_eq!(text, "answer");
+                Ok(())
+            });
+            assert_eq!(view.editor.text, "x");
+            if flash {
+                assert!(view.lines.is_empty());
+                let (message, at) = view.flash.as_mut().unwrap();
+                assert_eq!(message, "Copied!");
+                *at = Instant::now() - Duration::from_secs(3);
+                assert!(view.expire_flash());
+                assert!(view.flash.is_none());
+                assert!(!view.expire_flash());
+            } else {
+                assert!(view.flash.is_none());
+                assert!(matches!(
+                    view.lines.as_slice(),
+                    [Entry::Status(text)] if text == "Copied last agent message to clipboard"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn last_assistant_copy_requires_the_current_request_and_session() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let id = Uuid::new_v4();
+        let request = || CopyRequest {
+            id,
+            flash_confirmation: true,
+        };
+        let failure = |id: Uuid| {
+            json!({"type":"response","command":"get_last_assistant_text","id":id,
+                "success":false,"error":"Copy request failed"})
+        };
+        conversation.copy_request = Some(request());
+        conversation.event(&mut view, &mut args, failure(Uuid::new_v4()));
+        assert!(conversation.copy_request.is_some());
+        assert!(view.lines.is_empty());
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_last_assistant_text","id":id,
+                "success":true,"data":{"text":null}}),
+        );
+        assert!(conversation.copy_request.is_none());
+        assert!(view.lines.iter().any(
+            |entry| matches!(entry, Entry::Notice(text) if text == "No agent messages to copy yet.")
+        ));
+
+        conversation.copy_request = Some(request());
+        conversation.event(&mut view, &mut args, failure(id));
+        assert!(conversation.copy_request.is_none());
+        assert!(
+            view.lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::Notice(text) if text == "Copy request failed"))
+        );
+
+        conversation.copy_request = Some(request());
+        view.session_name = Some(Uuid::new_v4().to_string());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_state","success":true,
+                "data":{"sessionId":Uuid::new_v4()}}),
+        );
+        assert!(conversation.copy_request.is_none());
+        let displayed = view.lines.len();
+        conversation.event(&mut view, &mut args, failure(id));
+        assert_eq!(view.lines.len(), displayed);
+    }
+
+    #[test]
     fn compaction_capability_ack_reopen_and_cancel_preserve_drafts() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();
@@ -1093,8 +1285,15 @@ mod tests {
         c.event(&mut view, &mut args, json!({"type":"response","command":"follow_up","id":staged["id"],"success":true,"data":{"disposition":"queued"}}));
         view.editor.replace("later unsent draft".into());
         let mut cancelled = Vec::new();
-        c.interrupt(&mut view, |request| { cancelled.push(request); Ok(()) }).unwrap();
-        assert_eq!(cancelled, vec![json!({"type":"durable_cancel_compaction","operationId":operation})]);
+        c.interrupt(&mut view, |request| {
+            cancelled.push(request);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            cancelled,
+            vec![json!({"type":"durable_cancel_compaction","operationId":operation})]
+        );
         c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":operation,"status":"Aborted","error":null}));
         assert!(!c.busy());
         assert_eq!(view.editor.text, "later unsent draft");
@@ -1144,13 +1343,21 @@ mod tests {
         let operation = Uuid::new_v4();
         c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"durableCompaction":{"version":1,"operationId":operation}}}));
         view.editor.replace("unsent".into());
-        c.interrupt(&mut view, |_| panic!("older companion must not receive graph abort")).unwrap();
+        c.interrupt(&mut view, |_| {
+            panic!("older companion must not receive graph abort")
+        })
+        .unwrap();
         assert!(c.busy());
         assert_eq!(view.editor.text, "unsent");
-        assert!(view.lines.iter().any(|line| matches!(line, Entry::Notice(text) if text.contains("cannot safely cancel"))));
+        assert!(view.lines.iter().any(
+            |line| matches!(line, Entry::Notice(text) if text.contains("cannot safely cancel"))
+        ));
         c.compaction_operation = None;
         c.compaction_request = Some(Uuid::new_v4());
-        c.interrupt(&mut view, |_| panic!("cannot cancel before operation ID is known")).unwrap();
+        c.interrupt(&mut view, |_| {
+            panic!("cannot cancel before operation ID is known")
+        })
+        .unwrap();
         assert_eq!(view.editor.text, "unsent");
     }
 
@@ -1190,7 +1397,10 @@ mod tests {
     fn startup_compaction_end_keeps_newer_operation_and_retry_status() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();
-        let mut c = Conversation { awaiting_history: true, ..Default::default() };
+        let mut c = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
         let old = Uuid::new_v4();
         let current = Uuid::new_v4();
         c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":old,"status":"Applied","error":null}));
@@ -1199,7 +1409,12 @@ mod tests {
         assert_eq!(c.compaction_operation, Some(current));
         assert!(c.busy());
         assert_eq!(view.durable_retry_deadline_ms, Some(42));
-        assert!(!view.lines.iter().any(|line| matches!(line, Entry::Notice(text) if text == "Compaction completed.")));
+        assert!(
+            !view
+                .lines
+                .iter()
+                .any(|line| matches!(line, Entry::Notice(text) if text == "Compaction completed."))
+        );
         let count = view.lines.len();
         c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":Uuid::new_v4(),"status":"Applied","error":null}));
         assert_eq!(view.lines.len(), count);
@@ -2011,6 +2226,31 @@ mod tests {
         assert!(
             matches!(&view.lines[..], [Entry::Tool {output, numbered_diff: true, finished: true, ..}] if output == "- old\n+ new")
         );
+    }
+
+    #[test]
+    fn restores_steering_before_follow_up_with_images() {
+        let mut view = View::default();
+        view.editor.replace("draft".into());
+        let image = |data| json!({"type":"image", "mimeType":"image/png", "data":data});
+        let draft_image = image("ZHJhZnQ=");
+        view.draft_images
+            .push(serde_json::from_value(draft_image).unwrap());
+        restore_queue(
+            &mut view,
+            &json!({"inputs":[
+                {"inputMode":"followUp", "content":[{"type":"text","text":"follow-up"}, image("Zm9sbG93")]},
+                {"inputMode":"steer", "content":[image("aW1hZ2U=")]},
+                {"inputMode":"steer", "content":[{"type":"text","text":"steer"}, image("c3RlZXI=")]}
+            ]}),
+        );
+        assert_eq!(view.editor.text, "steer\n\nfollow-up\n\ndraft");
+        let images: Vec<_> = view
+            .draft_images
+            .iter()
+            .map(|image| image.data.as_str())
+            .collect();
+        assert_eq!(images, ["aW1hZ2U=", "c3RlZXI=", "Zm9sbG93", "ZHJhZnQ="]);
     }
 
     #[test]
