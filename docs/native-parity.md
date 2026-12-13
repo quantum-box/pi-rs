@@ -6500,8 +6500,11 @@ requires the URL to match the callback origin, path, and state, with a
 single code or error parameter. Use `--device-code` to sign in from
 another device. The dialog uses the message-copy shortcut (Ctrl+X by
 default) to copy the complete authorization URL even when it does not fit
-on screen. Over SSH the shortcut uses the terminal clipboard. After the
-redirect is submitted, the dialog shows progress until the result arrives.
+on screen. Copy runs in the background. Over SSH pi-rs tries the native
+clipboard and sends an OSC 52 request to the terminal. When the terminal
+request is the only available route, the dialog reports `OSC 52 sent`.
+After the redirect is submitted, the dialog shows progress until the
+result arrives.
 Escape cancels the TUI flow before credential saving begins.
 Once saving starts, the TUI waits for the actual result. `pi logout radius`
 and `/logout radius` clear the gateway's saved credentials.

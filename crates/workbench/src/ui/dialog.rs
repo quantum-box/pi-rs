@@ -6,10 +6,12 @@ use super::{
     render::{Line, Span, wrap},
     theme::Theme,
 };
+use crate::clipboard::BrowserUrlCopy;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_rs::{Error, Result, UiRequest, UiResponse};
 use std::borrow::Cow;
 use std::cell::Cell;
+use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 use uuid::Uuid;
 
 pub struct Dialog {
@@ -30,7 +32,8 @@ pub struct Dialog {
 struct BrowserSignIn {
     authorization_url: reqwest::Url,
     pending: bool,
-    copied: Option<bool>,
+    copy_job: Option<Receiver<BrowserUrlCopy>>,
+    copy_result: Option<BrowserUrlCopy>,
 }
 
 impl Dialog {
@@ -109,21 +112,44 @@ impl Dialog {
         dialog.browser_sign_in = Some(BrowserSignIn {
             authorization_url,
             pending: false,
-            copied: None,
+            copy_job: None,
+            copy_result: None,
         });
         dialog
     }
 
-    pub fn authorization_url(&self) -> Option<&str> {
+    fn authorization_url(&self) -> Option<&str> {
         self.browser_sign_in
             .as_ref()
             .map(|sign_in| sign_in.authorization_url.as_str())
     }
 
-    pub fn set_authorization_url_copied(&mut self, copied: bool) {
-        if let Some(sign_in) = &mut self.browser_sign_in {
-            sign_in.copied = Some(copied);
+    pub fn start_authorization_url_copy(
+        &mut self,
+        start: impl FnOnce(String) -> Receiver<BrowserUrlCopy>,
+    ) {
+        if let Some(sign_in) = &mut self.browser_sign_in
+            && sign_in.copy_job.is_none()
+        {
+            sign_in.copy_job = Some(start(sign_in.authorization_url.as_str().to_owned()));
         }
+    }
+
+    pub fn poll_authorization_url_copy(&mut self) -> bool {
+        let Some(sign_in) = &mut self.browser_sign_in else {
+            return false;
+        };
+        let Some(job) = &mut sign_in.copy_job else {
+            return false;
+        };
+        let status = match job.try_recv() {
+            Ok(status) => status,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => BrowserUrlCopy::Failed,
+        };
+        sign_in.copy_job = None;
+        sign_in.copy_result = Some(status);
+        true
     }
 
     pub fn wait_for_browser_sign_in(&mut self) {
@@ -547,22 +573,41 @@ impl Dialog {
                     .take(1),
             );
         }
-        let mut hint = Line::themed(&hint, theme, "dim");
-        if let Some(sign_in) = &self.browser_sign_in
-            && let Some(copy) = keys.first_binding("app.message.copy")
-        {
-            let copy = keys::binding_hint(Some(copy));
-            hint = Line::themed(&format!("{copy} copy URL"), theme, "dim");
-            if let Some(copied) = sign_in.copied {
-                let (feedback, role) = if copied {
-                    (" · Copied", "success")
-                } else {
-                    (" · Copy failed", "error")
+        let hint = if let Some(sign_in) = &self.browser_sign_in {
+            if let Some(copy) = keys.first_binding("app.message.copy")
+                && let Some(heading) = lines.first_mut()
+            {
+                let copy = format!("{} copy URL", keys::binding_hint(Some(copy)));
+                let (feedback, role) = match (sign_in.copy_job.is_some(), sign_in.copy_result) {
+                    (true, _) => (" · Copying…", "dim"),
+                    (_, Some(BrowserUrlCopy::Copied)) => (" · Copied", "success"),
+                    (_, Some(BrowserUrlCopy::TerminalRequested)) => (" · OSC 52 sent", "dim"),
+                    (_, Some(BrowserUrlCopy::Failed)) => (" · Copy failed", "error"),
+                    _ => ("", "dim"),
                 };
-                hint.spans.push(Span::themed(feedback, theme, role));
+                if text_width(self.heading()) + 3 + text_width(&copy) + text_width(feedback)
+                    <= width
+                {
+                    heading.spans.push(Span::themed(" · ", theme, "dim"));
+                } else {
+                    heading.spans.clear();
+                }
+                heading.spans.push(Span::themed(&copy, theme, "dim"));
+                if !feedback.is_empty() {
+                    heading.spans.push(Span::themed(feedback, theme, role));
+                }
             }
-        }
-        lines.push(hint);
+            let cancel = keys.hint("tui.select.cancel");
+            if sign_in.pending {
+                Cow::Owned(format!("{cancel} cancel"))
+            } else {
+                let confirm = keys.hint("tui.select.confirm");
+                Cow::Owned(format!("{confirm} send · {cancel} cancel"))
+            }
+        } else {
+            hint
+        };
+        lines.push(Line::themed(&hint, theme, "dim"));
         lines.truncate(height);
         lines
     }

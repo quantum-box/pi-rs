@@ -1,11 +1,21 @@
 //! Clipboard access for explicit copy and paste actions.
+use std::future::Future;
 use std::io::{IsTerminal, Write};
+use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pi_rs::{Error, ImageContent, Result};
 use pi_rs_workbench::image_profile::{self, ImageResizeProfile};
 
 const OSC52_LIMIT: usize = 100_000;
+const BROWSER_COPY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserUrlCopy {
+    Copied,
+    TerminalRequested,
+    Failed,
+}
 
 pub(super) fn remote_terminal() -> bool {
     ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"]
@@ -14,17 +24,44 @@ pub(super) fn remote_terminal() -> bool {
         || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|value| value == "1")
 }
 
-pub(super) fn copy_browser_url(url: &str) -> Result<()> {
-    let remote = remote_terminal();
-    // In an SSH session the browser and clipboard are on the terminal client.
-    if remote && emit_osc52(url) {
-        return Ok(());
+pub(super) fn start_radius_url_copy(url: String) -> tokio::sync::oneshot::Receiver<BrowserUrlCopy> {
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let native = async {
+            #[cfg(target_os = "linux")]
+            if crate::platform::is_wsl() {
+                return super::clipboard_wsl::copy_radius_url_native(&url).await;
+            }
+            super::sessions::copy_text_native_async(&url).await.is_ok()
+        };
+        let status = tokio::select! {
+            biased;
+            _ = sender.closed() => return,
+            status = resolve_radius_url_copy(native, remote_terminal(), || emit_osc52(&url)) => status,
+        };
+        let _ = sender.send(status);
+    });
+    receiver
+}
+
+async fn resolve_radius_url_copy(
+    native: impl Future<Output = bool>,
+    remote: bool,
+    emit_terminal: impl FnOnce() -> bool,
+) -> BrowserUrlCopy {
+    let copied = tokio::time::timeout(BROWSER_COPY_TIMEOUT, native)
+        .await
+        .unwrap_or(false);
+    // Try the native clipboard first, then also reach the client over SSH.
+    // A successful terminal write cannot confirm the clipboard was updated.
+    let terminal_requested = (remote || !copied) && emit_terminal();
+    if copied {
+        BrowserUrlCopy::Copied
+    } else if terminal_requested {
+        BrowserUrlCopy::TerminalRequested
+    } else {
+        BrowserUrlCopy::Failed
     }
-    let native = super::sessions::copy_text(url);
-    if !remote && native.is_err() && emit_osc52(url) {
-        return Ok(());
-    }
-    native
 }
 
 pub(super) fn osc52_sequence(text: &str) -> Option<String> {
@@ -206,6 +243,43 @@ fn prepare_pixels(
 mod tests {
     use super::*;
     use std::borrow::Cow;
+
+    #[tokio::test(start_paused = true)]
+    async fn radius_url_copy_times_out_and_marks_terminal_request_unverified() {
+        let (native, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let unresponsive = async move {
+            let _native = native;
+            std::future::pending::<bool>().await
+        };
+        let status = tokio::time::timeout(
+            BROWSER_COPY_TIMEOUT + Duration::from_secs(1),
+            resolve_radius_url_copy(unresponsive, false, || true),
+        )
+        .await
+        .expect("the fallback must run before the outer deadline");
+        assert!(cancelled.await.is_err());
+        assert_eq!(status, BrowserUrlCopy::TerminalRequested);
+    }
+
+    #[tokio::test]
+    async fn radius_url_copy_tries_native_before_requesting_remote_terminal_copy() {
+        let native_tried = std::cell::Cell::new(false);
+        let native = async {
+            native_tried.set(true);
+            true
+        };
+        let status = resolve_radius_url_copy(native, true, || {
+            assert!(native_tried.get());
+            false
+        })
+        .await;
+        assert_eq!(status, BrowserUrlCopy::Copied);
+        assert_eq!(
+            resolve_radius_url_copy(std::future::ready(false), true, || false).await,
+            BrowserUrlCopy::Failed
+        );
+    }
+
     #[test]
     fn clipboard_file_paths_are_bounded_and_shell_quoted() {
         let paths = vec!["/tmp/one file".into(), "/tmp/two'file".into()];

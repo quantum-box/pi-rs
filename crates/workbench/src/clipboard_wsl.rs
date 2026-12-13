@@ -228,6 +228,13 @@ pub(super) fn copy_text_sync(text: &str) -> pi_rs::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn copy_radius_url_native(text: &str) -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+    copy_native(text, wsl_native_commands(wayland, x11)).await || WINDOWS.write_text(text).await
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn copy_text(text: &str) -> pi_rs::Result<()> {
     let has_env = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let remote = remote_terminal();
