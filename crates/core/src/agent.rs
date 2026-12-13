@@ -9546,9 +9546,12 @@ impl ToolHost for NestedHost {
                 exact
             } else {
                 let mut aliases = tools.iter().filter(|tool| {
-                    tool.spec.name.strip_prefix(&prefix).is_some_and(|candidate| {
-                        comparable_tool_member(candidate).eq(comparable_tool_member(member))
-                    })
+                    tool.spec
+                        .name
+                        .strip_prefix(&prefix)
+                        .is_some_and(|candidate| {
+                            comparable_tool_member(candidate).eq(comparable_tool_member(member))
+                        })
                 });
                 let tool = aliases.next();
                 if aliases.next().is_some() {
