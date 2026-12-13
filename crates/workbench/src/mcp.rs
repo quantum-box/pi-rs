@@ -2502,13 +2502,18 @@ fn mcp_tool_names<'a>(
         .filter(|(raw, name)| literal(raw, name))
         .map(|(_, name)| name.clone())
         .collect();
+    // Reserve every usable legacy alias before any long name is shortened.
+    // Otherwise a new tool could acquire a name that existing scripts call.
+    let mut needs_alias = Vec::new();
     for (&raw, name) in &mut names {
-        if literal(raw, name) {
-            continue;
+        if !literal(raw, name)
+            && (name.len() > MAX_MCP_TOOL_NAME_LENGTH || !used.insert(name.clone()))
+        {
+            needs_alias.push((raw, name));
         }
-        if name.len() > MAX_MCP_TOOL_NAME_LENGTH || used.contains(name) {
-            *name = shortened_mcp_tool_name(server, raw, |candidate| used.contains(candidate));
-        }
+    }
+    for (raw, name) in needs_alias {
+        *name = shortened_mcp_tool_name(server, raw, |candidate| used.contains(candidate));
         used.insert(name.clone());
     }
     names
@@ -4107,6 +4112,25 @@ for line in sys.stdin:
         let mut reversed = definitions.clone();
         reversed.reverse();
         assert_eq!(mcp_tool_names(server, prefix, &reversed), names);
+    }
+
+    #[test]
+    fn long_names_cannot_displace_existing_short_aliases() {
+        let legacy = format!("{}_-_-----_--_--_--", "_".repeat(28));
+        let other = "_".repeat(45);
+        let long = format!("{}long00006493", "-".repeat(45));
+        let definitions = [&long, &legacy, &other].map(|name| {
+            serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
+        });
+        let previous = mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
+        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        let alias = format!("mcp__docs__{other}_cbc5aac6");
+        assert_eq!(previous[legacy.as_str()], alias);
+        assert_eq!(shortened_mcp_tool_name("docs", &long, |_| false), alias);
+        assert_eq!(names[legacy.as_str()], alias);
+        assert_eq!(names[other.as_str()], previous[other.as_str()]);
+        assert_ne!(names[long.as_str()], alias);
+        assert_eq!(names.values().collect::<BTreeSet<_>>().len(), names.len());
     }
 
     #[test]
