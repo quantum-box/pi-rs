@@ -1151,8 +1151,23 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn admitted_code_mode_child(&self, _key: &str) -> Result<Option<AsyncTaskCall>, String> {
+    fn admitted_code_mode_child(
+        &self,
+        _key: &str,
+        _namespace: Option<&str>,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> Result<Option<(AsyncTaskCall, Option<i64>)>, String> {
         Ok(None)
+    }
+
+    #[doc(hidden)]
+    async fn start_code_mode_namespaced_child_now(
+        &self,
+        _request: NamespacedChildRequest,
+        _deadline_millis: i64,
+    ) -> Result<NamespacedChild, String> {
+        Err("durable Code Mode namespace admission is unavailable".into())
     }
 
     #[doc(hidden)]

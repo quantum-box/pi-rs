@@ -1151,10 +1151,11 @@ mod tests {
 
         // Each covers a different reason to wake the combined wait: a child,
         // a registry update, expiry of the lookup, or the full script timeout.
-        for (mixed, publish, timeout) in [
-            (true, true, None),
-            (false, false, Some(120_000)),
-            (false, false, Some(10_000)),
+        for (mixed, publish, timeout, withdraw) in [
+            (true, true, None, false),
+            (false, false, Some(120_000), false),
+            (false, false, Some(10_000), false),
+            (false, true, None, true),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("tasks.sqlite");
@@ -1259,7 +1260,47 @@ mod tests {
                 registry
                     .set_child_namespace(&parent, "mcp__files", false, vec![late])
                     .unwrap();
-                scheduler.replace_registry(registry).unwrap();
+                scheduler.replace_registry(registry.clone()).unwrap();
+                if withdraw {
+                    let mut admitted = None;
+                    for _ in 0..10 {
+                        let owner = scheduler.owner();
+                        if let Some((child, deadline)) = crate::keyed_child::admitted_tool_child(
+                            owner.store(),
+                            root,
+                            "code-mode-1",
+                            Some("mcp__files"),
+                            "mcp__files__search_files",
+                            &json!({}),
+                        )
+                        .unwrap()
+                            && scheduler.get(child).unwrap().unwrap().is_terminal()
+                        {
+                            admitted = Some((child, deadline));
+                            break;
+                        }
+                        assert!(scheduler.tick(100).unwrap());
+                    }
+                    let (child, deadline) =
+                        admitted.expect("namespace child must settle before withdrawal");
+                    assert!(matches!(
+                        scheduler.get(child).unwrap().unwrap().state(),
+                        TaskState::Succeeded(_)
+                    ));
+                    {
+                        let parent = scheduler.get(root).unwrap().unwrap();
+                        assert!(
+                            matches!(parent.state(), TaskState::Waiting(WaitFor::TasksAnyUntil {
+                            until_millis, ..
+                        }) if Some(*until_millis) == deadline)
+                        );
+                    }
+                    registry
+                        .set_child_namespace(&parent, "mcp__files", false, vec![])
+                        .unwrap();
+                    drop(scheduler);
+                    scheduler = Scheduler::open(&path, registry).unwrap();
+                }
                 drive(&mut scheduler, 100);
             } else {
                 let owner = scheduler.owner();
@@ -1309,6 +1350,11 @@ mod tests {
                             ),
                             (1, Outcome::Succeeded("published tool".into())),
                         ]
+                    );
+                } else if withdraw {
+                    assert_eq!(
+                        values,
+                        vec![(1, Outcome::Succeeded("published tool".into()))]
                     );
                 } else {
                     assert_eq!(values, vec![(1, Outcome::Failed(
