@@ -7047,7 +7047,10 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
 }
 
 fn discarded_forced_slash_lookup_keeps_callback_command_executable_in_both_modes() {
-    for mode in ["regular", "fullscreen"] {
+    for (mode, bare) in ["regular", "fullscreen"]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+    {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_ui_extension(
             root.path(),
@@ -7068,7 +7071,7 @@ def autocomplete(request):
     call = request['call']
     key = request['key']
     trace = Path(__file__).with_name('slash-lookups')
-    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hot':
+    if call['method'] == 'getSuggestions' and call['draft']['text'] in ('/hot', '/hotk'):
         if key == 'outer':
             assert not call['force']
             return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
@@ -7076,24 +7079,36 @@ def autocomplete(request):
             return {'type':'next'}
         with trace.open('a') as output:
             output.write('command /hotkeys\n')
-        return {'type':'suggestions', 'prefix':'/hot', 'items':[
+        prefix = call['draft']['text']
+        if prefix == '/hotk':
+            return {'type':'next'}
+        return {'type':'suggestions', 'prefix':prefix, 'items':[
             {'value':'/hotkeys', 'label':'Catalog hotkeys'},
         ]}
     if key == 'outer' and call['method'] == 'afterDelegate':
         assert call['delegatedCall']['force']
-        assert call['result'] == {'type':'suggestions', 'prefix':'/hot', 'items':[
+        assert call['result'] == {'type':'suggestions', 'prefix':call['call']['draft']['text'], 'items':[
             {'value':'/hotkeys', 'label':'Catalog hotkeys'},
         ]}
         trace.write_text('forced /hotkeys\n')
         return {'type':'next'}
     if key == 'outer' and call['method'] == 'afterNext':
+        if call['call']['draft']['text'] == '/hotk':
+            row = call['result']['items'][0]
+            assert row['value'] == 'hotkeys'
+            row['value'] = '/' + row['value']
         return call['result']
     return None
 "#,
         );
         wait_for_fixture_frame(&mut master, root.path(), mode, "Forced probe ready");
-        master.write_all(b"\x1b[200~/ho\x1b[201~t").unwrap();
-        // Both lookups returned identical rows. Confirm the normal callback ran.
+        let draft: &[u8] = if bare {
+            b"\x1b[200~/hot\x1b[201~k"
+        } else {
+            b"\x1b[200~/ho\x1b[201~t"
+        };
+        master.write_all(draft).unwrap();
+        // Callbacks may restore the slash that the normal catalog strips.
         wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog hotkeys");
         wait_for_fixture_record(
             &mut master,

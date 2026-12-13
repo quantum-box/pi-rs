@@ -387,11 +387,25 @@ where
                             // A wrapper can save rows across lookups and change their labels
                             // or prefix. A later reply supersedes only values it returns.
                             if let Some(AutocompleteResolution {
-                                reply: AutocompleteReply::Suggestions { items, .. },
+                                reply: AutocompleteReply::Suggestions { items, prefix },
                                 ..
                             }) = &downstream
                             {
                                 for item in items {
+                                    // The slash catalog hands a command to wrappers as a
+                                    // bare name. A wrapper can restore its leading slash.
+                                    if !provenance.forced_slash_values.is_empty()
+                                        && prefix.starts_with('/')
+                                        && !item.value.starts_with('/')
+                                        && matches!(
+                                            &forwarded,
+                                            AutocompleteCall::GetSuggestions { force: false, .. }
+                                        )
+                                    {
+                                        provenance
+                                            .forced_slash_values
+                                            .remove(&format!("/{}", item.value));
+                                    }
                                     provenance.forced_slash_values.remove(&item.value);
                                 }
                             }
