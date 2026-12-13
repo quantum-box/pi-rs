@@ -49,6 +49,17 @@ fn send_answer(socket: &mut std::net::TcpStream, answer: &str) {
 #[cfg(feature = "experimental-compaction-deferred")]
 #[test]
 fn deferred_opt_in_recovers_running_text_cli_before_selecting_adapter() {
+    recover_running_text_cli("127.0.0.1", true);
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[test]
+fn deferred_opt_in_recovers_text_only_route_without_advertising_an_adapter() {
+    recover_running_text_cli("localhost", false);
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn recover_running_text_cli(host: &str, adapter_available: bool) {
     fn saved_adapter(db: &std::path::Path, id: &str) -> Value {
         let store = durable_store::Store::open(db).unwrap();
         let key = format!("runtime/conversation/{id}");
@@ -58,7 +69,10 @@ fn deferred_opt_in_recovers_running_text_cli_before_selecting_adapter() {
     }
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let endpoint = format!(
+        "http://{host}:{}/v1/responses",
+        listener.local_addr().unwrap().port()
+    );
     let (started_tx, started_rx) = mpsc::channel();
     let (reply_tx, reply_rx) = mpsc::channel();
     let server = thread::spawn(move || {
@@ -123,7 +137,11 @@ fn deferred_opt_in_recovers_running_text_cli_before_selecting_adapter() {
     assert_eq!(blocked["success"], false);
     assert_eq!(
         blocked["error"],
-        "invalid operation: deferred compaction inputs are unavailable until the current run settles"
+        if adapter_available {
+            "invalid operation: deferred compaction inputs are unavailable until the current run settles"
+        } else {
+            "invalid operation: foreground provider route unavailable"
+        }
     );
     reply_tx.send(()).unwrap();
 
@@ -132,11 +150,24 @@ fn deferred_opt_in_recovers_running_text_cli_before_selecting_adapter() {
     rpc.send(json!({"type":"get_state", "id":"ready"}));
     let state = rpc.until(|frame| frame["id"] == "ready");
     assert_eq!(state["data"]["isStreaming"], false);
-    assert_eq!(
-        state["data"]["durableDeferredCompactionInputs"]["version"],
-        1
-    );
-    assert!(saved_adapter(&db, id).is_string());
+    if adapter_available {
+        assert_eq!(
+            state["data"]["durableDeferredCompactionInputs"]["version"],
+            1
+        );
+        assert!(saved_adapter(&db, id).is_string());
+    } else {
+        assert!(
+            state["data"]
+                .get("durableDeferredCompactionInputs")
+                .is_none()
+        );
+        assert!(saved_adapter(&db, id).is_null());
+        rpc.send(json!({"type":"durable_get_deferred_compaction_status","id":"unavailable"}));
+        let reply = rpc.until(|frame| frame["id"] == "unavailable");
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["error"], "foreground provider route unavailable");
+    }
     rpc.finish_after_eof();
     server.join().unwrap();
 }

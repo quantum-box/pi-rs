@@ -335,6 +335,7 @@ struct RpcInputContext {
 enum DeferredInputs {
     Disabled,
     WaitingForAdapter,
+    RouteUnavailable,
     Ready(pi_rs_durable::runtime::DeferredCompactionAuthority),
 }
 
@@ -342,6 +343,7 @@ enum DeferredInputs {
 impl DeferredInputs {
     const WAITING: &str =
         "deferred compaction inputs are unavailable until the current run settles";
+    const UNAVAILABLE: &str = "foreground provider route unavailable";
 
     fn authority(
         &self,
@@ -349,6 +351,7 @@ impl DeferredInputs {
         match self {
             Self::Disabled => Err("deferred compaction inputs require explicit RPC opt-in"),
             Self::WaitingForAdapter => Err(Self::WAITING),
+            Self::RouteUnavailable => Err(Self::UNAVAILABLE),
             Self::Ready(authority) => Ok(authority),
         }
     }
@@ -364,13 +367,15 @@ impl RpcInputContext {
         let state = prepare_input_adapter(scheduler, id, self.has_image_adapter)?;
         #[cfg(feature = "experimental-compaction-deferred")]
         if matches!(self.deferred, DeferredInputs::WaitingForAdapter) {
-            // An older run without an adapter must settle on its original route.
-            // With an adapter installed, preparation leaves the selection empty
-            // only while that selection would be busy.
-            if self.has_image_adapter
-                && state.provider_adapter.is_none()
+            // Recover an interrupted text-only conversation on its original route.
+            // Never substitute a route for a saved adapter or a deferred batch.
+            if state.provider_adapter.is_none()
                 && state.deferred_input_compaction().is_none()
+                && (state.input_run_active() || state.retryable_manual_compaction().is_some())
             {
+                if !self.has_image_adapter {
+                    self.deferred = DeferredInputs::RouteUnavailable;
+                }
                 return Ok(state);
             }
             let authority = scheduler.deferred_compaction_authority(id, |saved| {
@@ -700,6 +705,7 @@ async fn respond(
                         DeferredInputs::Ready(authority) => scheduler.request_foreground_manual_compaction(authority, keep, instructions, true),
                         DeferredInputs::Disabled => scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions),
                         DeferredInputs::WaitingForAdapter => Err(Error::Invalid(DeferredInputs::WAITING.into())),
+                        DeferredInputs::RouteUnavailable => Err(Error::Invalid(DeferredInputs::UNAVAILABLE.into())),
                     };
                     #[cfg(not(feature = "experimental-compaction-deferred"))]
                     let result = scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions);
