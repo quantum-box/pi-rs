@@ -84,7 +84,10 @@ pub(super) fn run(
     let mut pending_queries: Vec<Value> = Vec::new();
     let mut pending_inputs: Vec<Value> = Vec::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
-    let mut pending_start = None;
+    // Subscribe before an extension can append entries, even if the first
+    // command will be a read that normally never starts a worker.
+    let mut pending_start = Worker::extension_worker(&mut worker, &args)?
+        .map(|_| PendingStart::Initial);
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
     let mut pending_shutdown = None;
@@ -145,21 +148,22 @@ pub(super) fn run(
             };
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
-                let mut replaced = false;
+                let mut previous = None;
                 let result = result.and_then(|mut next| {
-                    let previous_thinking = args.thinking.clone();
                     let reason = if request["type"] == "new_session" { pi_rs::SessionStartReason::New } else { pi_rs::SessionStartReason::Resume };
                     if request["type"] == "new_session" {
                         finish_new_session(&mut next, request["parentSession"].as_str().filter(|path| !path.is_empty()))?;
                     }
-                    replaced = Worker::transition(&mut worker, &next, reason)?;
-                    args = next;
-                    if previous_thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
-                        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
+                    let replaced = Worker::transition(&mut worker, &next, reason)?;
+                    let prior = std::mem::replace(&mut args, next);
+                    if replaced {
+                        previous = Some(Box::new(prior));
+                    } else {
+                        emit_thinking_change(&prior, &args)?;
                     }
                     Ok(Some(json!({"cancelled":false})))
                 });
-                respond_after_start(&mut pending_start, replaced, request, result)?;
+                respond_after_start(&mut pending_start, previous, request, result)?;
             }
         }
         let mut index = 0;
@@ -191,7 +195,7 @@ pub(super) fn run(
                 mode_worker_pid = Some(active.child.id());
             }
             for mut event in active.drain_events() {
-                if session_start_event(&mut pending_start, &event)?
+                if session_start_event(&mut pending_start, &event, active.child.id(), &args)?
                     || live_thinking_event(&mut pending_thinking, &mut args, &event)?
                     || mode_event(&mut pending_modes, active, &mut event)
                 {
@@ -247,7 +251,7 @@ pub(super) fn run(
                     let _ = reader.join();
                 }
                 for mut event in finished.drain_events() {
-                    if session_start_event(&mut pending_start, &event)?
+                    if session_start_event(&mut pending_start, &event, finished.child.id(), &args)?
                         || live_thinking_event(&mut pending_thinking, &mut args, &event)?
                         || mode_event(&mut pending_modes, &mut finished, &mut event)
                     {
@@ -265,10 +269,21 @@ pub(super) fn run(
                         &args,
                     )?;
                 }
-                if let Some((request, _)) = pending_start.take() {
-                    response(&request, Err(Error::Config(
-                        "session worker exited before completing session_start".into(),
-                    )))?;
+                if let Some(start) = pending_start.take() {
+                    if let PendingStart::Replacement { request, previous, .. } = start {
+                        args = *previous;
+                        response(&request, Err(Error::Config(
+                            "session worker exited before completing session_start".into(),
+                        )))?;
+                    }
+                    // Never submit buffered work against a failed destination.
+                    for queued in deferred.drain(..) {
+                        if queued["type"] == "shutdown" {
+                            pending_shutdown = Some(queued);
+                        } else {
+                            response(&queued, Err(Error::Config("session startup failed".into())))?;
+                        }
+                    }
                 }
                 if pending_thinking
                     .as_ref()
@@ -414,8 +429,11 @@ pub(super) fn run(
             )?;
             continue;
         }
+        if pending_start.is_some() && matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
+            cancel_startup_operations(&mut deferred, response)?;
+        }
         if transition.is_none()
-            && (pending_start.is_some()
+            && (pending_start.as_ref().is_some_and(|start| start.blocks(&request))
                 || pending_thinking.is_some()
                 || pending_modes.iter().any(|pending| !pending.applied)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
@@ -827,19 +845,17 @@ pub(super) fn run(
         } else {
             None
         };
+        let previous = matches!(request["type"].as_str(), Some("fork" | "clone"))
+            .then(|| Box::new(args.clone()));
         let mut replaced = false;
         let mut result = command_cancellable(&request, &mut args, &mut worker, Some(&cancelled))
             .and_then(|data| {
                 if data.as_ref().is_some_and(|data| data["cancelled"] == true) {
                     return Ok(data);
                 }
-                let reason = match request["type"].as_str() {
-                    Some("new_session") => pi_rs::SessionStartReason::New,
-                    Some("switch_session") => pi_rs::SessionStartReason::Resume,
-                    Some("fork" | "clone") => pi_rs::SessionStartReason::Fork,
-                    _ => return Ok(data),
-                };
-                replaced = Worker::transition(&mut worker, &args, reason)?;
+                if previous.is_some() {
+                    replaced = Worker::transition(&mut worker, &args, pi_rs::SessionStartReason::Fork)?;
+                }
                 Ok(data)
             });
         if result.is_ok()
@@ -851,6 +867,7 @@ pub(super) fn run(
             }
         }
         if result.is_ok()
+            && !replaced
             && previous_thinking.as_deref().unwrap_or("off")
                 != args.thinking.as_deref().unwrap_or("off")
         {
@@ -869,37 +886,85 @@ pub(super) fn run(
                 }
             }
         }
-        respond_after_start(&mut pending_start, replaced, request, result)?;
+        if result.is_err() && let Some(prior) = previous {
+            args = *prior;
+            response(&request, result)?;
+        } else {
+            respond_after_start(&mut pending_start, previous.filter(|_| replaced), request, result)?;
+        }
     }
     drop(worker);
     Ok(())
 }
 
-// Only one replacement can be pending. Keep servicing the worker so that
-// entries from its startup hook reach the client before the success response.
+enum PendingStart {
+    Initial,
+    Replacement {
+        request: Value,
+        data: Option<Value>,
+        previous: Box<Cli>,
+    },
+}
+
+impl PendingStart {
+    fn blocks(&self, request: &Value) -> bool {
+        // During initial discovery keep reserving operations in the worker so
+        // active prompts and compactions can be aborted before discovery ends.
+        let name = request["type"].as_str().unwrap_or_default();
+        matches!(self, Self::Replacement { .. }) || snapshot_command(name) || requires_idle(name)
+    }
+}
+
+fn cancel_startup_operations(
+    deferred: &mut std::collections::VecDeque<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<()> {
+    for _ in 0..deferred.len() {
+        let request = deferred.pop_front().expect("buffered command");
+        if matches!(request["type"].as_str(), Some("prompt" | "compact")) {
+            respond(&request, Err(Error::Cancelled))?;
+        } else {
+            deferred.push_back(request);
+        }
+    }
+    Ok(())
+}
+
+fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
+    if previous.thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
+        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
+    }
+    Ok(())
+}
+
 fn respond_after_start(
-    pending: &mut Option<(Value, Option<Value>)>,
-    replaced: bool,
+    pending: &mut Option<PendingStart>,
+    previous: Option<Box<Cli>>,
     request: Value,
     result: Result<Option<Value>>,
 ) -> Result<()> {
-    match result {
-        Ok(data) if replaced => {
-            *pending = Some((request, data));
+    match (previous, result) {
+        (Some(previous), Ok(data)) => {
+            *pending = Some(PendingStart::Replacement { request, data, previous });
             Ok(())
         }
-        other => response(&request, other),
+        (_, other) => response(&request, other),
     }
 }
 
 fn session_start_event(
-    pending: &mut Option<(Value, Option<Value>)>,
+    pending: &mut Option<PendingStart>,
     event: &Value,
+    pid: u32,
+    args: &Cli,
 ) -> Result<bool> {
     if event["type"] != "worker_session_started" {
         return Ok(false);
     }
-    if let Some((request, data)) = pending.take() {
+    if event["pid"] == pid
+        && let Some(PendingStart::Replacement { request, data, previous }) = pending.take()
+    {
+        emit_thinking_change(&previous, args)?;
         response(&request, Ok(data))?;
     }
     Ok(true)

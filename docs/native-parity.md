@@ -6977,11 +6977,15 @@ the session-owned lifecycle API also support custom entries. Single-command
 workbench startup and shutdown use this path. The owned SDK also exposes entry
 access to scoped startup and idle input callbacks through their session owner.
 Terminal and RPC workers also expose both operations to `session_start`
-callbacks. Each request uses the current branch, and a write holds the journal
-lock only while the worker commits it. RPC publishes the new `entry_appended`
+callbacks. When RPC has configured extensions, it starts their worker before
+the first session read. Each request uses the current branch, and a write
+holds the journal lock only while the worker commits it. RPC publishes the new `entry_appended`
 event before acknowledging the append. When RPC replaces a worker for
 `new_session`, `switch_session`, `fork` or `clone`, it delivers those startup
-entries before the command succeeds and before a following session read.
+entries and releases the resource discovery writer before the command
+succeeds and before a following session read. If the replacement exits
+during startup, RPC restores the previous selection and rejects buffered
+requests. Aborting during startup cancels buffered prompts and compactions.
 Existing terminal UI actions remain available. Managed journals stay with their host. Persistent workers do not
 offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered

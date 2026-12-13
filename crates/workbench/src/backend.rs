@@ -1197,13 +1197,6 @@ async fn run_worker(
         previous_session_file,
     )
     .await?;
-    if args.mode == Some(super::OutputMode::Rpc)
-        && matches!(startup_reason, SessionStartReason::New | SessionStartReason::Resume | SessionStartReason::Fork)
-    {
-        // Sent on the same stream as entry_appended. Resource discovery has
-        // its own readiness signal and can take much longer than session_start.
-        output(json!({"type":"worker_session_started"}));
-    }
     let mut session = Session::snapshot(&args.session)?;
     // Startup entry writes have already released their journal locks.
     // Discovery needs its own writer only if it can save state.
@@ -1238,6 +1231,11 @@ async fn run_worker(
         output(json!({"type":"resources_discovered","resources":discovered}));
     }
     resources_ready.send_replace(true);
+    if rpc_phase.is_some() {
+        // Ordered after the final startup entry and after discovery releases
+        // its writer. An immediate fork or clone can now open the journal.
+        output(json!({"type":"worker_session_started","pid":std::process::id()}));
+    }
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
         let entries = runtime.registry.custom_entry_renderers();

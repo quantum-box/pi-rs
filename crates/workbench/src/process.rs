@@ -852,7 +852,7 @@ impl Worker {
             active.pending_events.push(event);
         }
     }
-    fn extension_worker<'a>(
+    pub(super) fn extension_worker<'a>(
         slot: &'a mut Option<Self>,
         args: &Cli,
     ) -> Result<Option<&'a mut Self>> {
