@@ -12464,7 +12464,7 @@ fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
                     true
                 })
             },
-            String::new(),
+            String::new,
         );
         assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
         server.join().unwrap();
