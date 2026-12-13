@@ -148,6 +148,12 @@ impl CodeModeJournal {
         self.child_deadlines.get(&id).copied()
     }
 
+    pub(crate) fn child_deadlines_reached(&self, cutoff: i64) -> impl Iterator<Item = u32> + '_ {
+        self.child_deadlines
+            .iter()
+            .filter_map(move |(&id, &at)| (at <= cutoff).then_some(id))
+    }
+
     pub(crate) fn has_child_deadline(&self, at: i64) -> bool {
         self.child_deadlines
             .values()
@@ -991,7 +997,26 @@ mod tests {
         }
     }
 
-    struct ChildFailureRoundTool;
+    struct SettledBeforeDeadline;
+
+    #[async_trait::async_trait]
+    impl Tool for SettledBeforeDeadline {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow_child".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("already settled".into())
+        }
+    }
+
+    struct ChildFailureRoundTool {
+        child_settles: bool,
+    }
 
     #[async_trait::async_trait]
     impl Tool for ChildFailureRoundTool {
@@ -1051,8 +1076,12 @@ mod tests {
                                 (1, Outcome::Failed(reason))
                                     if reason.contains("schema, or input") => {}
                                 (2, Outcome::Unknown(reason))
-                                    if reason
-                                        == "nested tool did not settle before its deadline" => {}
+                                    if !self.child_settles
+                                        && reason
+                                            == "nested tool did not settle before its deadline" => {
+                                }
+                                (2, Outcome::Succeeded(text))
+                                    if self.child_settles && text == "already settled" => {}
                                 (3, Outcome::Succeeded(text)) if text == "child result" => {}
                                 (_, outcome) => panic!("unexpected call outcome {id}: {outcome:?}"),
                             }
@@ -1086,6 +1115,15 @@ mod tests {
 
     #[test]
     fn code_mode_round_replays_child_admission_error_and_preserves_nested_timeout() {
+        exercise_child_deadline_after_reopen(false);
+    }
+
+    #[test]
+    fn code_mode_round_preserves_settled_child_when_parent_resumes_after_call_deadline() {
+        exercise_child_deadline_after_reopen(true);
+    }
+
+    fn exercise_child_deadline_after_reopen(child_settles: bool) {
         use crate::{async_task_tool::checkpointable_tool, task::WaitFor, task_store::TaskStore};
         use std::{sync::atomic::Ordering, time::Duration};
 
@@ -1108,14 +1146,19 @@ mod tests {
         .unwrap();
         let started = crate::runtime::wall_time_millis();
         let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow: Arc<dyn DurableAsyncTool> = if child_settles {
+            checkpointable_leaf(Arc::new(SettledBeforeDeadline))
+        } else {
+            Arc::new(DeadlineFixture {
+                name: "slow_child",
+                child: None,
+                timeout_millis: u64::try_from(started).unwrap() + 600_000,
+                invocations: invocations.clone(),
+            })
+        };
         let slow = host
             .register_replay_safe_durable_tool(
-                Arc::new(DeadlineFixture {
-                    name: "slow_child",
-                    child: None,
-                    timeout_millis: u64::try_from(started).unwrap() + 600_000,
-                    invocations: invocations.clone(),
-                }),
+                slow,
                 "slow-child-v1",
                 1,
                 vec![],
@@ -1133,7 +1176,10 @@ mod tests {
             .unwrap();
         let parent = host
             .register_replay_safe_durable_tool(
-                checkpointable_tool(Arc::new(ChildFailureRoundTool), Duration::from_secs(60)),
+                checkpointable_tool(
+                    Arc::new(ChildFailureRoundTool { child_settles }),
+                    Duration::from_secs(60),
+                ),
                 "child-failure-round-v1",
                 1,
                 vec![slow, fast],
@@ -1142,7 +1188,7 @@ mod tests {
             .unwrap();
         let root = host.start_replay_safe_root(&parent, json!({}), 4).unwrap();
         let mut scheduler = host.into_scheduler_for_test();
-        drive(&mut scheduler, started);
+        assert!(scheduler.tick(started).unwrap());
         let parked = scheduler.get(root).unwrap().unwrap();
         let TaskState::Waiting(WaitFor::TasksAnyUntil {
             children,
@@ -1160,7 +1206,23 @@ mod tests {
         let child = *child;
         let cutoff = *until_millis;
         assert!(cutoff >= started + 60_000);
-        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        if child_settles {
+            // Let only the admitted child settle. The parent does not receive
+            // a worker again until its deadline wake has been committed.
+            for _ in 0..8 {
+                if scheduler.get(child).unwrap().unwrap().is_terminal() {
+                    break;
+                }
+                assert!(scheduler.tick(started).unwrap());
+            }
+            assert!(matches!(
+                scheduler.get(child).unwrap().unwrap().state(),
+                TaskState::Succeeded(_)
+            ));
+        } else {
+            drive(&mut scheduler, started);
+            assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        }
         let registry = scheduler.registry_snapshot();
         {
             let owner = scheduler.owner();
@@ -1189,7 +1251,7 @@ mod tests {
         drop(scheduler);
         let mut scheduler = Scheduler::open(&path, registry).unwrap();
         // Reopen before the persisted deadline on the test clock. The committed
-        // wake still proves the child timed out, and the VM can issue another call.
+        // wake carries the time boundary, and the VM can still observe a settled child.
         drive(&mut scheduler, started);
         assert_eq!(
             scheduler.get(root).unwrap().unwrap().state(),
@@ -1197,11 +1259,18 @@ mod tests {
                 serde_json::to_value(Outcome::Succeeded("continued".into())).unwrap()
             )
         );
-        assert_eq!(
-            scheduler.get(child).unwrap().unwrap().state(),
-            &TaskState::Cancelled
-        );
-        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        if child_settles {
+            assert!(matches!(
+                scheduler.get(child).unwrap().unwrap().state(),
+                TaskState::Succeeded(_)
+            ));
+        } else {
+            assert_eq!(
+                scheduler.get(child).unwrap().unwrap().state(),
+                &TaskState::Cancelled
+            );
+            assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        }
         assert_eq!(scheduler.list().unwrap().len(), 3);
     }
 

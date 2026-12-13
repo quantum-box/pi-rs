@@ -1140,6 +1140,11 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn admitted_code_mode_child(&self, _key: &str) -> Result<Option<AsyncTaskCall>, String> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
     async fn code_mode_child_wait_snapshot(
         &self,
         _calls: &[AsyncTaskCall],
