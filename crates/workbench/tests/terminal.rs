@@ -1115,7 +1115,10 @@ esac
                 let pid: libc::pid_t = remote[0].rsplit_once('|').unwrap().1.parse().unwrap();
                 // Signal zero checks existence without interrupting any process.
                 assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "Git survived TUI exit");
-                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
             } else {
                 std::fs::remove_file(&release).unwrap();
             }
