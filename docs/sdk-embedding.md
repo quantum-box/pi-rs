@@ -675,6 +675,29 @@ Use a blocking worker for the separate file discovery step. The host handles
 package acquisition, single-file extension inputs, and executable authorization.
 A later plan and load produce a new snapshot for the host's reload flow.
 
+### Expand a loaded prompt template
+
+Pass the templates from a resource snapshot or from
+`TemplateReadGrants::load()` to the command helper.
+
+```rust,ignore
+use pi_rs_workbench::template_resources::expand_prompt_template;
+
+let expanded = expand_prompt_template(
+    r#"/review "src/main.rs" tests"#,
+    &snapshot.templates,
+);
+```
+
+The helper matches the entire command name immediately after `/`, with
+case preserved. If the host combines snapshots or supplies an override, put
+the preferred template first. Quoted arguments, defaults and slices use the
+same rules as the CLI. An unknown command or ordinary message returns
+`None`. A matched template can return `Some(String::new())`.
+Expansion uses the loaded bodies in memory, even after their source files
+are removed. The host chooses the resource grants, command precedence and
+whether to submit the expanded text.
+
 ## Native state and Tauri
 
 The [native host example](../examples/native_sdk_host.rs) demonstrates shared
