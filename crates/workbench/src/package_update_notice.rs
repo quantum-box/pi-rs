@@ -86,16 +86,15 @@ fn candidates(
     cancel: &CancellationToken,
     deadline: std::time::Instant,
 ) -> Vec<Candidate> {
-    let agent = config::agent_dir();
-    let Ok(agent_root) = dunce::canonicalize(&agent) else {
+    // The user may relocate the whole cache. Anchor checkout validation at
+    // its resolved root, keeping the index and checkout checks below it.
+    let Ok(cache) = dunce::canonicalize(config::agent_dir().join("packages")) else {
         return Vec::new();
     };
-    let cache = agent_root.join("packages");
-    if !cache.symlink_metadata().is_ok_and(|file| file.is_dir())
-        || !cache
-            .join("index.json")
-            .symlink_metadata()
-            .is_ok_and(|file| file.is_file())
+    if !cache
+        .join("index.json")
+        .symlink_metadata()
+        .is_ok_and(|file| file.is_file())
     {
         return Vec::new();
     }
@@ -508,7 +507,7 @@ mod tests {
         let mut excluding_delta = delta.clone();
         excluding_delta["skills"] = json!(["-skills/shared/SKILL.md"]);
         set_packages(&mut args, &user, json!([excluding_delta]));
-        assert_eq!(resources(&args).unwrap().skills, [latest.clone()]);
+        assert_eq!(resources(&args).unwrap().skills, std::slice::from_ref(&latest));
         assert_unpinned(&args);
 
         // An unpinned index entry cannot use the pinned checkout as its cache.
@@ -518,7 +517,7 @@ mod tests {
 
         // Ignoring an untrusted delta leaves the first user declaration in effect.
         args.trusted = false;
-        assert_eq!(resources(&args).unwrap().skills, [shared.clone()]);
+        assert_eq!(resources(&args).unwrap().skills, std::slice::from_ref(&shared));
         assert!(select(&args, deadline).is_empty());
 
         // The last project declaration replaces the delta and shadows the user source.
@@ -528,7 +527,7 @@ mod tests {
             &json!([source]),
             json!([delta, {"source": pin, "autoload": true}]),
         );
-        assert_eq!(resources(&args).unwrap().skills, [shared.clone()]);
+        assert_eq!(resources(&args).unwrap().skills, std::slice::from_ref(&shared));
         assert!(select(&args, deadline).is_empty());
 
         // A missing pin makes the delta and user declarations share one checkout.
@@ -536,6 +535,23 @@ mod tests {
         std::fs::rename(cache.join(key(&pin)), cache.join("old-pin")).unwrap();
         assert_eq!(resources(&args).unwrap().skills, [latest]);
         assert_unpinned(&args);
+
+        #[cfg(unix)]
+        {
+            let relocated = home.join("relocated");
+            std::fs::rename(&cache, &relocated).unwrap();
+            std::os::unix::fs::symlink(&relocated, &cache).unwrap();
+            let selected = candidates(&args, &cancel, deadline);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].git_dir, dunce::canonicalize(unpinned.root.join(".git")).unwrap());
+
+            // Only the cache root can be relocated, not an indexed checkout.
+            let checkout = cache.join(key(source));
+            let other = home.join("other");
+            std::fs::rename(&checkout, &other).unwrap();
+            std::os::unix::fs::symlink(other, checkout).unwrap();
+            assert!(candidates(&args, &cancel, deadline).is_empty());
+        }
 
         assert!(select(&args, std::time::Instant::now()).is_empty());
         cancel.cancel();

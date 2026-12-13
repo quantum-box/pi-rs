@@ -4383,7 +4383,8 @@ Project package deltas follow resource resolution to the first usable matching
 user checkout, even if that checkout is pinned. Other selected user checkouts
 remain eligible when they are installed and unpinned. The notification checks
 each cached source once and reads its manifest without scanning the package's
-resource directories.
+resource directories. The entire `packages` directory can be a symlink.
+The index and individual checkouts must remain under its resolved root.
 The check honors offline mode and skips transient, local, Cargo,
 pinned and invalid cache entries. Git probes use a ten-second
 overall deadline, at most four concurrent checks, and non-interactive Git and
