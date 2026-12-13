@@ -3036,6 +3036,23 @@ impl Conversation {
         })
     }
 
+    /// Ordinary prompts still waiting for delivery, including held prompts.
+    /// Keep admission order within each mode. A legacy input without a saved
+    /// mode is a follow-up, just as it is when withdrawing the queue.
+    pub fn queued_inputs(&self) -> impl Iterator<Item = (InputMode, &Submission)> {
+        self.submissions
+            .iter()
+            .filter(|input| input.status == Status::Queued && input.kind == SubmissionKind::Input)
+            .map(|input| {
+                let mode = self
+                    .input_modes
+                    .get(&input.id)
+                    .copied()
+                    .unwrap_or(InputMode::FollowUp);
+                (mode, input)
+            })
+    }
+
     /// The primary input for the current run, including while recovering it.
     pub fn running_submission(&self) -> Option<&Submission> {
         let active = self.active?;

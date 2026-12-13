@@ -17,6 +17,9 @@ use crate::ui::{
     input::{InputEvent, Reader},
 };
 
+mod pending_inputs;
+pub(super) use pending_inputs::InputQueue;
+
 // The companion counts the whole UTF-8 RPC line, including its newline.
 const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEFERRED_DRAFT_BYTES: usize = 16 * 1024 * 1024;
@@ -406,6 +409,9 @@ impl Conversation {
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
+        if view.durable_queue.observe(&event) {
+            return;
+        }
         if self.awaiting_history
             && matches!(
                 event["type"].as_str(),
@@ -1769,6 +1775,8 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 }
                 dirty = true;
             }
+            view.durable_queue
+                .refresh(Instant::now(), |request| worker.send(request))?;
             dirty |= view.expire_flash();
             conversation.poll_deferred_status(Instant::now(), |request| worker.send(request))?;
             dirty |= conversation.expire_recovery(&mut view, Instant::now());
