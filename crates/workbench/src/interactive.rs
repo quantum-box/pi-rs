@@ -17548,7 +17548,7 @@ exit {exit}
         let (_, _, authorized) = view.next_journal_tool_render().unwrap();
         assert_eq!(
             authorized,
-            super::backend::ToolRenderRecords {
+            crate::backend::ToolRenderRecords {
                 authorized_edit: true,
                 ..original
             }
