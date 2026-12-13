@@ -1786,8 +1786,10 @@ adopting the connection. Disabling a pending server also removes it from the
 model's catalog. Native gives the outstanding catalog up to ten seconds
 (capped by the model timeout) after argument preparation and authorization for
 `tool_search` or a script host that needs a complete catalog. Blank search
-queries skip this wait, using the query after extension changes. Earlier calls
-settle before this wait, and following calls run after the discovery call.
+queries skip this wait, using the query after extension changes. When discovery
+needs a catalog refresh, earlier calls settle first and following calls run
+afterward. With no pending startup or unapplied publication, `tool_search`
+can run alongside other parallel reads.
 A later `tool_search` in the same model reply can discover tools that Codemode
 published. The search results become model-callable on the next request.
 Native Codemode starts while MCP servers connect. Reading a member or

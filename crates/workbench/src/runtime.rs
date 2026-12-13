@@ -1560,6 +1560,17 @@ struct McpCatalogState {
     installed_ids: std::collections::BTreeSet<String>,
 }
 
+impl McpCatalogState {
+    fn has_newer_startup_catalog(&self, current: &Registry) -> bool {
+        self.servers.iter().any(|server| {
+            let extension: Arc<dyn Extension> = server.clone();
+            server.startup_namespace().is_some()
+                && !server.is_retired()
+                && !current.contains_extension_instance(&extension)
+        })
+    }
+}
+
 struct PreparedMcpRefresh {
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
     tool_name_owners: McpToolNameOwners,
@@ -1783,13 +1794,8 @@ impl LiveMcpCatalog {
             servers: self.take_ready_startups(current, namespace),
         };
         // Codemode can adopt an attempt without updating the turn's dispatch registry.
-        let newer_startup_catalog = include_published
-            && previous.servers.iter().any(|server| {
-                let extension: Arc<dyn Extension> = server.clone();
-                server.startup_namespace().is_some()
-                    && !server.is_retired()
-                    && !current.contains_extension_instance(&extension)
-            });
+        let newer_startup_catalog =
+            include_published && previous.has_newer_startup_catalog(current);
         if ready.servers.is_empty() && !newer_startup_catalog {
             return Ok(None);
         }
@@ -2072,23 +2078,32 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     }
 
     fn refreshes_before_call(&self, current: &Registry, name: &str) -> bool {
+        let startup_pending = || {
+            !self
+                .startups
+                .lock()
+                .expect("MCP startups")
+                .pending
+                .is_empty()
+        };
         match name {
             "codemode" => {
                 current.tool_reaches_tools(name)
                     && !current.tool_resolves_pending_namespaces(name)
-                    && !self
-                        .startups
-                        .lock()
-                        .expect("MCP startups")
-                        .pending
-                        .is_empty()
+                    && startup_pending()
             }
-            // An earlier call in the same reply may publish tools before search starts.
+            // An earlier call in the same reply may publish a pending startup.
             "tool_search" => {
                 self.builtin_tool_search
                     && current
                         .registered_tool(name)
                         .is_some_and(|tool| tool.extension_id == "tool-search")
+                    && (startup_pending()
+                        || self
+                            .state
+                            .lock()
+                            .expect("MCP catalog")
+                            .has_newer_startup_catalog(current))
             }
             _ => false,
         }

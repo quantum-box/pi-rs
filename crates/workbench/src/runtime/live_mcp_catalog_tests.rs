@@ -885,7 +885,10 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
 
 #[tokio::test]
 async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
-    use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
+    use pi_rs::{
+        Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,
+        ToolCall,
+    };
     use std::sync::Mutex;
     use tokio::sync::oneshot;
 
@@ -1016,15 +1019,135 @@ async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
     registry.set_refresher(catalog.clone());
     let mut session =
         SessionBuilder::new(Arc::new(FixtureModel(Mutex::new(Some(release)))), "fixture")
-            .registry(registry)
+            .registry(registry.clone())
             .system_prompt(system_prompt)
             .in_memory()
             .unwrap();
     let result =
         tokio::time::timeout(Duration::from_secs(8), session.prompt("Find the tool")).await;
+    let has_pending = !catalog.startups.lock().unwrap().pending.is_empty();
+    let refreshes_stale_registry = catalog.refreshes_before_call(&registry, "tool_search");
     catalog.close().await;
     peer.abort();
     assert_eq!(result.unwrap().unwrap(), "done");
+    assert!(!has_pending);
+    assert!(refreshes_stale_registry);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_search_with_current_catalog_keeps_reads_parallel() {
+    use pi_rs::{
+        Message, ModelEvent, ModelRequest, ModelStream, Outcome, SessionBuilder, Tool, ToolCall,
+        ToolContext, ToolExecution, ToolSpec,
+    };
+    use tokio::sync::Barrier;
+
+    #[derive(Clone)]
+    struct BarrierRead(Arc<Barrier>);
+
+    impl Extension for BarrierRead {
+        fn id(&self) -> &str {
+            "barrier-read"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for BarrierRead {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "barrier_read".into(),
+                description: "Wait for the other read to start".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        fn execution(&self) -> ToolExecution {
+            ToolExecution::ParallelRead
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            self.0.wait().await;
+            Outcome::Succeeded("both reads started".into())
+        }
+    }
+
+    struct FixtureModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let mut events = Vec::new();
+            let has_results = request
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::Tool { .. }));
+            let calls = if has_results {
+                for id in ["a", "search", "b"] {
+                    assert!(
+                        request.messages.iter().any(|message| matches!(
+                            message, Message::Tool { call_id, is_error: false, .. } if call_id == id
+                        )),
+                        "expected a successful result for {id}"
+                    );
+                }
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                [
+                    ("a", "barrier_read", json!({})),
+                    ("search", "tool_search", json!({"query":"fixture"})),
+                    ("b", "barrier_read", json!({})),
+                ]
+                .into_iter()
+                .map(|(id, name, args)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: args.to_string(),
+                })
+                .collect()
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(BarrierRead(Arc::new(Barrier::new(2)))))
+        .unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+            vec![],
+        )))
+        .unwrap();
+    registry.set_refresher(Arc::new(LiveMcpCatalog {
+        args: Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap(),
+        builtin_tool_search: true,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    }));
+    let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(2), session.prompt("Read and search"))
+        .await
+        .expect("the reads must start in the same group")
+        .unwrap();
+    assert_eq!(answer, "done");
 }
 
 #[tokio::test(start_paused = true)]
