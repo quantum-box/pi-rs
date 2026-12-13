@@ -4,10 +4,11 @@ use pi_rs::{
     Agent, CancellationToken, Extension, ExtensionUi, Limits, ProjectResources, Registry, Result,
     Session, UiRequest, UiResponse,
 };
-use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
+use pi_rs_workbench::coding::{
+    CodingTools, LocalEditPreview, ReadImageModel, ShellConfig, ShellContext,
+};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1743,7 +1744,7 @@ impl EditPreview {
 
 #[derive(Debug, PartialEq)]
 enum PreviewResult {
-    Computed(Option<std::result::Result<String, String>>),
+    Computed(Option<std::result::Result<LocalEditPreview, String>>),
     Omitted(&'static str),
     Cancelled,
 }
@@ -1945,25 +1946,15 @@ async fn report_edit_preview_failure(
     }
 }
 
-pub(super) fn edit_diff_sha256(diff: &str) -> String {
-    format!("{:x}", Sha256::digest(diff))
+fn report_edit_execution_diff(operation: Uuid, digest: &str) {
+    output(json!({
+        "type": "internal_edit_execution_diff", "operationId": operation,
+        "diffSha256": digest,
+    }));
 }
 
 #[async_trait::async_trait]
 impl pi_rs::AuthorizedToolPreview for EditPreview {
-    fn executed(&self, owner: &str, name: &str, operation_id: Uuid, outcome: &pi_rs::Outcome) {
-        if owner == pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID
-            && name == "edit"
-            && let pi_rs::Outcome::SucceededWithDetails { details, .. } = outcome
-            && let Some(diff) = details["diff"].as_str().filter(|diff| !diff.is_empty())
-        {
-            output(json!({
-                "type": "internal_edit_execution_diff", "operationId": operation_id,
-                "diffSha256": edit_diff_sha256(diff),
-            }));
-        }
-    }
-
     async fn preview(
         &self,
         owner: &str,
@@ -1992,16 +1983,19 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
         if context.cancellation.is_cancelled() {
             return;
         }
-        let (text, is_error, omitted) = match result {
-            PreviewResult::Computed(Some(Ok(diff))) => (diff, false, false),
-            PreviewResult::Computed(Some(Err(error))) => (error, true, false),
+        let (text, is_error, omitted, digest) = match result {
+            PreviewResult::Computed(Some(Ok(diff))) => {
+                (diff.text, false, false, Some(diff.diff_sha256))
+            }
+            PreviewResult::Computed(Some(Err(error))) => (error, true, false, None),
             PreviewResult::Computed(None) => (
                 "Edit preview omitted: arguments could not be rendered.".into(),
                 false,
                 true,
+                None,
             ),
             PreviewResult::Omitted(reason) => {
-                (format!("Edit preview omitted: {reason}."), false, true)
+                (format!("Edit preview omitted: {reason}."), false, true, None)
             }
             PreviewResult::Cancelled => return,
         };
@@ -2012,7 +2006,7 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
                 output(json!({
                     "type": "internal_edit_preview", "operationId": context.operation_id,
                     "authorizedArgs": true, "path": path, "shell": self.frames.shell(), "text": text,
-                    "isError": is_error, "omitted": omitted,
+                    "isError": is_error, "omitted": omitted, "diffSha256": digest,
                     "awaitFrame": true,
                 }));
             })
@@ -2215,6 +2209,15 @@ async fn configure_after(
             .with_shell_config(shell.clone())
             .with_image_resize(args.settings.resize_model_images())
             .with_read_image_model(read_image_model.clone());
+        let coding_tools = if interactive_mcp
+            && args.terminal_managed_worker
+            && args.stdin_control
+            && args.mode.is_none()
+        {
+            coding_tools.with_edit_diff_observer(report_edit_execution_diff)
+        } else {
+            coding_tools
+        };
         let coding_workspace = coding_tools.workspace_root().to_owned();
         registry.register(Arc::new(coding_tools))?;
         let extra = mcp_config::discover_registered(

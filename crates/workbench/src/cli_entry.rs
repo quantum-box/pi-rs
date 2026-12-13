@@ -41,7 +41,7 @@ fn main() {
             });
             let request = receiver.recv()?;
             let (workspace, args): (PathBuf, Value) = serde_json::from_str(&request)?;
-            let result = pi_rs_workbench::coding::preview_local_edit(&workspace, &args);
+            let result = pi_rs_workbench::coding::preview_local_edit_with_digest(&workspace, &args);
             serde_json::to_writer(std::io::stdout().lock(), &result)?;
             Ok(())
         })();

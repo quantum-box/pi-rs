@@ -2391,7 +2391,6 @@ impl Agent<'_> {
         programmatic: bool,
         omit_default_tool_timeout: bool,
         tool_timeout: Duration,
-        preview: Option<&dyn crate::AuthorizedToolPreview>,
     ) -> ToolReply {
         let (tool, args, context, state, _guard) = match preparation {
             TurnPreparation::Ready {
@@ -2427,7 +2426,6 @@ impl Agent<'_> {
         } else {
             timeout
         };
-        let operation_id = context.operation_id;
         let invocation = async {
             if programmatic {
                 tool.tool
@@ -2439,7 +2437,7 @@ impl Agent<'_> {
                     .await
             }
         };
-        let reply: ToolReply = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => Outcome::Unknown("cancelled after dispatch was committed".into()).into(),
             result = async {
@@ -2449,11 +2447,7 @@ impl Agent<'_> {
                     None => invocation.await,
                 }
             } => result,
-        };
-        if !programmatic && let Some(preview) = preview {
-            preview.executed(&tool.owner, &tool.spec.name, operation_id, &reply.outcome);
         }
-        reply
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3360,12 +3354,11 @@ impl Agent<'_> {
                                 let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
-                                let preview = self.registry.authorized_tool_preview.clone();
                                 calls[index].phase = TurnPhase::Running;
                                 futures.push(async move {
                                     let invoke = async move {
                                         let start = crate::runtime::Monotonic::now();
-                                        let reply = Self::turn_invoke(prepared, &cancel, host, programmatic, omit, timeout, preview.as_deref()).await;
+                                        let reply = Self::turn_invoke(prepared, &cancel, host, programmatic, omit, timeout).await;
                                         let duration = ran.then(|| start.elapsed().as_millis().min(u64::MAX as u128) as u64);
                                         // Forward queued events and settlement without waiting for
                                         // extension observers once the tool has returned.
@@ -3850,7 +3843,6 @@ mod start_tests {
             programmatic,
             false,
             PROBE_TIMEOUT,
-            None,
         )
         .await;
         assert!(cancellation.is_cancelled());

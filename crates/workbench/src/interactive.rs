@@ -4985,6 +4985,7 @@ render_call_id: None,
                             awaiting_frame: (value["awaitFrame"] == true)
                                 .then(|| operation.parse().ok())
                                 .flatten(),
+                            diff_sha256: value["diffSha256"].as_str().map(str::to_owned),
                             matches_execution: false,
                         });
                     }
@@ -5002,14 +5003,14 @@ render_call_id: None,
                 {
                     for part in parts {
                         if let ToolPart::EditPreview {
-                            text,
+                            diff_sha256,
                             is_error: false,
                             omitted: false,
                             matches_execution,
                             ..
                         } = part
                         {
-                            *matches_execution = super::runtime::edit_diff_sha256(text) == digest;
+                            *matches_execution = diff_sha256.as_deref() == Some(digest);
                         }
                     }
                 }
@@ -18226,17 +18227,18 @@ exit {exit}
     fn settled_edit_only_reuses_a_matching_preview_from_its_execution() {
         use super::*;
 
-        let preview = "-1 old\n+1 new";
-        let same = crate::runtime::edit_diff_sha256(preview);
-        let different = crate::runtime::edit_diff_sha256("-2 old\n+2 new");
+        // Both executions can produce the same display excerpt.
+        let preview = "-1 old\n+1 new\n[Output truncated at 50 KiB]";
+        let same = "preview-full-diff-digest";
+        let different = "changed-full-diff-digest";
         for (operation, tool, digest, final_diff, keep_preview) in [
-            ("edit-op", "edit", Some(&same), None, true),
-            ("edit-op", "edit", Some(&different), None, false),
-            ("other", "edit", Some(&same), None, false),
-            ("edit-op", "replacement", Some(&same), None, false),
+            ("edit-op", "edit", Some(same), None, true),
+            ("edit-op", "edit", Some(different), None, false),
+            ("other", "edit", Some(same), None, false),
+            ("edit-op", "replacement", Some(same), None, false),
             ("edit-op", "edit", None, None, false),
-            ("edit-op", "edit", Some(&same), Some(""), false),
-            ("edit-op", "edit", Some(&same), Some("+2 final-diff"), false),
+            ("edit-op", "edit", Some(same), Some(""), false),
+            ("edit-op", "edit", Some(same), Some("+2 final-diff"), false),
         ] {
             let mut view = View::default();
             view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
@@ -18245,7 +18247,7 @@ exit {exit}
             ]}}}));
             view.receive(&json!({
                 "type":"internal_edit_preview","operationId":"edit-op",
-                "authorizedArgs":true,"path":"sample.txt","text":preview,
+                "authorizedArgs":true,"path":"sample.txt","text":preview,"diffSha256":same,
             }));
             if let Some(digest) = digest {
                 view.receive(&json!({

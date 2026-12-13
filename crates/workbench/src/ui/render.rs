@@ -396,6 +396,7 @@ pub enum ToolPart {
         is_error: bool,
         omitted: bool,
         awaiting_frame: Option<uuid::Uuid>,
+        diff_sha256: Option<String>,
         matches_execution: bool,
     },
     Image(std::sync::Arc<super::images::InlineAttachment>),

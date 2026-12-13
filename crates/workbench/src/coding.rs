@@ -96,6 +96,8 @@ impl UserShellExecution {
     }
 }
 
+type EditDiffObserver = fn(uuid::Uuid, &str);
+
 pub struct CodingTools {
     root: PathBuf,
     unrestricted: bool,
@@ -108,6 +110,7 @@ pub struct CodingTools {
     bash_operations: Option<Arc<dyn BashOperations>>,
     edit_operations: Option<Arc<dyn EditOperations>>,
     edit_options: EditToolOptions,
+    edit_diff_observer: Option<EditDiffObserver>,
     shell_outputs: ShellOutputStore,
     remote_home: Option<PathBuf>,
 }
@@ -130,6 +133,7 @@ impl CodingTools {
             bash_operations: None,
             edit_operations: None,
             edit_options: EditToolOptions::default(),
+            edit_diff_observer: None,
             shell_outputs: ShellOutputStore::default(),
             remote_home: None,
         })
@@ -231,6 +235,13 @@ impl CodingTools {
         validate_remote_home(home.as_deref())?;
         self.remote_home = home;
         Ok(self)
+    }
+
+    /// Observe the full numbered diff's SHA-256 for a successful local edit before result hooks.
+    #[doc(hidden)]
+    pub fn with_edit_diff_observer(mut self, observer: fn(uuid::Uuid, &str)) -> Self {
+        self.edit_diff_observer = Some(observer);
+        self
     }
 
     /// Configure injected edits, including the opt-in non-atomic compatibility fallback.
@@ -701,7 +712,7 @@ impl Extension for CodingTools {
                 unsupported_image_model: self.unsupported_image_model.clone(),
             },
             Kind::Write,
-            Kind::Edit,
+            Kind::Edit(self.edit_diff_observer),
             Kind::Grep,
             Kind::Find,
             Kind::List,
@@ -738,7 +749,7 @@ impl Extension for CodingTools {
                         operations: operations.clone(),
                         remote_home: self.remote_home.clone(),
                     }) as Arc<dyn Tool>
-                } else if matches!(tool.kind, Kind::Edit)
+                } else if matches!(tool.kind, Kind::Edit(_))
                     && let Some(operations) = &self.edit_operations
                 {
                     Arc::new(RemoteEditTool {
@@ -1749,7 +1760,7 @@ pub fn create_edit_tool_with_path_options(
             root: crate::coding_paths::resolve(root, Path::new(".")),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         },
         operations,
         options,
@@ -1867,7 +1878,7 @@ impl Tool for RemoteEditTool {
                     }
                 }
                 tokio::task::spawn_blocking(move || {
-                    edit_success(&display, &original, &output, count)
+                    edit_success(&display, &original, &output, count, |_| {})
                 })
                 .await
                 .map_err(|error| Error::Config(error.to_string()))
@@ -1885,11 +1896,23 @@ impl Tool for RemoteEditTool {
     }
 }
 
-fn edit_success(display_path: &str, original: &str, output: &str, count: usize) -> Outcome {
+fn edit_diff_sha256(diff: &str) -> String {
+    format!("{:x}", Sha256::digest(diff))
+}
+
+fn edit_success(
+    display_path: &str,
+    original: &str,
+    output: &str,
+    count: usize,
+    observe_diff: impl FnOnce(&str),
+) -> Outcome {
     let (original, edited) = crate::text_edit::normalized_diff_inputs(original, output);
     let diff = crate::text_edit::EditDiff::new(&original, &edited);
     let first_changed_line = diff.first_changed_line();
     let display = diff.numbered_diff();
+    // Match the preview against the complete diff before truncating the result.
+    observe_diff(&display);
     let patch = diff.unified_patch(display_path);
     Outcome::SucceededWithDetails {
         output: format!("Successfully replaced {count} block(s) in {display_path}."),
@@ -1913,6 +1936,33 @@ pub fn preview_local_edit(
     root: &Path,
     args: &Value,
 ) -> Option<std::result::Result<String, String>> {
+    local_edit_preview_diff(root, args).map(|result| result.map(bounded_edit_preview))
+}
+
+#[doc(hidden)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LocalEditPreview {
+    pub text: String,
+    pub diff_sha256: String,
+}
+
+#[doc(hidden)]
+pub fn preview_local_edit_with_digest(
+    root: &Path,
+    args: &Value,
+) -> Option<std::result::Result<LocalEditPreview, String>> {
+    local_edit_preview_diff(root, args).map(|result| {
+        result.map(|diff| LocalEditPreview {
+            diff_sha256: edit_diff_sha256(&diff),
+            text: bounded_edit_preview(diff),
+        })
+    })
+}
+
+fn local_edit_preview_diff(
+    root: &Path,
+    args: &Value,
+) -> Option<std::result::Result<String, String>> {
     let display = args["path"].as_str().filter(|path| !path.is_empty())?;
     let args = crate::text_edit::prepare_arguments(args.clone()).ok()?;
     let preview = || {
@@ -1920,7 +1970,7 @@ pub fn preview_local_edit(
             root: root.to_owned(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let path = tool.edit_path(display)?;
         let access_error = |error: std::io::Error| {
@@ -1947,13 +1997,9 @@ pub fn preview_local_edit(
         let (edited, _) = crate::text_edit::apply(&original, &args)?;
         let (original, edited) = crate::text_edit::normalized_diff_inputs(&original, &edited);
         let diff = crate::text_edit::EditDiff::new(&original, &edited);
-        Ok(Some(bounded_edit_preview(diff.numbered_diff())))
+        Ok(diff.numbered_diff())
     };
-    match preview() {
-        Ok(Some(diff)) => Some(Ok(diff)),
-        Ok(None) => None,
-        Err(error) => Some(Err(bounded(edit_error_text(error)))),
-    }
+    Some(preview().map_err(|error| bounded(edit_error_text(error))))
 }
 
 /// Asynchronous streaming model-shell execution. The backend owns remote
@@ -2512,7 +2558,7 @@ enum Kind {
         unsupported_image_model: Option<UnsupportedImageModel>,
     },
     Write,
-    Edit,
+    Edit(Option<EditDiffObserver>),
     Bash,
     PowerShell,
     Grep,
@@ -2556,7 +2602,7 @@ impl Tool for CodingTool {
                 json!({"path":path,"content":{"type":"string"}}),
                 vec!["path", "content"],
             ),
-            Kind::Edit => {
+            Kind::Edit(_) => {
                 let replacement = json!({
                     "type": "object",
                     "properties": {
@@ -2631,7 +2677,7 @@ impl Tool for CodingTool {
     fn constrained_sampling(&self) -> Option<ToolConstraint> {
         matches!(
             self.kind,
-            Kind::Read { .. } | Kind::Write | Kind::Edit | Kind::Bash
+            Kind::Read { .. } | Kind::Write | Kind::Edit(_) | Kind::Bash
         )
         .then_some(ToolConstraint::JsonSchema {
             strict: StrictToolPolicy::Prefer,
@@ -2670,7 +2716,7 @@ impl Tool for CodingTool {
 
     async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs::ExtensionResult<Value> {
         if self.unrestricted {
-            if matches!(self.kind, Kind::Edit)
+            if matches!(self.kind, Kind::Edit(_))
                 && let Some(edits) = arguments.get_mut("edits")
                 && let Some(encoded) = edits.as_str()
                 && let Ok(decoded @ (Value::Array(_) | Value::Object(_))) =
@@ -2680,7 +2726,7 @@ impl Tool for CodingTool {
             }
             coerce_local_tool_argument(&mut arguments, &self.spec().parameters);
         }
-        if matches!(self.kind, Kind::Edit) {
+        if matches!(self.kind, Kind::Edit(_)) {
             let legacy_pair = arguments["oldText"].is_string() && arguments["newText"].is_string();
             if self.unrestricted && arguments.get("edits").is_none() && !legacy_pair {
                 return Ok(arguments);
@@ -2723,21 +2769,18 @@ impl Tool for CodingTool {
                     result = worker => result.unwrap_or_else(|error| Err(Error::Config(error.to_string()))),
                 }
             }
-            Kind::Write | Kind::Edit => {
+            Kind::Write => {
                 let tool = self.clone();
                 let cancellation = context.cancellation.child_token();
                 let _guard = cancellation.clone().drop_guard();
                 tokio::task::spawn_blocking(move || {
-                    if matches!(tool.kind, Kind::Write) {
-                        tool.write_cancellable(&args, &cancellation)
-                            .map(Outcome::Succeeded)
-                    } else {
-                        tool.edit_cancellable(&args, &cancellation)
-                    }
+                    tool.write_cancellable(&args, &cancellation)
+                        .map(Outcome::Succeeded)
                 })
                 .await
                 .unwrap_or_else(|error| Err(Error::Config(error.to_string())))
             }
+            Kind::Edit(_) => return self.invoke_edit(args, context, None).await,
             Kind::Bash | Kind::PowerShell => {
                 return self
                     .bash_with_host(&args, &context.cancellation, None)
@@ -2769,9 +2812,6 @@ impl Tool for CodingTool {
             {
                 Outcome::Failed(message)
             }
-            Err(error) if matches!(self.kind, Kind::Edit) => {
-                Outcome::Failed(edit_error_text(error))
-            }
             Err(error) => Outcome::Failed(error.to_string()),
         }
     }
@@ -2785,6 +2825,8 @@ impl Tool for CodingTool {
         let outcome = if matches!(self.kind, Kind::Bash | Kind::PowerShell) {
             self.bash_with_host(&args, &context.cancellation, Some(host))
                 .await
+        } else if let Kind::Edit(observer) = self.kind {
+            self.invoke_edit(args, context, observer).await
         } else {
             self.invoke(args, context).await
         };
@@ -3621,15 +3663,49 @@ impl CodingTool {
         Ok(format!("Successfully wrote to {display_path}"))
     }
 
+    async fn invoke_edit(
+        &self,
+        args: Value,
+        context: ToolContext,
+        observer: Option<EditDiffObserver>,
+    ) -> Outcome {
+        let tool = self.clone();
+        let operation = context.operation_id;
+        let cancellation = context.cancellation.child_token();
+        let _guard = cancellation.clone().drop_guard();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut digest = None;
+            let outcome = tool.edit_cancellable(&args, &cancellation, |diff| {
+                if observer.is_some() && !diff.is_empty() {
+                    digest = Some(edit_diff_sha256(diff));
+                }
+            })?;
+            Ok((outcome, digest))
+        })
+        .await
+        .unwrap_or_else(|error| Err(Error::Config(error.to_string())));
+        match result {
+            Ok((outcome, digest)) => {
+                if let (Some(observe), Some(digest)) = (observer, digest) {
+                    observe(operation, &digest);
+                }
+                outcome
+            }
+            Err(Error::Cancelled) => Outcome::Failed("Operation aborted".into()),
+            Err(error) => Outcome::Failed(edit_error_text(error)),
+        }
+    }
+
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
-        self.edit_cancellable(args, &pi_rs::CancellationToken::new())
+        self.edit_cancellable(args, &pi_rs::CancellationToken::new(), |_| {})
     }
 
     fn edit_cancellable(
         &self,
         args: &Value,
         cancellation: &pi_rs::CancellationToken,
+        observe_diff: impl FnOnce(&str),
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let display_path = string(args, "path")?;
@@ -3669,6 +3745,7 @@ impl CodingTool {
             &original,
             &output,
             count,
+            observe_diff,
         ))
     }
 
@@ -6002,7 +6079,7 @@ mod tests {
         assert_eq!(tool.prepare_arguments(args.clone()).await.unwrap(), args);
 
         tool.unrestricted = true;
-        tool.kind = Kind::Edit;
+        tool.kind = Kind::Edit(None);
         let prepared = tool
             .prepare_arguments(json!({"path":true,"edits":"[{\"oldText\":42,\"newText\":null}]"}))
             .await
@@ -6440,7 +6517,7 @@ mod tests {
             root,
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6478,7 +6555,7 @@ mod tests {
             root,
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6524,7 +6601,7 @@ mod tests {
             root: directory.path().canonicalize().unwrap(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6555,7 +6632,7 @@ mod tests {
             root,
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6786,7 +6863,7 @@ mod tests {
                         root,
                         unrestricted: false,
                         shell: ShellConfig::default(),
-                        kind: Kind::Edit,
+                        kind: Kind::Edit(None),
                     };
                     barrier.wait();
                     tool.edit(&json!({"path":"file.txt","oldText":old,"newText":new}))
@@ -7316,7 +7393,7 @@ mod tests {
             unrestricted: true,
             shell: ShellConfig::default(),
             root: directory.path().canonicalize().unwrap(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let path = tool.root.join("file.txt");
         for original_bom in ["", "\u{feff}"] {
@@ -7352,7 +7429,7 @@ mod tests {
             unrestricted: false,
             shell: ShellConfig::default(),
             root: root.path().canonicalize().unwrap(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         tool.edit(&json!({"path":"a.txt","edits":[{"oldText":"alpha","newText":"beta"},{"oldText":"beta","newText":"delta"}]})).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "beta delta gamma");
@@ -7545,7 +7622,7 @@ mod tests {
             "curly"
         );
         let editor = CodingTool {
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
             ..reader
         };
         assert!(
@@ -7562,7 +7639,7 @@ mod tests {
             root: root.path().canonicalize().unwrap(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         for path in ["missing.txt", "missing/child.txt", "@absent.txt"] {
             let context = ToolContext {
@@ -7632,7 +7709,7 @@ mod tests {
         for (kind, args) in [
             (Kind::Write, json!({"path":"file","content":"after"})),
             (
-                Kind::Edit,
+                Kind::Edit(None),
                 json!({"path":"file","oldText":"before","newText":"after"}),
             ),
         ] {
@@ -7670,7 +7747,7 @@ mod tests {
         );
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751)).unwrap();
         let editor = CodingTool {
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
             ..tool
         };
         editor
@@ -7695,7 +7772,7 @@ mod tests {
         tool.write(&json!({"path":"large.txt","content":content}))
             .unwrap();
         let editor = CodingTool {
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
             ..tool
         };
         editor
@@ -7729,7 +7806,7 @@ mod tests {
             root: root.path().to_owned(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let Outcome::SucceededWithDetails { details, .. } = tool.edit(&args).unwrap() else {
             panic!("expected a successful edit");
@@ -7767,7 +7844,7 @@ mod tests {
             root: root.path().to_owned(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         for original in ["one\n", "\u{feff}one\n"] {
             for edits in [
@@ -7834,7 +7911,7 @@ mod tests {
             root: root.path().canonicalize().unwrap(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let path = root.path().join("mixed.txt");
         for (original, edits, expected) in [
@@ -7907,7 +7984,7 @@ mod tests {
             root: root.path().canonicalize().unwrap(),
             unrestricted: false,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let error = tool
             .edit(&json!({"path":"example.txt","oldText":"alpha\nbeta","newText":"changed"}))

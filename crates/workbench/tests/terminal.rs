@@ -13100,6 +13100,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         directory_edit_preview_error_is_shown_once_in_regular_terminal,
         edit_preview_keeps_a_shell_only_override_in_both_modes,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
+        large_edit_preview_matches_the_full_execution_diff,
         edit_preview_stays_out_of_public_json_and_rpc,
         slow_large_edit_reports_omitted_preview_before_mutation,
     }
@@ -13298,6 +13299,10 @@ elif request["type"] == "render_tool_override":
     result = {"lines":[[{"text":text,"color":"accent"}]]}
 elif request["type"] == "tool_result":
     if request["outcome"]["status"] == "succeeded_with_details":
+        if os.environ.get("PI_RS_TEST_CAPTURE_EDIT_DETAILS"):
+            target = os.path.join(os.path.dirname(__file__), "edit-details.json")
+            with open(target, "w") as f:
+                json.dump(request["outcome"]["detail"]["details"], f)
         result = {"status":"succeeded","detail":"Fixture edit committed"}
     elif renderer == "result":
         # The test releases the result only after it sees the live diagnostic.
@@ -14556,7 +14561,10 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
                 assert!(preview.contains("+1 updated-value"));
                 break (
                     event["operationId"].clone(),
-                    format!("{:x}", Sha256::digest(preview)),
+                    event["diffSha256"]
+                        .as_str()
+                        .expect("preview digest")
+                        .to_owned(),
                 );
             }
         };
@@ -14591,7 +14599,9 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
                 execution_digest = Some(event["diffSha256"].as_str().unwrap().to_owned());
             }
             if !cancel && record["type"] == "tool_finished" && record["operation_id"] == operation {
-                let diff = record["outcome"]["details"]["diff"].as_str().unwrap();
+                let diff = record["outcome"]["detail"]["details"]["diff"]
+                    .as_str()
+                    .expect("numbered edit diff");
                 assert!(diff.contains("+2 updated-value"));
                 assert_eq!(
                     execution_digest.as_deref(),
@@ -14616,11 +14626,10 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
         );
         stale = operation;
     }
-    assert!(
-        !std::fs::read_to_string(&session)
-            .unwrap()
-            .contains("internal_edit_preview")
-    );
+    let journal = std::fs::read_to_string(&session).unwrap();
+    assert!(!journal.contains("internal_edit_preview"));
+    assert!(!journal.contains("internal_edit_execution_diff"));
+    assert!(!journal.contains("diffSha256"));
     send(json!({"type":"shutdown","force":false}));
     drop(input);
     assert!(child.0.wait().unwrap().success());
@@ -14628,8 +14637,156 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
     server.join().unwrap();
 }
 
+fn large_edit_preview_matches_the_full_execution_diff() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let filler = "x".repeat(60 * 1024);
+    let context: String = (1..=12).map(|i| format!("context-{i:02}\n")).collect();
+    for change_after_preview in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let (original, edits) = if change_after_preview {
+            (
+                format!("early-before\n{context}old{filler}A\n"),
+                json!([
+                    {"oldText":"early-before","newText":"early-after"},
+                    {"oldText":"old","newText":"new"}
+                ]),
+            )
+        } else {
+            (
+                format!("old{filler}\n"),
+                json!([{"oldText":"old","newText":"new"}]),
+            )
+        };
+        std::fs::write(&path, &original).unwrap();
+        let (endpoint, server) =
+            edit_preview_model(vec![json!({"path":"sample.txt","edits":edits})], 1);
+        let extension = edit_preview_extension(root.path());
+        let mut child = Process(
+            edit_preview_command(root.path(), &endpoint)
+                .env("PI_RS_TEST_CAPTURE_EDIT_DETAILS", "1")
+                .args([
+                    "--terminal-managed-worker",
+                    "--stdin-control",
+                    "--trace",
+                    "--no-session",
+                    "--extension",
+                ])
+                .arg(extension)
+                .arg("serve")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = child.0.stdin.take().unwrap();
+        let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+        let mut send = |event: serde_json::Value| {
+            writeln!(input, "{event}").unwrap();
+            input.flush().unwrap();
+        };
+        let receive = || {
+            events
+                .recv_timeout(Duration::from_secs(30))
+                .expect("worker event")
+        };
+        send(json!({"type":"prompt","content":"edit sample file"}));
+        let preview = loop {
+            let event = receive();
+            assert_ne!(event["type"], "error", "{event}");
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
+            if event["type"] == "internal_edit_preview" {
+                break event;
+            }
+        };
+        assert_eq!(preview["awaitFrame"], true);
+        assert_eq!(preview["omitted"], false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let operation = &preview["operationId"];
+        let excerpt = preview["text"].as_str().expect("preview excerpt");
+        let preview_digest = preview["diffSha256"].as_str().expect("preview digest");
+        assert!(excerpt.ends_with("[Output truncated at 50 KiB]"));
+
+        let expected = if change_after_preview {
+            assert!(excerpt.contains("early-after"));
+            // Change the tail outside the excerpt without invalidating either replacement.
+            std::fs::write(&path, format!("early-before\n{context}old{filler}B\n")).unwrap();
+            format!("early-after\n{context}new{filler}B\n")
+        } else {
+            assert!(excerpt.starts_with("-1 old"));
+            assert!(excerpt.contains("\n+1 new"));
+            let full_diff = format!("-1 old{filler}\n+1 new{filler}");
+            assert_eq!(preview_digest, format!("{:x}", Sha256::digest(full_diff)));
+            format!("new{filler}\n")
+        };
+        send(json!({"type":"edit_preview_ready","operation_id":operation}));
+
+        let mut execution_digest = None;
+        let mut checked_result = false;
+        loop {
+            let event = receive();
+            let record = &event["record"]["event"];
+            assert_ne!(event["type"], "error", "{event}");
+            if event["type"] == "internal_edit_execution_diff" {
+                assert_eq!(&event["operationId"], operation);
+                execution_digest = Some(
+                    event["diffSha256"]
+                        .as_str()
+                        .expect("execution digest")
+                        .to_owned(),
+                );
+            }
+            if record["type"] == "tool_finished" && &record["operation_id"] == operation {
+                assert_eq!(
+                    record["outcome"],
+                    json!({"status":"succeeded","detail":"Fixture edit committed"})
+                );
+                let details: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(root.path().join("edit-details.json")).unwrap(),
+                )
+                .unwrap();
+                let diff = details["diff"].as_str().expect("numbered edit diff");
+                assert_eq!(details.as_object().unwrap().len(), 3);
+                let actual = execution_digest
+                    .as_deref()
+                    .expect("execution digest arrived before result");
+                if change_after_preview {
+                    assert_eq!(diff, excerpt, "both sides have the same excerpt");
+                    assert_ne!(actual, preview_digest, "the full diff changed");
+                } else {
+                    assert!(
+                        !diff.contains("\n+1 new"),
+                        "execution uses its bounded prefix"
+                    );
+                    assert_eq!(actual, preview_digest, "the full diff matches");
+                }
+                checked_result = true;
+            }
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        assert!(checked_result);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        send(json!({"type":"shutdown","force":false}));
+        drop(input);
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
 fn edit_preview_stays_out_of_public_json_and_rpc() {
     use serde_json::{Value, json};
+    let assert_public_event = |event: &Value| {
+        assert_ne!(event["type"], "internal_edit_preview");
+        assert_ne!(event["type"], "internal_edit_execution_diff");
+    };
     for mode in ["json", "rpc"] {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("sample.txt");
@@ -14646,7 +14803,7 @@ fn edit_preview_stays_out_of_public_json_and_rpc() {
             let stdout = String::from_utf8(output.stdout).unwrap();
             for line in stdout.lines() {
                 let event: Value = serde_json::from_str(line).unwrap();
-                assert_ne!(event["type"], "internal_edit_preview");
+                assert_public_event(&event);
             }
             assert!(stdout.contains("Edit fixture finished"), "{stdout}");
         } else {
@@ -14671,7 +14828,7 @@ fn edit_preview_stays_out_of_public_json_and_rpc() {
                 let event = events
                     .recv_timeout(Duration::from_secs(30))
                     .expect("RPC event");
-                assert_ne!(event["type"], "internal_edit_preview");
+                assert_public_event(&event);
                 if event["type"] == "agent_end" {
                     assert_eq!(event["success"], true, "{event}");
                     assert!(
@@ -14685,7 +14842,7 @@ fn edit_preview_stays_out_of_public_json_and_rpc() {
             assert!(child.0.wait().unwrap().success());
             reader.join().unwrap();
             for event in events.try_iter() {
-                assert_ne!(event["type"], "internal_edit_preview");
+                assert_public_event(&event);
             }
         }
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
