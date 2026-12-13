@@ -12873,6 +12873,14 @@ fn assert_redirected_edit_preview_in_seven_row_fullscreen(width: u16, redirect: 
             wait.recv_timeout(Duration::from_secs(30)).unwrap();
         },
     );
+    if redirect.contains('/') {
+        std::fs::create_dir_all(workspace.join("home")).unwrap();
+        std::fs::write(
+            workspace.join("home/settings.json"),
+            r#"{"outputPad":0,"fullscreenScrollbar":"auto"}"#,
+        )
+        .unwrap();
+    }
     let mut command = edit_preview_command(&workspace, &endpoint);
     command
         .env("PI_RS_TEST_EDIT_REDIRECT", redirect)
@@ -12907,7 +12915,16 @@ fn assert_redirected_edit_preview_in_seven_row_fullscreen(width: u16, redirect: 
             completed_frame(text, |frame| {
                 let plain = completion_terminal_text(frame);
                 let has_heading = if redirect.contains('/') {
-                    plain.contains("edit …") && plain.contains("/b.txt")
+                    // These fixture names are ASCII. The ellipsis uses one
+                    // cell. The last column may be painted over by the thumb.
+                    plain
+                        .split_once("edit …")
+                        .and_then(|(_, tail)| tail.split_once("/b.txt"))
+                        .is_some_and(|(prefix, _)| {
+                            prefix.chars().all(|c| c == 'd')
+                                && "edit …/b.txt".chars().count() + prefix.len()
+                                    < usize::from(width)
+                        })
                 } else {
                     plain.contains("edit b.txt")
                 };

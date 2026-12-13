@@ -5533,7 +5533,6 @@ render_call_id: None,
             .settings
             .string("fullscreenScrollbar")
             .unwrap_or("auto");
-        let body_width = width - usize::from(scrollbar_mode == "always" && width > 1);
         let height = usize::from(height.max(7));
         let hardware_cursor = args.settings.show_hardware_cursor();
         let (prompt, cursor_row, column) = self.prompt_rows(args, width, height);
@@ -5548,6 +5547,12 @@ render_call_id: None,
                     awaiting_frame: Some(_), ..
                 })))
         });
+        // Auto scrollbars normally overlay the last cell. A live edit
+        // preview must keep its authorized filename readable until the
+        // frame is acknowledged, even with zero output padding.
+        let reserve_scrollbar =
+            scrollbar_mode == "always" || (previewing && scrollbar_mode == "auto");
+        let body_width = width - usize::from(reserve_scrollbar && width > 1);
         let min_body = if searching {
             Search::OVERLAY_HEIGHT
         } else if modal {
