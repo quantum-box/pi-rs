@@ -5500,11 +5500,39 @@ impl Agent<'_> {
         cancel: &CancellationToken,
     ) -> Result<Option<crate::InputEvent>> {
         let states = session.extension_states();
-        let prepared = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            prepared = self.registry.prepare_input(event, &states) => prepared,
-        }?;
+            prepared = self.prepare_extension_input(event, &states) => prepared,
+        }
+    }
+
+    /// Prepare extension-origin input while servicing the session's live model control.
+    #[doc(hidden)]
+    pub async fn prepare_extension_user_input_with_live_model(
+        &self,
+        session: &mut Session,
+        event: crate::InputEvent,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Option<crate::InputEvent>> {
+        let states = session.extension_states();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            prepared = session.wait_with_live_model(
+                observer,
+                self.prepare_extension_input(event, &states),
+            ) => prepared,
+        }
+    }
+
+    async fn prepare_extension_input(
+        &self,
+        event: crate::InputEvent,
+        states: &crate::ExtensionStates,
+    ) -> Result<Option<crate::InputEvent>> {
+        let prepared = self.registry.prepare_input(event, states).await?;
         if let Some(input) = &prepared {
             Session::user_input_event(input.text.clone(), input.images.clone(), None)?;
         }
