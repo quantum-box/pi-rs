@@ -2483,7 +2483,8 @@ impl Agent<'_> {
         let mut lanes = HashMap::<Option<Uuid>, TurnLane>::new();
         let mut snapshots = HashMap::<Uuid, ReplySnapshot>::new();
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
-        let mut all_tools: HashSet<String> = self.registry.tool_snapshot().keys().cloned().collect();
+        let mut all_tools: HashSet<String> =
+            self.registry.tool_snapshot().keys().cloned().collect();
         let mut specs = Arc::new(self.registry.tool_specs());
         let mut script_output_schemas = Arc::new(self.registry.script_output_schemas());
         let mut script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
