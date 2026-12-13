@@ -26,6 +26,7 @@ struct Layout {
     width: usize,
     mermaid: crate::ui::mermaid::Mermaid,
     hyperlinks: bool,
+    show_link_urls: bool,
     preserve_source: bool,
     code_block_indent: String,
     terminal_block: bool,
@@ -37,6 +38,7 @@ impl Layout {
             && self.theme == *theme
             && self.mermaid == markdown.mermaid
             && self.hyperlinks == markdown.hyperlinks
+            && self.show_link_urls == markdown.show_link_urls
             && self.preserve_source == markdown.preserve_source
             && self.code_block_indent == markdown.code_block_indent
             && self.terminal_block == markdown.terminal_block
@@ -103,6 +105,7 @@ impl StreamingMarkdownCache {
                     width,
                     mermaid: markdown.mermaid,
                     hyperlinks: markdown.hyperlinks,
+                    show_link_urls: markdown.show_link_urls,
                     preserve_source: markdown.preserve_source,
                     code_block_indent: markdown.code_block_indent.to_owned(),
                     terminal_block: markdown.terminal_block,
