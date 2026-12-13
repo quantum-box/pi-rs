@@ -1418,6 +1418,18 @@ impl DurableTaskHost for Host<'_, '_> {
             .code_mode_start(self.cancellation, Some(&candidate))
     }
 
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        legacy_fingerprint: Option<String>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.admission.code_mode_start_compatible(
+            self.cancellation,
+            Some(&candidate),
+            legacy_fingerprint.as_deref(),
+        )
+    }
+
     async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
         self.admission.code_mode_journal(self.cancellation, None)
     }

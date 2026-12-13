@@ -1146,6 +1146,15 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     /// Read the Code Mode journal under this replay-safe execution reservation.
+    #[doc(hidden)]
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        _legacy_fingerprint: Option<String>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.code_mode_start(candidate).await
+    }
+
     async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
         Err("durable Code Mode journal is unavailable".into())
     }
@@ -1365,10 +1374,11 @@ enum ToolHostRequest {
         pi_rs_core::CodeModeRound,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeNext>>,
     ),
-    CodeModeStart(
-        Box<pi_rs_core::CodeModeStart>,
-        tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
-    ),
+    CodeModeStart {
+        candidate: Box<pi_rs_core::CodeModeStart>,
+        legacy_fingerprint: Option<String>,
+        reply: tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
+    },
     Progress(
         DurableToolProgress,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<()>>,
@@ -1438,9 +1448,21 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         &self,
         candidate: pi_rs_core::CodeModeStart,
     ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
+        self.code_mode_start_compatible(candidate, None).await
+    }
+
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        legacy_fingerprint: Option<String>,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.requests
-            .send(ToolHostRequest::CodeModeStart(Box::new(candidate), reply))
+            .send(ToolHostRequest::CodeModeStart {
+                candidate: Box::new(candidate),
+                legacy_fingerprint,
+                reply,
+            })
             .await
             .map_err(|_| "durable tool invocation ended")?;
         result.await.map_err(|_| "durable tool invocation ended")?
@@ -1688,9 +1710,11 @@ impl CheckpointableTool {
                 outcome = &mut invocation => break outcome,
                 _ = calls.next(), if !calls.is_empty() => {}
                 request = incoming.recv(), if requests_open && calls.len() < 16 => match request {
-                    Some(ToolHostRequest::CodeModeStart(candidate, reply)) => {
+                    Some(ToolHostRequest::CodeModeStart {
+                        candidate, legacy_fingerprint, reply,
+                    }) => {
                         if !reply.is_closed() {
-                            let restored = host.code_mode_start(*candidate).await;
+                            let restored = host.code_mode_start_compatible(*candidate, legacy_fingerprint).await;
                             if let Ok(start) = &restored {
                                 script_start = Some(start.clone());
                             }

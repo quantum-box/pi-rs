@@ -995,10 +995,11 @@ async fn restore_script_start(
             .collect(),
         store,
     };
+    let legacy_fingerprint = rounds.then(|| script_fingerprint(code, false));
     let saved = tokio::select! {
         biased;
         _ = context.cancellation.cancelled() => return Err("Script cancelled during Code Mode startup".into()),
-        start = host.code_mode_start(candidate) => start?,
+        start = host.code_mode_start_compatible(candidate, legacy_fingerprint.clone()) => start?,
     };
     let rounds = if saved.fingerprint == fingerprint {
         rounds
@@ -1007,7 +1008,7 @@ async fn restore_script_start(
             .tools
             .iter()
             .any(|tool| tool.name == "foreground_subagent")
-        && saved.fingerprint == script_fingerprint(code, false)
+        && legacy_fingerprint.as_deref() == Some(saved.fingerprint.as_str())
     {
         // Earlier hosts configured with a foreground subagent used live calls.
         // Keep that VM protocol, and therefore the same admissions, on resume.
@@ -4062,7 +4063,23 @@ mod tests {
                 &self,
                 candidate: CodeModeStart,
             ) -> ExtensionResult<CodeModeStart> {
-                Ok(self.start.lock().unwrap().get_or_insert(candidate).clone())
+                self.code_mode_start_compatible(candidate, None).await
+            }
+
+            async fn code_mode_start_compatible(
+                &self,
+                candidate: CodeModeStart,
+                legacy_fingerprint: Option<String>,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut start = self.start.lock().unwrap();
+                if let Some(saved) = start.as_ref() {
+                    if saved.fingerprint != candidate.fingerprint
+                        && legacy_fingerprint.as_deref() != Some(saved.fingerprint.as_str())
+                    {
+                        return Err("Code Mode cannot resume a different script or VM".into());
+                    }
+                }
+                Ok(start.get_or_insert(candidate).clone())
             }
 
             async fn call_with_cancellation(

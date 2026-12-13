@@ -651,6 +651,17 @@ pub trait ToolHost: Send + Sync {
         Err("durable Code Mode startup is unavailable".into())
     }
 
+    /// Restore a saved execution with either supported fingerprint. New
+    /// executions still persist the candidate and its primary fingerprint.
+    #[doc(hidden)]
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: CodeModeStart,
+        _legacy_fingerprint: Option<String>,
+    ) -> ExtensionResult<CodeModeStart> {
+        self.code_mode_start(candidate).await
+    }
+
     /// Whether this host accepts the journalled Code Mode VM protocol.
     #[doc(hidden)]
     fn supports_code_mode_rounds(&self) -> bool {
