@@ -2675,6 +2675,7 @@ mod tests {
         for entry in [
             "custom/sub/../z.json",
             "custom/[legacy]/../z.json",
+            "custom/[file]/../z.json",
             "custom/[legacy]/../z*.json",
             "custom/missing/../z*.json",
         ] {
@@ -2694,6 +2695,7 @@ mod tests {
             "custom/missing-*/../z.json",
             "custom/[missing]/../z.json",
             "custom/[file]/../z*.json",
+            "custom/[file]/../?.json",
         ] {
             args.settings.resource_layers[0].1 = json!({"themes": [entry]});
             let unmatched =
@@ -2723,7 +2725,11 @@ mod tests {
         std::fs::create_dir_all(outside.join("nested")).unwrap();
         std::fs::write(outside.join("a.json"), "{}").unwrap();
         for directory in ["sub", "[legacy]"] {
-            symlink(outside.join("nested"), project.join("themes").join(directory)).unwrap();
+            symlink(
+                outside.join("nested"),
+                project.join("themes").join(directory),
+            )
+            .unwrap();
         }
         symlink(&target, user.join("themes/user-alias.json")).unwrap();
         let package_alias = directory.path().join("package-alias.json");

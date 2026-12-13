@@ -469,27 +469,40 @@ fn absolute(base: &Path, value: &str) -> PathBuf {
 }
 fn configured_path(base: &Path, entry: &str, kind: Kind) -> PathBuf {
     let path = absolute(base, entry);
-    // Resolve dot components before following symlinks. Preserve unmatched
-    // patterns before `..` so they cannot become a different selection.
-    if kind == Kind::Theme && !unresolved_pattern_before_parent(&path) {
+    // Pi treats '*' and '?' as globs. Bracket and brace patterns are also
+    // supported natively, but a literal name takes precedence when it exists.
+    if kind == Kind::Theme && !unresolved_pattern_before_parent(&path, entry.contains(['*', '?'])) {
         normalize_resource_path(&path)
     } else {
         path
     }
 }
 
-fn unresolved_pattern_before_parent(path: &Path) -> bool {
+fn unresolved_pattern_before_parent(path: &Path, glob: bool) -> bool {
     use std::path::Component;
 
     let mut components = path.components();
-    if components.rfind(|part| *part == Component::ParentDir).is_none() {
+    if components
+        .rfind(|part| *part == Component::ParentDir)
+        .is_none()
+    {
         return false;
     }
-    // Only inspect components before the last `..`. A literal directory
-    // prefix can contain glob characters, even when the rest is a glob.
+    // Resolve explicit names lexically, before following symlinks. A
+    // wildcard search can only descend through an actual directory.
     components.as_path().ancestors().any(|prefix| {
-        prefix.file_name().is_some_and(|name| has_pattern(&name.to_string_lossy()))
-            && !normalize_resource_path(prefix).is_dir()
+        if !prefix
+            .file_name()
+            .is_some_and(|name| has_pattern(&name.to_string_lossy()))
+        {
+            return false;
+        }
+        let prefix = normalize_resource_path(prefix);
+        if glob {
+            !prefix.is_dir()
+        } else {
+            !prefix.exists()
+        }
     })
 }
 
@@ -601,11 +614,13 @@ fn collect_matching(
     matcher: Option<&globset::GlobMatcher>,
 ) -> Result<Vec<PathBuf>> {
     if path.is_file() {
-        return Ok(vec![if matches!(kind, Kind::Prompt | Kind::Skill | Kind::Theme) {
-            path.to_owned()
-        } else {
-            path.canonicalize()?
-        }]);
+        return Ok(vec![
+            if matches!(kind, Kind::Prompt | Kind::Skill | Kind::Theme) {
+                path.to_owned()
+            } else {
+                path.canonicalize()?
+            },
+        ]);
     }
     if !path.is_dir() {
         return if required {

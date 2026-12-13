@@ -1219,8 +1219,9 @@ fn package_config_picker_saves_only_the_selected_scope() {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
 
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command());
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command(), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         frame.contains("Global Resources")
             && frame.contains("\x1b[38;2;25;50;75m")
             && frame.contains("theme-b.json")
@@ -1228,19 +1229,19 @@ fn package_config_picker_saves_only_the_selected_scope() {
             && !frame.contains("switch mode")
     });
     master.write_all(b"theme-").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         selected_row(frame, "[x] theme-a.json") && frame.contains("> theme-")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[ ] theme-a.json"));
+    output_until(master, |frame| selected_row(frame, "[ ] theme-a.json"));
     master.write_all(b"\x0e").unwrap(); // Remapped Select Down.
-    output_until(&mut master, |frame| selected_row(frame, "[ ] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[ ] theme-b.json"));
     master.write_all(b"\x1b[D").unwrap(); // Cursor movement keeps the selected row.
-    output_until(&mut master, |frame| selected_row(frame, "[ ] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[ ] theme-b.json"));
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[x] theme-b.json"));
     master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
     wait_package_config_exit(process, true);
     let mut user_expected = user_original;
     user_expected["packages"][0]["themes"] = serde_json::json!([
@@ -1251,11 +1252,9 @@ fn package_config_picker_saves_only_the_selected_scope() {
     assert_eq!(read(&user_path), user_expected);
     assert_eq!(read(&project_path), project_original);
 
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_initial_settings(command().arg("--local"));
-    output_until(&mut master, |frame| {
-        frame.contains("Project is not trusted")
-    });
+    let mut process = spawn_package_config(command().arg("--local"), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| frame.contains("Project is not trusted"));
     wait_package_config_exit(process, false);
 
     let mut project_seeded = project_original.clone();
@@ -1269,40 +1268,40 @@ fn package_config_picker_saves_only_the_selected_scope() {
         }));
     std::fs::write(&project_path, serde_json::to_vec(&project_seeded).unwrap()).unwrap();
 
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_initial_settings(command().args(["-l", "-a"]));
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(command().args(["-l", "-a"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         frame.contains("Project Local Resources") && frame.contains("private.json")
     });
     master.write_all(b"theme-b").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[-] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[-] theme-b.json"));
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[+] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[+] theme-b.json"));
     let project_loaded = read(&project_path);
     assert_eq!(
         project_loaded["packages"][1]["themes"],
         serde_json::json!(["+themes/theme-b.json"])
     );
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[x] theme-b.json"));
     assert_eq!(read(&project_path), project_original);
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[-] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[-] theme-b.json"));
     let project_unloaded = read(&project_path);
     let delta = &project_unloaded["packages"][1];
     assert_eq!(delta["autoload"], false);
     assert_eq!(delta["themes"], serde_json::json!(["-themes/theme-b.json"]));
     assert_eq!(read(&user_path), user_expected);
     master.write_all(b"\r").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[+] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[+] theme-b.json"));
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[x] theme-b.json"));
+    output_until(master, |frame| selected_row(frame, "[x] theme-b.json"));
     master.write_all(b"\t").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         frame.contains("Global Resources") && selected_row(frame, "[x] theme-b.json")
     });
     master.write_all(b"\x03").unwrap();
-    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
     wait_package_config_exit(process, true);
     assert_eq!(read(&user_path), user_expected);
     assert_eq!(read(&project_path), project_original);
@@ -1325,10 +1324,11 @@ fn package_config_picker_saves_only_with_a_visible_selection() {
     std::fs::write(&settings, original).unwrap();
 
     let command = || package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command(), 1, 110);
-    output_until(&mut master, |frame| frame.contains("Terminal too small"));
+    let mut process = spawn_package_config(&mut command(), 1, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| frame.contains("Terminal too small"));
     master.write_all(b" \x03").unwrap();
-    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
     wait_package_config_exit(process, true);
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
 
@@ -1337,14 +1337,15 @@ fn package_config_picker_saves_only_with_a_visible_selection() {
         ansi.replace_all(frame, "")
             .contains(&format!(">     {row}"))
     };
-    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command(), 8, 110);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command(), 8, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         selected_row(frame, "[x] a.json") && ansi.replace_all(frame, "").contains("Global > ")
     });
     master.write_all(b"\r").unwrap();
-    output_until(&mut master, |frame| selected_row(frame, "[ ] a.json"));
+    output_until(master, |frame| selected_row(frame, "[ ] a.json"));
     master.write_all(b"\x03").unwrap();
-    output_until(&mut master, |frame| frame.contains("\x1b[?1049l"));
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
     wait_package_config_exit(process, true);
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
@@ -1375,15 +1376,15 @@ fn package_config_picker_edits_the_winning_package_for_a_shared_path() {
     std::fs::write(&project_path, r#"{"packages":["../../outer/inner"]}"#).unwrap();
 
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_initial_settings(command.args(["--local", "--approve"]));
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
     let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         let frame = ansi.replace_all(frame, "");
         frame.contains("../../outer/inner (project)") && frame.contains(">     [x] shared.json")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         ansi.replace_all(frame, "")
             .contains(">     [-] shared.json")
     });
@@ -1398,7 +1399,7 @@ fn package_config_picker_edits_the_winning_package_for_a_shared_path() {
     );
     assert_eq!(std::fs::read_to_string(&user_path).unwrap(), user_settings);
     master.write_all(b"\t").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         let frame = ansi.replace_all(frame, "");
         frame.contains("../outer (user)") && frame.contains(">     [x] shared.json")
     });
@@ -1435,18 +1436,19 @@ fn package_config_picker_inherits_global_winner_for_a_shared_path() {
     let mut command = package_config_command(&workspace, &agent);
     command.args(["--local", "--approve"]);
     let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         ansi.replace_all(frame, "")
             .contains(">     [x] aaa.json · ../outer (user)")
     });
     master.write_all(b"\x1b[B").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         ansi.replace_all(frame, "")
             .contains(">     [+] shared.json · ../outer/inner (user)")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         ansi.replace_all(frame, "")
             .contains(">     [x] shared.json · ../outer (user)")
     });
@@ -1456,7 +1458,7 @@ fn package_config_picker_inherits_global_winner_for_a_shared_path() {
     assert_eq!(read_project(), serde_json::json!({"packages": []}));
 
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         let frame = ansi.replace_all(frame, "");
         frame.contains(">     [-] shared.json · ../outer (user)") && frame.contains("[x] aaa.json")
     });
@@ -1516,17 +1518,17 @@ fn package_config_picker_inherits_direct_extension_in_declaration_order() {
         .unwrap();
         std::fs::write(&project_path, project.to_string()).unwrap();
         let mut command = package_config_command(&workspace, &agent);
-        let (mut master, _slave, process) =
-            spawn_child_pty_with_initial_settings(command.args(["--local", "--approve"]));
-        output_until(&mut master, |frame| {
+        let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+        let master = process.master.as_mut().unwrap();
+        output_until(master, |frame| {
             ansi.replace_all(frame, "").contains(">     [+] demo")
         });
 
         master.write_all(b" ").unwrap();
         if direct_wins {
-            output_until(&mut master, |frame| frame.contains("No resources found"));
+            output_until(master, |frame| frame.contains("No resources found"));
         } else {
-            output_until(&mut master, |frame| {
+            output_until(master, |frame| {
                 ansi.replace_all(frame, "").contains(">     [-] demo")
             });
             assert_eq!(
@@ -1534,7 +1536,7 @@ fn package_config_picker_inherits_direct_extension_in_declaration_order() {
                 serde_json::json!(["-extensions/demo"])
             );
             master.write_all(b" ").unwrap();
-            output_until(&mut master, |frame| {
+            output_until(master, |frame| {
                 ansi.replace_all(frame, "").contains(">     [ ] demo")
             });
         }
@@ -1574,15 +1576,15 @@ fn package_config_picker_clears_override_without_reactivating_duplicate_source()
     };
 
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_initial_settings(command.args(["--local", "--approve"]));
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
     let shows = |frame: &str, selected: &str| {
         let frame = strip_sgr(frame);
         frame.contains(&format!(">     {selected} a.json")) && frame.contains("[x] b.json")
     };
-    output_until(&mut master, |frame| shows(frame, "[+]"));
+    output_until(master, |frame| shows(frame, "[+]"));
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| shows(frame, "[x]"));
+    output_until(master, |frame| shows(frame, "[x]"));
     assert_eq!(
         read_project(),
         serde_json::json!({"packages": [&shadowed, {
@@ -1591,7 +1593,7 @@ fn package_config_picker_clears_override_without_reactivating_duplicate_source()
         }]})
     );
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| shows(frame, "[-]"));
+    output_until(master, |frame| shows(frame, "[-]"));
     assert_eq!(
         read_project(),
         serde_json::json!({"packages": [&shadowed, {
@@ -1656,8 +1658,9 @@ fn package_config_picker_resolves_symlinked_resources_by_real_path() {
     let mut command = package_config_command(&workspace, &agent);
     command.args(["--local", "--approve"]);
 
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         let plain = strip_sgr(frame);
         plain.contains(">     [x] spare.json")
             && plain.contains("[-] shared.json")
@@ -1665,11 +1668,11 @@ fn package_config_picker_resolves_symlinked_resources_by_real_path() {
             && frame.contains("\x1b[38;2;56;84;112m")
     });
     master.write_all(b"\x1b[B").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         strip_sgr(frame).contains(">     [-] shared.json")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         strip_sgr(frame).contains(">     [+] shared.json")
     });
     assert_eq!(
@@ -1679,16 +1682,17 @@ fn package_config_picker_resolves_symlinked_resources_by_real_path() {
     master.write_all(b"\x03").unwrap();
     wait_package_config_exit(process, true);
 
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         strip_sgr(frame).contains(">     [x] spare.json") && frame.contains("\x1b[38;2;25;50;75m")
     });
     master.write_all(b"\x1b[B").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         strip_sgr(frame).contains(">     [+] shared.json")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         let plain = strip_sgr(frame);
         plain.contains(">     [x] alias.json · ../z-alias (user)") && !plain.contains("shared.json")
     });
@@ -1735,8 +1739,9 @@ fn package_config_picker_toggles_all_aliases_of_the_selected_theme() {
 
     let mut command = package_config_command(&workspace, &agent);
     command.args(["--local", "--approve"]);
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         let plain = strip_sgr(frame);
         plain.contains(">     [x] a.json")
             && plain.contains("[x] peer.json")
@@ -1750,7 +1755,7 @@ fn package_config_picker_toggles_all_aliases_of_the_selected_theme() {
             && plain.contains("[x] peer.json")
             && !plain.contains("a.json")
     };
-    output_until(&mut master, shows_unload);
+    output_until(master, shows_unload);
     assert_eq!(
         patterns(),
         serde_json::json!(["themes/*.json", "-themes/b.json", "-themes/a.json"])
@@ -1758,18 +1763,19 @@ fn package_config_picker_toggles_all_aliases_of_the_selected_theme() {
     master.write_all(b"\x03").unwrap();
     wait_package_config_exit(process, true);
 
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         shows_unload(frame)
             && frame.contains("\x1b[38;2;56;84;112m")
             && !frame.contains("\x1b[38;2;25;50;75m")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         strip_sgr(frame).contains(">     [+] b.json")
     });
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         let plain = strip_sgr(frame);
         plain.contains(">     [x] b.json") && plain.contains("[x] peer.json")
     });
@@ -1815,9 +1821,9 @@ fn package_config_picker_keeps_disabled_auto_theme_from_loading_through_aliases(
     .unwrap();
 
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_initial_settings(command.arg("--approve"));
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(command.arg("--approve"), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         let plain = strip_sgr(frame);
         plain.contains("[x] peer.json")
             && frame.contains("\x1b[38;2;56;84;112m")
@@ -1846,8 +1852,9 @@ fn package_config_picker_uses_startup_order_for_same_named_themes() {
     std::fs::write(&settings, original).unwrap();
 
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         let plain = strip_sgr(frame);
         plain.contains(">     [x] second.json")
             && plain.contains("[x] first.json")
@@ -1894,14 +1901,14 @@ fn package_config_picker_shows_winning_project_pattern() {
         project["packages"][0]["themes"].clone()
     };
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_size(command.args(["--local", "--approve"]), 32, 200);
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 200);
+    let master = process.master.as_mut().unwrap();
     let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         ansi.replace_all(frame, "").contains(">     [x] peer.json")
     });
     master.write_all(b"\x1b[B").unwrap();
-    output_until(&mut master, |frame| {
+    output_until(master, |frame| {
         let frame = ansi.replace_all(frame, "");
         frame.contains(">     [x] shared.json") && frame.contains("project filter")
     });
@@ -1917,7 +1924,7 @@ fn package_config_picker_shows_winning_project_pattern() {
         ("[x]", serde_json::json!(["themes/*.json"])),
     ] {
         master.write_all(b" ").unwrap();
-        output_until(&mut master, |frame| {
+        output_until(master, |frame| {
             let frame = ansi.replace_all(frame, "");
             frame.contains(&format!(">     {checkbox} shared.json"))
                 && frame.contains("[x] peer.json")
@@ -1950,30 +1957,31 @@ fn package_config_picker_inherits_a_project_empty_allowlist() {
         || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap()).unwrap();
 
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) =
-        spawn_child_pty_with_initial_settings(command.args(["--local", "--approve"]));
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
     let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
     let shows = |frame: &str, selected: &str| {
         let frame = ansi.replace_all(frame, "");
         frame.contains(&format!(">     {selected} a.json")) && frame.contains("[ ] b.json")
     };
-    output_until(&mut master, |frame| shows(frame, "[ ]"));
+    output_until(master, |frame| shows(frame, "[ ]"));
     for (checkbox, selector) in [("[+]", "+themes/a.json"), ("[-]", "-themes/a.json")] {
         master.write_all(b" ").unwrap();
-        output_until(&mut master, |frame| shows(frame, checkbox));
+        output_until(master, |frame| shows(frame, checkbox));
         let filters = read()["packages"][0]["themes"].as_array().unwrap().clone();
         assert_eq!(filters.len(), 2);
         assert_eq!(filters[1], serde_json::json!(selector));
     }
     master.write_all(b" ").unwrap();
-    output_until(&mut master, |frame| shows(frame, "[ ]"));
+    output_until(master, |frame| shows(frame, "[ ]"));
     assert_eq!(read(), original);
     master.write_all(b"\x03").unwrap();
     wait_package_config_exit(process, true);
 
     std::fs::write(themes.join("c.json"), "{}").unwrap();
-    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         let plain = ansi.replace_all(frame, "");
         shows(frame, "[ ]") && plain.contains("[ ] c.json")
     });
@@ -1998,26 +2006,28 @@ fn package_config_picker_identifies_same_names_on_short_terminals() {
     let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
 
     let mut command = package_config_command(&workspace, &agent);
-    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 24, 20);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 24, 20);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         ansi.replace_all(frame, "").contains(">     [x] dark.json")
     });
     master.write_all(b"\r").unwrap();
-    output_until(&mut master, |frame| frame.contains("Resize or filter"));
+    output_until(master, |frame| frame.contains("Resize or filter"));
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
     master.write_all(b"\x03").unwrap();
     wait_package_config_exit(process, true);
 
-    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 2, 110);
+    let mut process = spawn_package_config(&mut command, 2, 110);
+    let master = process.master.as_mut().unwrap();
     let shows = |frame: &str, checkbox: &str, package: &str| {
         ansi.replace_all(frame, "")
             .contains(&format!(">     {checkbox} dark.json · ../{package} (user)"))
     };
-    output_until(&mut master, |frame| shows(frame, "[x]", "package-a"));
+    output_until(master, |frame| shows(frame, "[x]", "package-a"));
     master.write_all(b"\x1b[6~").unwrap(); // Page Down crosses package and kind headings.
-    output_until(&mut master, |frame| shows(frame, "[x]", "package-b"));
+    output_until(master, |frame| shows(frame, "[x]", "package-b"));
     master.write_all(b"\r").unwrap();
-    output_until(&mut master, |frame| shows(frame, "[ ]", "package-b"));
+    output_until(master, |frame| shows(frame, "[ ]", "package-b"));
     master.write_all(b"\x03").unwrap();
     wait_package_config_exit(process, true);
     let saved: serde_json::Value =
@@ -2062,12 +2072,13 @@ fn package_config_picker_identifies_selection_without_group_headings() {
     // Across viewport sizes, the selected row identifies its own package.
     for height in [13, 16, 32] {
         std::fs::write(&settings, original.to_string()).unwrap();
-        let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, height, 110);
-        output_until(&mut master, |frame| shows(frame, "[x]", &first));
+        let mut process = spawn_package_config(&mut command, height, 110);
+        let master = process.master.as_mut().unwrap();
+        output_until(master, |frame| shows(frame, "[x]", &first));
         master.write_all(b"\x1b[B").unwrap();
-        output_until(&mut master, |frame| shows(frame, "[x]", &second));
+        output_until(master, |frame| shows(frame, "[x]", &second));
         master.write_all(b"\r").unwrap();
-        output_until(&mut master, |frame| shows(frame, "[ ]", &second));
+        output_until(master, |frame| shows(frame, "[ ]", &second));
         master.write_all(b"\x03").unwrap();
         wait_package_config_exit(process, true);
 
@@ -2078,12 +2089,13 @@ fn package_config_picker_identifies_selection_without_group_headings() {
 
     // At the same height, clipped labels can be ambiguous in the grouped view.
     std::fs::write(&settings, original.to_string()).unwrap();
-    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 13, 48);
-    output_until(&mut master, |frame| {
+    let mut process = spawn_package_config(&mut command, 13, 48);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
         ansi.replace_all(frame, "").contains(">     [x] dark.json")
     });
     master.write_all(b"\r").unwrap();
-    output_until(&mut master, |frame| frame.contains("Resize or filter"));
+    output_until(master, |frame| frame.contains("Resize or filter"));
     master.write_all(b"\x03").unwrap();
     wait_package_config_exit(process, true);
     assert_eq!(
@@ -2111,10 +2123,23 @@ fn package_config_command(workspace: &std::path::Path, agent: &std::path::Path) 
     command
 }
 
-fn wait_package_config_exit(mut process: Process, success: bool) {
+fn spawn_package_config(command: &mut Command, rows: u16, columns: u16) -> BoundedProcess {
+    let (master, _slave, child) = spawn_pty_child(command, rows, columns);
+    BoundedProcess {
+        child,
+        master: Some(master),
+    }
+}
+
+fn wait_package_config_exit(mut process: BoundedProcess, success: bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
+    // On macOS a session leader can wait for pending output to drain from
+    // its controlling PTY. Keep reading until it exits, including teardown.
+    let master = process.master.as_mut().unwrap();
     loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
+        let mut drain = [0; 8192];
+        let _ = master.read(&mut drain);
+        if let Some(status) = process.child.try_wait().unwrap() {
             assert_eq!(status.success(), success, "{status}");
             break;
         }
@@ -2137,6 +2162,11 @@ fn spawn_child_pty_with_size(
     rows: u16,
     columns: u16,
 ) -> (File, File, Process) {
+    let (master, slave, child) = spawn_pty_child(command, rows, columns);
+    (master, slave, Process(child))
+}
+
+fn spawn_pty_child(command: &mut Command, rows: u16, columns: u16) -> (File, File, Child) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
@@ -2164,15 +2194,13 @@ fn spawn_child_pty_with_size(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
-    let process = Process(
-        command
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
-            .unwrap(),
-    );
-    (master, slave, process)
+    let child = command
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    (master, slave, child)
 }
 
 fn regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks() {
