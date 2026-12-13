@@ -4695,6 +4695,10 @@ impl View {
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
             if name == "edit" {
                 for part in std::mem::take(parts) {
+                    if matches!(&part, ToolPart::EditPath(_)) {
+                        rendered_parts.push(part);
+                        continue;
+                    }
                     if let ToolPart::EditPreview {
                         text,
                         is_error,
@@ -4858,22 +4862,27 @@ render_call_id: None,
             }
             Some("compaction_end") => self.summarizing = false,
             Some("internal_edit_preview") => {
-                if let (Some(operation), Some(text)) =
-                    (value["operationId"].as_str(), value["text"].as_str())
+                if let Some(operation) = value["operationId"].as_str()
                     && let Some(Entry::Tool { parts, .. }) = self.lines.iter_mut().rev().find(|entry| {
                         matches!(entry, Entry::Tool { id, name, finished: false, .. }
                             if id == operation && name == "edit")
                     })
                 {
-                    parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
-                    parts.push(ToolPart::EditPreview {
-                        text: text.to_owned(),
-                        is_error: value["isError"] == true,
-                        omitted: value["omitted"] == true,
-                        awaiting_frame: (value["awaitFrame"] == true)
-                            .then(|| operation.parse().ok())
-                            .flatten(),
-                    });
+                    if let Some(path) = value["path"].as_str() {
+                        parts.retain(|part| !matches!(part, ToolPart::EditPath(_)));
+                        parts.push(ToolPart::EditPath(path.to_owned()));
+                    }
+                    if let Some(text) = value["text"].as_str() {
+                        parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
+                        parts.push(ToolPart::EditPreview {
+                            text: text.to_owned(),
+                            is_error: value["isError"] == true,
+                            omitted: value["omitted"] == true,
+                            awaiting_frame: (value["awaitFrame"] == true)
+                                .then(|| operation.parse().ok())
+                                .flatten(),
+                        });
+                    }
                 }
             }
             Some("tool_execution_update") => {
@@ -5374,29 +5383,34 @@ render_call_id: None,
         }
     }
 
-    fn take_presented_edit_previews<'a>(
+    fn take_ready_edit_previews<'a>(
         entries: &mut [Entry],
         lines: impl IntoIterator<Item = &'a Line>,
+        modal: bool,
     ) -> BTreeSet<uuid::Uuid> {
-        let operations: BTreeSet<_> = lines
+        let presented: BTreeSet<_> = lines
             .into_iter()
             .filter_map(|line| line.edit_preview_frame)
             .collect();
-        if !operations.is_empty() {
+        let mut ready = BTreeSet::new();
+        // A modal may stay open indefinitely. Any preview it covers can settle
+        // while still leaving its rows available for the next transcript frame.
+        if modal || !presented.is_empty() {
             for entry in entries {
                 if let Entry::Tool { parts, .. } = entry {
                     for part in parts {
                         if let ToolPart::EditPreview { awaiting_frame, .. } = part
-                            && awaiting_frame
-                                .is_some_and(|operation| operations.contains(&operation))
+                            && let Some(operation) = *awaiting_frame
+                            && (modal || presented.contains(&operation))
                         {
                             *awaiting_frame = None;
+                            ready.insert(operation);
                         }
                     }
                 }
             }
         }
-        operations
+        ready
     }
 
     fn draw(
@@ -5749,9 +5763,10 @@ render_call_id: None,
             }
         }
         out.finish()?;
-        Ok(Self::take_presented_edit_previews(
+        Ok(Self::take_ready_edit_previews(
             &mut self.lines,
             &lines[start..end],
+            modal,
         ))
     }
     fn finish_regular(&mut self) -> Result<()> {
@@ -6310,9 +6325,10 @@ render_call_id: None,
         self.regular.started = true;
         out.finish()?;
         let scrollback = &self.regular.live_prefix[scrollback_start..];
-        Ok(Self::take_presented_edit_previews(
+        Ok(Self::take_ready_edit_previews(
             &mut self.lines,
             scrollback.iter().chain(&active),
+            modal,
         ))
     }
 }
@@ -8605,11 +8621,11 @@ pub(super) async fn run(
                     .status_refresh_wait(now, last_frame, frame_interval)
                     .is_zero())
         {
-            let presented = view.draw(&args, &theme, busy, &keys)?;
+            let ready = view.draw(&args, &theme, busy, &keys)?;
             if let Some(active) = &mut worker {
-                for operation in presented {
+                for operation in ready {
                     let _ = active.send(json!({
-                        "type": "edit_preview_presented", "operation_id": operation,
+                        "type": "edit_preview_ready", "operation_id": operation,
                     }));
                 }
             }
@@ -17437,7 +17453,7 @@ exit {exit}
     }
 
     #[test]
-    fn covered_edit_preview_waits_until_a_row_is_presented() {
+    fn edit_preview_releases_on_a_visible_row_or_when_a_modal_covers_it() {
         use super::*;
 
         let operation = uuid::Uuid::new_v4();
@@ -17460,15 +17476,23 @@ exit {exit}
         );
         let overlay = vec![Line::default(); active.len()];
         View::apply_regular_overlay(&mut active, overlay, 80);
-        assert!(View::take_presented_edit_previews(&mut view.lines, &active).is_empty());
+        assert!(View::take_ready_edit_previews(&mut view.lines, &active, false).is_empty());
 
         let uncovered = render(&view);
         assert_eq!(
-            View::take_presented_edit_previews(&mut view.lines, &uncovered),
+            View::take_ready_edit_previews(&mut view.lines, &uncovered, false),
+            BTreeSet::from([operation])
+        );
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation.to_string(),
+            "text":"-1 before\n+1 after","awaitFrame":true
+        }));
+        assert_eq!(
+            View::take_ready_edit_previews(&mut view.lines, &active, true),
             BTreeSet::from([operation])
         );
         let next = render(&view);
-        assert!(View::take_presented_edit_previews(&mut view.lines, &next).is_empty());
+        assert!(View::take_ready_edit_previews(&mut view.lines, &next, false).is_empty());
     }
 
     #[test]

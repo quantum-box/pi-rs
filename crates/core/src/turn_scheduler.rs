@@ -2066,6 +2066,7 @@ impl Agent<'_> {
         Ok(TurnNormalized::Ready { tool, args })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn turn_finish_preparation(
         registry: &Registry,
         tool_timeout: Duration,
@@ -2074,6 +2075,7 @@ impl Agent<'_> {
         states: &ExtensionStates,
         cancel: &CancellationToken,
         host: Option<Arc<dyn ToolHost>>,
+        nested: bool,
     ) -> Result<TurnPreparation> {
         let (tool, mut args) = match normalized {
             TurnNormalized::Ready { tool, args } => (tool, args),
@@ -2098,10 +2100,15 @@ impl Agent<'_> {
         if decision == Decision::Allow
             && let Some(preview) = &registry.authorized_tool_preview
         {
+            let presentation = if nested {
+                preview.preview_nested(&tool.owner, &call.name, &args, &context)
+            } else {
+                preview.preview(&tool.owner, &call.name, &args, &context)
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
-                _ = preview.preview(&tool.owner, &call.name, &args, &context) => {}
+                _ = presentation => {}
             }
         }
         Ok(match decision {
@@ -2136,6 +2143,7 @@ impl Agent<'_> {
             states,
             cancel,
             None,
+            false,
         )
         .await
     }
@@ -3019,8 +3027,9 @@ impl Agent<'_> {
                                 let registry = self.registry.clone(); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
+                                let nested = calls[index].lane.is_some();
                                 let future = async move {
-                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host)).await;
+                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host), nested).await;
                                     TurnEvent::Prepared(index, result, Vec::new())
                                 }.boxed();
                                 let started = start_turn_future(future).await;

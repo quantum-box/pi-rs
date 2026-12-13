@@ -1592,7 +1592,7 @@ pub(super) struct EditPreviewFrames {
 }
 
 impl EditPreviewFrames {
-    pub(super) fn presented(&self, operation: Uuid) {
+    pub(super) fn release(&self, operation: Uuid) {
         if let Some(sender) = self
             .pending
             .lock()
@@ -1655,6 +1655,12 @@ impl EditPreview {
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             frames,
         }
+    }
+
+    fn handles(owner: &str, name: &str, context: &pi_rs::ToolContext) -> bool {
+        name == "edit"
+            && owner == pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID
+            && !context.cancellation.is_cancelled()
     }
 }
 
@@ -1843,9 +1849,10 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
         args: &serde_json::Value,
         context: &pi_rs::ToolContext,
     ) {
-        if name != "edit" || owner != pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID {
+        if !Self::handles(owner, name, context) {
             return;
         }
+        let path = args["path"].as_str();
         let result = match std::env::current_exe() {
             Ok(executable) => {
                 run_edit_preview(
@@ -1876,20 +1883,38 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
             }
             PreviewResult::Cancelled => return,
         };
-        let presented = self
+        let released = self
             .frames
             .wait_for_frame(context.operation_id, &context.cancellation, || {
                 output(json!({
                     "type": "internal_edit_preview", "operationId": context.operation_id,
-                    "text": text, "isError": is_error, "omitted": omitted, "awaitFrame": true,
+                    "path": path, "text": text, "isError": is_error, "omitted": omitted,
+                    "awaitFrame": true,
                 }));
             })
             .await;
-        if !presented && !context.cancellation.is_cancelled() && !omitted {
+        if !released && !context.cancellation.is_cancelled() && !omitted {
             output(json!({
                 "type": "internal_edit_preview", "operationId": context.operation_id,
                 "text": "Edit preview omitted: terminal did not display it before the deadline.",
                 "omitted": true,
+            }));
+        }
+    }
+
+    async fn preview_nested(
+        &self,
+        owner: &str,
+        name: &str,
+        args: &serde_json::Value,
+        context: &pi_rs::ToolContext,
+    ) {
+        // The result supplies the diff without spending the script's deadline on preview work.
+        if Self::handles(owner, name, context)
+            && let Some(path) = args["path"].as_str()
+        {
+            output(json!({
+                "type": "internal_edit_preview", "operationId": context.operation_id, "path": path,
             }));
         }
     }
@@ -2456,7 +2481,7 @@ mod session_lifecycle_tests {
         assert!(
             !frames
                 .wait_for_frame(operation, &cancellation, || {
-                    frames.presented(Uuid::new_v4());
+                    frames.release(Uuid::new_v4());
                 })
                 .await
         );

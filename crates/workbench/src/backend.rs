@@ -93,7 +93,8 @@ enum Request {
         args: serde_json::Value,
         options: ToolRenderOptions,
     },
-    EditPreviewPresented {
+    #[serde(alias = "edit_preview_presented")]
+    EditPreviewReady {
         operation_id: Uuid,
     },
     HttpIdleTimeoutChanged,
@@ -3193,9 +3194,9 @@ fn read_requests(
                     output(json!({"type":"extension_ui_theme_claim","id":id,"theme":theme}));
                 }
                 Request::ExtensionUiResponse { id, value } => ui.resolve(id, value),
-                Request::EditPreviewPresented { operation_id } => {
+                Request::EditPreviewReady { operation_id } => {
                     if let Some(frames) = &edit_preview_frames {
-                        frames.presented(operation_id);
+                        frames.release(operation_id);
                     }
                 }
                 request @ (Request::Steer { .. }

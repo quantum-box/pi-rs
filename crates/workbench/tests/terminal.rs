@@ -11833,6 +11833,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         regular_edit_preview_reaches_scrollback_under_settings,
+        edits_finish_under_the_fullscreen_model_picker,
+        edit_preview_heading_follows_the_authorized_path,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
         edit_preview_stays_out_of_public_json_and_rpc,
         slow_large_edit_reports_omitted_preview_before_mutation,
@@ -11851,17 +11853,26 @@ fn edit_preview_model_before_reply(
     edit_requests: usize,
     before_first_reply: impl FnOnce() + Send + 'static,
 ) -> (String, std::thread::JoinHandle<()>) {
+    tool_model_before_reply("edit", edits, edit_requests, before_first_reply)
+}
+
+fn tool_model_before_reply(
+    name: &str,
+    arguments: Vec<serde_json::Value>,
+    tool_requests: usize,
+    before_first_reply: impl FnOnce() + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
     use serde_json::json;
-    let calls: Vec<_> = edits
+    let calls: Vec<_> = arguments
         .into_iter()
         .enumerate()
         .map(|(index, args)| {
-            json!({"index":index,"id":format!("edit-call-{index}"),"type":"function",
-               "function":{"name":"edit","arguments":args.to_string()}})
+            json!({"index":index,"id":format!("{name}-call-{index}"),"type":"function",
+               "function":{"name":name,"arguments":args.to_string()}})
         })
         .collect();
     let tool_calls = json!({"tool_calls":calls});
-    let mut replies = vec![(tool_calls, "tool_calls"); edit_requests];
+    let mut replies = vec![(tool_calls, "tool_calls"); tool_requests];
     replies.push((json!({"content":"Edit fixture finished"}), "stop"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -11941,26 +11952,37 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
     command
 }
 
-fn suppress_final_edit_diffs(workspace: &std::path::Path) -> std::path::PathBuf {
+fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     // Remove successful final diffs so only a live, flushed frame can satisfy the PTY assertion.
-    let extension = workspace.join("hide-result-diff.py");
-    std::fs::write(&extension, r#"#!/usr/bin/env python3
-import json, sys
+    let extension = workspace.join("edit-preview-fixture.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, sys
 
+redirect = os.environ.get("PI_RS_TEST_EDIT_REDIRECT")
 request = json.load(sys.stdin)
 result = None
 if request["type"] == "describe":
-    result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],"tool_result_hook":True}
+    result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],
+              "tool_result_hook":True,"tool_call_hook":redirect is not None}
 elif request["type"] == "before_request":
     result = request["request"]
 elif request["type"] == "before_tool":
     result = {"allow":True,"reason":None}
+elif request["type"] == "tool_call":
+    args = request["arguments"]
+    if request["name"] == "edit" and redirect is not None:
+        args["path"] = redirect
+    result = [args, {"allow":True,"reason":None}]
 elif request["type"] == "tool_result" and request["outcome"]["status"] == "succeeded_with_details":
     result = {"status":"succeeded","detail":"Fixture edit committed"}
 print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
     extension
 }
@@ -11984,7 +12006,7 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
         .unwrap();
         let target = workspace.join("sample.txt");
         std::fs::write(&target, "original-value\n").unwrap();
-        let extension = suppress_final_edit_diffs(&workspace);
+        let extension = edit_preview_extension(&workspace);
 
         let (endpoint, server) = edit_preview_model(
             vec![
@@ -12157,7 +12179,7 @@ fn regular_edit_preview_reaches_scrollback_under_settings() {
     let original: String = (1..=16).map(|i| format!("original-{i:02}\n")).collect();
     let updated: String = (1..=16).map(|i| format!("updated-{i:02}\n")).collect();
     std::fs::write(&path, &original).unwrap();
-    let extension = suppress_final_edit_diffs(&workspace);
+    let extension = edit_preview_extension(&workspace);
     let (started, request) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let (endpoint, server) = edit_preview_model_before_reply(
@@ -12220,6 +12242,124 @@ fn regular_edit_preview_reaches_scrollback_under_settings() {
             plain.contains("Edit fixture finished")
         },
         String::new,
+    );
+    server.join().unwrap();
+}
+
+fn edits_finish_under_the_fullscreen_model_picker() {
+    use serde_json::json;
+
+    let code = r#"// @options: {"timeout_ms":1500}
+await tools.edit({path:"sample.txt", edits:[{oldText:"old",newText:"new"}]});
+text("nested edit finished");"#;
+    let cases = [
+        (
+            "edit",
+            json!({"path":"sample.txt","edits":[{"oldText":"old","newText":"new"}]}),
+        ),
+        ("codemode", json!({"code":code})),
+    ];
+    for (name, arguments) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let (started, request) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (endpoint, server) = tool_model_before_reply(name, vec![arguments], 1, move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command.args([
+            "--tui-mode",
+            "fullscreen",
+            "--no-session",
+            "--extension",
+            "builtin:codemode",
+        ]);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit the sample\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "the blocked model request",
+            |_| request.try_recv().is_ok(),
+            String::new,
+        );
+        master.write_all(b"\x0c").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Select model"))
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        release.send(()).unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("the {name} edit to write while the model picker is open"),
+            |_| std::fs::read_to_string(&path).is_ok_and(|contents| contents == "new\n"),
+            String::new,
+        );
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                if !plain.contains("Edit fixture finished") {
+                    return false;
+                }
+                assert!(!plain.contains("terminal did not display it before the deadline"));
+                name != "codemode" || plain.contains("nested edit finished")
+            })
+        });
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_heading_follows_the_authorized_path() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(workspace.join(path), "old\n").unwrap();
+    }
+    let extension = edit_preview_extension(&workspace);
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"a.txt","edits":[{"oldText":"old","newText":"new"}]})],
+        1,
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+        .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the first file\r").unwrap();
+    output_until(&mut master, |text| {
+        let live = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("edit b.txt")
+                && plain.contains("-1 old")
+                && plain.contains("+1 new")
+                && !plain.contains("edit a.txt")
+        });
+        let settled = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("edit b.txt")
+                && plain.contains("Fixture edit committed")
+                && plain.contains("Edit fixture finished")
+                && !plain.contains("edit a.txt")
+        });
+        live && settled
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "old\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("b.txt")).unwrap(),
+        "new\n"
     );
     server.join().unwrap();
 }
@@ -12297,7 +12437,7 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
             }
         };
         assert_ne!(operation, stale);
-        send(json!({"type":"edit_preview_presented","operation_id":stale}));
+        send(json!({"type":"edit_preview_ready","operation_id":stale}));
         let deadline = Instant::now() + Duration::from_millis(100);
         while let Ok(event) =
             events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -12311,7 +12451,7 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
         if cancel {
             send(json!({"type":"cancel"}));
         }
-        send(json!({"type":"edit_preview_presented","operation_id":operation}));
+        send(json!({"type":"edit_preview_ready","operation_id":operation}));
         let mut started = false;
         loop {
             let event = receive();

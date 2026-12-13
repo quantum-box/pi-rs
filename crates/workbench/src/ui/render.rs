@@ -385,6 +385,7 @@ pub enum ToolPart {
     Text(String),
     Warning(String),
     TruncationNotice(String),
+    EditPath(String),
     EditPreview {
         text: String,
         is_error: bool,
@@ -961,15 +962,22 @@ impl Entry {
                 let inner = if self_framed { width.max(1) } else { inner };
                 let padding = if self_framed { 0 } else { padding };
                 let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok();
-                let detail = arguments
-                    .as_ref()
-                    .and_then(|value| {
-                        value
-                            .get("path")
-                            .or_else(|| value.get("command"))
-                            .or_else(|| value.get("pattern"))
+                let edit_path = parts.iter().find_map(|part| match part {
+                    ToolPart::EditPath(path) => Some(path.as_str()),
+                    _ => None,
+                });
+                let detail = edit_path
+                    .or_else(|| {
+                        arguments
+                            .as_ref()
+                            .and_then(|value| {
+                                value
+                                    .get("path")
+                                    .or_else(|| value.get("command"))
+                                    .or_else(|| value.get("pattern"))
+                            })
+                            .and_then(serde_json::Value::as_str)
                     })
-                    .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 let mut title = Span::themed(format!("{name} {detail}"), theme, "toolTitle");
                 title.bold = true;
@@ -981,10 +989,12 @@ impl Entry {
                     None if *numbered_diff || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
                         tool.bold = true;
-                        let path = arguments
-                            .as_ref()
-                            .and_then(|args| {
-                                args.get("file_path").and_then(serde_json::Value::as_str)
+                        let path = edit_path
+                            .or_else(|| {
+                                arguments
+                                    .as_ref()
+                                    .and_then(|args| args.get("file_path"))
+                                    .and_then(serde_json::Value::as_str)
                             })
                             .unwrap_or(detail);
                         let path = Span::themed(format!(" {path}"), theme, "accent");
@@ -1078,6 +1088,7 @@ impl Entry {
                                 ToolPart::Text(text) => render_text(text, &mut lines),
                                 ToolPart::Warning(_)
                                 | ToolPart::TruncationNotice(_)
+                                | ToolPart::EditPath(_)
                                 | ToolPart::EditPreview { .. } => {}
                                 ToolPart::Image(image) => {
                                     if let Some(rows) = image.lines(width, limit, padding, protocol)

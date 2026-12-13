@@ -2416,6 +2416,11 @@ pub trait RegistryRefresher: Send + Sync {
 #[async_trait::async_trait]
 pub trait AuthorizedToolPreview: Send + Sync {
     async fn preview(&self, owner: &str, name: &str, args: &Value, context: &ToolContext);
+
+    /// Hosts can use a lighter presentation for calls within a parent's execution deadline.
+    async fn preview_nested(&self, owner: &str, name: &str, args: &Value, context: &ToolContext) {
+        self.preview(owner, name, args, context).await;
+    }
 }
 
 #[derive(Clone, Default)]

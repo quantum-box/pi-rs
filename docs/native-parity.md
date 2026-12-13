@@ -3744,12 +3744,14 @@ A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
 
 The local built-in `edit` also shows a pre-execution preview in the interactive
-terminal, matching the layout and theme roles in upstream Pi at `f7513e1f`.
-Upstream computes its preview asynchronously when call arguments are complete.
-pi-rs computes it after argument normalization and authorization, after preceding
-sequential tools have run. The preview cannot read a target rejected by a policy
-hook, including nested calls in plan mode. It reads the target without write
-access and uses the same replacement and numbered diff logic as execution.
+terminal using Pi's numbered diff and tool panel theme roles. Upstream computes
+its preview asynchronously when call arguments are complete. pi-rs computes the
+preview for a standalone edit after argument normalization and authorization,
+after preceding sequential tools have run. The live heading uses the authorized
+path, including any extension rewrite, and keeps it when the tool finishes.
+The preview reads that target without write access and uses the same replacement
+and numbered diff logic as execution.
+[Pi edit renderer](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/renderers/edit.ts#L173-L233)
 Arrays, single objects,
 JSON-encoded edits and legacy oldText/newText arguments use the same normalization
 as execution. A readable, read-only file can therefore show a diff before execution
@@ -3758,13 +3760,16 @@ diagnostic in the call panel.
 
 The full bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
-The worker waits for acknowledgement that the frontend flushed preview rows
-to the visible transcript or to regular terminal scrollback. A modal covers
-only the mutable region. Newly emitted history rows can acknowledge a preview
-while a dialog is open. Previously emitted history and covered rows cannot
-acknowledge it again. If no frame arrives
-within two seconds, the worker reports the preview as omitted and proceeds.
-Cancellation during the wait prevents dispatch. A successful execution supplies the definitive diff.
+A standalone edit waits for the frontend to flush preview rows to the visible
+transcript or to regular terminal scrollback. If a picker or dialog covers
+the panel, the frontend releases the wait after drawing the modal. Fresh
+scrollback rows can still show the preview in regular mode. If the frontend
+does not respond within two seconds, the worker reports the preview as omitted
+and proceeds. Cancellation during the wait prevents dispatch.
+Nested edits use their execution result for the diff, so preview computation and
+drawing do not consume the parent script's deadline. Upstream Pi shows nested
+calls in their parent's row. Successful edits supply the definitive diff.
+[Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error still appears once with a call-only
 renderer. Inactive or replaced tools, tools excluded from the current turn
 (including read-only plan mode), RPC, JSON and print modes, and resumed history
@@ -3783,9 +3788,12 @@ and when a custom tool renderer is active. Unlike upstream, a slow
 preview may therefore be omitted. There is no additional file-size limit.
 Validation errors rejected before authorization appear as execution diagnostics.
 
-PTY checks show fast sequential edit previews in regular and restored fullscreen
-sessions. A worker protocol check holds the frame acknowledgement to verify that
-the file has not changed and that cancellation prevents mutation.
+PTY checks cover fast sequential edit previews in regular and restored fullscreen
+sessions, an edit redirected by an authorization hook, and a short-deadline
+Codemode edit with the fullscreen model picker open. The standalone preview
+checks suppress the final diff so only pre-execution output can satisfy them.
+A worker protocol check holds the frame acknowledgement to verify that the
+file has not changed and that cancellation prevents mutation.
 
 ### Terminal input and redraw checkpoint
 
