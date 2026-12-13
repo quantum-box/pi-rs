@@ -1881,8 +1881,7 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(mut input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
-                                            resize_extension_images(&mut input.text, &mut input.images, args.model_image_resize(), &cancel).await?;
+                                        if let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
@@ -1956,12 +1955,12 @@ async fn run_worker(
                     }
                     agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
-                    if !images.is_empty() {
+                    if !extension_input && !images.is_empty() {
                         agent
                             .append_prompt_with_images(
                                 session,
                                 content.take().unwrap_or_default(),
-                                images,
+                                std::mem::take(&mut images),
                                 run_id,
                                 &cancel,
                                 &mut observer,
@@ -1971,10 +1970,11 @@ async fn run_worker(
                             session.records().last().expect("appended user input"),
                         ));
                     }
-                    let answer = Box::pin(agent.run_correlated_with_start(
+                    let answer = Box::pin(agent.run_correlated_with_start_and_images(
                         session,
                         run_id,
                         content,
+                        images,
                         &mut queued,
                         &cancel,
                         &mut |_| {
@@ -2027,25 +2027,22 @@ async fn run_worker(
                             runtime.registry.clone();
                         let agent = runtime.agent(&args, session);
                         let run_id = Uuid::new_v4();
-                        let mut text = None;
-                        if let Submission::UserMessage(input) = submission {
-                            let Some(mut input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
+                        let (text, images) = if let Submission::UserMessage(input) = submission {
+                            let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
                                 return Ok(());
                             };
-                            resize_extension_images(&mut input.text, &mut input.images, args.model_image_resize(), &cancel).await?;
-                            if input.images.is_empty() {
-                                text = Some(input.text);
-                            } else {
-                                agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
-                                observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
-                            }
-                        }
-                        let answer = Box::pin(agent.run_correlated_with_events(
+                            (Some(input.text), input.images)
+                        } else {
+                            (None, Vec::new())
+                        };
+                        let answer = Box::pin(agent.run_correlated_with_start_and_images(
                             session,
                             run_id,
                             text,
+                            images,
                             &mut queued,
                             &cancel,
+                            &mut |_| {},
                             &mut |event| match event {
                                 pi_rs::AgentEvent::Notification(event) => observer(event),
                                 event if args.trace => {
@@ -2223,13 +2220,25 @@ async fn run_worker(
         });
         let image_control = active.clone();
         let image_cancel = cancel.clone();
-        let operation = pi_rs::with_queue_image_preparer(
-            move |mut text, mut images| {
-                let profile = {
-                    let state = image_control.lock().expect("worker control");
-                    match state.live_model.as_ref().filter(|run| run.latest.is_some()) {
-                        Some(run) => run.args.model_image_resize(),
-                        None => state.input_image_profile,
+        let profiles = args.model_profiles.clone();
+        let auto_resize = args.settings.resize_model_images();
+        let operation = pi_rs::with_user_image_preparer(
+            move |mut text, mut images, delivery| {
+                let profile = match delivery {
+                    pi_rs::UserImagePreparation::Initial(Some(selection)) if auto_resize => profiles
+                        .provider(&selection.request_provider)
+                        .and_then(|provider| profiles.model(&provider, &selection.model))
+                        .and_then(|model| model.image_resize()),
+                    pi_rs::UserImagePreparation::Initial(Some(_)) => None,
+                    pi_rs::UserImagePreparation::Initial(None) => {
+                        image_control.lock().expect("worker control").input_image_profile
+                    }
+                    pi_rs::UserImagePreparation::Queued => {
+                        let state = image_control.lock().expect("worker control");
+                        match state.live_model.as_ref().filter(|run| run.latest.is_some()) {
+                            Some(run) => run.args.model_image_resize(),
+                            None => state.input_image_profile,
+                        }
                     }
                 };
                 let cancel = image_cancel.clone();

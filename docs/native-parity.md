@@ -6725,11 +6725,18 @@ available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
 RPC. The host normalizes text blocks with newlines, runs input hooks with
 `InputSource::Extension`, and journals the result as a user message.
 A handled input does not start a turn. An idle command can submit one initial
-user message. Workbench applies the selected model's image resize settings to
-command-submitted images after input hooks, including images supplied by a
-hook. It omits each image that fails preparation and appends the reason to
-the user text. The terminal draws committed user text and images in the live
-transcript using the same message content as replay.
+user message. For image-bearing input, Workbench saves the text and original
+images with the run marker in the native journal so an interrupted preflight
+can resume. The copy is retained in native JSONL and stays outside the
+transcript. Stores without record metadata write a separate recovery record
+before the first hook. Workbench passes those images to `before_agent_start`, then
+prepares them once using the image resize profile of the model selected at the
+start of image preparation. A later switch during `agent_start` can change
+the model used for the first request while the request and transcript keep
+the prepared images. Workbench omits each image
+that fails preparation and appends the reason to the user text. The terminal
+draws committed user text and images using the same content for live display
+and replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
@@ -6753,7 +6760,7 @@ Extension input is literal. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
 [Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652) ·
-[Pi image normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2192-L2211) ·
+[Pi preflight image preparation](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/agent-session.ts#L2057-L2088) ·
 [Pi queued image delivery](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L1226-L1231) ·
 [Pi terminal submission](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3448-L3453) ·
 [Pi live user messages](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3760-L3767)
