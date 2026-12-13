@@ -1035,6 +1035,9 @@ impl View {
                 let mut delegated_editor = Editor::default();
                 let (editor, text) = if self.autocomplete_current(draft) {
                     (&self.editor, draft.text.as_str())
+                } else if draft.text == self.autocomplete_draft().text {
+                    delegated_editor = self.editor.completion_editor(&draft.text, draft.cursor)?;
+                    (&delegated_editor, draft.text.as_str())
                 } else {
                     let before = &draft.text[..draft.cursor];
                     let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
@@ -1448,6 +1451,57 @@ mod tests {
         let mut rewritten = moved;
         rewritten.text.push('!');
         assert_eq!(apply(rewritten, "@src/r"), None);
+    }
+
+    #[test]
+    fn delegated_file_suggestions_keep_paste_boundaries_with_a_moved_caret() {
+        let (_directory, args) = collapsed_paste_completion_fixture();
+        let paste = "@".repeat(1001);
+        for restore_trigger in [false, true] {
+            let mut view = View::default();
+            view.paste_editor_text(&paste);
+            if restore_trigger {
+                view.editor.insert("@sr");
+                super::super::complete_input(&args, &mut view);
+                assert_eq!(view.editor.text, format!("{paste}src/"));
+                view.editor.insert("r😀");
+            } else {
+                view.editor.insert("@src/r😀");
+            }
+
+            let draft = view.autocomplete_draft();
+            assert_eq!(draft.text, format!("{paste}@src/r😀"));
+            let moved = draft.cursor - '😀'.len_utf8();
+            let suggestions = |cursor| {
+                view.delegated_fallback(
+                    &args,
+                    &AutocompleteCall::GetSuggestions {
+                        draft: AutocompleteDraft {
+                            cursor,
+                            ..draft.clone()
+                        },
+                        force: false,
+                    },
+                )
+            };
+            assert_eq!(
+                suggestions(moved),
+                Some((
+                    AutocompleteReply::Suggestions {
+                        prefix: "@src/r".into(),
+                        items: vec![UiAutocompleteItem {
+                            value: "@src/report.txt".into(),
+                            label: Some("report.txt".into()),
+                            description: Some("src/report.txt".into()),
+                        }],
+                    },
+                    true,
+                ))
+            );
+            for cursor in [1, paste.len(), moved + 1, draft.text.len() + 1] {
+                assert_eq!(suggestions(cursor), None, "cursor {cursor}");
+            }
+        }
     }
 
     #[test]

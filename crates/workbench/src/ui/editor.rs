@@ -370,13 +370,14 @@ impl Editor {
         Some(mapped)
     }
 
-    /// Project the original editor markers onto the completion draft.
-    /// The safe display region does not include any hidden pasted data.
-    pub(crate) fn completion_display<'a>(
+    fn completion_projection<'a>(
         &'a self,
         text: &'a str,
         cursor: usize,
-    ) -> Option<(Cow<'a, str>, usize, Range<usize>)> {
+    ) -> Option<DraftDisplay<'a>> {
+        if !text.is_char_boundary(cursor) {
+            return None;
+        }
         let display = if text == self.text {
             self.display()
         } else if let Some(trigger) = self.removed_file_trigger()
@@ -415,6 +416,36 @@ impl Editor {
         {
             return None;
         }
+        Some(display)
+    }
+
+    /// Use the forwarded caret with the editor's projected paste boundaries.
+    pub(crate) fn completion_editor(&self, text: &str, cursor: usize) -> Option<Self> {
+        let display = self.completion_projection(text, cursor)?;
+        let collapsed = display
+            .ranges
+            .into_iter()
+            .map(|(source, marker)| CollapsedPaste {
+                source,
+                marker: display.text[marker].to_owned(),
+            })
+            .collect();
+        Some(Self {
+            text: text.to_owned(),
+            cursor,
+            collapsed,
+            ..Self::default()
+        })
+    }
+
+    /// Project the original editor markers onto the completion draft.
+    /// The safe display region does not include any hidden pasted data.
+    pub(crate) fn completion_display<'a>(
+        &'a self,
+        text: &'a str,
+        cursor: usize,
+    ) -> Option<(Cow<'a, str>, usize, Range<usize>)> {
+        let display = self.completion_projection(text, cursor)?;
         let cursor = display.display_offset(cursor);
         let split = display
             .ranges
