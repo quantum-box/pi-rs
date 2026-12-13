@@ -376,6 +376,43 @@ async fn active_extension_user_input_reuses_user_queues_and_input_hooks() {
     );
 }
 
+#[tokio::test]
+async fn agent_activity_ends_between_runs_without_lifecycle_hooks() {
+    let mut session = pi_rs_core::Session::with_store(pi_rs_core::MemoryStore::default()).unwrap();
+    let model = FixtureModel::default();
+    let registry = Registry::default();
+    let agent = pi_rs_core::Agent {
+        model: &model,
+        model_name: "fixture",
+        registry: &registry,
+        system_prompt: "",
+        limits: pi_rs_core::Limits::default(),
+    };
+    let (_inputs, mut queued) = tokio::sync::mpsc::channel(1);
+    let cancel = pi_rs_core::CancellationToken::new();
+    let activity = Arc::new(Mutex::new(Vec::new()));
+    let observed = activity.clone();
+    pi_rs_core::with_agent_activity_callback(
+        move |active| observed.lock().unwrap().push(active),
+        async {
+            for input in ["first", "second"] {
+                agent
+                    .run(
+                        &mut session,
+                        Some(input.into()),
+                        &mut queued,
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .await
+                    .unwrap();
+            }
+        },
+    )
+    .await;
+    assert_eq!(*activity.lock().unwrap(), [true, false, true, false]);
+}
+
 #[test]
 fn only_opted_in_commands_submit_during_a_run() {
     let mut registry = Registry::default();

@@ -1409,27 +1409,28 @@ impl Agent<'_> {
             },
             observer,
         )?;
-        if lifecycle {
-            if !ended {
-                self.notify_agent_end(session, run_id, state, observer)
-                    .await?;
-            }
-            if !matches!(
-                state,
-                RunState::WaitingForOperation | RunState::WaitingForReconciliation
-            ) {
-                let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
-                crate::lifecycle::notify_idle_with_host(
-                    self.registry,
-                    session,
-                    crate::LifecycleEvent::AgentSettled {
-                        aborted: state == RunState::Cancelled,
-                    },
-                    self.limits.model_timeout,
-                    observer,
-                )
+        if lifecycle && !ended {
+            self.notify_agent_end(session, run_id, state, observer)
                 .await?;
-            }
+        }
+        if matches!(
+            state,
+            RunState::WaitingForOperation | RunState::WaitingForReconciliation
+        ) {
+            return Ok(());
+        }
+        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+        if lifecycle {
+            crate::lifecycle::notify_idle_with_host(
+                self.registry,
+                session,
+                crate::LifecycleEvent::AgentSettled {
+                    aborted: state == RunState::Cancelled,
+                },
+                self.limits.model_timeout,
+                observer,
+            )
+            .await?;
         }
         Ok(())
     }
