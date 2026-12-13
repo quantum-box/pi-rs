@@ -10728,32 +10728,102 @@ fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSe
     }
 
     // Older markers can identify summaries through the request callback.
-    // Stop at the most recent callback or run.
-    let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
-        record.run_id == Some(run_id)
-            && matches!(
-                record.event,
-                Event::RequestCallbackStarted { .. } | Event::Run { .. } | Event::Checkout { .. }
-            )
-    }) else {
-        return HashSet::new();
-    };
-    if !matches!(&callback.event, Event::RequestCallbackStarted { purpose, .. }
-        if purpose == request_purpose_name(RequestPurpose::Summary))
+    if let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
+        matches!(
+            record.event,
+            Event::RequestCallbackStarted { .. } | Event::Run { .. } | Event::Checkout { .. }
+        )
+    }) && callback.run_id == Some(run_id)
+        && matches!(&callback.event, Event::RequestCallbackStarted { purpose, .. }
+            if purpose == request_purpose_name(RequestPurpose::Summary))
     {
-        return HashSet::new();
+        return before_abort[index + 1..]
+            .iter()
+            .filter(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(
+                        record.event,
+                        Event::ModelRequested { .. } | Event::ModelFinished { .. }
+                    )
+            })
+            .map(|record| record.id)
+            .collect();
     }
-    before_abort[index + 1..]
-        .iter()
-        .filter(|record| {
-            record.run_id == Some(run_id)
-                && matches!(
-                    record.event,
-                    Event::ModelRequested { .. } | Event::ModelFinished { .. }
-                )
+
+    if matches!(&checkpoint.event, Event::SourceEntry { entry, .. }
+        if entry.get("route").is_some_and(serde_json::Value::is_null))
+        && let Some(records) = legacy_physical_threshold_summary(before_abort, run_id)
+    {
+        return records.into_iter().collect();
+    }
+    HashSet::new()
+}
+
+fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option<[u64; 2]> {
+    // The old physical checkpoint has no request identity. Only recognize the
+    // uninterrupted suffix written when the first summary dispatch is cancelled
+    // after a validated response retry was scheduled. Extra dispatches, a new
+    // run start, and turn-partial markers make it unsafe to exempt any request.
+    let mut records =
+        branch
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(index, record)| match record.event {
+                Event::InputQueued { .. }
+                | Event::InputQueuedWithImages { .. }
+                | Event::InputQueueCleared { .. }
+                | Event::QueueModeSelected { .. }
+                | Event::SessionInfo { .. } => false,
+                Event::User { .. } | Event::UserWithImages { .. } => {
+                    !is_delivered_retry_steering(branch, *index, run_id)
+                }
+                _ => true,
+            });
+    let (_, completion) = records.next()?;
+    let (_, request) = records.next()?;
+    let (marker_index, _) = records.next()?;
+    let Event::ModelFinished {
+        request_id,
+        usage: UsageReport::Unconfirmed,
+        failure: Some(ModelFailure::Cancelled),
+        reply: None,
+        ..
+    } = completion.event
+    else {
+        return None;
+    };
+    (completion.run_id == Some(run_id)
+        && request.run_id == Some(run_id)
+        && matches!(request.event, Event::ModelRequested {
+            request_id: Some(id), tools: 0, tool_decision: None, ..
+        } if id == request_id)
+        && scheduled_retry_request(branch, marker_index, run_id)
+            .is_some_and(|failed| failed != request_id))
+    .then_some([request.id, completion.id])
+}
+
+fn is_delivered_retry_steering(branch: &[&Record], index: usize, run_id: Uuid) -> bool {
+    let delivered = branch[index];
+    let (Event::User {
+        input_id: Some(id), ..
+    }
+    | Event::UserWithImages {
+        input_id: Some(id), ..
+    }) = delivered.event
+    else {
+        return false;
+    };
+    delivered.run_id == Some(run_id)
+        && id != run_id
+        && branch[..index].iter().rev().any(|record| {
+            let queued = match &record.event {
+                Event::InputQueued { input } => input,
+                Event::InputQueuedWithImages { input } => &input.input,
+                _ => return false,
+            };
+            queued.id == id && queued.kind == InputKind::Steer
         })
-        .map(|record| record.id)
-        .collect()
 }
 
 fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
@@ -10771,29 +10841,29 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
     };
     let run_id = latest_run.run_id?;
     let summary_records = aborted_threshold_summary_records(&branch, run_id);
-    let (index, marker) =
-        branch
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, record)| match &record.event {
-                Event::Run {
-                    state: RunState::Running,
-                    ..
-                } if record.run_id == Some(run_id) => false,
-                Event::ModelRequested { .. } | Event::ModelFinished { .. } => {
-                    !summary_records.contains(&record.id)
-                }
-                Event::Run { .. }
-                | Event::Assistant { .. }
-                | Event::User { .. }
-                | Event::UserWithImages { .. }
-                | Event::Compacted { .. }
-                | Event::ContextEdited { .. }
-                | Event::Checkout { .. } => true,
-                Event::SourceEntry { format, .. } => format == crate::journal::RETRY_SCHEDULED,
-                _ => false,
-            })?;
+    let (index, marker) = branch
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, record)| match &record.event {
+            Event::Run {
+                state: RunState::Running,
+                ..
+            } if record.run_id == Some(run_id) => false,
+            Event::ModelRequested { .. } | Event::ModelFinished { .. } => {
+                !summary_records.contains(&record.id)
+            }
+            Event::User { .. } | Event::UserWithImages { .. } => {
+                !is_delivered_retry_steering(&branch, *index, run_id)
+            }
+            Event::Run { .. }
+            | Event::Assistant { .. }
+            | Event::Compacted { .. }
+            | Event::ContextEdited { .. }
+            | Event::Checkout { .. } => true,
+            Event::SourceEntry { format, .. } => format == crate::journal::RETRY_SCHEDULED,
+            _ => false,
+        })?;
     let request_id = scheduled_retry_request(&branch, index, run_id)?;
     // A checkout can expose a retry that was dispatched or whose run ended
     // on another branch of this journal.
