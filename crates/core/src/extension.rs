@@ -1469,6 +1469,11 @@ pub trait Extension: Send + Sync {
 
     fn id(&self) -> &str;
 
+    /// Declare selectable virtual models when this native extension is registered.
+    fn virtual_models(&self) -> Vec<crate::VirtualModel> {
+        Vec::new()
+    }
+
     fn dependencies(&self) -> &[&str] {
         &[]
     }
@@ -2424,6 +2429,7 @@ pub struct Registry {
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
     branch_models: Arc<RwLock<BranchModels>>,
+    pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) host_system_prompt: Option<Arc<crate::journal::HostSystemPrompt>>,
@@ -2447,6 +2453,8 @@ impl Registry {
     pub(crate) fn prepare_session_reload(&mut self, current: &Self) {
         self.branch_models = current.branch_models.clone();
         self.branch_reservations = current.branch_reservations.clone();
+        self.virtual_models.catalog = current.virtual_models.catalog.clone();
+        self.virtual_models.thinking = current.virtual_models.thinking.clone();
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
@@ -2789,6 +2797,10 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        let virtual_client = self
+            .virtual_models
+            .get(provider, name)
+            .map(|client| -> Arc<dyn crate::Model> { client.clone() });
         let key = (Some(session_id), Some(provider.to_owned()), name.to_owned());
         let reservation_key = (session_id, provider.to_owned(), name.to_owned());
         {
@@ -2797,10 +2809,12 @@ impl Registry {
                 .write()
                 .expect("branch reservations");
             let models = self.branch_models.read().expect("branch models");
-            let existing = models.named.get(&key);
+            let existing = virtual_client
+                .as_ref()
+                .or_else(|| models.named.get(&key).map(|(client, _)| client));
             if reservations.contains_key(&reservation_key)
                 || reservations.contains_key(&(session_id, String::new(), String::new()))
-                || existing.is_some_and(|(existing, _)| !Arc::ptr_eq(existing, &model))
+                || existing.is_some_and(|existing| !Arc::ptr_eq(existing, &model))
                 || (require_existing && existing.is_none())
             {
                 return Err(Error::Config(format!(
@@ -2819,7 +2833,7 @@ impl Registry {
             .read()
             .expect("branch reservations");
         let revoked = reservations.get(&_reservation.key) == Some(&true);
-        if !revoked {
+        if !revoked && virtual_client.is_none() {
             self.branch_models
                 .write()
                 .expect("branch models")
@@ -2899,6 +2913,11 @@ impl Registry {
             name.trim().is_empty() || provider.as_ref().is_some_and(|p| p.trim().is_empty())
         }) {
             return Err(Error::Config("provider or model name is empty".into()));
+        }
+        for (provider, name, _) in &bindings {
+            if let Some(provider) = provider {
+                self.ensure_physical_identity(provider, name)?;
+            }
         }
         let session_id = reservation.key.0;
         if let Some((provider, name, client)) = guarded
@@ -3004,6 +3023,13 @@ impl Registry {
         Ok((result, revoked))
     }
 
+    fn ensure_physical_identity(&self, provider: &str, name: &str) -> Result<()> {
+        if self.virtual_models.get(provider, name).is_some() {
+            return Err(Error::Config(format!("duplicate model {provider}/{name}")));
+        }
+        Ok(())
+    }
+
     /// Register a session-specific provider client and its effective run limits.
     pub fn register_session_provider_model_with_limits(
         &self,
@@ -3016,6 +3042,7 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        self.ensure_physical_identity(provider, name)?;
         let reservations = self
             .branch_reservations
             .read()
@@ -3041,6 +3068,11 @@ impl Registry {
         provider: &str,
         name: &str,
     ) -> Option<(Arc<dyn crate::Model>, Option<crate::Limits>)> {
+        // Older registry snapshots can still update the shared physical map.
+        // A virtual declaration is authoritative in the current snapshot.
+        if let Some(model) = self.virtual_models.get(provider, name) {
+            return Some((model.clone(), None));
+        }
         self.branch_models
             .read()
             .expect("branch models")
@@ -3867,6 +3899,7 @@ impl Registry {
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
             branch_models: self.branch_models.clone(),
+            virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
             classifier: None,
             host_system_prompt: None,
@@ -3901,6 +3934,7 @@ impl Registry {
             )));
         }
         self.extensions.remove(index);
+        self.virtual_models.remove(id);
         self.tools.retain(|_, tool| tool.owner != id);
         if let Some(active) = &mut self.active {
             active.retain(|name| self.tools.contains_key(name));
@@ -3929,6 +3963,7 @@ impl Registry {
         };
         let mut candidate = self.clone();
         candidate.extensions.remove(index);
+        candidate.virtual_models.remove(extension.id());
         if candidate
             .registered_mcp_servers()
             .iter()
@@ -3954,6 +3989,7 @@ impl Registry {
     /// Remove an extension and its declarations. The caller owns its shutdown.
     pub fn unregister(&mut self, id: &str) {
         self.extensions.retain(|extension| extension.id() != id);
+        self.virtual_models.remove(id);
         self.tools.retain(|_, tool| tool.owner != id);
         if let Some(active) = &mut self.active {
             active.retain(|name| self.tools.contains_key(name));
@@ -4035,6 +4071,10 @@ impl Registry {
                 }),
             );
         }
+        let mut virtual_models = self.virtual_models.clone();
+        for model in extension.virtual_models() {
+            virtual_models.register(id, model)?;
+        }
         if !self.omit_mcp_declarations {
             let servers = extension.mcp_server_declarations();
             if !servers.is_empty() {
@@ -4050,6 +4090,7 @@ impl Registry {
             }
         }
         self.tools.extend(tools);
+        self.virtual_models = virtual_models;
         self.extensions.push(extension);
         Ok(())
     }

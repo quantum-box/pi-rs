@@ -39,6 +39,7 @@ mod tool_transcript;
 mod types;
 mod ui;
 mod ui_prompt;
+mod virtual_model;
 
 pub use agent::*;
 pub use autocomplete::*;
@@ -106,3 +107,7 @@ pub use tool_transcript::{
 pub use types::*;
 pub use ui::*;
 pub use ui_prompt::{UiPromptKind, UiPromptReason};
+pub use virtual_model::{
+    FailedModelRoute, ModelRoute, ModelRouteReason, ModelRouteRequest, ModelRouteTarget,
+    VirtualModel, VirtualModelInfo, VirtualModelRouter,
+};
