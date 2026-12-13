@@ -7418,8 +7418,8 @@ final model's confirmed template settings. Unknown models on the same router
 receive no auto-detected thinking kwargs. Native discovery caps the template
 probe batch at two seconds and still publishes available
 model metadata when a probe fails or exceeds the time limit. Read-only
-refreshes retain the last known
-capability in memory for the same router, resolved credential, and model, with
+refreshes retain the last known capability in memory for the same router,
+resolved credential, and model, with
 the matching shared snapshot as a fallback. If the model list request fails,
 the matching in-memory catalog remains available. A newer matching shared
 snapshot takes precedence. A successful plain-template probe clears thinking
@@ -7432,7 +7432,39 @@ refreshing the selected router and reports the effective level back to the TUI.
 Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
-Interactive router management remains separate.
+
+#### Interactive router management
+
+`/llama` appears in command completion as `Manage llama.cpp router models`.
+It opens a searchable picker for the router configured through
+`LLAMA_BASE_URL` or the saved llama.cpp entry in `auth.json`. The picker uses
+the configured prefix and bound bearer credential when present. Loaded and
+sleeping models appear first, followed by other states in source rank and ID
+order. The list includes unloaded and failed entries with the same preset,
+models-directory and Hugging Face cache labels as chat discovery.
+
+Selecting an unloaded row offers to load it. Selecting a loaded or sleeping
+row offers to unload it. Confirmation sends a single `POST /models/load` or
+`POST /models/unload` with the selected model ID. The router may evict models
+under its configured capacity or memory limits when loading the selected
+model. Workbench sends unload requests only for the explicitly confirmed model.
+
+A load completes when the catalog reports `loaded`, or when the selected
+model is absent from the catalog and its latest router status event reports
+`loaded`. An unload completes when the model is absent or `unloaded`.
+`--model-timeout-secs` bounds the change request and status polling together.
+The picker reports a timeout and refreshes the catalog. The router can still
+finish an accepted operation. Router failure status and exit codes appear in
+the picker. **Refresh status** and **Retry** fetch a fresh catalog. Escape
+before confirmation returns to the catalog. During a request it stops
+waiting locally. The native picker keeps its refresh, retry, and stop
+controls independent of the selected chat model.
+
+Like Pi, the explicit command can contact the router in offline mode.
+Plain HTTP loopback requests connect directly. HTTPS requests use the
+configured proxy settings. Redirects are disabled.
+
+[llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and
