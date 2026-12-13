@@ -3838,9 +3838,10 @@ impl AgentSession {
             name,
             thinking: None,
         })
+        .map(|_| ())
     }
 
-    fn apply_model_selection(&mut self, selection: &ModelSelection) -> Result<()> {
+    fn apply_model_selection(&mut self, selection: &ModelSelection) -> Result<String> {
         self.ensure_open()?;
         if selection.name.trim().is_empty()
             || selection
@@ -3862,7 +3863,7 @@ impl AgentSession {
         journal: &mut Session,
         selection: &ModelSelection,
         thinking_only: bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let ModelSelection {
             client,
             provider,
@@ -3953,7 +3954,7 @@ impl AgentSession {
                 let _ = sender.send(ThinkingLevelChanged { level });
             }
         }
-        Ok(())
+        Ok(previous_level)
     }
 
     /// Set the model and await selection hooks after the journal is committed.
@@ -4261,28 +4262,25 @@ impl AgentSession {
             .await?;
         // A cycle that supplied the startup fallback has already committed
         // both the model and the effective thinking level.
-        let needs_commit = fallback_previous.is_none() || selection.thinking.is_none();
         let (previous_provider, previous_name, previous_level) = match fallback_previous {
-            Some(previous) => previous,
+            Some(previous) => {
+                if selection.thinking.is_none() {
+                    self.apply_model_selection(&selection)?;
+                }
+                previous
+            }
             None => {
-                let journal = self
-                    .session
-                    .try_lock()
-                    .map_err(|_| Error::Session("session journal is in use".into()))?;
-                let selection = journal.model_identity_at(journal.head());
-                let (previous_provider, previous_level) = selection
-                    .map(|(provider, _, level)| (provider, level))
-                    .unwrap_or_default();
-                (
-                    previous_provider,
-                    self.model_name.clone(),
-                    previous_level.unwrap_or_else(|| "off".into()),
-                )
+                let previous_provider = {
+                    let journal = self.journal()?;
+                    journal
+                        .model_identity_at(journal.head())
+                        .and_then(|(provider, _, _)| provider)
+                };
+                let previous_name = self.model_name.clone();
+                let previous_level = self.apply_model_selection(&selection)?;
+                (previous_provider, previous_name, previous_level)
             }
         };
-        if needs_commit {
-            self.apply_model_selection(&selection)?;
-        }
         let level = selection.thinking.as_deref().unwrap_or("off");
         if previous_level != level {
             self.notify_selection_event(crate::LifecycleEvent::ThinkingLevelSelect {
@@ -5364,7 +5362,7 @@ impl AgentSession {
                 .is_some_and(|client| Arc::ptr_eq(&client, &self.model));
         let current =
             selected.or_else(|| missing_legacy.then(|| (None, self.model_name.clone(), None)));
-        if let Some((provider, name, level)) = current {
+        if let Some((provider, name, _)) = current {
             if !missing_legacy
                 && selected_branch_client(
                     &self.registry,
@@ -5377,8 +5375,8 @@ impl AgentSession {
             {
                 self.restore_branch_model(&journal, provider.as_deref(), name)?;
             } else if let Some(selection) = fallback {
-                self.commit_model_selection(&mut journal, selection, false)?;
-                replaced = Some((provider, name, level.unwrap_or_else(|| "off".into())));
+                let previous_level = self.commit_model_selection(&mut journal, selection, false)?;
+                replaced = Some((provider, name, previous_level));
             } else if !missing_legacy {
                 self.restore_branch_model(&journal, provider.as_deref(), name)?;
             } else {
