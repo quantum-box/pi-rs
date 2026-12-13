@@ -107,6 +107,16 @@ fn mcp_sign_out_with_a_credential_store_error_leaves_the_server_disconnected() {
 }
 
 #[test]
+fn mcp_sign_out_uses_the_last_sent_token_without_refreshing() {
+    run_fixture("stalled-recheck-sign-out-expiring");
+}
+
+#[test]
+fn mcp_sign_out_preserves_a_login_saved_during_session_cleanup() {
+    run_fixture("stalled-recheck-sign-out-concurrent-login");
+}
+
+#[test]
 fn mcp_invalid_tool_search_does_not_wait_for_pending_discovery() {
     run_fixture("invalid-search");
 }

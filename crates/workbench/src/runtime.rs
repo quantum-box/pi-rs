@@ -932,14 +932,15 @@ impl Runtime {
         )?;
         let catalog = self.catalog.clone();
         let _mutation = catalog.refresh.lock().await;
-        let connected_oauth = catalog
+        let generation = catalog
             .current_servers(&self.registry)
             .iter()
-            .any(|server| server.server_name == name && server.uses_oauth());
-        let url = config
+            .find(|server| server.server_name == name)
+            .and_then(|server| server.oauth_generation());
+        let (url, generation) = config
             .url
             .as_deref()
-            .filter(|_| connected_oauth)
+            .zip(generation)
             .ok_or_else(|| {
                 pi_rs::Error::Config("MCP server has no active OAuth connection".into())
             })?;
@@ -954,19 +955,19 @@ impl Runtime {
             let server = disconnect.old.take();
             self.apply_mcp_disconnect(&catalog, disconnect);
             if let Some(server) = server {
-                // HTTP session deletion can still need the stored OAuth token.
                 server.close().await;
             }
         }
-        pi_rs_workbench::mcp_auth::logout(name, url).await?;
-        self.mcp_auth_required.insert(
-            name.into(),
-            pending.unwrap_or_else(|| mcp_config::PendingSignIn {
-                name: name.into(),
-                config: config.clone(),
-                challenge: None,
-            }),
-        );
+        if pi_rs_workbench::mcp_auth::logout_generation(name, url, generation).await? {
+            self.mcp_auth_required.insert(
+                name.into(),
+                pending.unwrap_or_else(|| mcp_config::PendingSignIn {
+                    name: name.into(),
+                    config: config.clone(),
+                    challenge: None,
+                }),
+            );
+        }
         Ok(())
     }
 

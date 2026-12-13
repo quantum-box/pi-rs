@@ -4589,7 +4589,10 @@ starts discovery, dynamic client registration and a browser-based PKCE flow
 with a loopback callback. `--client-id` selects a pre-registered public client,
 and repeated `--scope` options select scopes. Pass `--local` to log in to a
 project-scoped definition.
-`pi mcp logout NAME` removes the saved credentials.
+`pi mcp logout NAME` removes the saved credentials. In the interactive MCP
+manager, sign-out attempts HTTP session deletion with the last token sent on
+that connection and clears the saved grant only if its generation still matches
+the connection.
 
 Login publishes a single credential file using a synced temporary file and
 atomic replacement inside the user agent directory. A process interrupted

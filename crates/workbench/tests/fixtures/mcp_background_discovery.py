@@ -872,18 +872,29 @@ def check_startup_auth_notice(cli):
                     worker.reader.join()
 
 
-def check_stalled_catalog_recheck(cli, sign_out, logout_failure=False):
+def check_stalled_catalog_recheck(cli, scenario):
+    sign_out = scenario != "stalled-recheck-call"
+    logout_failure = scenario == "stalled-recheck-sign-out-failure"
+    expiring = scenario == "stalled-recheck-sign-out-expiring"
+    concurrent_login = scenario == "stalled-recheck-sign-out-concurrent-login"
     closed = threading.Event()
     called = threading.Event()
     deleting = threading.Event()
     release_delete = threading.Event()
     deleted = threading.Event()
+    refreshing = threading.Event()
+    release_refresh = threading.Event()
     initialize_count = 0
     list_count = 0
     tool = "mcp__fixture__hello"
     greeting = "published MCP tool result"
     session_id = "fixture-session"
     access_token = "fixture-token"
+
+    def publish_credentials(envelope):
+        staged = credentials.with_suffix(".tmp")
+        staged.write_text(json.dumps(envelope))
+        staged.replace(credentials)
 
     class Mcp(http.server.BaseHTTPRequestHandler):
         def reply(self, status, result=None, session=None):
@@ -929,6 +940,10 @@ def check_stalled_catalog_recheck(cli, sign_out, logout_failure=False):
 
         def do_POST(self):
             nonlocal initialize_count, list_count
+            if self.path == "/token" and expiring:
+                refreshing.set()
+                release_refresh.wait(10)
+                return
             assert self.path == "/mcp", self.path
             if sign_out:
                 assert self.headers.get("Authorization") == f"Bearer {access_token}"
@@ -988,7 +1003,7 @@ def check_stalled_catalog_recheck(cli, sign_out, logout_failure=False):
             ).encode()).hexdigest()
             credentials = root / "mcp-auth" / f"{digest}.json"
             credentials.parent.mkdir()
-            credentials.write_text(json.dumps({
+            envelope = {
                 "generation": "113affda-52b0-4d61-9511-ff673910c778",
                 "credentials": {
                     "client_id": "fixture-client",
@@ -998,7 +1013,8 @@ def check_stalled_catalog_recheck(cli, sign_out, logout_failure=False):
                     "redirect_uri": "http://127.0.0.1:1/callback",
                     "auth_server_metadata_url": base + "/metadata",
                 },
-            }))
+            }
+            publish_credentials(envelope)
 
         thread = threading.Thread(target=mcp.serve_forever, daemon=True)
         thread.start()
@@ -1030,21 +1046,49 @@ def check_stalled_catalog_recheck(cli, sign_out, logout_failure=False):
                             worker.reply(worker.dialog("MCP servers"), "fixture")
                             title = "MCP server · fixture"
                             connected = worker.dialog(title)
+                            if expiring:
+                                # The stored rotation was never sent on this session.
+                                grant = envelope["credentials"]
+                                grant["token_received_at"] = int(time.time())
+                                grant["token_response"].update(
+                                    access_token="fixture-unsent-token",
+                                    expires_in=20,
+                                    refresh_token="fixture-refresh",
+                                )
+                                publish_credentials(envelope)
                             worker.reply(connected, "sign-out")
                             try:
-                                assert deleting.wait(3), "no authenticated DELETE for the MCP session"
+                                assert deleting.wait(3), (
+                                    "sign-out tried to refresh the access token"
+                                    if refreshing.is_set()
+                                    else "no authenticated DELETE for the MCP session"
+                                )
                                 worker.assert_dialog_stays_open(connected)
                                 assert credentials.is_file()
+                                if concurrent_login:
+                                    # Publish a new login from the fixture process while the
+                                    # worker still waits for the DELETE response.
+                                    envelope["generation"] = "da912b3a-ad98-449d-86fb-89c67f117abb"
+                                    envelope["credentials"]["token_response"]["access_token"] = (
+                                        "fixture-new-login-token"
+                                    )
+                                    publish_credentials(envelope)
                             finally:
                                 release_delete.set()
                             detail = worker.dialog(title)
                             assert deleted.is_set(), "the fixture did not accept session deletion"
+                            assert not refreshing.is_set(), "sign-out tried to refresh the access token"
                             rendered = json.dumps(detail, ensure_ascii=False)
                             if logout_failure:
                                 assert "MCP update failed" in rendered, detail
                                 assert "Status · disconnected" in rendered, detail
                                 assert '"reconnect"' in rendered and '"sign-out"' not in rendered, detail
                                 assert credentials.is_file()
+                            elif concurrent_login:
+                                assert "Signed out" in rendered, detail
+                                assert "Status · disconnected" in rendered, detail
+                                assert '"reconnect"' in rendered, detail
+                                assert json.loads(credentials.read_text()) == envelope
                             else:
                                 assert "Signed out" in rendered, detail
                                 assert "needs sign-in" in rendered, detail
@@ -1073,6 +1117,7 @@ def check_stalled_catalog_recheck(cli, sign_out, logout_failure=False):
                             process.wait()
                         worker.reader.join()
         finally:
+            release_refresh.set()
             mcp.shutdown()
             thread.join()
 
@@ -1093,12 +1138,14 @@ if __name__ == "__main__":
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):
             check(cli, scenario, "deferred")
-        elif scenario == "stalled-recheck-call":
-            check_stalled_catalog_recheck(cli, sign_out=False)
-        elif scenario in ("stalled-recheck-sign-out", "stalled-recheck-sign-out-failure"):
-            check_stalled_catalog_recheck(
-                cli, sign_out=True, logout_failure=scenario == "stalled-recheck-sign-out-failure",
-            )
+        elif scenario in (
+            "stalled-recheck-call",
+            "stalled-recheck-sign-out",
+            "stalled-recheck-sign-out-failure",
+            "stalled-recheck-sign-out-expiring",
+            "stalled-recheck-sign-out-concurrent-login",
+        ):
+            check_stalled_catalog_recheck(cli, scenario)
         elif scenario == "startup-auth-notice":
             check_startup_auth_notice(cli)
         elif scenario == "delayed-first-prompt":

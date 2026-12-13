@@ -1225,7 +1225,12 @@ impl McpExtension {
 
     /// Whether the running HTTP connection uses saved MCP OAuth credentials.
     pub fn uses_oauth(&self) -> bool {
-        self.connection.identity().oauth_generation.is_some()
+        self.oauth_generation().is_some()
+    }
+
+    /// The saved OAuth login generation bound to this connection.
+    pub fn oauth_generation(&self) -> Option<Uuid> {
+        self.connection.identity().oauth_generation
     }
 
     /// Whether the server advertised the resources capability at discovery.

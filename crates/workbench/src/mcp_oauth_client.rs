@@ -33,6 +33,7 @@ pub struct SafeAuthClient {
 pub(crate) struct DispatchState {
     pub(crate) closed: bool,
     pub(crate) cancellation: Option<pi_rs::CancellationToken>,
+    last_token: Option<String>,
     #[cfg(test)]
     before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -78,7 +79,8 @@ impl SafeAuthClient {
         } else {
             None
         };
-        dispatch(&self.dispatch_state, lease, call(token)).await
+        let future = call(token.clone());
+        dispatch(&self.dispatch_state, lease, token, future).await
     }
     async fn token(&self, force: bool) -> Result<String, AuthError> {
         let client = self.client.clone();
@@ -103,12 +105,13 @@ impl SafeAuthClient {
 async fn dispatch<T>(
     gate: &Mutex<DispatchState>,
     mut lease: Option<std::fs::File>,
+    mut token: Option<String>,
     future: impl std::future::Future<Output = Result<T, HttpError>>,
 ) -> Result<T, HttpError> {
     let mut future = std::pin::pin!(future);
     let committed = std::sync::atomic::AtomicBool::new(false);
     std::future::poll_fn(|cx| {
-        let state = gate.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = gate.lock().unwrap_or_else(|error| error.into_inner());
         let cancelled = || {
             state.closed
                 || state
@@ -139,6 +142,7 @@ async fn dispatch<T>(
             if let Some(hook) = &state.after_commit {
                 hook();
             }
+            state.last_token = token.take();
         }
         let result = future.as_mut().poll(cx);
         // A later login or logout may proceed once the HTTP operation starts.
@@ -278,19 +282,22 @@ impl StreamableHttpClient for SafeAuthClient {
         &self,
         uri: Arc<str>,
         session_id: Arc<str>,
-        token: Option<String>,
+        _token: Option<String>,
         headers: Headers,
     ) -> Result<(), HttpError> {
         self.check_endpoint(&uri)?;
-        self.call(token, |token| {
-            self.client.http_client.delete_session(
-                uri.clone(),
-                session_id.clone(),
-                token,
-                headers.clone(),
-            )
-        })
-        .await
+        // This session can be closed with its last dispatched token even if
+        // another login has replaced the credentials in the store.
+        let token = self
+            .dispatch_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_token
+            .clone();
+        self.client
+            .http_client
+            .delete_session(uri, session_id, token, headers)
+            .await
     }
 }
 
@@ -354,7 +361,7 @@ mod tests {
                     .enable_all()
                     .build()
                     .unwrap();
-                runtime.block_on(dispatch(&gate, None, async move {
+                runtime.block_on(dispatch(&gate, None, None, async move {
                     worker_polls.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 }))
