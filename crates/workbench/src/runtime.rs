@@ -1479,7 +1479,7 @@ impl McpStartups {
                         &name,
                         &attempt.config,
                         &error,
-                        Some(attempt.namespace),
+                        Some(attempt.namespace.clone()),
                         attempt.reconnecting,
                     );
                     self.failed.insert(name, failure);
@@ -1736,6 +1736,87 @@ impl LiveMcpCatalog {
         Ok(Some(prepared.update))
     }
 
+    // Called under the refresh mutex. Check both the exact attempt and the
+    // declaration before using the normal catalog publication path.
+    fn publish_tool_namespace(
+        &self,
+        current: &Registry,
+        namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
+        let previous = self.snapshot();
+        let declarations = self.declared_configs(current);
+        let publish = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .pending
+            .iter()
+            .any(|(name, attempt)| {
+                attempt.namespace == *namespace
+                    && previous.declarations.get(name) == declarations.get(name)
+            });
+        if publish {
+            self.publish_ready_startups(current, &previous, Some(namespace))
+                .map_err(|error| error.to_string())?;
+        }
+        self.published_tool_namespace(current, namespace)
+    }
+
+    fn published_tool_namespace(
+        &self,
+        current: &Registry,
+        namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
+        let declarations = self.declared_configs(current);
+        let catalog = self.snapshot();
+        let server = catalog.servers.into_iter().find(|server| {
+            server.startup_namespace() == Some(namespace)
+                && !server.is_retired()
+                && catalog.declarations.get(&server.server_name)
+                    == declarations.get(&server.server_name)
+        });
+        if let Some(server) = server {
+            let mut registry = current.clone();
+            // Late tools are added to this child registry for programmatic use.
+            registry
+                .set_active_tools(
+                    current
+                        .active_tool_specs()
+                        .into_iter()
+                        .map(|tool| tool.name),
+                )
+                .map_err(|error| error.to_string())?;
+            registry
+                .register(server.clone())
+                .map_err(|error| error.to_string())?;
+            let selection = super::tool_selection::Selection::new(&self.args)
+                .map_err(|error| error.to_string())?;
+            registry.retain_tools(|tool| {
+                current.has_tool(&tool.name) || selection.callable(&tool.name)
+            });
+            return Ok(Some(ResolvedToolNamespace {
+                registry,
+                extension_id: server.id().to_owned(),
+            }));
+        }
+        if let Some(failure) = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .failed
+            .values()
+            .find(|failure| failure.namespace.as_ref() == Some(namespace))
+        {
+            let status = if failure.sign_in.is_some() {
+                "needs a sign-in"
+            } else {
+                "failed to connect"
+            };
+            return Err(format!("{} {status}", namespace.name));
+        }
+        Ok(None)
+    }
+
     fn snapshot(&self) -> McpCatalogState {
         self.state.lock().expect("MCP catalog").clone()
     }
@@ -1814,23 +1895,31 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         if caller != "codemode" || !current.tool_resolves_pending_namespaces(caller) {
             return Vec::new();
         }
-        let previous = self.snapshot();
         let declarations = self.declared_configs(current);
-        self.startups
-            .lock()
-            .expect("MCP startups")
-            .pending
-            .iter()
-            .filter(|(name, attempt)| {
-                let exposure = mcp_config::StartupExposure::from_config(&attempt.config);
-                (exposure.codemode || exposure.deferred)
-                    && previous
-                        .declarations
-                        .get(*name)
-                        .is_none_or(|old| declarations.get(*name) == Some(old))
-            })
-            .map(|(_, attempt)| attempt.namespace.clone())
-            .collect()
+        let startups = self.startups.lock().expect("MCP startups");
+        let catalog = self.snapshot();
+        let pending = startups.pending.iter().filter_map(|(name, attempt)| {
+            let exposure = mcp_config::StartupExposure::from_config(&attempt.config);
+            // Direct-only servers do not get a connecting namespace, but a
+            // finished attempt may have arrived since the model request.
+            ((exposure.codemode
+                || exposure.deferred
+                || (exposure.direct && attempt.result().is_some()))
+                && catalog.declarations.get(name) == declarations.get(name))
+            .then(|| attempt.namespace.clone())
+        });
+        let published = catalog.servers.iter().filter_map(|server| {
+            let namespace = server.startup_namespace()?;
+            let extension: Arc<dyn Extension> = server.clone();
+            (!server.is_retired()
+                && catalog.declarations.get(&server.server_name)
+                    == declarations.get(&server.server_name)
+                && !current.contains_extension_instance(&extension))
+            .then(|| namespace.clone())
+        });
+        // A previous script in this reply may have published tools after the
+        // dispatch registry was captured. Keep the exact attempt callable.
+        pending.chain(published).collect()
     }
 
     fn ready_tool_namespace(
@@ -1838,50 +1927,12 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         current: &Registry,
         namespace: &PendingToolNamespace,
     ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
-        let server = self
-            .current_servers(current)
-            .into_iter()
-            .find(|server| server.startup_namespace() == Some(namespace));
-        if let Some(server) = server {
-            let mut registry = current.clone();
-            // Late tools are added to this child registry for programmatic use.
-            registry
-                .set_active_tools(
-                    current
-                        .active_tool_specs()
-                        .into_iter()
-                        .map(|tool| tool.name),
-                )
-                .map_err(|error| error.to_string())?;
-            registry
-                .register(server.clone())
-                .map_err(|error| error.to_string())?;
-            let selection = super::tool_selection::Selection::new(&self.args)
-                .map_err(|error| error.to_string())?;
-            registry.retain_tools(|tool| {
-                current.has_tool(&tool.name) || selection.callable(&tool.name)
-            });
-            return Ok(Some(ResolvedToolNamespace {
-                registry,
-                extension_id: server.id().to_owned(),
-            }));
+        // A catalog lookup must never wait for a connection or a refresh.
+        if let Ok(_refresh) = self.refresh.try_lock() {
+            self.publish_tool_namespace(current, namespace)
+        } else {
+            self.published_tool_namespace(current, namespace)
         }
-        if let Some(failure) = self
-            .startups
-            .lock()
-            .expect("MCP startups")
-            .failed
-            .values()
-            .find(|failure| failure.namespace.as_ref() == Some(namespace))
-        {
-            let status = if failure.sign_in.is_some() {
-                "needs a sign-in"
-            } else {
-                "failed to connect"
-            };
-            return Err(format!("{} {status}", namespace.name));
-        }
-        Ok(None)
     }
 
     async fn wait_for_tool_namespace(
@@ -1893,18 +1944,15 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
             return Ok(resolved);
         }
         let readiness = {
-            let previous = self.snapshot();
             let declarations = self.declared_configs(current);
             let startups = self.startups.lock().expect("MCP startups");
+            let previous = self.snapshot();
             startups
                 .pending
                 .iter()
                 .find(|(name, attempt)| {
                     attempt.namespace == *namespace
-                        && previous
-                            .declarations
-                            .get(*name)
-                            .is_none_or(|old| declarations.get(*name) == Some(old))
+                        && previous.declarations.get(*name) == declarations.get(*name)
                 })
                 .map(|(_, attempt)| attempt.readiness())
         };
@@ -1912,28 +1960,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
             readiness.await;
         }
         let _refresh = self.refresh.lock().await;
-        let previous = self.snapshot();
-        // Recheck ownership under the publication lock. A different attempt
-        // with the same spelling must never be adopted for this script.
-        let declarations = self.declared_configs(current);
-        let publish = self
-            .startups
-            .lock()
-            .expect("MCP startups")
-            .pending
-            .iter()
-            .any(|(name, attempt)| {
-                attempt.namespace == *namespace
-                    && previous
-                        .declarations
-                        .get(name)
-                        .is_none_or(|old| declarations.get(name) == Some(old))
-            });
-        if publish {
-            self.publish_ready_startups(current, &previous, Some(namespace))
-                .map_err(|error| error.to_string())?;
-        }
-        self.ready_tool_namespace(current, namespace)?
+        self.publish_tool_namespace(current, namespace)?
             .ok_or_else(|| format!("{} is no longer available for this attempt", namespace.name))
     }
 
@@ -2497,6 +2524,7 @@ async fn configure_after(
                     (
                         pending.name.clone(),
                         FailedMcpStartup {
+                            namespace: None,
                             reconnecting: false,
                             exposure: mcp_config::StartupExposure::from_config(&pending.config),
                             sign_in: Some(pending.clone()),

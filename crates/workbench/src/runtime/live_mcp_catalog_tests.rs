@@ -159,6 +159,15 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(updated.has_tool("mcp__sample__old"));
         let old_connection = catalog.servers()[0].clone();
+        let old_namespace = old_connection.startup_namespace().unwrap().clone();
+        assert!(
+            catalog
+                .ready_tool_namespace(&registry, &old_namespace)
+                .unwrap()
+                .unwrap()
+                .registry
+                .has_tool("mcp__sample__shared")
+        );
         assert!(updated.has_tool("mcp__sample__shared"));
         let reused = catalog.refresh(&updated).await.unwrap().unwrap();
         assert!(reused.registry.has_tool("mcp__sample__old"));
@@ -204,6 +213,20 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         assert!(updated.has_tool("mcp__sample__new"));
         assert!(updated.has_tool("mcp__sample__shared"));
         assert!(old_connection.is_retired());
+        assert!(
+            catalog
+                .ready_tool_namespace(&registry, &old_namespace)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            catalog
+                .wait_for_tool_namespace(&registry, &old_namespace)
+                .await
+                .err()
+                .unwrap()
+                .contains("no longer available")
+        );
 
         assert!(updated.unregister_mcp_server("fixture-owner", "sample"));
         let removed = catalog.refresh(&updated).await.unwrap().unwrap();
@@ -331,7 +354,7 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
 }
 
 #[tokio::test]
-async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() {
+async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script() {
     use pi_rs::{
         Decision, ExtensionState, LifecycleEvent, Message, ModelEvent, ModelRequest, ModelStream,
         Outcome, RegistryRefresher as _, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost,
@@ -408,7 +431,10 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
                     parent_tool_call_id,
                     ..
                 } if tool_name == REMOTE && parent_tool_call_id.is_some() => {
-                    assert_eq!(parent_tool_call_id.as_deref(), Some("script"));
+                    assert!(matches!(
+                        parent_tool_call_id.as_deref(),
+                        Some("script" | "again")
+                    ));
                     self.lifecycle.lock().unwrap().push("start");
                 }
                 LifecycleEvent::ToolExecutionEnd {
@@ -416,7 +442,10 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
                     parent_tool_call_id,
                     ..
                 } if tool_name == REMOTE && parent_tool_call_id.is_some() => {
-                    assert_eq!(parent_tool_call_id.as_deref(), Some("script"));
+                    assert!(matches!(
+                        parent_tool_call_id.as_deref(),
+                        Some("script" | "again")
+                    ));
                     self.lifecycle.lock().unwrap().push("end");
                 }
                 _ => {}
@@ -471,6 +500,18 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
                 .iter()
                 .find(|namespace| namespace.name == "mcp__blocked")
                 .unwrap();
+            if args["again"] == true {
+                let ready = host.ready_tool_namespace(target).unwrap().unwrap();
+                assert_eq!(ready.tools.len(), 1);
+                assert_eq!(ready.tools[0].name, REMOTE);
+                assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+                assert_eq!(
+                    host.call_pending_tool(target, "shared", json!({}), context.cancellation)
+                        .await,
+                    Outcome::Succeeded("transformed".into())
+                );
+                return Outcome::Succeeded("reused".into());
+            }
             assert!(host.ready_tool_namespace(target).unwrap().is_none());
             let (catalog, result, ()) = tokio::join!(
                 host.wait_for_tool_namespace(target, context.cancellation.clone()),
@@ -529,19 +570,27 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
                 )
             }) {
                 assert!(request.messages.iter().any(|message| matches!(
+                    message, Message::Tool { call_id, content, is_error: false, .. }
+                        if call_id == "again" && content == "reused"
+                )));
+                assert!(request.messages.iter().any(|message| matches!(
                     message, Message::Tool { call_id, content, is_error: true, .. }
                         if call_id == "guessed" && content.contains("not registered or advertised")
                 )));
                 events.push(Ok(ModelEvent::Text("done".into())));
                 vec![]
             } else {
-                [("script", "codemode"), ("guessed", REMOTE)]
-                    .map(|(id, name)| ToolCall {
-                        id: id.into(),
-                        name: name.into(),
-                        arguments: "{}".into(),
-                    })
-                    .to_vec()
+                [
+                    ("script", "codemode", json!({})),
+                    ("again", "codemode", json!({"again":true})),
+                    ("guessed", REMOTE, json!({})),
+                ]
+                .map(|(id, name, arguments)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                })
+                .to_vec()
             };
             events.push(Ok(ModelEvent::Complete { calls, usage: None }));
             Ok(Box::pin(futures_util::stream::iter(events)))
@@ -622,9 +671,12 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
         );
         assert_eq!(
             *fixture.lifecycle.lock().unwrap(),
-            ["start", "end", "start", "end"]
+            ["start", "end", "start", "end", "start", "end"]
         );
-        assert_eq!(*requests.lock().unwrap(), ["/gone", "/gone:call"]);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["/gone", "/gone:call", "/gone:call"]
+        );
         let update = catalog.refresh(&registry).await.unwrap().unwrap();
         assert!(update.registry.has_tool(REMOTE));
         assert!(!update.registry.has_tool("mcp__slow_docs__gone"));
@@ -650,6 +702,149 @@ async fn codemode_pending_mcp_dispatches_only_the_named_attempt_through_hooks() 
     let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
     peer.abort();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_servers() {
+    use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    struct FixtureModel {
+        catalog: Arc<LiveMcpCatalog>,
+        release: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let release = self.release.lock().unwrap().take();
+            let events = if let Some(release) = release {
+                // The startup completes during the model request. At script
+                // entry it still has no tools in the dispatch registry.
+                assert!(
+                    !request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == "mcp__docs__shared")
+                );
+                let ready = self.catalog.startups.lock().unwrap().pending["docs"].readiness();
+                release.send(()).unwrap();
+                ready.await;
+                vec![Ok(ModelEvent::Complete {
+                    calls: vec![ToolCall {
+                        id: "search".into(),
+                        name: "codemode".into(),
+                        arguments: json!({"code":r#"
+                            const found = await searchTools("shared");
+                            if (!found.some(tool => tool.name === "mcp__docs__shared")) throw Error(JSON.stringify(found));
+                            const apiText = await api("mcp__docs");
+                            if (!apiText.includes("mcp__docs__shared") || apiText.includes("mcp__docs__excluded")) throw Error(apiText);
+                            text("found ready docs");
+                        "#}).to_string(),
+                    }],
+                    usage: None,
+                })]
+            } else {
+                assert!(
+                    request.messages.iter().any(|message| matches!(
+                        message, Message::Tool { call_id, content, is_error: false, .. }
+                            if call_id == "search" && content.contains("found ready docs")
+                    )),
+                    "{:?}",
+                    request.messages.last()
+                );
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--tools",
+        "+codemode",
+        "--exclude-tools",
+        "mcp__docs__excluded",
+    ])
+    .unwrap();
+    args.workspace = workspace.path().into();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/excluded", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(json!({
+        "url":url, "oauth":false, "exposure":"codemode"
+    }))
+    .unwrap();
+    let (release, gate) = oneshot::channel();
+    let target = mcp_config::BackgroundDiscovery::spawn("docs".into(), config.clone(), false, {
+        let args = args.clone();
+        let config = config.clone();
+        async move {
+            gate.await.unwrap();
+            mcp_config::connect(&args, "docs", &config).await
+        }
+    });
+    let blocked = mcp_config::BackgroundDiscovery::spawn(
+        "blocked".into(),
+        config,
+        false,
+        std::future::pending(),
+    );
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Mutex::new(McpStartups {
+            pending: [("docs".into(), target), ("blocked".into(), blocked)].into(),
+            ..McpStartups::default()
+        }),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+    let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
+    registry.set_refresher(catalog.clone());
+    let mut session = SessionBuilder::new(
+        Arc::new(FixtureModel {
+            catalog: catalog.clone(),
+            release: Mutex::new(Some(release)),
+        }),
+        "fixture",
+    )
+    .registry(registry)
+    .system_prompt(system_prompt)
+    .in_memory()
+    .unwrap();
+    let result =
+        tokio::time::timeout(Duration::from_secs(8), session.prompt("Search ready tools")).await;
+    assert_eq!(
+        catalog.startups.lock().unwrap().status("blocked"),
+        Some("connecting")
+    );
+    catalog.close().await;
+    peer.abort();
+    assert_eq!(result.unwrap().unwrap(), "done");
 }
 
 #[tokio::test(start_paused = true)]

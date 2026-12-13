@@ -38,6 +38,16 @@ fn codemode_tool_alias_waits_only_for_its_mcp_server() {
 }
 
 #[test]
+fn codemode_sees_tools_that_arrived_during_the_first_model_request() {
+    run_fixture("codemode-arrived");
+}
+
+#[test]
+fn codemode_can_call_a_tool_discovered_by_an_earlier_script_in_the_same_turn() {
+    run_fixture("codemode-next-script");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_late_publication() {
     run_fixture("foreground-deadline");
 }

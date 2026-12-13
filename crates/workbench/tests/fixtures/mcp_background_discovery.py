@@ -106,7 +106,7 @@ def tool_calls(calls):
 
 
 @contextmanager
-def model_fixture(root, calls=(), stdio_gates=()):
+def model_fixture(root, calls=(), stdio_gates=(), release_before_reply=None):
     requests = []
     first_request = threading.Event()
     first_reply = threading.Event()
@@ -132,6 +132,9 @@ def model_fixture(root, calls=(), stdio_gates=()):
                 first_request.set()
                 for gate in stdio_gates:
                     wait_for(gate, 6)
+                if release_before_reply is not None:
+                    (release_before_reply / "release").write_text("requested from model")
+                    wait_for(release_before_reply / "listed", 6)
             else:
                 second_request.set()
             events = tool_calls(calls) if first and calls else [
@@ -213,13 +216,29 @@ def assert_stopped(pid, deadline):
 def check_codemode_pending(cli, scenario):
     named = {
         "codemode-named-api": ('api("mcp__docs")', "result", "mcp__docs__hello"),
+        "codemode-next-script": ('api("mcp__docs")', "result", "mcp__docs__hello"),
         "codemode-named-call": ('tools.MCP.Docs.Hello({})', "result.content[0].text", "late MCP greeting"),
     }.get(scenario)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         docs = root / "docs"
         gates = [root / "gated"]
-        if named:
+        arriving = scenario == "codemode-arrived"
+        if arriving:
+            configure(root, extra_servers=[("docs", "list")])
+            gates.append(docs / "gated")
+            # The first model response is held until docs sends tools/list.
+            # A second server is kept blocked throughout both catalog reads.
+            scripts = ['''
+const matches = await searchTools("hello");
+const signatures = await api({query: "hello"});
+if (!matches.some(tool => tool.name === "mcp__docs__hello")) throw Error("missing arrived tool");
+if (!signatures.includes("mcp__docs__hello") || !signatures.includes("still connecting: mcp__slow"))
+    throw Error(signatures);
+return "arrived before the first script";
+''']
+            expected_results = ["arrived before the first script"]
+        elif named:
             configure(root, extra_servers=[("docs", "list")])
             gates.append(docs / "gated")
             operation, returned, expected = named
@@ -234,13 +253,19 @@ const [result] = await Promise.all([
 return {returned};
 ''']
             expected_results = [expected]
+            if scenario == "codemode-next-script":
+                # The two scripts are distinct tool calls in one model response.
+                scripts.append('return (await tools.mcp__docs__hello({})).content[0].text;')
+                expected_results.append("late MCP greeting")
         else:
             configure(root)
             scripts = ['return "calculated " + (38 * 29);', 'return await api({query: "hello"});']
             expected_results = ["calculated 1102", "// not searched, still connecting: mcp__slow"]
         calls = [("codemode", {"code": script}) for script in scripts]
 
-        with model_fixture(root, calls, stdio_gates=gates) as model:
+        with model_fixture(
+            root, calls, stdio_gates=gates, release_before_reply=docs if arriving else None
+        ) as model:
             endpoint, requests, _, _, second_request = model
             args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
             with subprocess.Popen(
@@ -272,11 +297,15 @@ return {returned};
                         output = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
                         assert expected in output, output
                     assert not (root / "called").exists()
+                    if arriving:
+                        assert "docs: connecting" in json.dumps(first["messages"]), first
+                        assert (docs / "release").read_text() == "requested from model"
+                        assert not (docs / "called").exists()
                     if named:
                         assert "docs: connecting" in json.dumps(first["messages"]), first
                         assert (docs / "release").read_text() == "requested from QuickJS"
                         assert (docs / "listed").exists()
-                        if scenario == "codemode-named-call":
+                        if scenario in ("codemode-named-call", "codemode-next-script"):
                             assert (docs / "called").read_text().splitlines() == ["hello"]
                         else:
                             assert not (docs / "called").exists()
@@ -759,7 +788,10 @@ if __name__ == "__main__":
             check(cli, "search")
             check(cli, "search", "deferred")
             check(cli, "failed")
-        elif scenario in ("codemode-unscoped", "codemode-named-api", "codemode-named-call"):
+        elif scenario in (
+            "codemode-unscoped", "codemode-named-api", "codemode-named-call",
+            "codemode-next-script", "codemode-arrived",
+        ):
             check_codemode_pending(cli, scenario)
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)

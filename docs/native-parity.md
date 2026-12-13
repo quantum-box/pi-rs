@@ -2878,10 +2878,13 @@ for additional keys, its string index also includes the fixed field types and
 and the server's optional
 `structuredContent` schema. Local references in that schema resolve within
 `structuredContent`, including URI-encoded JSON Pointer fragments. Native
-Codemode reuses identical rendered bodies across copied schemas. Pi's `api()`
-also supports search selectors and compact summaries. Native scripts use
-`searchTools()` for ranked discovery. `describeTool()` and `describeNamespace()`
-retain their existing response shapes and render known result schemas inline.
+Codemode reuses identical rendered bodies across copied schemas. Native scripts can use
+`searchTools(query, {namespace, limit})` for ranked results or
+`api({query, namespace, limit})` for their signatures. The namespace and
+limit are optional. Pi can also summarize large catalogs and search for an
+unrecognized string selector. Native `api()` still treats a string as a name.
+`describeTool()` and `describeNamespace()` retain their existing response
+shapes and render known result schemas inline.
 Tools without output metadata and request-time inline declarations still use
 `Promise<unknown>`.
 [Pinned Codemode discovery](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/codemode/src/discovery.ts)

@@ -20,14 +20,22 @@ pub(super) struct Discovery {
 
 fn target_name(input: &str) -> String {
     let name = api_name(input);
-    match name.as_str() {
-        "builtin" | "pi" => "builtin".into(),
-        _ if name.starts_with("mcp__") => name,
-        _ => format!("mcp__{name}"),
+    if name.starts_with("mcp__") {
+        name
+    } else {
+        format!("mcp__{name}")
     }
 }
 
+fn is_builtin_namespace(input: &str) -> bool {
+    let name = input.trim();
+    name.eq_ignore_ascii_case("builtin") || name.eq_ignore_ascii_case("pi")
+}
+
 fn selected(namespace: &PendingToolNamespace, selector: &str, allow_tool: bool) -> bool {
+    if is_builtin_namespace(selector) {
+        return false;
+    }
     let wanted = target_name(selector);
     std::iter::once(&namespace.name)
         .chain(&namespace.aliases)
@@ -124,10 +132,18 @@ impl Discovery {
                 .wait_for_tool_namespace(&self.pending[index], self.cancellation.clone())
                 .await
         });
+        let waited = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => None,
+            results = join_all(waits) => Some(results),
+        };
+        let Some(waited) = waited.filter(|_| !self.cancellation.is_cancelled()) else {
+            return Err("cancelled while waiting for tools".into());
+        };
         let mut arrivals = named
             .iter()
             .copied()
-            .zip(join_all(waits).await)
+            .zip(waited)
             .collect::<BTreeMap<_, _>>();
         let mut documents = self.documents.clone();
         let mut schemas = self.schemas.clone();
@@ -137,9 +153,11 @@ impl Discovery {
             known.extend(self.documents.iter().map(|doc| doc.tool.name.clone()));
         }
         for (i, ns) in self.pending.iter().enumerate() {
-            let catalog = if let Some(ready) = arrivals.remove(&i) {
-                ready?
+            let catalog = if let Some(Ok(catalog)) = arrivals.remove(&i) {
+                catalog
             } else {
+                // Failed waits leave other selectors intact. A capped wait
+                // can still show its namespace as connecting.
                 match self.host.ready_tool_namespace(ns) {
                     Ok(Some(catalog)) => catalog,
                     Ok(None) => {
@@ -164,6 +182,9 @@ impl Discovery {
             }
         }
         let namespace = |name: &str| {
+            if is_builtin_namespace(name) {
+                return "builtin".into();
+            }
             if let Some(ns) = self.pending.iter().find(|ns| selected(ns, name, false)) {
                 return ns.name.clone();
             }
@@ -184,9 +205,12 @@ impl Discovery {
                         *value = Value::String(namespace(name));
                     } else if let Some(name) = selector.as_str()
                         && !documents.iter().any(|d| d.tool.name == name)
-                        && self.pending.iter().any(|ns| selected(ns, name, false))
                     {
-                        *selector = Value::String(namespace(name));
+                        if is_builtin_namespace(name) {
+                            *selector = json!({"namespace":"builtin"});
+                        } else if self.pending.iter().any(|ns| selected(ns, name, false)) {
+                            *selector = Value::String(namespace(name));
+                        }
                     }
                 }
                 Value::String(render_api_with_pending(
@@ -334,22 +358,35 @@ mod tests {
 
     impl Late {
         fn new() -> Arc<Self> {
+            Self::with_servers(&["slow_docs", "other", "failed"])
+        }
+
+        fn with_servers(names: &[&str]) -> Arc<Self> {
             Arc::new(Self {
-                servers: ["slow_docs", "other", "failed"]
-                    .map(|name| {
+                servers: names
+                    .iter()
+                    .map(|&name| {
                         PendingToolNamespace::new(
                             format!("mcp__{name}"),
                             vec![name.replace('_', "-")],
                         )
                     })
-                    .to_vec(),
+                    .collect(),
                 waits: Mutex::default(),
                 calls: Mutex::default(),
             })
         }
 
+        fn member(ns: &PendingToolNamespace) -> &'static str {
+            match ns.name.as_str() {
+                "mcp__docs" => "v2__up_date",
+                "mcp__docs__v2" => "update",
+                _ => "lookup",
+            }
+        }
+
         fn catalog(ns: &PendingToolNamespace) -> ScriptToolCatalog {
-            let name = format!("{}__lookup", ns.name);
+            let name = format!("{}__{}", ns.name, Self::member(ns));
             ScriptToolCatalog {
                 tools: vec![spec(&name), spec(&name), spec("mcp__elsewhere__wrong")],
                 output_schemas: BTreeMap::from([(
@@ -396,10 +433,13 @@ mod tests {
             ns: &PendingToolNamespace,
         ) -> ExtensionResult<Option<ScriptToolCatalog>> {
             assert!(self.servers.contains(ns));
-            Ok(
-                (ns.name != "mcp__failed" && self.waits.lock().unwrap().contains(&ns.name))
-                    .then(|| Self::catalog(ns)),
-            )
+            if !self.waits.lock().unwrap().contains(&ns.name) {
+                return Ok(None);
+            }
+            if ns.name == "mcp__failed" {
+                return Err("server unavailable".into());
+            }
+            Ok(Some(Self::catalog(ns)))
         }
         async fn wait_for_tool_namespace(
             &self,
@@ -414,6 +454,9 @@ mod tests {
             if ns.name == "mcp__failed" {
                 return Err("server unavailable".into());
             }
+            if ns.name == "mcp__stalled" {
+                return std::future::pending().await;
+            }
             Ok(Self::catalog(ns))
         }
         async fn call_pending_tool(
@@ -426,13 +469,21 @@ mod tests {
             if let Err(e) = self.wait_for_tool_namespace(ns, cancel).await {
                 return Outcome::Skipped(e.to_string());
             }
-            if member != "lookup" {
+            let comparable = |name: &str| {
+                name.to_ascii_lowercase()
+                    .replace(|ch: char| !ch.is_ascii_alphanumeric(), "")
+            };
+            if comparable(member) != comparable(Self::member(ns)) {
                 return Outcome::Skipped("member unavailable".into());
             }
+            let fails = args["fail"] == true;
             self.calls
                 .lock()
                 .unwrap()
                 .push((ns.name.clone(), member.into(), args));
+            if fails {
+                return Outcome::Failed("remote tool failed".into());
+            }
             Outcome::TextResult {
                 output: "arrived".into(),
                 details: None,
@@ -516,26 +567,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_discovery_can_be_caught_without_dispatching_or_losing_builtins() {
+    async fn overlapping_pending_servers_require_the_exact_flat_target() {
+        let host = Late::with_servers(&["docs", "docs__v2"]);
+        host.run(r#"
+            const member = tools.mcp.docs.v2;
+            if (typeof member !== "function" || (await member) !== member) throw Error("member access");
+            for (const call of [
+                () => member.Update(),
+                () => tools.MCP.Docs.V2__Update(),
+                () => tools.mcp__docs__V2__Update(),
+            ]) {
+                let error;
+                try { await call(); } catch (caught) { error = caught; }
+                if (!(error instanceof TypeError) || !error.message.includes("Ambiguous namespace")) {
+                    throw Error("ambiguous route reached the host: " + error);
+                }
+            }
+            if (await tools.mcp__docs__v2__update() !== "arrived") throw Error("flat target");
+        "#).await;
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__docs__v2"]);
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__docs__v2".into(), "update".into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_preserves_other_selectors_and_tool_calls_still_reject() {
         let host = Late::new();
         host.run(
             r#"
-            let rejected=0;
-            for (const task of [
-                () => api({namespace:"failed"}),
-                () => tools.mcp.failed.lookup(),
-                () => tools.mcp.slow_docs.missing()
+            const answer = await api("mcp__failed", "read", {query:"lookup", namespace:"slow-docs"});
+            for (const expected of [
+                'no namespace or tool named "mcp__failed"',
+                "tools.read",
+                "tools.mcp__slow_docs__lookup",
             ]) {
-                try { await task(); } catch (e) {
-                    if (!/server unavailable|member unavailable/.test(e.message)) throw e;
-                    rejected++;
-                }
+                if (!answer.includes(expected)) throw Error(answer);
             }
-            if (rejected !== 3 || await tools.read() !== "static") throw Error("recovery");
+            if ((await searchTools("lookup", {namespace:"failed"})).length ||
+                (await describeNamespace("failed")) !== undefined ||
+                (await describeTool("mcp__failed__lookup")) !== undefined) {
+                throw Error("failed namespace appeared in discovery");
+            }
+            for (const [call, expected] of [
+                [() => tools.mcp.failed.lookup(), "server unavailable"],
+                [() => tools.mcp.slow_docs.missing(), "member unavailable"],
+                [() => tools.mcp.slow_docs.lookup({fail:true}), "remote tool failed"],
+            ]) {
+                let error;
+                try { await call(); } catch (caught) { error = caught; }
+                if (!error?.message.includes(expected)) throw Error("expected " + expected + ": " + error);
+            }
+            if (await tools.read() !== "static") throw Error("recovery");
         "#,
         )
         .await;
-        assert!(host.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [(
+                "mcp__slow_docs".into(),
+                "lookup".into(),
+                json!({"fail":true})
+            )]
+        );
         assert!(!host.waits.lock().unwrap().iter().any(|n| n == "mcp__other"));
+    }
+
+    #[tokio::test]
+    async fn builtin_namespace_aliases_do_not_wait_for_mcp_servers_of_the_same_name() {
+        let host = Late::with_servers(&["pi", "builtin"]);
+        host.run(r#"
+            for (const alias of ["pi", "builtin"]) {
+                const checkBuiltin = async () => {
+                    const hits = await searchTools("manual", {namespace:alias});
+                    const description = await describeNamespace(alias);
+                    if (hits.length !== 1 || hits[0].name !== "read" || description?.name !== "builtin") {
+                        throw Error("lost builtins for " + alias);
+                    }
+                    for (const selector of [alias, {namespace:alias}, {namespace:alias, query:"manual"}]) {
+                        const answer = await api(selector);
+                        if (!answer.includes("tools.read") || answer.includes("tools.mcp__")) throw Error(answer);
+                    }
+                };
+                await checkBuiltin();
+                const explicit = "mcp__" + alias;
+                const remote = await searchTools("lookup", {namespace:explicit});
+                if (remote.length !== 1 || remote[0].name !== explicit + "__lookup") throw Error(explicit);
+                await checkBuiltin();
+            }
+        "#).await;
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__pi", "mcp__builtin"]);
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_discovery_rejects_while_waiting_for_a_named_server() {
+        let host = Late::with_servers(&["stalled"]);
+        let cancellation = CancellationToken::new();
+        let discovery = Discovery {
+            documents: Arc::default(),
+            schemas: Arc::default(),
+            pending: host.servers.clone(),
+            host: host.clone(),
+            cancellation: cancellation.clone(),
+        };
+        let selectors = [json!("mcp__stalled")];
+        let lookup = discovery.lookup("api", &selectors);
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(lookup.as_mut()).is_pending());
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__stalled"]);
+
+        cancellation.cancel();
+        let std::task::Poll::Ready(result) = futures_util::poll!(lookup.as_mut()) else {
+            panic!("discovery kept waiting after cancellation");
+        };
+        assert_eq!(result.unwrap_err(), "cancelled while waiting for tools");
     }
 }

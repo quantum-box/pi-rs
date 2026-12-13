@@ -57,12 +57,27 @@
     const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
     const pending = new Set(pendingNames);
     const pendingByLength = [...pending].sort((a, b) => b.length - a.length);
+    const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const embeddedServers = new Set();
     const invoke = async (name, args, owner = null) => {
         const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner));
         if (!result.ok) throw new Error(result.error);
         return result.value;
     };
     const pendingTool = (owner, member) => {
+        // A path below an embedded server cannot fall back to the shorter
+        // pending owner. A flat key can select the full server name instead.
+        if (embeddedServers.size && member.includes("__")) {
+            const path = member.split("__");
+            for (const server of embeddedServers) {
+                if (!server.startsWith(owner + "__")) continue;
+                const boundary = server.slice(owner.length + 2).split("__");
+                if (path.length > boundary.length &&
+                    boundary.every((part, index) => comparable(part) === comparable(path[index]))) {
+                    throw new TypeError("Ambiguous namespace tools." + owner + "__" + member + ". Use an exact flat tool name.");
+                }
+            }
+        }
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
         const call = (args = {}) => invoke(owner + "__" + member, args, owner);
@@ -87,7 +102,6 @@
     for (const [alias, original] of aliases) {
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
-    const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
     const members = (target, names, label, prefix) => {
@@ -166,7 +180,6 @@
     // Reserve aliases relative to each real parent. Flattening the entire
     // path could shadow an unrelated server such as docs__v2 vs docsv2.
     const exactOnly = new Set();
-    const embeddedServers = new Set();
     const identifiers = [];
     const namespaces = new Set();
     for (const name of aliases.keys()) {
