@@ -184,6 +184,8 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 **Session labels:** The SDK appends label changes to the same ordered session history as messages and session-info entries. Each change has its own ID and timestamp. Passing an empty label clears the bookmark, and unknown or out-of-branch targets are rejected. Forks preserve the latest resolved labels of retained entries, including clears made after the chosen cut. The original label records remain in Durable history. As in upstream, a label can target a label record, but such bookmarks are not inherited by a fork because label records are excluded from the retained path. Name and label changes never enter the model transcript.
 
+**Custom session entries:** Use `SessionTransaction::append_entry` to record typed JSON for a host or extension, together with any associated document edits. `Harness::session_entries` returns placed writes as `SessionEntry::Custom` with their original ID and commit, including entries inherited through a fork. Queued and withdrawn writes are omitted. Custom entries can be bookmarked and selected by `fork_by_entry_id` where Durable can prove the display cut. A display cut within a batch retains entries through the selected ID and uses the document state from that commit. Custom entries stay outside model context. Capture a new session-entry cursor to include custom entries. Previously saved cursors preserve their original projection and paging offsets.
+
 **Defined session documents:** The same checked host transaction can read and
 change current-only documents shared through an enrolled session. Forks
 inherit membership and read the same current value. Changing membership or
