@@ -879,6 +879,11 @@ mod strict_argument_tests {
                     "usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
                              "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}}
                 })).unwrap()).await.unwrap();
+                host.report_progress(
+                    json!({"content":[{"type":"text","text":"transient-progress"}]}),
+                )
+                .await
+                .unwrap();
                 Outcome::Succeeded("done".into())
             }
         }
@@ -912,6 +917,8 @@ mod strict_argument_tests {
             call_count: Arc::new(AtomicUsize::new(0)),
         };
         let mut committed = Vec::new();
+        let mut progress_ids = Vec::new();
+        let operation_id = invocation.operation_id;
         agent
             .dispatch_turn::<String>(
                 &mut session,
@@ -924,11 +931,15 @@ mod strict_argument_tests {
                     {
                         committed.push(record.clone());
                     }
+                    if let Notification::ToolProgress(_) = event {
+                        progress_ids.push(TOOL_PROGRESS_OPERATION_ID.with(|id| *id));
+                    }
                 },
                 None,
             )
             .await
             .unwrap();
+        assert_eq!(progress_ids, [operation_id]);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].note.as_deref(), Some("delegated"));
         drop(session);
@@ -3180,8 +3191,8 @@ impl Agent<'_> {
                                             message = progress_input.recv() => match message { Some(message) => message, None => break },
                                         };
                                         match message {
-                                            TurnProgress::Event(event) => {
-                                                let _ = progress_output.send(TurnProgress::Event(event.clone())).await;
+                                            TurnProgress::Event(operation_id, event) => {
+                                                let _ = progress_output.send(TurnProgress::Event(operation_id, event.clone())).await;
                                                 if observe_progress && !hook_cancel.is_cancelled() && hook_budget.is_none_or(|remaining| !remaining.is_zero()) {
                                                     let began = platform_time::Instant::now();
                                                     let mut collect = |notification: Notification<'_>| {
@@ -3219,6 +3230,7 @@ impl Agent<'_> {
                                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                                 let progress_worker = async move { progress_worker.await.unwrap_or_else(|error| vec![("tool-progress".into(), "tool_execution_update", error.to_string())]) };
                                 let reporter = ProgressReporter {
+                                    operation_id: calls[index].invocation.operation_id,
                                     sender: ProgressSink::Turn(updates.clone()),
                                     tool_call_id: calls[index].invocation.call.id.clone(),
                                     tool_name: calls[index].invocation.call.name.clone(),
@@ -3361,7 +3373,11 @@ impl Agent<'_> {
                         }
                     },
                 },
-                Some(message) = progress.recv() => match message { TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)), TurnProgress::Write((input, reply)) => { let _ = input.acknowledge(session, observer, false, reply); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
+                Some(message) = progress.recv() => match message {
+                    TurnProgress::Event(id, event) => notify_tool_update(observer, id, &event),
+                    TurnProgress::Write((input, reply)) => { let _ = input.acknowledge(session, observer, false, reply); },
+                    TurnProgress::Flush(reply) => { let _ = reply.send(()); },
+                },
                 Some((message, reply)) = lifecycle_messages.recv() => {
                     let _ = message.acknowledge(session, observer, false, reply);
                 },
@@ -3375,7 +3391,7 @@ impl Agent<'_> {
         drop(progress_output);
         while let Some(message) = progress.recv().await {
             match message {
-                TurnProgress::Event(event) => observer(Notification::ToolProgress(&event)),
+                TurnProgress::Event(id, event) => notify_tool_update(observer, id, &event),
                 TurnProgress::Write((input, reply)) => {
                     let _ = input.acknowledge(session, observer, false, reply);
                 }
@@ -3399,6 +3415,7 @@ mod start_tests {
 
     fn progress_reporter(sender: mpsc::Sender<TurnProgress>) -> ProgressReporter {
         ProgressReporter {
+            operation_id: Uuid::new_v4(),
             sender: ProgressSink::Turn(sender),
             tool_call_id: "parent".into(),
             tool_name: "codemode".into(),
@@ -3451,9 +3468,10 @@ mod start_tests {
         assert!(reporter.report(snapshot(1), None, true, &token).is_err());
         assert!(reporter.report(snapshot(12), None, true, &token).is_err());
         let omitted = |event| {
-            let TurnProgress::Event(event) = event else {
+            let TurnProgress::Event(id, event) = event else {
                 panic!("expected progress")
             };
+            assert_eq!(id, reporter.operation_id);
             let crate::LifecycleEvent::ToolExecutionUpdate { partial_result, .. } = *event else {
                 panic!("expected progress update")
             };
@@ -3593,6 +3611,12 @@ mod start_tests {
                         crate::LifecycleEvent::ToolExecutionUpdate { partial_result, .. },
                     ) = event
                     {
+                        assert!(tool_attempt_operation_id().is_none());
+                        assert!(
+                            TOOL_PROGRESS_OPERATION_ID
+                                .try_with(|id| !id.is_nil())
+                                .unwrap()
+                        );
                         updates.push(partial_result["details"].as_u64().unwrap());
                     }
                 })
@@ -3600,6 +3624,7 @@ mod start_tests {
                 .unwrap();
             assert_eq!(answer, "answer");
             assert_eq!(updates, [0, 1, 2, 3, 4]);
+            assert!(TOOL_PROGRESS_OPERATION_ID.try_with(|_| ()).is_err());
             if !bounded_hooks {
                 assert_eq!(probe.starts.load(Ordering::SeqCst), 5);
                 assert_eq!(probe.completions.load(Ordering::SeqCst), 5);
