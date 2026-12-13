@@ -894,7 +894,17 @@ impl Session {
 
     /// Open an existing journal with recovery and an exclusive OS lock.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_file(FileStore::open_existing(path.as_ref())?)
+        Self::open_existing_with_id(path, None)
+    }
+
+    /// Verify the expected journal ID under the exclusive lock before any recovery.
+    pub fn open_existing_with_id(
+        path: impl AsRef<Path>,
+        expected_id: Option<Uuid>,
+    ) -> Result<Self> {
+        let mut store = FileStore::open_existing(path.as_ref())?;
+        store.expected_session_id = expected_id;
+        Self::open_file(store)
     }
 
     fn open_file(store: FileStore) -> Result<Self> {
@@ -3955,6 +3965,7 @@ impl Session {
         self.store = Box::new(FileStore {
             file,
             metadata: self.record_metadata.clone(),
+            expected_session_id: None,
             #[cfg(windows)]
             lock_file,
             #[cfg(unix)]
@@ -4590,6 +4601,7 @@ fn validated_head(records: &[Record]) -> Result<u64> {
 struct FileStore {
     file: File,
     metadata: BTreeMap<u64, serde_json::Value>,
+    expected_session_id: Option<Uuid>,
     #[cfg(windows)]
     lock_file: File,
     #[cfg(unix)]
@@ -4639,6 +4651,7 @@ impl FileStore {
         Ok(Self {
             file,
             metadata: BTreeMap::new(),
+            expected_session_id: None,
             #[cfg(windows)]
             lock_file,
             #[cfg(unix)]
@@ -4806,6 +4819,14 @@ impl SessionStore for FileStore {
     }
     fn load(&mut self) -> Result<Vec<Record>> {
         let (records, metadata, offset, incomplete) = read_complete_records(&mut self.file)?;
+        if let Some(expected_id) = self.expected_session_id
+            && !matches!(
+                records.first().map(|record| &record.event),
+                Some(Event::Created { session_id }) if *session_id == expected_id
+            )
+        {
+            return Err(Error::Session("journal session ID changed".into()));
+        }
         if incomplete {
             validated_head(&records)?;
             self.file.set_len(offset)?;

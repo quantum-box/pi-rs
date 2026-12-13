@@ -898,6 +898,14 @@ pub(super) fn check_startup_session(session: &Session, expected_id: Option<Uuid>
     Ok(())
 }
 
+fn open_existing_startup_session(args: &Cli, expected_id: Uuid) -> Result<Session> {
+    if args.resume_requires_existing() {
+        super::program_resume::open_bound_session_at_with_id(args, &args.session, Some(expected_id))
+    } else {
+        Session::open_existing_with_id(&args.session, Some(expected_id))
+    }
+}
+
 fn open_initial_snapshot(
     args: &Cli,
     emit_entries: bool,
@@ -1236,12 +1244,11 @@ async fn run_worker(
     // Startup entry writes have already released their journal locks.
     // Discovery needs its own writer only if it can save state.
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
-        session = if replacement && !args.resume_requires_existing() {
-            Session::open_existing(&args.session)?
+        session = if let Some(id) = expected_session_id {
+            open_existing_startup_session(&args, id)?
         } else {
             args.open_session()?
         };
-        check_startup_session(&session, expected_session_id)?;
     }
     let discovered = runtime
         .discover_resources(
@@ -2436,12 +2443,8 @@ async fn notify_worker_start(
             if !write {
                 return read();
             }
-            let session = if args.resume_requires_existing() {
-                super::program_resume::open_bound_session(args)?
-            } else {
-                Session::open_existing(&args.session)?
-            };
-            if session.session_id() == id && session.host_binding().is_none() {
+            let session = open_existing_startup_session(args, id)?;
+            if session.host_binding().is_none() {
                 refresh_snapshot(snapshot, &session);
             }
             Ok(session)

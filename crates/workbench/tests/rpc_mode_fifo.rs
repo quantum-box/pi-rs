@@ -2423,10 +2423,16 @@ stage = (root / 'hold').read_text() if (root / 'hold').exists() else None
 if '--pi-rs-extension-v2' in sys.argv:
     frame = json.loads(sys.stdin.readline())
     event = frame['request']['event']
-    if stage in ('describe', 'lifecycle', 'swap_in_discovery') and event['type'] == 'session_start' and event['reason'] == 'resume':
+    if stage in ('describe', 'lifecycle', 'swap_before_append', 'swap_in_discovery') and event['type'] == 'session_start' and event['reason'] == 'resume':
+        if stage == 'swap_before_append':
+            wait_for_release()
         entry = {'customType':'failed-start', 'data':'committed to destination'}
         print(json.dumps({'type':'append_entry','entry':entry}),flush=True)
-        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+        reply = json.loads(sys.stdin.readline())
+        if stage == 'swap_before_append':
+            assert 'Err' in reply
+        else:
+            assert reply == {'Ok':None}
         if stage == 'lifecycle':
             wait_for_release()
     print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
@@ -2450,6 +2456,55 @@ else:
 }
 
 #[cfg(unix)]
+fn leave_pending_handoff(mut session: pi_rs::Session, path: &std::path::Path) -> u64 {
+    let base = session.head();
+    session
+        .append_user_with_images("temporary branch".into(), vec![], None)
+        .unwrap();
+    let temporary_head = session.head();
+    session.checkout(base).unwrap();
+    session
+        .append_user_with_images("selected branch".into(), vec![], None)
+        .unwrap();
+    let return_to = session.head();
+    let last = session.records().last().unwrap();
+    let marker = pi_rs::Record {
+        timestamp: None,
+        run_id: None,
+        version: last.version,
+        id: last.id + 1,
+        parent: Some(return_to),
+        event: pi_rs::Event::TreeTriggerHandoff {
+            run_id: uuid::Uuid::new_v4(),
+            return_to,
+        },
+    };
+    drop(session);
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    serde_json::to_writer(&mut file, &marker).unwrap();
+    writeln!(file).unwrap();
+    serde_json::to_writer(
+        &mut file,
+        &pi_rs::Record {
+            id: marker.id + 1,
+            parent: Some(marker.id),
+            event: pi_rs::Event::Checkout {
+                target: temporary_head,
+            },
+            ..marker
+        },
+    )
+    .unwrap();
+    // Also exercise incomplete-tail recovery on the replaced journal.
+    file.write_all(b"\n{").unwrap();
+    assert_eq!(
+        pi_rs::Session::snapshot(path).unwrap().head(),
+        temporary_head
+    );
+    temporary_head
+}
+
+#[cfg(unix)]
 #[test]
 fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
     for case in [
@@ -2457,6 +2512,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         "missing",
         "swapped",
         "swapped_in_describe",
+        "swap_before_append",
         "swapped_in_discovery",
     ] {
         let fail_start = case != "ready";
@@ -2493,6 +2549,7 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
         let hook = match case {
             "ready" => "discover_resources",
             "swapped_in_describe" => "describe",
+            "swap_before_append" => "swap_before_append",
             "swapped_in_discovery" => "swap_in_discovery",
             _ => "lifecycle",
         };
@@ -2557,9 +2614,10 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
             }
         }
         let moved = root.path().join("moved.jsonl");
+        let mut pending_handoff = None;
         if fail_start {
-            // Describe runs before the worker's first snapshot. The other
-            // gates run after the startup hook has committed its entry.
+            // Describe runs before the worker's first snapshot. The append
+            // gate runs after ID validation, just before the first write.
             std::fs::rename(&target, &moved).unwrap();
             if case != "missing" {
                 let mut replacement = pi_rs::Session::open(&target).unwrap();
@@ -2568,6 +2626,10 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                     replacement.session_id(),
                     pi_rs::Session::snapshot(&moved).unwrap().session_id()
                 );
+                if case == "swap_before_append" {
+                    let head = leave_pending_handoff(replacement, &target);
+                    pending_handoff = Some((head, std::fs::read(&target).unwrap()));
+                }
             }
         }
         std::fs::write(root.path().join("release"), "").unwrap();
@@ -2605,8 +2667,12 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                 break;
             }
         }
-        if case == "swapped_in_describe" {
+        if matches!(case, "swapped_in_describe" | "swap_before_append") {
             assert!(journal_changed);
+        }
+        if let Some((head, original)) = pending_handoff {
+            assert_eq!(std::fs::read(&target).unwrap(), original);
+            assert_eq!(pi_rs::Session::snapshot(&target).unwrap().head(), head);
         }
         if fail_start {
             let moved = pi_rs::Session::snapshot(&moved).unwrap();
@@ -2617,7 +2683,10 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                     pi_rs::Event::CustomEntry { entry } if entry.custom_type == "failed-start"
                 ))
                 };
-            assert_eq!(appended_during_start(&moved), case != "swapped_in_describe");
+            assert_eq!(
+                appended_during_start(&moved),
+                !matches!(case, "swapped_in_describe" | "swap_before_append")
+            );
             if case != "missing" {
                 let replacement = pi_rs::Session::snapshot(&target).unwrap();
                 assert!(!appended_during_start(&replacement));
