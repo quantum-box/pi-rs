@@ -11868,14 +11868,21 @@ fn edit_preview_model_before_reply(
     edit_requests: usize,
     before_first_reply: impl FnOnce() + Send + 'static,
 ) -> (String, std::thread::JoinHandle<()>) {
-    tool_model_before_reply("edit", edits, edit_requests, before_first_reply)
+    tool_model_before_reply(
+        "edit",
+        edits,
+        edit_requests,
+        move |_| before_first_reply(),
+        |_| {},
+    )
 }
 
 fn tool_model_before_reply(
     name: &str,
     arguments: Vec<serde_json::Value>,
     tool_requests: usize,
-    before_first_reply: impl FnOnce() + Send + 'static,
+    before_first_reply: impl FnOnce(&[u8]) + Send + 'static,
+    on_followup: impl FnOnce(&[u8]) + Send + 'static,
 ) -> (String, std::thread::JoinHandle<()>) {
     use serde_json::json;
     let calls: Vec<_> = arguments
@@ -11899,6 +11906,7 @@ fn tool_model_before_reply(
         std::thread::scope(|scope| {
             let deadline = Instant::now() + Duration::from_secs(60);
             let mut gate = Some(before_first_reply);
+            let mut on_followup = Some(on_followup);
             let mut replies = replies.into_iter();
             while replies.len() > 0 {
                 let mut socket = match listener.accept() {
@@ -11926,7 +11934,8 @@ fn tool_model_before_reply(
                         length = value.trim().parse().unwrap();
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
                 if request.starts_with("GET /v1/models ") {
                     let models = json!({"data":[{"id":"fixture"},{"id":"picker-fixture"}]});
                     let body = models.to_string();
@@ -11934,10 +11943,13 @@ fn tool_model_before_reply(
                 } else if request.starts_with("POST /v1/chat/completions ") {
                     let (delta, finish) = replies.next().unwrap();
                     let before_reply = gate.take();
+                    if replies.len() == 0 {
+                        on_followup.take().unwrap()(&request_body);
+                    }
                     // Keep serving the model catalog while the first chat response is gated.
                     scope.spawn(move || {
                         if let Some(before_reply) = before_reply {
-                            before_reply();
+                            before_reply(&request_body);
                         }
                         let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
                         let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
@@ -12647,10 +12659,31 @@ text("nested edit finished");"#;
         std::fs::write(&path, "old\n").unwrap();
         let (started, request) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let (endpoint, server) = tool_model_before_reply(name, vec![arguments], 1, move || {
-            started.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(30)).unwrap();
-        });
+        let (followup, followup_request) = std::sync::mpsc::channel();
+        let (endpoint, server) = tool_model_before_reply(
+            name,
+            vec![arguments],
+            1,
+            move |body| {
+                started
+                    .send(serde_json::from_slice::<serde_json::Value>(body).unwrap())
+                    .unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            },
+            move |body| {
+                let request = serde_json::from_slice::<serde_json::Value>(body).unwrap();
+                let tool_result = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "tool")
+                    .cloned();
+                followup
+                    .send((request["model"].clone(), tool_result))
+                    .unwrap();
+            },
+        );
         let mut command = edit_preview_command(root.path(), &endpoint);
         command.args([
             "--tui-mode",
@@ -12659,6 +12692,10 @@ text("nested edit finished");"#;
             "--extension",
             "builtin:codemode",
         ]);
+        if name == "codemode" {
+            // Loading the extension registers codemode. Activate it for this model request.
+            command.args(["--tools", "+codemode"]);
+        }
         let (mut master, _process) = spawn_capability_test_terminal(&mut command);
         output_until(&mut master, |text| text.contains("Ctrl+O"));
         master.write_all(b"edit the sample\r").unwrap();
@@ -12666,7 +12703,18 @@ text("nested edit finished");"#;
             &mut master,
             Duration::from_secs(30),
             "the blocked model request",
-            |_| request.try_recv().is_ok(),
+            |_| {
+                let Ok(request) = request.try_recv() else {
+                    return false;
+                };
+                assert!(
+                    request["tools"].as_array().is_some_and(|tools| {
+                        tools.iter().any(|tool| tool["function"]["name"] == name)
+                    }),
+                    "{name} was not advertised to the fixture model"
+                );
+                true
+            },
             String::new,
         );
         master.write_all(b"\x0c").unwrap();
@@ -12683,16 +12731,45 @@ text("nested edit finished");"#;
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
         release.send(()).unwrap();
+        let expected_call = format!("{name}-call-0");
+        let expected_result = if name == "codemode" {
+            "nested edit finished"
+        } else {
+            "Successfully replaced 1 block(s) in sample.txt."
+        };
+        let followup = std::cell::OnceCell::new();
         read_terminal_until(
             &mut master,
             Duration::from_secs(10),
             &format!("the {name} edit to finish while the model picker is open"),
             |text| {
-                server.is_finished()
+                if followup.get().is_none()
+                    && let Ok((model, result)) = followup_request.try_recv()
+                {
+                    assert_eq!(model, "fixture");
+                    let result = result.expect("follow-up request must carry the tool result");
+                    assert_eq!(result["tool_call_id"], expected_call);
+                    assert!(
+                        result["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains(expected_result)),
+                        "{name} failed while the model picker was open: {result}"
+                    );
+                    followup.set(result).unwrap();
+                }
+                followup.get().is_some()
+                    && server.is_finished()
                     && completed_frame(text, picker_is_open)
                     && std::fs::read_to_string(&path).is_ok_and(|contents| contents == "new\n")
             },
-            String::new,
+            || {
+                format!(
+                    "\nfollow-up result: {:?}; server finished: {}; file: {:?}",
+                    followup.get(),
+                    server.is_finished(),
+                    std::fs::read_to_string(&path)
+                )
+            },
         );
         // A fresh frame after the completed model request must still accept
         // input in the picker. The running model remains unchanged.
