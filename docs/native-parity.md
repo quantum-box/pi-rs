@@ -3745,7 +3745,12 @@ word highlighting in fullscreen and regular mode.
 
 ### Terminal input and redraw checkpoint
 
-Editor history retains the 100 most recent distinct prompts. Repeating a prompt
+Prompt drafts and single-line editor inputs keep the newest 1,000 undo
+snapshots. After the limit, each new snapshot evicts the oldest. Undo restores
+the saved text and cursor in reverse order, including collapsed paste state
+where applicable. [Pinned Pi undo stack](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/undo-stack.ts#L1-L27).
+
+Submitted-prompt history retains the 100 most recent distinct prompts. Repeating a prompt
 moves it to the most recent position. Reopening a session or navigating the
 session tree re-adds the visible branch's prompts in order. Earlier entries
 remain available until the history reaches its limit, matching
