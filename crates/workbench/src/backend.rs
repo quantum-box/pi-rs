@@ -1398,7 +1398,7 @@ async fn run_worker(
     };
     emit_refreshed_entries(refreshed);
     share_ready.send_replace(true);
-    let startup_trigger = pending_worker_run(&session);
+    let mut startup_trigger = pending_worker_run(&session);
     drop(session);
     *shared_resources.lock().expect("resource catalog") = runtime.resources.clone();
     *command_catalog.lock().expect("command catalog") = runtime.command_catalog(&args);
@@ -1428,13 +1428,22 @@ async fn run_worker(
         output(json!({"type":"backend_ready"}));
     }
     let mut continue_queue = false;
-    let mut pending_discovery_trigger = startup_trigger;
+    let mut pending_discovery_trigger = None;
+    // The regression test lets the idle worker clear the queue before it
+    // selects the already scheduled continuation.
+    #[cfg(debug_assertions)]
+    let queue_resume_gate = std::env::var_os("PI_RS_TEST_RPC_QUEUE_RESUME_GATE").map(PathBuf::from);
+    #[cfg(debug_assertions)]
+    let mut wait_for_clear_queue = queue_resume_gate.is_some();
+    #[cfg(not(debug_assertions))]
+    let wait_for_clear_queue = false;
     let cache = super::cache_warming::Controller::default();
     while !stopping.load(Ordering::SeqCst) {
-        // Resource discovery owns its initial trigger ahead of any reserved
-        // RPC request. Shutdown drains that trigger before the reservation.
-        let discovery_trigger = pending_discovery_trigger.is_some();
-        let (request, scheduled) = if let Some(run_id) = pending_discovery_trigger.take() {
+        // Shutdown drains the startup trigger before any reserved RPC request.
+        let startup_run = startup_trigger.take();
+        let (request, scheduled) = if let Some(run_id) =
+            startup_run.or_else(|| pending_discovery_trigger.take())
+        {
             (Request::TriggerCustom { run_id }, false)
         } else {
             tokio::select! {
@@ -1470,7 +1479,7 @@ async fn run_worker(
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                _ = std::future::ready(()), if continue_queue && !wait_for_clear_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
             }
         };
         cache.clear(&args.session, "conversation context changed");
@@ -1735,6 +1744,10 @@ async fn run_worker(
                     })
                     .map(queue::clear_payload);
                 control_response("clear_queue", id, result);
+                #[cfg(debug_assertions)]
+                {
+                    wait_for_clear_queue = false;
+                }
                 continue;
             }
             request => request,
@@ -1762,14 +1775,12 @@ async fn run_worker(
             Request::Prompt { rpc: true, id, .. } => Some(id.clone()),
             _ => None,
         };
+        let queued_prompt = matches!(&request, Request::Prompt { queued_only: true, .. });
         let rpc_agent = prompt_response.is_some()
             || (args.mode == Some(super::OutputMode::Rpc)
-                && matches!(
-                    &request,
-                    Request::TriggerCustom { .. } | Request::Prompt { queued_only: true, .. }
-                ));
+                && (queued_prompt || matches!(&request, Request::TriggerCustom { .. })));
         let mut started = !rpc_agent;
-        let mut agent_preflight = false;
+        let mut agent_preflight = rpc_agent && queued_prompt;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let session_id = snapshot.lock().expect("session snapshot").session_id();
@@ -1974,7 +1985,7 @@ async fn run_worker(
                         return Err(Error::Session("run is no longer pending".into()));
                     }
                     agent_preflight = rpc_agent;
-                    if !discovery_trigger {
+                    if startup_run.is_none() {
                         begin_prompt_preparation()?;
                     }
                     let answer = Box::pin(agent.run_correlated_with_prompt_start(
@@ -2027,6 +2038,9 @@ async fn run_worker(
                         {
                             return Ok(());
                         }
+                        // Delivered inputs were already acknowledged. Settle even
+                        // if the run is cancelled during its start hooks.
+                        agent_preflight = false;
                     }
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
@@ -2139,9 +2153,9 @@ async fn run_worker(
                     // Let an input hook acknowledge a handled prompt before
                     // rejecting a continuation after shutdown.
                     begin_prompt_preparation()?;
-                    // A queued follow-up has already been acknowledged. Even
-                    // cancellation in agent_start must settle it before abort.
-                    agent_preflight = rpc_agent && !queued_only;
+                    if !queued_only {
+                        agent_preflight = rpc_agent;
+                    }
                     let run_id = Uuid::new_v4();
                     if !rpc_agent && !images.is_empty() {
                         agent
@@ -2560,6 +2574,10 @@ async fn run_worker(
         output(
             json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
         );
+        #[cfg(debug_assertions)]
+        if queued_prompt && let Some(path) = &queue_resume_gate {
+            let _ = std::fs::write(path.join("queue-resume-settled"), "");
+        }
         #[cfg(debug_assertions)]
         if test_pause_after_trigger
             && let Some(path) = std::env::var_os("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE")

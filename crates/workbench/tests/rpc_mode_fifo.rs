@@ -32,12 +32,12 @@ impl Rpc {
         no_session: bool,
         mcp: bool,
         extra: &[&str],
-        gate: Option<&std::path::Path>,
+        gate: Option<(&str, &std::path::Path)>,
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
         command.current_dir(root).env("PI_RS_HOME", root);
-        if let Some(gate) = gate {
-            command.env("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE", gate);
+        if let Some((name, path)) = gate {
+            command.env(name, path);
         }
         if no_session {
             command.arg("--no-session");
@@ -1932,7 +1932,7 @@ fn shutdown_keeps_a_trigger_from_agent_end_pending() {
     assert!(rpc.child.wait().unwrap().success());
     server.join().unwrap();
 
-    let session = pi_rs::Session::snapshot(&root.join("session.jsonl")).unwrap();
+    let session = pi_rs::Session::snapshot(root.join("session.jsonl")).unwrap();
     assert!(session.pending_custom_trigger().is_some());
     assert_eq!(
         session
@@ -2113,8 +2113,15 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     server.join().unwrap();
 }
 
-#[test]
-fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
+fn rpc_at_manual_compaction(
+    gate_queue_resume: bool,
+) -> (
+    tempfile::TempDir,
+    Rpc,
+    mpsc::Receiver<Value>,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<std::net::TcpListener>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let journal = root.join("session.jsonl");
@@ -2134,6 +2141,7 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
             "normal response",
         ]
         .into_iter()
+        .take(if gate_queue_resume { 3 } else { 4 })
         .enumerate()
         {
             let (socket, request) = read_loopback_request(&listener);
@@ -2151,9 +2159,11 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
                 &format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
             );
         }
+        listener
     });
-    let mut rpc = Rpc::start_inner(
+    let mut rpc = Rpc::start_with_gate(
         root,
+        false,
         false,
         &[
             "--offline",
@@ -2166,6 +2176,7 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
             "--session",
             journal.to_str().unwrap(),
         ],
+        gate_queue_resume.then_some(("PI_RS_TEST_RPC_QUEUE_RESUME_GATE", root)),
     );
 
     // Seed real model turns through the public RPC protocol, including the
@@ -2186,6 +2197,13 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
 
     rpc.send(json!({"type":"compact","id":"compact"}));
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    (dir, rpc, requests, release_summary, server)
+}
+
+#[test]
+fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
+    let (dir, mut rpc, requests, release_summary, server) = rpc_at_manual_compaction(false);
+    let journal = dir.path().join("session.jsonl");
     rpc.send(json!({"type":"get_state","id":"compacting"}));
     assert_eq!(rpc.response("compacting")["data"]["isCompacting"], true);
     for (id, behavior) in [
@@ -2224,6 +2242,53 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
     assert_eq!(rpc.response("shutdown")["success"], true);
     assert!(rpc.child.wait().unwrap().success());
     server.join().unwrap();
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn clear_queue_before_automatic_resume_does_not_emit_agent_settled() {
+    let (dir, mut rpc, _, release_summary, server) = rpc_at_manual_compaction(true);
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"clear this follow-up"}));
+    assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
+
+    release_summary.send(()).unwrap();
+    assert_eq!(rpc.response("compact")["data"]["summary"], "manual summary");
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "clear" {
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["followUp"], json!(["clear this follow-up"]));
+            break;
+        }
+    }
+
+    // Let the stale resume attempt finish before shutdown can suppress it.
+    wait_for_callback_file(
+        dir.path(),
+        "queued resume",
+        "queue-resume-settled",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "shutdown" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    let model = server.join().unwrap();
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[cfg(unix)]
@@ -2967,6 +3032,12 @@ fn shutdown_prevents_a_late_input_continuation_from_starting_a_run() {
 }
 
 #[cfg(unix)]
+#[test]
+fn shutdown_keeps_a_trigger_from_prompt_input_pending() {
+    shutdown_during_prompt_hook("trigger");
+}
+
+#[cfg(unix)]
 fn shutdown_during_prompt_hook(action: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2974,45 +3045,75 @@ fn shutdown_during_prompt_hook(action: &str) {
     let root = dir.path();
     let model = loopback_model(root);
     let script = root.join("hook.py");
+    let journal = root.join("session.jsonl");
+    let sends_trigger = action == "trigger";
+    std::fs::write(root.join("action"), action).unwrap();
     std::fs::write(
         &script,
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
-request = json.load(sys.stdin)
-if request["type"] == "describe":
-    result = {"id":"gate","dependencies":[],"commands":[],"tools":[],"input_hook":True}
-elif request["type"] == "input":
-    root = pathlib.Path(os.environ["PI_RS_HOME"])
-    (root / "hook-entered").touch()
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+action = (root / "action").read_text()
+duplex = "--pi-rs-extension-v2" in sys.argv
+request = json.loads(sys.stdin.readline())["request"] if duplex else json.load(sys.stdin)
+
+def wait_for_release(name):
+    (root / (name + "-entered")).touch()
     deadline = time.monotonic() + 20
-    while not (root / "hook-release").exists():
+    while not (root / (name + "-release")).exists():
         if time.monotonic() >= deadline:
-            raise RuntimeError("input hook was not released")
+            raise RuntimeError(name + " input hook was not released")
         time.sleep(0.01)
-    result = {"action":(root / "action").read_text()}
+
+result = None
+if request["type"] == "describe":
+    result = {"id":"gate","dependencies":[],"commands":[],"tools":[],"input_hook":True,
+              "input_hook_host_calls":action == "trigger"}
+elif request["type"] == "input":
+    if request["event"]["text"] == "hold shutdown grace":
+        wait_for_release("steer")
+        result = {"action":"handled"}
+    else:
+        wait_for_release("hook")
+        if action == "trigger":
+            print(json.dumps({"type":"send_message","delivery":"triggerTurn",
+                              "message":{"customType":"gate","content":"late input trigger",
+                                         "display":False}}),flush=True)
+            assert json.loads(sys.stdin.readline()) == {"Ok":None}
+            result = {"action":"handled"}
+        else:
+            result = {"action":action}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+if duplex:
+    print(json.dumps({"type":"complete","response":{"Ok":result}}),flush=True)
 else:
-    result = None
-print(json.dumps({"version":1,"response":{"Ok":result}}))
+    print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut rpc = Rpc::start_with_args(
-        root,
-        &[
-            "--offline",
-            "--no-skills",
-            "--provider",
-            "fixture",
-            "--model",
-            "fixture-model",
-            "--extension",
-            script.to_str().unwrap(),
-        ],
-    );
-    std::fs::write(root.join("action"), action).unwrap();
+    let mut args = vec![
+        "--offline",
+        "--no-skills",
+        "--provider",
+        "fixture",
+        "--model",
+        "fixture-model",
+        "--extension",
+        script.to_str().unwrap(),
+    ];
+    if sends_trigger {
+        args.extend(["--session", journal.to_str().unwrap()]);
+    }
+    let mut rpc = Rpc::start_inner(root, !sends_trigger, &args);
     rpc.send(json!({"type":"prompt","id":"prompt","message":"pause in input hook"}));
     wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
+    if sends_trigger {
+        // Keep the shutdown grace period open after the handled prompt replies.
+        rpc.send(json!({"type":"steer","id":"steer","message":"hold shutdown grace"}));
+        wait_for_callback_file(root, "steer", "steer-entered", Duration::from_secs(20));
+    }
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
     // The worker reads abort_retry after the controller handles shutdown.
     rpc.send(json!({"type":"abort_retry","id":"barrier"}));
@@ -3026,16 +3127,27 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
     std::fs::write(root.join("hook-release"), "").unwrap();
     let mut prompt_seen = false;
+    let mut steer_seen = !sends_trigger;
     loop {
         let event = rpc.next();
         assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "request", "{event}");
+        if sends_trigger && event["type"] == "error" {
+            // The journal owner reached the late trigger while shutdown is
+            // still draining. Only then let the independent steer reply.
+            assert!(
+                event["message"].as_str().unwrap().contains("cancel"),
+                "{event}"
+            );
+            std::fs::write(root.join("steer-release"), "").unwrap();
+        }
         if event["type"] != "response" {
             continue;
         }
         match event["id"].as_str() {
             Some("prompt") => {
                 assert!(!prompt_seen, "{event}");
-                if action == "handled" {
+                if action != "continue" {
                     assert_eq!(event["success"], true, "{event}");
                     assert_eq!(event["data"]["disposition"], "handled", "{event}");
                 } else {
@@ -3047,8 +3159,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 }
                 prompt_seen = true;
             }
+            Some("steer") if sends_trigger => {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                steer_seen = true;
+            }
             Some("shutdown") => {
-                assert!(prompt_seen, "{event}");
+                assert!(prompt_seen && steer_seen, "{event}");
                 assert_eq!(event["success"], true, "{event}");
                 break;
             }
@@ -3061,6 +3178,60 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         model.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    if sends_trigger {
+        let session = pi_rs::Session::snapshot(&journal).unwrap();
+        let trigger = session
+            .pending_custom_trigger()
+            .expect("pending input trigger");
+        assert!(
+            !session
+                .records()
+                .iter()
+                .any(|record| matches!(record.event, pi_rs::Event::ModelRequested { .. }))
+        );
+
+        model.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, request) = read_loopback_request(&model);
+            assert!(
+                request["messages"]
+                    .to_string()
+                    .contains("late input trigger")
+            );
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"resumed\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            );
+        });
+        let mut resumed = Rpc::start_inner(root, false, &args);
+        resumed.send(json!({"type":"get_commands","id":"commands"}));
+        loop {
+            let event = resumed.next();
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], false, "{event}");
+                break;
+            }
+        }
+        resumed.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(resumed.response("shutdown")["success"], true);
+        assert!(resumed.child.wait().unwrap().success());
+        server.join().unwrap();
+
+        let session = pi_rs::Session::snapshot(&journal).unwrap();
+        assert!(session.pending_custom_trigger().is_none());
+        let mut requests = session
+            .records()
+            .iter()
+            .filter(|record| matches!(record.event, pi_rs::Event::ModelRequested { .. }));
+        assert_eq!(requests.next().unwrap().run_id, Some(trigger));
+        assert!(requests.next().is_none());
+    }
 }
 
 #[cfg(unix)]
@@ -4204,7 +4375,7 @@ fn reserved_operation_remains_busy_after_startup_trigger_settles() {
                 "--extension",
                 extension.to_str().unwrap(),
             ],
-            Some(dir.path()),
+            Some(("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE", dir.path())),
         );
         let first = if first_command == "prompt" {
             json!({"type":"prompt","id":"first","message":"reserved prompt"})
