@@ -4671,7 +4671,7 @@ async fn dispatch_inner(
             }
         }
         ProtocolRequest::Input { event, state } => {
-            if host.supports_custom_messages() {
+            if host.supports_custom_messages() || host.supports_usage_records() {
                 encode(
                     extension
                         .input_with_host(&event, state.as_ref(), host)
@@ -7306,6 +7306,29 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
         assert_eq!(response["continue"], false);
     }
 
+    #[derive(Default)]
+    struct UsageOnlyHost(std::sync::Mutex<Vec<pi_rs_core::UsageRecord>>);
+
+    #[async_trait::async_trait]
+    impl ToolHost for UsageOnlyHost {
+        fn tools(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn supports_usage_records(&self) -> bool {
+            true
+        }
+
+        async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+            self.0.lock().unwrap().push(record);
+            Ok(())
+        }
+
+        async fn call(&self, _: &str, _: Value) -> Outcome {
+            unreachable!()
+        }
+    }
+
     #[tokio::test]
     async fn startup_dispatch_accepts_a_usage_only_host() {
         struct Hook;
@@ -7334,20 +7357,6 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
             }
         }
 
-        struct UsageOnly;
-        #[async_trait::async_trait]
-        impl ToolHost for UsageOnly {
-            fn tools(&self) -> Vec<ToolSpec> {
-                Vec::new()
-            }
-            fn supports_usage_records(&self) -> bool {
-                true
-            }
-            async fn call(&self, _: &str, _: Value) -> Outcome {
-                unreachable!()
-            }
-        }
-
         dispatch_with_host(
             Arc::new(Hook),
             ProtocolRequest::Lifecycle {
@@ -7357,10 +7366,75 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
                 },
                 state: None,
             },
-            Arc::new(UsageOnly),
+            Arc::new(UsageOnlyHost::default()),
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_input_dispatch_accepts_a_usage_only_host() {
+        struct Hook;
+
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "usage-only-input"
+            }
+
+            fn handles_input(&self) -> bool {
+                true
+            }
+
+            async fn input_with_host(
+                &self,
+                event: &InputEvent,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> ExtensionResult<InputAction> {
+                assert_eq!(event.streaming_behavior, Some(pi_rs_core::InputKind::Steer));
+                assert!(!host.supports_custom_messages());
+                assert!(host.supports_usage_records());
+                let record = serde_json::from_value(serde_json::json!({
+                    "kind":"classifier", "provider":"fixture", "model":"input-check",
+                    "note":event.text,
+                    "usage":{"input":2,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+                }))
+                .unwrap();
+                host.append_usage(record).await?;
+                Ok(InputAction::Handled)
+            }
+        }
+
+        let hook: Arc<dyn Extension> = Arc::new(Hook);
+        let description = dispatch(hook.clone(), ProtocolRequest::Describe)
+            .await
+            .unwrap();
+        assert_eq!(description["input_hook_host_calls"], true);
+        let request = || ProtocolRequest::Input {
+            event: InputEvent {
+                text: "queued steering input".into(),
+                images: Vec::new(),
+                source: pi_rs_core::InputSource::Interactive,
+                streaming_behavior: Some(pi_rs_core::InputKind::Steer),
+            },
+            state: None,
+        };
+        assert_eq!(
+            dispatch(hook.clone(), request()).await.unwrap()["action"],
+            "continue"
+        );
+
+        let host = Arc::new(UsageOnlyHost::default());
+        let response = dispatch_with_host(hook, request(), host.clone())
+            .await
+            .unwrap();
+        assert_eq!(response["action"], "handled");
+        let usage = host.0.lock().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].note.as_deref(), Some("queued steering input"));
+        assert_eq!(usage[0].usage.input, 2);
     }
 
     #[tokio::test]
