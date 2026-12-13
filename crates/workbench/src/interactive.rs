@@ -13229,14 +13229,14 @@ fn builtin_candidates(
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
                 let file_name = entry.file_name().into_string().ok()?;
-                if !ends_in_separator
-                    && !file_name.starts_with(name)
-                    && !(at_file
+                let matches = ends_in_separator
+                    || file_name.starts_with(name)
+                    || (at_file
                         && !name.starts_with('@')
                         && file_name
                             .strip_prefix('@')
-                            .is_some_and(|bare| super::model_selection::fuzzy(name, bare)))
-                {
+                            .is_some_and(|bare| super::model_selection::fuzzy(name, bare)));
+                if !matches {
                     return None;
                 }
                 let parent = if ends_in_separator { path } else { parent };
