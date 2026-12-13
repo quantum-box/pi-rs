@@ -9805,11 +9805,14 @@ and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
 selection or session shutdown. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
-Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
-with the same note share a cache warming notice, including native and imported
-entries. Regular terminal mode starts a new notice once an earlier one is part
-of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+Native HTML exports show usage for the selected branch. Consecutive native and
+imported `cache_warm` entries with the same note share a dim, inset notice with a
+blank row above it when their costs are all known or all unknown. Known costs
+are summed. Regular terminal mode starts a new notice once an earlier one is
+part of terminal scrollback. Reopening the journal groups the consecutive records.
+Native extensions use an acknowledged asynchronous host call. A
 file-backed native journal writes the entry immediately, including before the
 first user or assistant message. Pi defers creating the session file until
 one of those messages exists. The terminal retains its native footer and
-session information layout.
+session information layout. In regular terminal mode, the footer shows the
+cost when the full model label fits alongside it.
