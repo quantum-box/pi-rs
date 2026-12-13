@@ -3758,6 +3758,21 @@ mod tests {
     }
     #[tokio::test]
     async fn codemode_quickjs_routes_pending_namespace_members_by_their_saved_declarations() {
+        const CALLS: [&str; 13] = [
+            "mcp__files__Search-Files",
+            "mcp__files__share__Find",
+            "mcp__files__list_docs",
+            "mcp__files__Name",
+            "mcp__files__share__name",
+            "mcp__files__Length",
+            "mcp__files__share__length",
+            "mcp__files__Call",
+            "mcp__files__share__call",
+            "mcp__files__Apply",
+            "mcp__files__share__apply",
+            "mcp__files__Bind",
+            "mcp__files__share__bind",
+        ];
         struct RegistryHost;
 
         #[async_trait::async_trait]
@@ -3774,20 +3789,15 @@ mod tests {
                 &self,
                 round: CodeModeRound,
             ) -> ExtensionResult<CodeModeNext> {
-                let names = [
-                    "mcp__files__Search-Files",
-                    "mcp__files__share__Find",
-                    "mcp__files__list_docs",
-                ];
                 if round.finished {
-                    assert_eq!(round.delivered, names.len());
+                    assert_eq!(round.delivered, CALLS.len());
                     assert!(round.calls.is_empty());
                     return Ok(CodeModeNext::Finished);
                 }
                 let [call] = round.calls.as_slice() else {
                     panic!("one awaited call");
                 };
-                assert_eq!(call.name, names[round.delivered]);
+                assert_eq!(call.name, CALLS[round.delivered]);
                 assert_eq!(call.arguments, json!({"n":round.delivered + 1}));
                 Ok(CodeModeNext::Deliver {
                     id: round.delivered as u32 + 1,
@@ -3810,11 +3820,14 @@ mod tests {
                 pi_rs_core::CodeModeNamespace {
                     name: "mcp__files".into(),
                     pending: true,
-                    tools: vec![ToolSpec {
-                        name: "mcp__files__list_docs".into(),
-                        description: String::new(),
-                        parameters: json!({"type":"object"}),
-                    }],
+                    tools: ["list_docs", "Name", "Length", "Call", "Apply", "Bind"]
+                        .into_iter()
+                        .map(|member| ToolSpec {
+                            name: format!("mcp__files__{member}"),
+                            description: String::new(),
+                            parameters: json!({"type":"object"}),
+                        })
+                        .collect(),
                 },
                 pi_rs_core::CodeModeNamespace {
                     name: "mcp__files__share".into(),
@@ -3829,7 +3842,12 @@ mod tests {
             const a = await tools.MCP.Files['Search-Files']({n:1});
             const b = await tools.mcp__Files.share.Find({n:2});
             const c = await tools.mcp.Files.listDocs({n:3});
-            return [a,b,c];
+            const values = [a, b, c];
+            for (const property of ["name", "length", "call", "apply", "bind"]) {
+                values.push(await tools.mcp.Files[property]({n:values.length + 1}));
+                values.push(await tools.mcp.Files.share[property]({n:values.length + 1}));
+            }
+            return values;
         "#;
         let result = evaluate(
             code,
@@ -3852,7 +3870,7 @@ mod tests {
         assert!(result.ok, "{:?}", result.error);
         assert!(
             matches!(&sink.lock().unwrap().items[..], [Item::Text(names)]
-            if names == r#"["mcp__files__Search-Files","mcp__files__share__Find","mcp__files__list_docs"]"#)
+            if names == &serde_json::to_string(&CALLS).unwrap())
         );
     }
 
