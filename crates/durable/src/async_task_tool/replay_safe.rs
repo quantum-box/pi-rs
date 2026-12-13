@@ -1516,15 +1516,26 @@ impl DurableTaskHost for Host<'_, '_> {
                     return Err("child belongs to another parent".into());
                 }
                 let task = docs.get_owned_child(child.task_id())?;
-                let adapter = self.children.values().find(|adapter| {
-                    adapter.identity().is_some_and(|identity| {
-                        task.kind() == Some(identity.kind.as_str())
-                            && task.definition_version() == identity.definition_version
-                    })
-                });
-                match adapter {
-                    Some(adapter) => docs.read_nested_woken_after(&task, adapter),
-                    None => Ok(None),
+                if let Some(key) = child.0.admission_key() {
+                    let identity = docs.code_mode_child_identity(key, child.task_id())?;
+                    let handler = self
+                        .admission
+                        .registered_checkpointable_child_handler(&identity)
+                        .map_err(|error| error.to_string())?;
+                    docs.read_nested_woken_after(&task, &identity, handler.as_deref())
+                } else {
+                    let registered = self.children.values().find_map(|adapter| {
+                        let identity = adapter.identity()?;
+                        (task.kind() == Some(identity.kind.as_str())
+                            && task.definition_version() == identity.definition_version)
+                            .then(|| (identity, adapter.handler()))
+                    });
+                    match registered {
+                        Some((identity, handler)) => {
+                            docs.read_nested_woken_after(&task, &identity, Some(handler.as_ref()))
+                        }
+                        None => Ok(None),
+                    }
                 }
             };
             match after {

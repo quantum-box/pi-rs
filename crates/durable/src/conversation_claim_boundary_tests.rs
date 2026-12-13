@@ -10844,7 +10844,7 @@ impl DurableAsyncTool for NestedWokenFixture {
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
         match (self.name, resume.checkpoint) {
-            ("child", Some(_)) => {
+            ("child" | "files__child", Some(_)) => {
                 std::fs::write(self.directory.join("nested-woken.tmp"), b"ready")
                     .map_err(|e| e.to_string())?;
                 std::fs::rename(
@@ -10855,9 +10855,27 @@ impl DurableAsyncTool for NestedWokenFixture {
                 std::future::pending::<()>().await;
                 unreachable!()
             }
-            ("root", None) | ("child", None) => {
-                let name = if self.name == "root" { "child" } else { "leaf" };
-                let child = host.start_child("key", name, json!({})).await?;
+            ("root" | "child" | "files__child", None) => {
+                let child = if self.name == "root" && self.directory.join("namespace-only").exists()
+                {
+                    use crate::async_task_tool::{NamespacedChild, NamespacedChildRequest};
+                    let NamespacedChild::Started { call, .. } = host
+                        .start_namespaced_child_now(NamespacedChildRequest {
+                            namespace: "files".into(),
+                            name: "files__child".into(),
+                            key: "key".into(),
+                            input: json!({}),
+                            until_millis: None,
+                        })
+                        .await?
+                    else {
+                        return Err("expected an admitted namespace child".into());
+                    };
+                    call
+                } else {
+                    let name = if self.name == "root" { "child" } else { "leaf" };
+                    host.start_child("key", name, json!({})).await?
+                };
                 Ok(DurableToolStep::Park {
                     checkpoint: serde_json::to_value(&child).map_err(|e| e.to_string())?,
                     wait: DurableWait::All(vec![child]),
@@ -10943,7 +10961,7 @@ async fn nested_woken_evidence_worker() {
             _: &Value,
             _: &crate::extension::Context<'_>,
         ) -> Result<Option<Value>, String> {
-            if call.name == "child" {
+            if matches!(call.name.as_str(), "child" | "files__child") {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new()
                     .create(true)
@@ -10998,8 +11016,13 @@ async fn nested_woken_evidence_worker() {
         }
     };
     let leaf = register_safe(&mut registry, "leaf", vec![]);
+    let namespace_only = dir.join("namespace-only").exists();
     let child_tool = Arc::new(NestedWokenFixture {
-        name: "child",
+        name: if namespace_only {
+            "files__child"
+        } else {
+            "child"
+        },
         directory: dir.clone(),
     });
     let identity_tool: Arc<dyn Tool> = child_tool.clone();
@@ -11014,7 +11037,27 @@ async fn nested_woken_evidence_worker() {
     } else {
         crate::async_task_tool::register_conversation_unsafe_durable_tool_with_at_most_once_woken_cancel(&mut registry, child_tool, "nested-child", 1, vec![leaf.clone()], "nested-cancel", Arc::new(Cancel(dir.clone())), UnsafeDurableAuthorization::interruption_requires_reconciliation()).unwrap()
     };
-    let root = register_safe(&mut registry, "root", vec![child.clone()]);
+    let root = register_safe(
+        &mut registry,
+        "root",
+        if namespace_only {
+            vec![]
+        } else {
+            vec![child.clone()]
+        },
+    );
+    if namespace_only {
+        // Preserve the child's registration while withdrawing its name from
+        // the parent's catalog on recovery. The saved call still owns it.
+        let catalog = if std::env::var_os("PI_TEST_NESTED_WOKEN_RESUME").is_some() {
+            vec![]
+        } else {
+            vec![child.clone()]
+        };
+        registry
+            .set_child_namespace(&root, "files", false, catalog)
+            .unwrap();
+    }
     if std::env::var_os("PI_TEST_NESTED_WOKEN_BUSY").is_some() {
         let handle = identity.clone();
         let busy_dir = dir.clone();
@@ -12433,7 +12476,21 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_woken_selected_hook_records_receipt_once() {
+    exercise_nested_woken_selected_hook(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn namespaced_child_retains_supplemental_after_output_after_reopen() {
+    exercise_nested_woken_selected_hook(true).await;
+}
+
+#[cfg(unix)]
+async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
     let dir = tempfile::tempdir().unwrap();
+    if namespace_only {
+        std::fs::write(dir.path().join("namespace-only"), b"yes").unwrap();
+    }
     std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     std::fs::write(dir.path().join("observe-child"), b"yes").unwrap();
     std::fs::write(dir.path().join("read-child-twice"), b"yes").unwrap();
