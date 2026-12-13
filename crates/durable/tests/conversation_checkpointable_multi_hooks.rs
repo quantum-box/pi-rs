@@ -1631,6 +1631,35 @@ async fn signal_sleep_reopens_and_handles_two_distinct_keys_once() {
     scheduler.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn signal_sleep_records_the_deadline_before_expiry() {
+    use pi_rs_durable::task::{TaskState, WaitFor};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let calls = Arc::new(AtomicUsize::new(0));
+    // Keep the real timer outside the observation window. The snapshot
+    // queries below inspect both sides of the deadline without waking it.
+    let deadline = now_ms() + 60_000;
+    let (options, registry, extensions) =
+        setup_signal(Some(deadline), Arc::new(Mutex::new(vec![])), calls.clone());
+    let mut scheduler = Scheduler::open_with_extensions(&path, options, extensions).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let id = start(&mut scheduler).await;
+    let task = wait_signal_sleep(&path, "first").await;
+    assert!(matches!(
+        task.state(),
+        TaskState::Waiting(WaitFor::TypedSleep { until_millis: Some(at), .. }) if *at == deadline
+    ));
+    let before = driver.wake_snapshot(deadline - 1).unwrap();
+    assert!(!before.active);
+    assert_eq!(before.at, Some(deadline));
+    assert!(driver.wake_snapshot(deadline).unwrap().active);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    scheduler.abort_and_wait(id).await.unwrap();
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn signal_sleep_expiry_is_durable_and_rejects_late_delivery() {
     use pi_rs_durable::task_store::{SignalResult, SignalState};
     let dir = tempfile::tempdir().unwrap();
@@ -1642,22 +1671,26 @@ async fn signal_sleep_expiry_is_durable_and_rejects_late_delivery() {
     let mut scheduler = Scheduler::open_with_extensions(&path, options, extensions).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
     let id = start(&mut scheduler).await;
-    let task = wait_signal_sleep(&path, "first").await;
+    // A busy worker may have expired the sleep before the observer first
+    // runs. Check the committed outcome instead of polling a transient state.
     wait_result(&scheduler, id).await;
+    let task = wait_task(&path).await;
     let store = durable_store::Store::open(&path).unwrap();
     let token = pi_rs_durable::extension::checkpointable_hook_signal_token();
-    assert_eq!(
-        pi_rs_durable::task_store::TaskStore::new(&store)
+    let tasks = pi_rs_durable::task_store::TaskStore::new(&store);
+    let signal = || {
+        tasks
             .read_typed_signal_state(task.id(), &token, "first")
-            .unwrap(),
-        Some(SignalState::Expired)
-    );
+            .unwrap()
+    };
+    assert_eq!(signal(), Some(SignalState::Expired));
     assert_eq!(
         driver
             .deliver_signal(task.id(), &token, "first", json!("one"))
             .unwrap(),
         SignalResult::Closed
     );
+    assert_eq!(signal(), Some(SignalState::Expired));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
