@@ -47,6 +47,7 @@ impl Task {
             registry_wake: None,
             ended_children: None,
             wake_children: None,
+            child_wait_deadline_millis: None,
             kind: None,
             replay_safe: false,
             abort_requested: false,
@@ -89,6 +90,12 @@ impl Task {
         self.retain_task_children_on_success = true;
         self
     }
+    /// A timeout is a failed tool outcome even if the scheduler uses its
+    /// successful-result transport to record it.
+    pub(crate) fn cancel_task_children_on_completion(&mut self) {
+        self.retain_task_children_on_success = false;
+    }
+
     pub(crate) fn retains_task_children_on_success(&self) -> bool {
         self.task_tool && self.retain_task_children_on_success
     }
@@ -157,6 +164,7 @@ impl Task {
             && self.registry_wake.is_none()
             && self.ended_children.is_none()
             && self.wake_children.is_none()
+            && self.child_wait_deadline_millis.is_none()
     }
 
     pub(crate) fn request_abort(&mut self) -> Result<(), TransitionError> {
@@ -173,6 +181,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         if matches!(self.state, TaskState::Waiting(_)) {
             self.state = TaskState::Ready;
         }
@@ -237,6 +246,20 @@ impl Task {
     pub(crate) fn set_child_wake(&mut self, on: Vec<Uuid>, ended: Vec<Uuid>) {
         self.wake_children = Some(on);
         self.ended_children = Some(ended);
+    }
+
+    pub(crate) fn set_child_wait_deadline(&mut self, until_millis: i64) {
+        self.child_wait_deadline_millis = Some(until_millis);
+    }
+
+    pub(crate) fn child_wait_deadline(&self) -> Option<i64> {
+        self.child_wait_deadline_millis
+    }
+
+    /// Whether a timed child wait reached its deadline without delivering a child.
+    pub fn child_wait_timed_out(&self) -> bool {
+        self.child_wait_deadline_millis.is_some()
+            && self.ended_children.as_ref().is_some_and(Vec::is_empty)
     }
 
     pub(crate) fn wake_children(&self) -> Option<&[Uuid]> {
@@ -344,6 +367,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -358,6 +382,11 @@ impl Task {
             && ((until_millis.is_none() && signals.is_empty())
                 || until_millis.is_some_and(|time| time < 0)
                 || signals.iter().any(String::is_empty))
+        {
+            return Err(TransitionError::InvalidWait);
+        }
+        if let WaitFor::TasksAnyUntil { until_millis, .. } = &condition
+            && *until_millis < 0
         {
             return Err(TransitionError::InvalidWait);
         }
@@ -387,6 +416,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         if !self.abort_requested {
             self.restarts = 0;
         }
@@ -418,6 +448,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -576,6 +607,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
     pub(crate) fn hold_failure(&mut self, reason: String) -> Result<(), TransitionError> {
@@ -617,6 +649,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -629,6 +662,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -663,6 +697,7 @@ impl Task {
         self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 

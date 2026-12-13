@@ -901,6 +901,9 @@ pub fn read_raw_outcome_for_reconciliation(
 pub enum DurableWait {
     All(Vec<AsyncTaskCall>),
     Any(Vec<AsyncTaskCall>),
+    /// Wait for a child result or for the original deadline saved at Code Mode
+    /// startup. A timeout completes the tool without another VM invocation.
+    CodeMode(Vec<AsyncTaskCall>),
     /// Park a replay-safe tool until a registry publication, a scheduler reopen,
     /// or the persisted absolute Unix millisecond deadline.
     RegistryChange {

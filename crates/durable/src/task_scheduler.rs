@@ -8181,7 +8181,7 @@ impl AdmissionHandle<'_> {
     pub(crate) fn code_mode_start(
         &self,
         cancellation: &pi_rs_core::CancellationToken,
-        candidate: &pi_rs_core::CodeModeStart,
+        candidate: Option<&pi_rs_core::CodeModeStart>,
     ) -> Result<pi_rs_core::CodeModeStart, String> {
         use crate::code_mode_journal::{START_KEY, start_definition, validate_start};
         let task = &self.running.task;
@@ -8201,12 +8201,13 @@ impl AdmissionHandle<'_> {
                     .value
                     .start
                     .ok_or("missing Code Mode startup snapshot")?;
-                if start.fingerprint != candidate.fingerprint {
+                if candidate.is_some_and(|candidate| start.fingerprint != candidate.fingerprint) {
                     return Err("Code Mode cannot resume a different script or VM".into());
                 }
                 validate_start(&start)?;
                 start
             } else {
+                let candidate = candidate.ok_or("missing Code Mode startup snapshot")?;
                 validate_start(candidate)?;
                 docs.edit_defined_document(&definition, START_KEY, |document| {
                     document.start = Some(candidate.clone());
@@ -9337,7 +9338,10 @@ impl DetachedInvocation {
                     && !state.published.iter().any(|(id, _)| *id == *parent_id)
             }
             TaskState::Waiting(
-                WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids),
+                WaitFor::Tasks(ids)
+                | WaitFor::TasksAny(ids)
+                | WaitFor::TasksAnyUntil { children: ids, .. }
+                | WaitFor::TasksFailFast(ids),
             ) => parent.task.attempt_id().is_none() && ids.contains(&self.running.task.id()),
             _ => false,
         };
@@ -10074,6 +10078,11 @@ impl DetachedInvocation {
                 }
                 InvocationResult::Handler(Err(_), _) => true,
                 InvocationResult::Handler(Ok(Step::Fail(_)), _) => true,
+                InvocationResult::Handler(Ok(Step::Succeed(_) | Step::Continue(_)), _)
+                    if running.task.is_task_tool() && running.task.child_wait_timed_out() =>
+                {
+                    true
+                }
                 InvocationResult::Handler(Ok(Step::Succeed(_)), _) => {
                     running.task.is_task_tool() && !running.task.retains_task_children_on_success()
                 }
@@ -10332,6 +10341,9 @@ impl WakeReader {
                     let deadline = match wait {
                         WaitFor::DeadlineMillis(at)
                         | WaitFor::RegistryChange {
+                            until_millis: at, ..
+                        }
+                        | WaitFor::TasksAnyUntil {
                             until_millis: at, ..
                         } => Some(*at),
                         WaitFor::Sleep { until_millis, .. }
@@ -13536,7 +13548,11 @@ impl Scheduler {
                 continue;
             }
             let handler = self.registered(&snapshot.task)?.handler.clone();
-            if !self.reserve_resolved(snapshot, Some(graph_version))? {
+            if !self.reserve_resolved(
+                snapshot,
+                Some(graph_version),
+                crate::runtime::wall_time_millis(),
+            )? {
                 return Ok(None);
             }
             let running = self
@@ -14233,6 +14249,7 @@ impl Scheduler {
         &mut self,
         snapshot: &task_store::StoredTask,
         graph_fence: Option<u64>,
+        now_millis: i64,
     ) -> Result<bool, Error> {
         if self.blocked_reason(&snapshot.task).is_some() {
             return Ok(false);
@@ -14271,7 +14288,7 @@ impl Scheduler {
                 }
             }
         }
-        let child_checks = self.ts().refresh_child_wake(&mut next.task)?;
+        let child_checks = self.ts().refresh_child_wake(&mut next.task, now_millis)?;
         next.task
             .start_attempt(Uuid::new_v4())
             .map_err(Error::Transition)?;
@@ -17562,7 +17579,10 @@ impl Scheduler {
                     continue;
                 }
                 if let TaskState::Waiting(
-                    WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids),
+                    WaitFor::Tasks(ids)
+                    | WaitFor::TasksAny(ids)
+                    | WaitFor::TasksAnyUntil { children: ids, .. }
+                    | WaitFor::TasksFailFast(ids),
                 ) = snapshot.task.state()
                 {
                     let records = self.ts().list()?;
@@ -18137,9 +18157,11 @@ impl Scheduler {
                             hook();
                         }
                     }
-                    if !self
-                        .reserve_resolved(snapshot, independent_only.then_some(graph_version))?
-                    {
+                    if !self.reserve_resolved(
+                        snapshot,
+                        independent_only.then_some(graph_version),
+                        now_millis,
+                    )? {
                         if independent_only {
                             #[cfg(test)]
                             if let Some(hook) = independent_abort_conflict_hooks()
@@ -18232,7 +18254,7 @@ impl Scheduler {
             return Ok(TickReservation::Progress(progress));
         };
         let handler = self.registered(&snapshot.task)?.handler.clone();
-        if !self.reserve_resolved(&snapshot, None)? {
+        if !self.reserve_resolved(&snapshot, None, now_millis)? {
             return Ok(TickReservation::Progress(true));
         }
         let running = self
@@ -18416,6 +18438,12 @@ impl Scheduler {
             }
         }
         let mut next = running.clone();
+        if running.task.is_task_tool()
+            && running.task.child_wait_timed_out()
+            && matches!(&step, Step::Continue(_) | Step::Succeed(_))
+        {
+            next.task.cancel_task_children_on_completion();
+        }
         let mut children = Vec::new();
         let mut wait_graph_fence = false;
         let mut undispatched_check = None;
@@ -18497,6 +18525,10 @@ impl Scheduler {
                 }
                 if let WaitFor::Tasks(ref waiting)
                 | WaitFor::TasksAny(ref waiting)
+                | WaitFor::TasksAnyUntil {
+                    children: ref waiting,
+                    ..
+                }
                 | WaitFor::TasksFailFast(ref waiting) = condition
                 {
                     wait_graph_fence = true;
@@ -18627,7 +18659,10 @@ impl Scheduler {
             .collect();
         let retry_wait = match next.task.state() {
             TaskState::Waiting(
-                WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids),
+                WaitFor::Tasks(ids)
+                | WaitFor::TasksAny(ids)
+                | WaitFor::TasksAnyUntil { children: ids, .. }
+                | WaitFor::TasksFailFast(ids),
             ) => ids.clone(),
             _ => Vec::new(),
         };
@@ -20054,7 +20089,10 @@ pub(crate) fn validate_wait_graph(
         if !task.is_terminal()
             && !task.abort_requested()
             && let TaskState::Waiting(
-                WaitFor::Tasks(on) | WaitFor::TasksAny(on) | WaitFor::TasksFailFast(on),
+                WaitFor::Tasks(on)
+                | WaitFor::TasksAny(on)
+                | WaitFor::TasksAnyUntil { children: on, .. }
+                | WaitFor::TasksFailFast(on),
             ) = task.state()
         {
             pending.extend(on.iter().map(|id| (*id, false)));
@@ -28536,7 +28574,7 @@ mod tests {
             let child = scheduler.ts().load(b).unwrap().unwrap();
             scheduler.ts().update(&child, |t| t.cancel()).unwrap();
             let ready = scheduler.ts().load(parent_id).unwrap().unwrap();
-            assert!(scheduler.reserve_resolved(&ready, None).unwrap());
+            assert!(scheduler.reserve_resolved(&ready, None, 0).unwrap());
             let running = scheduler.ts().load(parent_id).unwrap().unwrap();
             let expected = if recovered { vec![a] } else { vec![b, a] };
             assert_eq!(running.task.ended_children(), Some(expected.as_slice()));
