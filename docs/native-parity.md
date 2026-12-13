@@ -3830,9 +3830,10 @@ transcript or to regular terminal scrollback. Regular mode flushes a fresh
 preview even if its rows match rows already in scrollback. During normal
 fullscreen transcript display, the frame shifts to an awaiting preview if
 later planned calls would otherwise push it out of view. The frame reserves
-transcript rows for the authorized heading and diff, an error diagnostic, or an
-omission notice. If the full heading would leave too few rows for the diff,
-the live frame shows the end of the authorized path after an ellipsis.
+transcript rows for the authorized heading together with the diff, diagnostic,
+or omission notice. In a short frame the heading can show just the end of the
+authorized path, and the diagnostic or notice can be clipped to the rows below
+it. The edit can proceed when only part of the heading or preview fits.
 If the diff exceeds the space beneath its heading, the live frame shows a
 numbered excerpt including both additions and deletions when present. The 50 KiB preview limit also retains both kinds of changes when
 present. The user's scroll position is preserved. A picker,
@@ -3843,7 +3844,10 @@ the worker reports the preview as omitted and proceeds. Cancellation during the
 wait prevents dispatch.
 Nested edits use their execution result for the diff, so preview computation and
 drawing do not consume the parent script's deadline. Upstream Pi shows nested
-calls in their parent's row. Successful edits supply the definitive diff.
+calls in their parent's row. A diff supplied by the successful result takes
+precedence. If the result omits the diff, the standard rows retain a preview
+only when its display diff matches the built-in edit's result before hooks
+for the same operation.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
 or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),
@@ -3876,13 +3880,15 @@ terminals, a preview reaching scrollback under the settings picker, and a single
 diagnostic for a directory edit in regular mode. They also cover fast
 sequential edits in regular and restored fullscreen sessions and edits
 redirected by an authorization hook with both standard and custom headings.
-These fixtures suppress the final diff so the displayed diff comes from the
-preview. In both terminal modes, the result-only renderer fixture observes the
+These fixtures suppress the final diff to exercise the preview. A shell-only
+override fixture also checks that the matching diff remains visible on
+success in both terminal modes. The result-only renderer fixture observes the
 live error before releasing the result hook, then checks for a single settled
-diagnostic. A seven-row fullscreen fixture keeps a two-line draft visible during
-a failed match and verifies that the edit proceeds after the diagnostic frame
-without a preview timeout. A second seven-row fixture checks that the redirected
-path and both sides of a replacement appear alongside the two-line draft.
+diagnostic in both modes. Seven-row fullscreen fixtures keep a two-line draft and the
+filename visible during a failed match or a diagnostic that wraps at 28
+columns. They verify that the edit proceeds after the diagnostic frame.
+Another seven-row fixture checks that the redirected path and both sides of
+a replacement appear alongside the two-line draft.
 The fullscreen picker test serves a local model list
 while the fixture holds the tool calls, then verifies that both a standalone
 edit and a short-deadline Codemode edit finish with the picker open.

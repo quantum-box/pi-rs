@@ -12954,6 +12954,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
         edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft,
+        wrapped_edit_preview_error_shows_its_file_in_seven_row_fullscreen,
         redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen,
         edit_previews_settle_without_moving_fullscreen_search,
         invalid_utf8_edit_preview_error_is_shown_once,
@@ -13109,7 +13110,7 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
 fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
-    // Remove successful final diffs so only a live, flushed frame can satisfy the PTY assertion.
+    // Replace successful results with text so a settled diff can only come from the preview.
     let extension = workspace.join("edit-preview-fixture.py");
     std::fs::write(
         &extension,
@@ -13455,13 +13456,30 @@ fn oversized_edit_preview_shows_both_sides_in_short_fullscreen() {
 }
 
 fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
+    let diagnostic = "Could not find the exact text in sample.txt. The old text must match exactly including all whitespace and newlines.";
+    assert_edit_preview_error_in_short_fullscreen(140, b"original\n", diagnostic, &[diagnostic]);
+}
+
+fn wrapped_edit_preview_error_shows_its_file_in_seven_row_fullscreen() {
+    assert_edit_preview_error_in_short_fullscreen(
+        28,
+        b"old\xff\n",
+        "stream did not contain valid UTF-8",
+        &["stream did not contain", "UTF-8"],
+    );
+}
+
+fn assert_edit_preview_error_in_short_fullscreen(
+    width: u16,
+    original: &[u8],
+    diagnostic: &str,
+    live_fragments: &[&str],
+) {
     use serde_json::json;
 
-    const WIDTH: u16 = 140;
-    const DIAGNOSTIC: &str = "Could not find the exact text in sample.txt. The old text must match exactly including all whitespace and newlines.";
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("sample.txt");
-    std::fs::write(&target, "original\n").unwrap();
+    std::fs::write(&target, original).unwrap();
 
     let (started, request) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
@@ -13475,7 +13493,7 @@ fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
     );
     let mut command = edit_preview_command(root.path(), &endpoint);
     command.args(["--tui-mode", "fullscreen", "--no-session"]);
-    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, WIDTH, 7);
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, width, 7);
     output_until(&mut master, |text| {
         completed_frame(text, |frame| frame.contains("pi v"))
     });
@@ -13500,12 +13518,15 @@ fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
     read_terminal_until(
         &mut master,
         Duration::from_secs(15),
-        "the full edit diagnostic alongside both draft lines in the seven-row frame",
+        "the edit heading and diagnostic alongside both draft lines in the seven-row frame",
         |text| {
             completed_frame(text, |frame| {
                 let plain = completion_terminal_text(frame);
                 has_draft(&plain)
-                    && plain.contains(DIAGNOSTIC)
+                    && plain.contains("edit sample.txt")
+                    && live_fragments
+                        .iter()
+                        .all(|fragment| plain.contains(*fragment))
                     && !plain.contains("Edit preview omitted:")
                     && !plain.contains("Edit fixture finished")
             })
@@ -13522,7 +13543,7 @@ fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
         |_| server.is_finished(),
         String::new,
     );
-    resize_widget_terminal(&master, &process, 32, WIDTH);
+    resize_widget_terminal(&master, &process, 32, 140);
     output_until(&mut master, |text| {
         completed_frame(text, |frame| {
             let plain = completion_terminal_text(frame);
@@ -13530,12 +13551,12 @@ fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
                 return false;
             }
             assert!(!plain.contains("Edit preview omitted:"), "{plain}");
-            assert_eq!(plain.matches(DIAGNOSTIC).count(), 1, "{plain}");
+            assert_eq!(plain.matches(diagnostic).count(), 1, "{plain}");
             assert!(has_draft(&plain), "{plain}");
             true
         })
     });
-    assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
+    assert_eq!(std::fs::read(target).unwrap().as_slice(), original);
     server.join().unwrap();
 }
 
@@ -14065,7 +14086,7 @@ fn edit_preview_and_execution_resolve_parent_from_relative_workspace() {
     output_until(&mut master, |text| {
         let previewed_parent = completed_frame(text, |frame| {
             let plain = completion_terminal_text(frame);
-            if !plain.contains("+1 new") {
+            if plain.contains("Fixture edit committed") || !plain.contains("+1 new") {
                 return false;
             }
             assert!(plain.contains("parent context"), "{plain}");
@@ -14140,7 +14161,10 @@ fn assert_authorized_edit_preview(custom_renderer: bool) {
     output_until(&mut master, |text| {
         let live = completed_frame(text, |frame| {
             let plain = completion_terminal_text(frame);
-            if plain.contains("-1 old") && plain.contains(&format!("+1 {replacement}")) {
+            if !plain.contains("Fixture edit committed")
+                && plain.contains("-1 old")
+                && plain.contains(&format!("+1 {replacement}"))
+            {
                 assert!(!plain.contains("edit a.txt"), "{plain}");
                 return plain.contains("edit b.txt");
             }
@@ -14306,6 +14330,7 @@ fn edit_preview_keeps_a_shell_only_override_in_both_modes() {
                 let plain = completion_terminal_text(frame);
                 plain.contains("edit b.txt")
                     && plain.contains("+1 new")
+                    && !plain.contains("Fixture edit committed")
                     && !frame.contains(PANEL_BG)
             });
             let settled = completed_frame(text, |frame| {
@@ -14313,6 +14338,8 @@ fn edit_preview_keeps_a_shell_only_override_in_both_modes() {
                 plain.contains("edit b.txt")
                     && plain.contains("Fixture edit committed")
                     && plain.contains("Edit fixture finished")
+                    && plain.matches("-1 old").count() == 1
+                    && plain.matches("+1 new").count() == 1
                     && !frame.contains(PANEL_BG)
             });
             text.contains(USER_BG) && live && settled
@@ -14345,6 +14372,7 @@ fn read_edit_preview_events(
 
 fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch() {
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
 
     let root = tempfile::tempdir().unwrap();
     let session = root.path().join("session.jsonl");
@@ -14384,15 +14412,19 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
     let mut stale = json!(uuid::Uuid::new_v4());
     for cancel in [true, false] {
         send(json!({"type":"prompt","content":"edit sample file"}));
-        let operation = loop {
+        let (operation, preview_digest) = loop {
             let event = receive();
             assert_ne!(event["type"], "error", "{event}");
             assert_ne!(event["type"], "agent_settled", "{event}");
             assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
             if event["type"] == "internal_edit_preview" {
                 assert_eq!(event["awaitFrame"], true, "{event}");
-                assert!(event["text"].as_str().unwrap().contains("+1 updated-value"));
-                break event["operationId"].clone();
+                let preview = event["text"].as_str().unwrap();
+                assert!(preview.contains("+1 updated-value"));
+                break (
+                    event["operationId"].clone(),
+                    format!("{:x}", Sha256::digest(preview)),
+                );
             }
         };
         assert_ne!(operation, stale);
@@ -14409,12 +14441,30 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
         );
         if cancel {
             send(json!({"type":"cancel"}));
+        } else {
+            // Change the diff after previewing while leaving the edit applicable.
+            std::fs::write(&target, "inserted context\noriginal-value\n").unwrap();
         }
         send(json!({"type":"edit_preview_ready","operation_id":operation}));
         let mut started = false;
+        let mut execution_digest = None;
         loop {
             let event = receive();
-            started |= event["record"]["event"]["type"] == "tool_started";
+            let record = &event["record"]["event"];
+            started |= record["type"] == "tool_started";
+            if event["type"] == "internal_edit_execution_diff" {
+                assert_eq!(event["operationId"], operation);
+                assert_ne!(event["diffSha256"].as_str(), Some(preview_digest.as_str()));
+                execution_digest = Some(event["diffSha256"].as_str().unwrap().to_owned());
+            }
+            if !cancel && record["type"] == "tool_finished" && record["operation_id"] == operation {
+                let diff = record["outcome"]["details"]["diff"].as_str().unwrap();
+                assert!(diff.contains("+2 updated-value"));
+                assert_eq!(
+                    execution_digest.as_deref(),
+                    Some(format!("{:x}", Sha256::digest(diff)).as_str())
+                );
+            }
             if event["type"] == "agent_settled" {
                 assert_eq!(event["aborted"], cancel, "{event}");
                 assert_eq!(event["success"], !cancel, "{event}");
@@ -14422,12 +14472,13 @@ fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch(
             }
         }
         assert_eq!(started, !cancel);
+        assert_eq!(execution_digest.is_some(), !cancel);
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             if cancel {
                 "original-value\n"
             } else {
-                "updated-value\n"
+                "inserted context\nupdated-value\n"
             }
         );
         stale = operation;

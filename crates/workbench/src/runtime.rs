@@ -7,6 +7,7 @@ use pi_rs::{
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1944,8 +1945,25 @@ async fn report_edit_preview_failure(
     }
 }
 
+pub(super) fn edit_diff_sha256(diff: &str) -> String {
+    format!("{:x}", Sha256::digest(diff))
+}
+
 #[async_trait::async_trait]
 impl pi_rs::AuthorizedToolPreview for EditPreview {
+    fn executed(&self, owner: &str, name: &str, operation_id: Uuid, outcome: &pi_rs::Outcome) {
+        if owner == pi_rs_workbench::coding::LOCAL_CODING_TOOLS_ID
+            && name == "edit"
+            && let pi_rs::Outcome::SucceededWithDetails { details, .. } = outcome
+            && let Some(diff) = details["diff"].as_str().filter(|diff| !diff.is_empty())
+        {
+            output(json!({
+                "type": "internal_edit_execution_diff", "operationId": operation_id,
+                "diffSha256": edit_diff_sha256(diff),
+            }));
+        }
+    }
+
     async fn preview(
         &self,
         owner: &str,

@@ -2618,6 +2618,9 @@ pub trait RegistryRefresher: Send + Sync {
 pub trait AuthorizedToolPreview: Send + Sync {
     async fn preview(&self, owner: &str, name: &str, args: &Value, context: &ToolContext);
 
+    /// Let the host validate a preview against the actual result before result hooks run.
+    fn executed(&self, _owner: &str, _name: &str, _operation_id: Uuid, _outcome: &Outcome) {}
+
     /// Hosts can use a lighter presentation for calls within a parent's execution deadline.
     async fn preview_nested(&self, owner: &str, name: &str, args: &Value, context: &ToolContext) {
         self.preview(owner, name, args, context).await;

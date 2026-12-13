@@ -4716,14 +4716,21 @@ impl View {
                     details: Some(details),
                     is_error: false,
                     ..
-                } if name == "edit" => details["diff"].as_str().filter(|diff| !diff.is_empty()),
+                }
+                | pi_rs::Outcome::TextResultWithStructuredContent {
+                    details: Some(details),
+                    is_error: false,
+                    ..
+                } if name == "edit" => details["diff"].as_str(),
                 pi_rs::Outcome::StructuredWithDetails { data, details, .. }
                     if name == "edit" && data["isError"] != true =>
                 {
-                    details["diff"].as_str().filter(|diff| !diff.is_empty())
+                    details["diff"].as_str()
                 }
                 _ => None,
             };
+            let keep_matching_preview = diff.is_none();
+            let diff = diff.filter(|diff| !diff.is_empty());
             *numbered_diff = diff.is_some();
             *failed = !matches!(
                 outcome,
@@ -4788,9 +4795,12 @@ impl View {
                         text,
                         is_error,
                         omitted,
+                        matches_execution,
                         ..
                     } = &part
-                        && (*omitted || *failed)
+                        && (*omitted
+                            || *failed
+                            || (keep_matching_preview && !*is_error && *matches_execution))
                     {
                         let diagnostic = match outcome {
                             pi_rs::Outcome::Failed(reason) => reason.as_str(),
@@ -4975,7 +4985,32 @@ render_call_id: None,
                             awaiting_frame: (value["awaitFrame"] == true)
                                 .then(|| operation.parse().ok())
                                 .flatten(),
+                            matches_execution: false,
                         });
+                    }
+                }
+            }
+            Some("internal_edit_execution_diff") => {
+                if let (Some(operation), Some(digest)) =
+                    (value["operationId"].as_str(), value["diffSha256"].as_str())
+                    && let Some(Entry::Tool { parts, .. }) =
+                        self.lines.iter_mut().rev().find(|entry| {
+                            matches!(entry, Entry::Tool { id, name, finished: false, .. }
+                                if id == operation && name == "edit")
+                        })
+                    && parts.iter().any(|part| matches!(part, ToolPart::AuthorizedEdit { .. }))
+                {
+                    for part in parts {
+                        if let ToolPart::EditPreview {
+                            text,
+                            is_error: false,
+                            omitted: false,
+                            matches_execution,
+                            ..
+                        } = part
+                        {
+                            *matches_execution = super::runtime::edit_diff_sha256(text) == digest;
+                        }
                     }
                 }
             }
@@ -18067,6 +18102,109 @@ exit {exit}
         );
         let next = render(&view);
         assert!(View::take_ready_edit_previews(&mut view.lines, &next, false).is_empty());
+    }
+
+    #[test]
+    fn fullscreen_edit_preview_acknowledges_the_best_frame_even_at_one_column() {
+        use super::*;
+
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        let theme = Theme::system();
+        for (width, heading) in [(10, "sample.txt"), (1, "…")] {
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":operation,
+                "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
+                "isError":true,"text":"stream did not contain valid UTF-8"
+            }));
+            let lines = view.lines[0].render(
+                &theme,
+                width,
+                false,
+                true,
+                TranscriptOptions {
+                    edit_preview_height: Some(1),
+                    ..Default::default()
+                },
+            );
+            let top = View::fullscreen_edit_preview_top(&lines, lines.len() - 1, 1);
+            let row: String = lines[top]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, heading);
+            assert_eq!(
+                View::take_ready_edit_previews(&mut view.lines, &lines[top..top + 1], false),
+                BTreeSet::from([operation])
+            );
+        }
+    }
+
+    #[test]
+    fn settled_edit_only_reuses_a_matching_preview_from_its_execution() {
+        use super::*;
+
+        let preview = "-1 old\n+1 new";
+        let same = crate::runtime::edit_diff_sha256(preview);
+        let different = crate::runtime::edit_diff_sha256("-2 old\n+2 new");
+        for (operation, tool, digest, final_diff, keep_preview) in [
+            ("edit-op", "edit", Some(&same), None, true),
+            ("edit-op", "edit", Some(&different), None, false),
+            ("other", "edit", Some(&same), None, false),
+            ("edit-op", "replacement", Some(&same), None, false),
+            ("edit-op", "edit", None, None, false),
+            ("edit-op", "edit", Some(&same), Some(""), false),
+            ("edit-op", "edit", Some(&same), Some("+2 final-diff"), false),
+        ] {
+            let mut view = View::default();
+            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"duplicate","name":tool,"arguments":"{}"}},
+                {"operation_id":"other","call":{"id":"duplicate","name":"edit","arguments":"{}"}}
+            ]}}}));
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":"edit-op",
+                "authorizedArgs":true,"path":"sample.txt","text":preview,
+            }));
+            if let Some(digest) = digest {
+                view.receive(&json!({
+                    "type":"internal_edit_execution_diff","operationId":operation,"diffSha256":digest,
+                }));
+            }
+            let outcome = final_diff.map_or_else(
+                || pi_rs::Outcome::Succeeded("hook success".into()),
+                |diff| pi_rs::Outcome::SucceededWithDetails {
+                    output: "hook success".into(),
+                    details: json!({"diff":diff}),
+                },
+            );
+            view.finish_tool("edit-op", &outcome, None);
+            for expanded in [false, true] {
+                let rows =
+                    view.lines[0].render(&Theme::system(), 80, expanded, true, Default::default());
+                let text: String = rows
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(
+                    text.matches("+1 new").count(),
+                    usize::from(keep_preview),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("+2 final-diff"),
+                    final_diff == Some("+2 final-diff"),
+                    "{text}"
+                );
+                if final_diff.is_none() {
+                    assert!(text.contains("hook success"), "{text}");
+                }
+            }
+        }
     }
 
     #[test]

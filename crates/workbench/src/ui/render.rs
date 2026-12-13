@@ -395,6 +395,7 @@ pub enum ToolPart {
         is_error: bool,
         omitted: bool,
         awaiting_frame: Option<uuid::Uuid>,
+        matches_execution: bool,
     },
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
@@ -952,9 +953,13 @@ impl Entry {
                         is_error,
                         omitted,
                         awaiting_frame,
+                        ..
                     } => Some((text, *is_error, *omitted, *awaiting_frame)),
                     _ => None,
                 });
+                let preview_height = preview
+                    .filter(|(_, _, _, frame)| !*finished && frame.is_some())
+                    .and(options.edit_preview_height);
                 let role = if let Some((_, is_error, omitted, _)) = preview.filter(|_| !*finished) {
                     if omitted {
                         "toolPendingBg"
@@ -1017,27 +1022,11 @@ impl Entry {
                         let path = Span::themed(format!(" {path}"), theme, "accent");
                         let mut heading = [tool, path];
                         let mut heading_rows = wrap(&heading, inner);
-                        if !*finished
-                            && let Some((_, false, false, Some(_))) = preview
-                            && let Some(height) = options.edit_preview_height
+                        if let Some(height) = preview_height
                             && heading_rows.len() > height.saturating_sub(2).max(1)
                         {
-                            // Leave room for the diff and keep the end of the authorized path.
-                            let [tool, path] = &mut heading;
-                            let mut remaining = inner.saturating_sub(text_width(&tool.text) + 2);
-                            let mut start = path.text.len();
-                            for (index, glyph) in path.text.grapheme_indices(true).rev() {
-                                let cells = grapheme_width(glyph);
-                                if glyph == "\n" || cells > remaining {
-                                    break;
-                                }
-                                remaining -= cells;
-                                start = index;
-                            }
-                            if start < path.text.len() {
-                                path.set_source(&format!(" …{}", &path.text[start..]));
-                                heading_rows = wrap(&heading, inner);
-                            }
+                            compact_edit_heading(&mut heading, inner);
+                            heading_rows = wrap(&heading, inner);
                         }
                         let mut lines = vec![Line::default()];
                         lines.extend(heading_rows);
@@ -1052,7 +1041,7 @@ impl Entry {
                 if let Some((text, is_error, omitted, awaiting_frame)) = preview
                     && (!*finished
                         || omitted
-                        || if is_error {
+                        || if is_error || !*failed {
                             custom_result.is_none()
                         } else {
                             rendered
@@ -1060,32 +1049,35 @@ impl Entry {
                                 .is_none_or(|rendered| rendered.call.is_none())
                         })
                 {
+                    let diagnostic = (omitted || is_error).then(|| {
+                        let color = if omitted { "warning" } else { "error" };
+                        let limit = preview_height.unwrap_or(usize::MAX).max(1);
+                        wrap_bounded(&[Span::themed(text, theme, color)], inner, limit)
+                    });
                     let mut first = lines.len();
-                    if omitted {
-                        lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
-                    } else if is_error {
-                        lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
-                    } else if let Some(height) = awaiting_frame.and(options.edit_preview_height) {
-                        let diff_height = if custom_call.is_none() {
-                            // Keep the heading and diff in the same fullscreen frame.
-                            first = 1; // Skip the panel's opening spacer.
-                            lines.pop(); // Reinsert the separator when there is room.
-                            lines.truncate(first + height.saturating_sub(2).max(1));
-                            let remaining = height.saturating_sub(lines.len() - first);
-                            if remaining > 2 {
-                                lines.push(Line::default());
-                                remaining - 1
-                            } else {
-                                remaining
-                            }
+                    let body_height = if let Some(height) = preview_height
+                        && custom_call.is_none()
+                    {
+                        // Keep the heading and as much of the preview as possible together.
+                        first = 1; // Skip the panel's opening spacer.
+                        lines.pop();
+                        let remaining = height.saturating_sub(lines.len() - first);
+                        if remaining > diagnostic.as_ref().map_or(2, Vec::len) {
+                            lines.push(Line::default());
+                            Some(remaining - 1)
                         } else {
-                            height
-                        };
+                            Some(remaining)
+                        }
+                    } else {
+                        preview_height
+                    };
+                    if let Some(diagnostic) = diagnostic {
+                        lines.extend(
+                            diagnostic.into_iter().take(body_height.unwrap_or(usize::MAX)),
+                        );
+                    } else if let Some(height) = body_height {
                         lines.extend(super::diff::render_numbered_preview(
-                            text,
-                            theme,
-                            inner,
-                            diff_height,
+                            text, theme, inner, height,
                         ));
                     } else {
                         lines.extend(super::diff::render_numbered(text, theme, inner));
@@ -1116,7 +1108,9 @@ impl Entry {
                     let has_warning = parts
                         .iter()
                         .any(|part| matches!(part, ToolPart::Warning(_)));
-                    let limit = if expand_tools || preview.is_some() {
+                    let limit = if expand_tools
+                        || preview.is_some_and(|(_, _, omitted, _)| !*finished || *failed || omitted)
+                    {
                         output_lines.len()
                     } else if has_warning {
                         0
@@ -1222,6 +1216,42 @@ impl Entry {
         lines
     }
 }
+
+fn compact_edit_heading([tool, path]: &mut [Span; 2], width: usize) {
+    let source = path.text.strip_prefix(' ').unwrap_or(&path.text);
+    let filename = source
+        .rsplit(std::path::is_separator)
+        .next()
+        .unwrap_or(source);
+    let title_width = text_width(&tool.text) + 2; // Space and ellipsis.
+    let keep_tool = width > title_width && text_width(filename) <= width - title_width;
+    if !keep_tool {
+        tool.set_source("");
+        if !source.contains('\n') && text_width(source) <= width {
+            let compact = source.to_owned();
+            path.set_source(&compact);
+            return;
+        }
+    }
+
+    let mut remaining = if keep_tool {
+        width - title_width
+    } else {
+        width - 1
+    };
+    let mut start = source.len();
+    for (index, glyph) in source.grapheme_indices(true).rev() {
+        let cells = grapheme_width(glyph);
+        if glyph == "\n" || cells > remaining {
+            break;
+        }
+        remaining -= cells;
+        start = index;
+    }
+    let prefix = if keep_tool { " …" } else { "…" };
+    path.set_source(&format!("{prefix}{}", &source[start..]));
+}
+
 fn extension_rows(
     rendered: &pi_rs::RenderedExtensionRows,
     theme: &Theme,
