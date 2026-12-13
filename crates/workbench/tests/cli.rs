@@ -5152,6 +5152,17 @@ else:
 #[cfg(unix)]
 #[test]
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
+    check_selection_usage_delivery(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_stdin_eof_forwards_selection_and_shutdown_usage() {
+    check_selection_usage_delivery(true);
+}
+
+#[cfg(unix)]
+fn check_selection_usage_delivery(stdin_eof: bool) {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let gate = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5225,14 +5236,20 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
     let output = child.stdout.take().unwrap();
     let (sender, receive) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let mut delivery = Vec::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
-            if sender
-                .send(serde_json::from_str::<Value>(&line).unwrap())
-                .is_err()
-            {
+            let event = serde_json::from_str::<Value>(&line).unwrap();
+            if event["type"] == "entry_appended" && event["entry"]["type"] == "usage" {
+                delivery.push(event["entry"]["note"].as_str().unwrap().to_owned());
+            } else if event["type"] == "response" && event["command"] == "shutdown" {
+                assert_eq!(event["success"], true, "{event}");
+                delivery.push("shutdown acknowledged".to_owned());
+            }
+            if sender.send(event).is_err() {
                 break;
             }
         }
+        delivery
     });
     let mut thinking_hook: Option<TcpStream> = None;
     for request in [
@@ -5297,10 +5314,12 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             });
         }
     }
-    writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    if !stdin_eof {
+        writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    }
     drop(input);
     let result = child.wait_with_output().unwrap();
-    reader.join().unwrap();
+    let delivery = reader.join().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -5348,6 +5367,11 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             "session_shutdown",
         ]
     );
+    let mut expected = notes;
+    if !stdin_eof {
+        expected.push("shutdown acknowledged");
+    }
+    assert_eq!(delivery, expected, "forward every committed usage in order");
 }
 
 #[cfg(unix)]

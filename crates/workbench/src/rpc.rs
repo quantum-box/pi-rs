@@ -384,9 +384,9 @@ pub(super) fn run(
                         && pending_aborts.is_empty()
                         && pending_shutdown.is_none() =>
                 {
-                    if !pending_inputs.is_empty() && let Some(active) = &mut worker {
-                        // Drain replies that raced stdin EOF through the
-                        // same worker-exit path as an explicit shutdown.
+                    if let Some(active) = &mut worker {
+                        // Even an idle worker can commit usage in session_shutdown.
+                        // Rejoin the normal exit path to forward its final events.
                         active.stop();
                         continue;
                     }

@@ -928,7 +928,8 @@ refresh during prompt preparation so queued inputs can reach the journal owner
 during that grace period. A pending input hook can still acknowledge a handled
 prompt. A late continuation cannot start a new model run. On shutdown or stdin EOF the worker cancels
 unfinished command callbacks and drains replies for commands already handed to
-the journal owner.
+the journal owner. Both exit paths forward committed usage entries from
+shutdown hooks, including when stdin closes with no input replies outstanding.
 RPC forwards buffered replies and reports missing replies as errors before
 acknowledging shutdown. The normal worker shutdown deadline still applies.
 
