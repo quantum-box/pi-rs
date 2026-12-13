@@ -400,8 +400,10 @@ reply can advertise `deferredInputAdmission: true` after recovery selects an
 adapter. For a combined dequeue, pass `deferredCompaction` with the
 `operationId` and selected `submissionIds` to `clear_queue`. Its
 `deferredCompaction.submissionIds` lists the receipts withdrawn by that commit
-from the active operation and current foreground grant. Receipts from earlier
-hosts and inputs already activated at settlement stay outside this selection.
+from the active operation and current foreground grant. Only the grant that
+first registered an input can withdraw it. Replaying its submission ID does
+not transfer ownership. Receipts from other grants, earlier hosts and legacy
+indexes remain available for recovery. Activated inputs cannot be withdrawn.
 `durable_compaction_end` can also carry `deferredInputs`. It precedes the
 start of the deferred turn. A failure of that turn does not change an
 applied compaction into a failed one.

@@ -33,6 +33,8 @@ use pi_rs_core::{
     ToolSpec, UsageReport,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "experimental-compaction-deferred")]
+use std::collections::BTreeMap;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -920,7 +922,7 @@ pub struct DeferredCompactionAuthority {
     conversation: Uuid,
     model: String,
     adapter_id: String,
-    receipt_version_at_issue: u64,
+    grant_id: Uuid,
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -933,6 +935,8 @@ fn deferred_compaction_key(id: Uuid) -> Vec<u8> {
 
 #[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_COMPACTION_INPUTS: usize = 128;
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_INDEX_BYTES: usize = 32 * 1024;
 #[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_TEXT_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -958,6 +962,9 @@ struct DeferredCompactionIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fitted_bytes: Option<usize>,
     ids: Vec<Uuid>,
+    // Legacy receipts have no grant and remain available for settlement and recovery.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawal_grants: BTreeMap<Uuid, Uuid>,
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -17844,7 +17851,7 @@ impl Harness {
         &mut self,
         input: DeferredCompactionInput,
     ) -> Result<(), Error> {
-        self.stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(input), false)
+        self.stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(input), None)
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -17869,7 +17876,7 @@ impl Harness {
             conversation: id,
             model: state.config.model,
             adapter_id: adapter.id().to_owned(),
-            receipt_version_at_issue: self.owner.store().put_version()?,
+            grant_id: Uuid::new_v4(),
         })
     }
 
@@ -18013,7 +18020,7 @@ impl Harness {
                 profile,
                 original_v1,
             }),
-            true,
+            Some(authority.grant_id),
         )?;
         Ok(crate::images::ImageAdmissionResult {
             submission_id: submission,
@@ -18025,8 +18032,9 @@ impl Harness {
     fn stage_deferred_compaction_receipt(
         &mut self,
         record: StoredDeferredCompactionInput,
-        foreground_bound: bool,
+        withdrawal_grant: Option<Uuid>,
     ) -> Result<(), Error> {
+        let foreground_bound = withdrawal_grant.is_some();
         let input = record.receipt();
         if input.id.is_nil()
             || input.conversation.is_nil()
@@ -18069,7 +18077,10 @@ impl Harness {
             ));
         }
         loop {
-            let index_entry = self.owner.store().get_bounded(&index_key, 16 * 1024)?;
+            let index_entry = self
+                .owner
+                .store()
+                .get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?;
             let mut index = match &index_entry {
                 Some(entry) => {
                     let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
@@ -18100,6 +18111,7 @@ impl Harness {
                     foreground_bound,
                     fitted_bytes: None,
                     ids: Vec::new(),
+                    withdrawal_grants: BTreeMap::new(),
                 },
             };
             if let Some(existing) = self
@@ -18198,6 +18210,9 @@ impl Harness {
                 index.fitted_bytes = Some(bytes);
             }
             index.ids.push(input.id);
+            if let Some(grant) = withdrawal_grant {
+                index.withdrawal_grants.insert(input.id, grant);
+            }
             match self.owner.store().commit(
                 &[
                     Check {
@@ -18258,7 +18273,7 @@ impl Harness {
         }
         self.owner.store().with_read_snapshot(|snapshot| {
             let index_key = deferred_index_key(state.id, operation);
-            let Some(entry) = snapshot.get_bounded(&index_key, 16 * 1024)? else {
+            let Some(entry) = snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)? else {
                 return Ok((Vec::new(), None));
             };
             let mut index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
@@ -18273,15 +18288,13 @@ impl Harness {
             let mut mutations = Vec::new();
             let mut fitted_bytes = index.fitted_bytes.unwrap_or(0);
             for &id in index.ids.iter().filter(|id| submissions.contains(*id)) {
+                if index.withdrawal_grants.get(&id) != Some(&authority.grant_id) {
+                    continue;
+                }
                 let key = deferred_compaction_key(id);
                 let receipt = snapshot
                     .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
                     .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
-                // A reopened foreground host can recover the operation's earlier
-                // inputs. Only receipts added during this host's grant can be dequeued.
-                if receipt.version <= authority.receipt_version_at_issue {
-                    continue;
-                }
                 let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
                 let input = record.receipt();
                 if input.id != id
@@ -18315,6 +18328,9 @@ impl Harness {
                 return Ok((withdrawn, None));
             }
             index.ids.retain(|id| !withdrawn.contains(id));
+            for id in &withdrawn {
+                index.withdrawal_grants.remove(id);
+            }
             checks.push(Check {
                 key: index_key.clone(),
                 expected: Expected::Version(entry.version),
@@ -18351,7 +18367,8 @@ impl Harness {
             .owner
             .store()
             .with_read_snapshot(|snapshot| -> Result<_, Error> {
-                let Some(entry) = snapshot.get_bounded(&index_key, 16 * 1024)? else {
+                let Some(entry) = snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
+                else {
                     return Ok(None);
                 };
                 if !state
@@ -18595,10 +18612,10 @@ impl Harness {
                 "compaction was not admitted for deferred input".into(),
             ));
         }
-        let Some(entry) = self
-            .owner
-            .store()
-            .get_bounded(&deferred_index_key(state.id, operation), 16 * 1024)?
+        let Some(entry) = self.owner.store().get_bounded(
+            &deferred_index_key(state.id, operation),
+            MAX_DEFERRED_INDEX_BYTES,
+        )?
         else {
             return Ok(DeferredCompactionBatchStatus {
                 operation_id: operation,
@@ -18702,8 +18719,10 @@ impl Harness {
         if matches!(manual.status.outcome(), ManualCompactionStatus::Running) {
             return Ok(None);
         }
-        let Some(entry) =
-            snapshot.get_bounded(&deferred_index_key(state.id, operation), 16 * 1024)?
+        let Some(entry) = snapshot.get_bounded(
+            &deferred_index_key(state.id, operation),
+            MAX_DEFERRED_INDEX_BYTES,
+        )?
         else {
             return Ok(None);
         };
@@ -18903,7 +18922,10 @@ impl Harness {
         let entry = self
             .owner
             .store()
-            .get_bounded(&deferred_index_key(conversation, operation), 16 * 1024)?
+            .get_bounded(
+                &deferred_index_key(conversation, operation),
+                MAX_DEFERRED_INDEX_BYTES,
+            )?
             .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
         let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
         if index.version != 1
@@ -18946,7 +18968,7 @@ impl Harness {
             let entry = self
                 .owner
                 .store()
-                .get_bounded(&index_key, 16 * 1024)?
+                .get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
                 .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
             let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
             if index.version != 1
@@ -19098,7 +19120,7 @@ impl Harness {
             let index_entry = snapshot
                 .get_bounded(
                     &deferred_index_key(input.conversation, input.operation),
-                    16 * 1024,
+                    MAX_DEFERRED_INDEX_BYTES,
                 )?
                 .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
             let index: DeferredCompactionIndex = serde_json::from_slice(&index_entry.value)?;
@@ -27579,8 +27601,10 @@ impl Scheduler {
         let receipt = self
             .harness
             .foreground_compaction_receipt(authority, operation, submission, content, mode)?;
-        self.harness
-            .stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(receipt), true)
+        self.harness.stage_deferred_compaction_receipt(
+            StoredDeferredCompactionInput::Text(receipt),
+            Some(authority.grant_id),
+        )
     }
 
     /// Read the handoff recorded for one operation under the same validated

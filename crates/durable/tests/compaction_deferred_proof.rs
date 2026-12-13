@@ -577,6 +577,21 @@ async fn foreground_receipt_requires_the_selected_route_and_current_owner() {
     );
     scheduler.shutdown().await.unwrap();
 
+    let mut scheduler = open();
+    let reopened = scheduler
+        .deferred_compaction_authority(id, validate)
+        .unwrap();
+    stage(&mut scheduler, &reopened).unwrap();
+    let (_, withdrawn) = scheduler
+        .clear_input_queue_with_pending_compaction(
+            &reopened,
+            operation,
+            &[submission].into_iter().collect(),
+        )
+        .unwrap();
+    assert!(withdrawn.is_empty());
+    scheduler.shutdown().await.unwrap();
+
     let mut harness = Harness::open_paused(&path, options()).unwrap();
     assert!(harness.deferred_compaction_input(submission).is_err());
     harness

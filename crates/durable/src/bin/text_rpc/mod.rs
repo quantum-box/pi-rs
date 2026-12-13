@@ -2137,6 +2137,20 @@ mod compaction_publication_tests {
         let authority = scheduler
             .deferred_compaction_authority(id, |_| Ok(()))
             .unwrap();
+        // The prior grant can still append after the new grant is issued.
+        // An identical retry from the new grant must not transfer withdrawal rights.
+        let later = Uuid::new_v4();
+        for grant in [&prior, &authority] {
+            scheduler
+                .stage_foreground_compaction_input(
+                    grant,
+                    operation,
+                    later,
+                    "input from the prior grant".into(),
+                    InputMode::FollowUp,
+                )
+                .unwrap();
+        }
         scheduler
             .arm_foreground_compaction_inputs(authority.clone())
             .unwrap();
@@ -2159,7 +2173,7 @@ mod compaction_publication_tests {
         };
         let request = json!({
             "type":"clear_queue", "includeContent":true,
-            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, removed, Uuid::new_v4()]}
+            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, later, removed, Uuid::new_v4()]}
         });
         let data = clear_queue(&mut scheduler, id, &inputs, &mut seen, &request).unwrap();
         assert_eq!(data["steering"], json!(["ordinary queue"]));
@@ -2173,13 +2187,25 @@ mod compaction_publication_tests {
         assert_eq!(repeated["inputs"], json!([]));
         assert_eq!(repeated["deferredCompaction"]["submissionIds"], json!([]));
 
+        let prior_inputs = RpcInputContext {
+            has_image_adapter: true,
+            deferred: DeferredInputs::Ready(prior),
+        };
+        let foreign = json!({
+            "type":"clear_queue", "includeContent":true,
+            "deferredCompaction":{"operationId":operation, "submissionIds":[kept]}
+        });
+        let reply = clear_queue(&mut scheduler, id, &prior_inputs, &mut seen, &foreign).unwrap();
+        assert_eq!(reply["inputs"], json!([]));
+        assert_eq!(reply["deferredCompaction"]["submissionIds"], json!([]));
+
         let authority = inputs.deferred.authority().unwrap();
         assert_eq!(
             scheduler
                 .foreground_compaction_batch_status(authority, operation)
                 .unwrap()
                 .submission_ids,
-            [earlier, kept]
+            [earlier, later, kept]
         );
         assert!(matches!(
             scheduler.stage_foreground_compaction_input(
@@ -2199,7 +2225,7 @@ mod compaction_publication_tests {
         // follow-up in the selected run, even if their IDs were requested.
         let late = json!({
             "type":"clear_queue", "includeContent":true,
-            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, kept]}
+            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, later, kept]}
         });
         let reply = clear_queue(&mut scheduler, id, &inputs, &mut seen, &late).unwrap();
         assert_eq!(reply["inputs"], json!([]));
@@ -2224,9 +2250,10 @@ mod compaction_publication_tests {
                 .foreground_compaction_batch_status(authority, operation)
                 .unwrap()
                 .submission_ids,
-            [earlier, kept]
+            [earlier, later, kept]
         );
         assert!(state.submissions.iter().any(|input| input.id == earlier));
+        assert!(state.submissions.iter().any(|input| input.id == later));
         assert!(state.submissions.iter().any(|input| input.id == kept));
     }
 
