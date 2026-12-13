@@ -309,7 +309,7 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
     result.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
     use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, SessionBuilder};
 
@@ -424,18 +424,24 @@ async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
         .in_memory()
         .unwrap();
 
-    // The worker starts its wait before AgentStart registers the second server.
-    catalog.wait_for_first_model(limits.model_timeout).await;
-    let answer = session.prompt("Continue while MCP connects").await;
-    assert_eq!(
-        catalog.startups.lock().unwrap().status("first"),
-        Some("connecting")
-    );
-    assert_eq!(
-        catalog.startups.lock().unwrap().status("second"),
-        Some("connecting")
-    );
+    // The worker spends its budget before AgentStart registers the second server.
+    // Allow for timer granularity, but fail if either later stage waits again.
+    let started = tokio::time::Instant::now();
+    let deadline = started + limits.model_timeout + Duration::from_millis(250);
+    let answer = tokio::time::timeout_at(deadline, async {
+        catalog.wait_for_first_model(limits.model_timeout).await;
+        assert!(started.elapsed() >= limits.model_timeout);
+        session.prompt("Continue while MCP connects").await
+    })
+    .await;
+    let (first, second) = {
+        let startups = catalog.startups.lock().unwrap();
+        (startups.status("first"), startups.status("second"))
+    };
     catalog.close().await;
+    let answer = answer.expect("first prompt exceeded the shared discovery deadline");
+    assert_eq!(first, Some("connecting"));
+    assert_eq!(second, Some("connecting"));
     assert_eq!(answer.unwrap(), "done");
 }
 

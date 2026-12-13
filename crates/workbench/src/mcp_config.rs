@@ -583,6 +583,7 @@ pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Er
 
 pub(super) struct BackgroundDiscovery {
     pub config: ServerConfig,
+    pub(super) reconnecting: bool,
     exposure_override: Option<String>,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -591,7 +592,7 @@ pub(super) struct BackgroundDiscovery {
 impl BackgroundDiscovery {
     fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, async move {
+        Self::spawn(config, false, async move {
             let result = connect(&args, &name, &task_config).await;
             if let Err(error) = &result
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
@@ -602,32 +603,16 @@ impl BackgroundDiscovery {
         })
     }
 
-    pub(super) fn reconnect(
-        args: Cli,
-        name: String,
-        config: ServerConfig,
-        registry: pi_rs::Registry,
-    ) -> Self {
+    pub(super) fn reconnect(args: Cli, name: String, config: ServerConfig) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, async move {
-            let result = connect(&args, &name, &task_config).await;
-            if let Err(error) = check_manager_connection(
-                &args,
-                &registry.registered_mcp_servers(),
-                &name,
-                &task_config,
-            ) {
-                if let Ok(server) = result {
-                    server.close().await;
-                }
-                return Err(error);
-            }
-            result
+        Self::spawn(config, true, async move {
+            connect(&args, &name, &task_config).await
         })
     }
 
     fn spawn(
         config: ServerConfig,
+        reconnecting: bool,
         connect: impl std::future::Future<Output = Result<McpExtension>> + Send + 'static,
     ) -> Self {
         let (sender, outcome) = tokio::sync::watch::channel(None);
@@ -636,6 +621,7 @@ impl BackgroundDiscovery {
         });
         Self {
             config,
+            reconnecting,
             exposure_override: None,
             outcome,
             task: Some(task),

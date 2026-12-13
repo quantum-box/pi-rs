@@ -1749,7 +1749,9 @@ The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
 Reconnect runs in the background. The manager shows the connection progress
-and the latest failure. Disabling a pending server also removes it from the
+and the latest failure. Exposure changes saved in the manager apply to an
+in-flight reconnect. The catalog checks the current configuration before
+adopting the connection. Disabling a pending server also removes it from the
 model's catalog. In model tool order, native gives the outstanding catalog up to
 ten seconds (capped by the model timeout) after argument preparation and
 authorization for Codemode or `tool_search`. Blank search queries skip this
