@@ -4,6 +4,7 @@ use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -2411,7 +2412,11 @@ pub trait RegistryRefresher: Send + Sync {
         self.refresh(current).await
     }
 
-    /// Wait for discovery when a tool the model was offered needs the catalog.
+    /// Wait for optional discovery before refreshing the dispatch registry.
+    /// The host should proceed with the available catalog when the budget expires.
+    async fn wait_for_calls(&self, _current: &Registry, _calls: &[&str], _budget: Duration) {}
+
+    /// Refresh the catalog for the calls the model was offered.
     async fn refresh_for_calls(
         &self,
         current: &Registry,
@@ -3602,6 +3607,12 @@ impl Registry {
         match &self.refresher {
             Some(refresher) => refresher.refresh(self).await,
             None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn wait_for_dispatch(&self, calls: &[&str], budget: Duration) {
+        if let Some(refresher) = &self.refresher {
+            refresher.wait_for_calls(self, calls, budget).await;
         }
     }
 

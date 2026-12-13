@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Subcommand)]
 pub enum McpCommand {
@@ -552,11 +553,38 @@ pub(super) struct Discovery {
     failed: bool,
 }
 
+pub(super) const STARTUP_WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StartupExposure {
+    pub direct: bool,
+    pub codemode: bool,
+    pub deferred: bool,
+}
+
+impl StartupExposure {
+    pub fn from_config(config: &ServerConfig) -> Self {
+        let mut exposure = Self::default();
+        for value in std::iter::once(config.exposure.as_deref().unwrap_or("codemode"))
+            .chain(config.tool_exposure.values().map(String::as_str))
+        {
+            match value {
+                "codemode" | "codemode-deferred" => exposure.codemode = true,
+                "deferred" => exposure.deferred = true,
+                "hidden" | "off" => {}
+                _ => exposure.direct = true,
+            }
+        }
+        exposure
+    }
+}
+
 pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Error>>;
 
 pub(super) struct BackgroundDiscovery {
     pub config: ServerConfig,
     exposure_override: Option<String>,
+    foreground_deadline: tokio::time::Instant,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -577,6 +605,7 @@ impl BackgroundDiscovery {
         Self {
             config,
             exposure_override: None,
+            foreground_deadline: tokio::time::Instant::now() + STARTUP_WAIT_LIMIT,
             outcome,
             task: Some(task),
         }
@@ -614,6 +643,19 @@ impl BackgroundDiscovery {
         }
     }
 
+    pub fn direct_readiness(&self) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
+        let deadline = self.foreground_deadline;
+        if !StartupExposure::from_config(&self.config).direct
+            || deadline <= tokio::time::Instant::now()
+        {
+            return None;
+        }
+        let ready = self.readiness();
+        Some(async move {
+            let _ = tokio::time::timeout_at(deadline, ready).await;
+        })
+    }
+
     pub fn abort(&mut self) -> tokio::task::JoinHandle<()> {
         let task = self.task.take().expect("MCP startup task");
         task.abort();
@@ -627,14 +669,6 @@ impl Drop for BackgroundDiscovery {
             task.abort();
         }
     }
-}
-
-fn background_codemode(config: &ServerConfig) -> bool {
-    let mut exposures = std::iter::once(config.exposure.as_deref().unwrap_or("codemode"))
-        .chain(config.tool_exposure.values().map(String::as_str));
-    let codemode = |value| matches!(value, "codemode" | "codemode-deferred");
-    exposures.clone().any(codemode)
-        && exposures.all(|value| codemode(value) || matches!(value, "hidden" | "off"))
 }
 
 #[derive(Clone)]
@@ -879,7 +913,7 @@ async fn discover_servers(
             }
             continue;
         }
-        if allow_background && background_codemode(&config) {
+        if allow_background {
             let id = format!("mcp-{normalized_name}");
             if args.disable_extension.contains(&id) {
                 discovery.skipped_disabled.insert(id);
@@ -1610,7 +1644,14 @@ pub(super) async fn edit_manager_config(
     Ok(updated)
 }
 
+#[derive(Default)]
+pub(super) struct ManagerView {
+    page: usize,
+    server: Option<String>,
+}
+
 pub(super) async fn inspect_servers(
+    view: &mut ManagerView,
     configured: &[Inspection],
     connected: &[Arc<McpExtension>],
     pending: &BTreeMap<String, PendingSignIn>,
@@ -1682,20 +1723,23 @@ pub(super) async fn inspect_servers(
         .await?;
         return Ok(None);
     }
-    let mut page = 0;
-    let mut resume =
-        selected.and_then(|(name, _)| entries.iter().position(|entry| entry.name == name));
     loop {
-        let index = match resume.take() {
+        let index = match view
+            .server
+            .as_ref()
+            .and_then(|name| entries.iter().position(|entry| entry.name == *name))
+        {
             Some(index) => index,
             None => {
-                match select_inspection("MCP servers", &options, &mut page, ui, cancel).await? {
+                match select_inspection("MCP servers", &options, &mut view.page, ui, cancel).await?
+                {
                     Some(index) => index,
                     None => return Ok(None),
                 }
             }
         };
         let entry = &entries[index];
+        view.server = Some(entry.name.clone());
         let enabled = entry
             .config
             .as_ref()
@@ -1774,6 +1818,7 @@ pub(super) async fn inspect_servers(
                 _ => break,
             }
         }
+        view.server = None;
     }
 }
 
@@ -1904,6 +1949,7 @@ async fn select_inspection(
     const PAGE_SIZE: usize = 126;
     const PREVIOUS: &str = "← Previous page";
     const NEXT: &str = "Next page →";
+    *page = (*page).min(items.len().saturating_sub(1) / PAGE_SIZE);
     loop {
         let start = *page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(items.len());

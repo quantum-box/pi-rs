@@ -2995,13 +2995,23 @@ impl Agent<'_> {
                     .map(|invocation| invocation.call.name.as_str())
                     .filter(|name| advertised.contains(*name))
                     .collect::<Vec<_>>();
-                session.wait_with_live_model(observer, async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(Error::Cancelled),
-                    update = platform_time::timeout(active.limits.model_timeout, active.registry.refreshed_for_dispatch(&calls)) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
-                }
-                }).await
+                session
+                    .wait_with_live_model(observer, async {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(Error::Cancelled),
+                            update = async {
+                                active.registry.wait_for_dispatch(&calls, active.limits.model_timeout).await;
+                                platform_time::timeout(
+                                    active.limits.model_timeout,
+                                    active.registry.refreshed_for_dispatch(&calls),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into())))
+                            } => update,
+                        }
+                    })
+                    .await
             };
             let dispatch_update = match dispatch_update {
                 Ok(update) => update,

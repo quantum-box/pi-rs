@@ -282,8 +282,8 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
         assert!(!registry.has_tool("mcp__sample__pending"));
         initializing.await.unwrap();
         assert_eq!(
-            catalog.startup_rows(),
-            [("sample".to_owned(), "connecting")]
+            catalog.startups.lock().unwrap().status("sample"),
+            Some("connecting")
         );
 
         register(&mut registry, ready_url, "direct");
@@ -431,7 +431,7 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
             closing: Default::default(),
         });
         let system_prompt = catalog
-            .select_mcp_tools(&mut registry, &catalog.servers())
+            .select_mcp_tools(&mut registry, &catalog.servers(), None)
             .unwrap();
         registry.set_refresher(catalog.clone());
         let mut session = SessionBuilder::new(Arc::new(FixtureModel(changes.clone())), "fixture")
