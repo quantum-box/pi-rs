@@ -1586,26 +1586,71 @@ async fn load_configured_extensions(
     Ok(extensions)
 }
 
+const EDIT_RENDER_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const EDIT_RENDER_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct EditRenderCache {
+    // Encoded arguments give the retained payload a measurable byte limit.
+    entries: std::collections::VecDeque<(Uuid, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl EditRenderCache {
+    fn insert(&mut self, operation: Uuid, args: Vec<u8>) {
+        if let Some(index) = self.entries.iter().position(|(id, _)| *id == operation) {
+            let (_, previous) = self.entries.remove(index).expect("located edit arguments");
+            self.bytes -= previous.len();
+        }
+        if args.len() > EDIT_RENDER_CACHE_BYTES {
+            return;
+        }
+        while self.bytes + args.len() > EDIT_RENDER_CACHE_BYTES
+            || self.entries.len() >= EDIT_RENDER_CACHE_ENTRIES
+        {
+            let (_, oldest) = self.entries.pop_front().expect("edit cache over limit");
+            self.bytes -= oldest.len();
+        }
+        self.bytes += args.len();
+        self.entries.push_back((operation, args.into()));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EditPreviewState {
     pending: Mutex<BTreeMap<Uuid, oneshot::Sender<()>>>,
-    authorized_arguments: Mutex<BTreeMap<Uuid, Arc<serde_json::Value>>>,
+    authorized_arguments: Option<Mutex<EditRenderCache>>,
 }
 
 impl EditPreviewState {
-    fn remember_arguments(&self, operation: Uuid, args: &serde_json::Value) {
-        self.authorized_arguments
-            .lock()
-            .expect("authorized edit arguments")
-            .insert(operation, Arc::new(args.clone()));
+    pub(super) fn new(has_edit_renderer: bool) -> Self {
+        Self {
+            authorized_arguments: has_edit_renderer.then(Mutex::default),
+            ..Self::default()
+        }
     }
 
-    pub(super) fn arguments(&self, operation: Uuid) -> Option<Arc<serde_json::Value>> {
+    fn remember_arguments(&self, operation: Uuid, args: &serde_json::Value) {
+        let Some(cache) = &self.authorized_arguments else {
+            return;
+        };
+        if let Ok(args) = serde_json::to_vec(args) {
+            cache
+                .lock()
+                .expect("authorized edit arguments")
+                .insert(operation, args);
+        }
+    }
+
+    pub(super) fn arguments(&self, operation: Uuid) -> Option<Arc<[u8]>> {
         self.authorized_arguments
+            .as_ref()?
             .lock()
             .expect("authorized edit arguments")
-            .get(&operation)
-            .cloned()
+            .entries
+            .iter()
+            .find(|(id, _)| *id == operation)
+            .map(|(_, args)| Arc::clone(args))
     }
 
     pub(super) fn release(&self, operation: Uuid) {
@@ -2489,6 +2534,48 @@ mod session_lifecycle_tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn edit_preview_arguments_cache_is_optional_and_bounded() {
+        let args = json!({"path":"authorized.txt","edits":[{"oldText":"a","newText":"b"}]});
+        let operation = Uuid::new_v4();
+        let disabled = EditPreviewState::new(false);
+        disabled.remember_arguments(operation, &args);
+        assert!(disabled.authorized_arguments.is_none());
+        assert!(disabled.arguments(operation).is_none());
+
+        let enabled = EditPreviewState::new(true);
+        enabled.remember_arguments(operation, &args);
+        let stored = enabled.arguments(operation).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stored).unwrap(),
+            args
+        );
+        for _ in 0..EDIT_RENDER_CACHE_ENTRIES {
+            enabled.remember_arguments(Uuid::new_v4(), &args);
+        }
+        assert!(enabled.arguments(operation).is_none());
+        let mut cache = enabled
+            .authorized_arguments
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        assert_eq!(cache.entries.len(), EDIT_RENDER_CACHE_ENTRIES);
+        assert_eq!(cache.bytes, EDIT_RENDER_CACHE_ENTRIES * stored.len());
+
+        let oldest = Uuid::new_v4();
+        let newest = Uuid::new_v4();
+        cache.insert(oldest, vec![0; EDIT_RENDER_CACHE_BYTES / 2]);
+        cache.insert(newest, vec![0; EDIT_RENDER_CACHE_BYTES / 2 + 1]);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].0, newest);
+        assert_eq!(cache.bytes, EDIT_RENDER_CACHE_BYTES / 2 + 1);
+
+        cache.insert(newest, vec![0; EDIT_RENDER_CACHE_BYTES + 1]);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
     }
 
     #[tokio::test(start_paused = true)]

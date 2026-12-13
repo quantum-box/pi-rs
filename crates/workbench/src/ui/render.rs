@@ -1011,10 +1011,13 @@ impl Entry {
                 if let Some((text, is_error, omitted, awaiting_frame)) = preview
                     && (!*finished
                         || omitted
-                        || (is_error && custom_result.is_none())
-                        || rendered
-                            .as_ref()
-                            .is_none_or(|rendered| rendered.call.is_none()))
+                        || if is_error {
+                            custom_result.is_none()
+                        } else {
+                            rendered
+                                .as_ref()
+                                .is_none_or(|rendered| rendered.call.is_none())
+                        })
                 {
                     let first = lines.len();
                     if omitted {

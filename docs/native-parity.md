@@ -3753,8 +3753,11 @@ Custom call and result renderers receive the same normalized, authorized
 arguments used for execution. The result renderer receives the committed
 result, including any result hook changes. When the authorized preview arrives,
 the frontend drops earlier call rendering and uses the standard heading with
-the authorized path while waiting for the custom renderer. The worker keeps
-these live arguments in memory. Reopened history uses the recorded invocation.
+the authorized path while waiting for the custom renderer. A worker with an
+edit renderer retains at most 64 recent calls and 8 MiB of encoded authorized
+arguments. If the arguments exceed the budget or leave the cache, the standard
+heading and result use the authorized path and committed output. Reopened
+history uses the recorded invocation.
 The preview reads the authorized target without write access and uses the same
 replacement and numbered diff logic as execution.
 [Pi edit renderer](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/renderers/edit.ts#L173-L233)
@@ -3776,8 +3779,9 @@ Nested edits use their execution result for the diff, so preview computation and
 drawing do not consume the parent script's deadline. Upstream Pi shows nested
 calls in their parent's row. Successful edits supply the definitive diff.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
-An identical preview and execution error still appears once with a call-only
-renderer. Inactive or replaced tools, tools excluded from the current turn
+An identical preview and execution error appears once with either a call-only
+or a result-only renderer. A rendered final result replaces the preview
+diagnostic. Inactive or replaced tools, tools excluded from the current turn
 (including read-only plan mode), RPC, JSON and print modes, and resumed history
 do not compute live previews. Preview computation runs in a separate child process with a five-second
 deadline, independent of the pre-tool hook timeout. Cancellation or timeout

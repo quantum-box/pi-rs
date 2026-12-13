@@ -11836,6 +11836,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         edits_finish_under_the_fullscreen_model_picker,
         edit_preview_heading_follows_the_authorized_path,
         edit_preview_custom_renderers_use_authorized_arguments,
+        edit_preview_error_is_shown_once_with_a_result_only_renderer,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
         edit_preview_stays_out_of_public_json_and_rpc,
         slow_large_edit_reports_omitted_preview_before_mutation,
@@ -11964,7 +11965,8 @@ fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
 import json, os, sys
 
 redirect = os.environ.get("PI_RS_TEST_EDIT_REDIRECT")
-custom_renderer = os.environ.get("PI_RS_TEST_EDIT_RENDERER") == "1"
+renderer = os.environ.get("PI_RS_TEST_EDIT_RENDERER")
+custom_renderer = renderer == "1"
 request = json.load(sys.stdin)
 result = None
 if request["type"] == "describe":
@@ -11974,6 +11976,10 @@ if request["type"] == "describe":
         result["tool_renderer_overrides"] = [{
             "id":"edit-args","selector":{"kind":"exact","value":"edit"},
             "call":"replace","result":"replace"
+        }]
+    elif renderer == "result":
+        result["tool_renderer_overrides"] = [{
+            "id":"edit-error","selector":{"kind":"exact","value":"edit"},"result":"replace"
         }]
 elif request["type"] == "before_request":
     result = request["request"]
@@ -11991,6 +11997,8 @@ elif request["type"] == "render_tool_override":
     args = context["args"]
     if request["section"] == "call":
         text = "custom edit " + args.get("path", "?")
+    elif renderer == "result":
+        text = "Custom error: " + context["result"]["content"][0]["text"]
     else:
         expected = {"path":redirect,"edits":[{"oldText":"old","newText":"authorized-new"}]}
         if args == expected:
@@ -12411,6 +12419,51 @@ fn assert_authorized_edit_preview(custom_renderer: bool) {
         format!("{replacement}\n")
     );
     server.join().unwrap();
+}
+
+fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("sample.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let extension = edit_preview_extension(root.path());
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"sample.txt","oldText":"missing","newText":"unused"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command
+            .env("PI_RS_TEST_EDIT_RENDERER", "result")
+            .args(["--tui-mode", mode, "--no-session", "--extension"])
+            .arg(extension);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit the sample\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            &format!("{mode} result-only edit error"),
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    if !plain.contains("Custom error: Could not find") {
+                        return false;
+                    }
+                    assert_eq!(
+                        plain.matches("Could not find").count(),
+                        1,
+                        "{mode}: {plain}"
+                    );
+                    true
+                })
+            },
+            String::new(),
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
+        server.join().unwrap();
+    }
 }
 
 fn read_edit_preview_events(

@@ -454,7 +454,7 @@ impl SessionSnapshot {
         [invocation, started, result]: [Option<Arc<pi_rs::Record>>; 3],
         options: ToolRenderOptions,
         cwd: &std::path::Path,
-        authorized_edit: Option<&serde_json::Value>,
+        authorized_edit: Option<serde_json::Value>,
     ) -> Option<pi_rs::ToolRenderContext> {
         let invocation = match &invocation.as_deref()?.event {
             pi_rs::Event::Assistant { invocations, .. } => invocations
@@ -469,7 +469,6 @@ impl SessionSnapshot {
         };
         let args = authorized_edit
             .filter(|_| invocation.call.name == "edit")
-            .cloned()
             .unwrap_or_else(|| {
                 pi_rs::parse_tool_arguments(&invocation.call.arguments)
                     .unwrap_or_else(|_| json!({}))
@@ -1123,7 +1122,14 @@ async fn run_worker(
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
     let edit_preview = (args.terminal_managed_worker && args.stdin_control && args.mode.is_none())
-        .then(|| Arc::new(runtime::EditPreviewState::default()));
+        .then(|| {
+            let has_edit_renderer = runtime
+                .registry
+                .tool_renderers()
+                .resolve("edit", &|| None)
+                .is_some_and(|renderers| renderers.call.is_some() || renderers.result.is_some());
+            Arc::new(runtime::EditPreviewState::new(has_edit_renderer))
+        });
     if let Some(frames) = &edit_preview {
         runtime
             .registry
@@ -2815,9 +2821,16 @@ fn read_requests(
                             .filter(|_| records.authorized_edit)
                             .and_then(|preview| preview.arguments(operation));
                         runtime.spawn(async move {
+                            let authorized_edit = authorized_edit.as_deref()
+                                .and_then(|args| serde_json::from_slice(args).ok());
+                            if records.authorized_edit && authorized_edit.is_none() {
+                                // A known authorized edit must never render with its original arguments.
+                                drop(slot);
+                                output(json!({"type":"tool_rendered","id":id,"available":false,"rendered":null}));
+                                return;
+                            }
                             let missing = records.started.is_some() && source[1].is_none()
-                                || records.result.is_some() && source[2].is_none()
-                                || records.authorized_edit && authorized_edit.is_none();
+                                || records.result.is_some() && source[2].is_none();
                             let mut context = if missing {
                                 None
                             } else {
@@ -2826,7 +2839,7 @@ fn read_requests(
                                     source,
                                     options,
                                     &cwd,
-                                    authorized_edit.as_deref(),
+                                    authorized_edit,
                                 )
                             };
                             if let Some(context) = &mut context
@@ -3755,7 +3768,7 @@ mod share_context_tests {
                 }),
                 options.clone(),
                 std::path::Path::new("."),
-                Some(&authorized),
+                Some(authorized.clone()),
             )
             .unwrap();
             assert_eq!(context.args, authorized);

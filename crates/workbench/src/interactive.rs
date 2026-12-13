@@ -17506,7 +17506,7 @@ exit {exit}
     }
 
     #[test]
-    fn authorized_edit_preview_discards_stale_call_rendering() {
+    fn authorized_edit_preview_falls_back_for_stale_and_unavailable_rendering() {
         use super::*;
 
         let operation_id = uuid::Uuid::new_v4();
@@ -17552,24 +17552,70 @@ exit {exit}
                 ..original
             }
         );
-        let rows = view.lines[0].render(
-            &crate::ui::theme::Theme::system(),
-            80,
-            false,
-            true,
-            Default::default(),
-        );
-        let text = rows
-            .iter()
-            .flat_map(|row| &row.spans)
-            .map(|span| span.text.as_str())
-            .collect::<String>();
-        assert!(text.contains("edit b.txt"));
-        assert!(!text.contains("a.txt"));
-        assert!(
+        let render = |view: &View| {
+            view.lines[0].render(&Theme::system(), 80, false, true, Default::default())
+        };
+        let text = |rows: &[Line]| {
             rows.iter()
+                .flat_map(|row| &row.spans)
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let assert_heading = |view: &View| {
+            let text = text(&render(view));
+            assert!(text.contains("edit b.txt"), "{text}");
+            assert!(!text.contains("a.txt"), "{text}");
+        };
+        assert_heading(&view);
+        assert!(
+            render(&view)
+                .iter()
                 .any(|row| row.edit_preview_frame == Some(operation_id))
         );
+
+        view.finish_tool(
+            &operation,
+            &pi_rs::Outcome::Succeeded("committed".into()),
+            None,
+        );
+        view.track_tool_render(&operation, 2, false);
+        assert_heading(&view);
+        let request_render = |view: &mut View| {
+            let (_, _, records) = view.next_journal_tool_render().unwrap();
+            assert!(records.authorized_edit && records.result == Some(2));
+            let request = uuid::Uuid::new_v4();
+            view.tool_render_attempted
+                .insert(operation.clone(), records);
+            view.tool_render_pending = Some(PendingToolRender {
+                request,
+                operation: operation.clone(),
+                records,
+                retried: false,
+            });
+            request
+        };
+        let request = request_render(&mut view);
+        let custom = pi_rs::RenderedTool {
+            call: Some(pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom edit b.txt".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(view.receive_tool_render(json!({"id":request,"rendered":custom})));
+        assert!(text(&render(&view)).contains("custom edit b.txt"));
+
+        view.invalidate_tool_renderings();
+        let request = request_render(&mut view);
+        assert!(!view.receive_tool_render(json!({
+            "id":request,"available":false,"rendered":null
+        })));
+        assert!(view.next_journal_tool_render().is_none());
+        assert_heading(&view);
+        assert!(text(&render(&view)).contains("committed"));
     }
 
     #[test]
@@ -17641,46 +17687,70 @@ exit {exit}
     }
 
     #[test]
-    fn edit_preview_error_survives_a_call_only_renderer() {
+    fn edit_preview_error_is_shown_once_with_call_only_or_result_only_renderer() {
         use super::*;
 
-        let mut view = View::default();
-        view.receive(
-            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
-                {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
-            ]}}}),
-        );
-        view.receive(
-            &json!({"type":"internal_edit_preview","operationId":"edit-op",
-            "text":"edit match failed","isError":true}),
-        );
-        let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
-            panic!("expected edit entry")
-        };
-        *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
-            call: Some(pi_rs::RenderedExtensionRows {
-                lines: vec![vec![pi_rs::UiComponentSpan {
-                    text: "custom call".into(),
-                    ..Default::default()
-                }]],
+        let rows = |text: &str| pi_rs::RenderedExtensionRows {
+            lines: vec![vec![pi_rs::UiComponentSpan {
+                text: text.into(),
                 ..Default::default()
-            }),
+            }]],
             ..Default::default()
-        }));
-        view.finish_tool(
-            "edit-op",
-            &pi_rs::Outcome::Failed("edit match failed".into()),
-            None,
-        );
-        let text = view.lines[0]
-            .render(&Theme::system(), 80, false, true, Default::default())
-            .iter()
-            .flat_map(|line| &line.spans)
-            .map(|span| span.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(text.contains("custom call"), "{text}");
-        assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
+        };
+        let visible = |view: &View, expanded| {
+            view.lines[0]
+                .render(&Theme::system(), 80, expanded, true, Default::default())
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for result_only in [false, true] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(
+                &json!({"type":"internal_edit_preview","operationId":"edit-op",
+                "text":"edit match failed","isError":true}),
+            );
+            assert_eq!(
+                visible(&view, false).matches("edit match failed").count(),
+                1
+            );
+            view.finish_tool(
+                "edit-op",
+                &pi_rs::Outcome::Failed("edit match failed".into()),
+                None,
+            );
+            assert_eq!(
+                visible(&view, false).matches("edit match failed").count(),
+                1
+            );
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                panic!("expected edit entry")
+            };
+            *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                call: (!result_only).then(|| rows("custom call")),
+                result: result_only.then(|| rows("custom result: edit match failed")),
+                ..Default::default()
+            }));
+            for expanded in [false, true] {
+                let text = visible(&view, expanded);
+                assert!(
+                    text.contains(if result_only {
+                        "custom result:"
+                    } else {
+                        "custom call"
+                    }),
+                    "{text}"
+                );
+                assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
+            }
+        }
     }
 
     #[test]
