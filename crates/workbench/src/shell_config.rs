@@ -19,6 +19,10 @@ const SESSION_ENVIRONMENT: &[&str] = &[
 pub struct ShellConfig {
     path: Option<String>,
     prefix: Option<String>,
+    #[cfg(windows)]
+    bash: ShellLookup,
+    #[cfg(windows)]
+    powershell: ShellLookup,
     session: Arc<RwLock<Option<ShellSession>>>,
     expose_session_environment: bool,
     spawn_hook: Option<Arc<ShellSpawnHook>>,
@@ -39,6 +43,10 @@ impl Default for ShellConfig {
         Self {
             path: None,
             prefix: None,
+            #[cfg(windows)]
+            bash: ShellLookup::default(),
+            #[cfg(windows)]
+            powershell: ShellLookup::default(),
             session: Arc::default(),
             expose_session_environment: true,
             spawn_hook: None,
@@ -140,7 +148,11 @@ impl ShellConfig {
             {
                 context.env.insert(OPT_OUT.into(), "1".into());
             }
+            #[cfg(windows)]
+            let executable = self.powershell.resolve(powershell_executable);
+            #[cfg(not(windows))]
             let executable = powershell_executable();
+            let executable = executable.unwrap_or_else(|| "powershell.exe".into());
             let mut command = Command::new(executable);
             command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"])
                 .arg(format!("$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); {script}"));
@@ -260,7 +272,8 @@ impl ShellConfig {
     fn bash_executable(&self, root: &Path) -> Result<PathBuf> {
         if let Some(path) = &self.path {
             let path = crate::coding_paths::resolve(root, &crate::coding_paths::normalize(path)?);
-            if path.is_file() {
+            // A relative shellPath is resolved against this launch's root.
+            if shell_file(&path) {
                 return Ok(path);
             }
             return Err(Error::Config(format!(
@@ -268,42 +281,80 @@ impl ShellConfig {
                 path.display()
             )));
         }
-        if cfg!(windows) {
-            return ["ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(std::env::var_os)
-                .map(|folder| {
-                    PathBuf::from(folder)
-                        .join("Git")
-                        .join("bin")
-                        .join("bash.exe")
+        #[cfg(windows)]
+        {
+            self.bash
+                .resolve(|| {
+                    ["ProgramFiles", "ProgramFiles(x86)"]
+                        .into_iter()
+                        .filter_map(std::env::var_os)
+                        .map(|folder| {
+                            PathBuf::from(folder)
+                                .join("Git")
+                                .join("bin")
+                                .join("bash.exe")
+                        })
+                        .find(|path| shell_file(path))
+                        .or_else(|| on_path("bash.exe"))
                 })
-                .find(|path| path.is_file())
-                .or_else(|| on_path("bash.exe"))
                 .ok_or_else(|| {
                     Error::Config(
                         "No Bash executable found. Set shellPath or install Git for Windows."
                             .into(),
                     )
-                });
+                })
         }
-        let system = Path::new("/bin/bash");
-        Ok(if system.is_file() {
-            system.into()
-        } else {
-            on_path("bash").unwrap_or_else(|| "sh".into())
-        })
+        #[cfg(not(windows))]
+        {
+            let system = Path::new("/bin/bash");
+            Ok(if system.is_file() {
+                system.into()
+            } else {
+                on_path("bash").unwrap_or_else(|| "sh".into())
+            })
+        }
     }
 }
 
-fn powershell_executable() -> PathBuf {
+// Cloned tools in the same session share a lookup. Keep the two shell
+// choices independent, and never cache a miss or a cwd-relative PATH hit.
+#[cfg(any(windows, test))]
+#[derive(Clone, Default)]
+struct ShellLookup(Arc<std::sync::Mutex<Option<PathBuf>>>);
+
+#[cfg(any(windows, test))]
+impl ShellLookup {
+    fn resolve(&self, find: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        let mut cached = self.0.lock().expect("shell lookup");
+        if let Some(path) = cached.as_ref().filter(|path| shell_file(path)) {
+            return Some(path.clone());
+        }
+        let found = find();
+        *cached = found.as_ref().filter(|path| path.is_absolute()).cloned();
+        found
+    }
+}
+
+fn shell_file(path: &Path) -> bool {
+    // Inspect the directory entry itself for Windows app execution aliases
+    // that cannot be opened like ordinary files. Follow real symlinks.
+    #[cfg(windows)]
+    if let Ok(entry) = path.symlink_metadata()
+        && !entry.is_symlink()
+    {
+        return entry.is_file();
+    }
+    path.is_file()
+}
+
+fn powershell_executable() -> Option<PathBuf> {
     on_path("pwsh.exe")
         .or_else(|| {
             let path = PathBuf::from(std::env::var_os("ProgramFiles")?)
                 .join("PowerShell")
                 .join("7")
                 .join("pwsh.exe");
-            path.is_file().then_some(path)
+            shell_file(&path).then_some(path)
         })
         .or_else(|| on_path("powershell.exe"))
         .or_else(|| {
@@ -312,16 +363,15 @@ fn powershell_executable() -> PathBuf {
                 .join("WindowsPowerShell")
                 .join("v1.0")
                 .join("powershell.exe");
-            path.is_file().then_some(path)
+            shell_file(&path).then_some(path)
         })
-        .unwrap_or_else(|| "powershell.exe".into())
 }
 
 fn on_path(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
         .map(|folder| folder.join(name))
-        .find(|path| path.is_file())
+        .find(|path| shell_file(path))
 }
 
 fn is_legacy_wsl_bash(path: &Path) -> bool {
@@ -349,6 +399,56 @@ fn is_legacy_wsl_bash(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_lookup_shares_only_existing_choices_and_retries_after_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old.exe");
+        let new = root.path().join("new.exe");
+        let bash = ShellLookup::default();
+        let other = ShellLookup::default();
+        assert_eq!(bash.resolve(|| None), None);
+        std::fs::write(&old, []).unwrap();
+        std::fs::write(&new, []).unwrap();
+        assert_eq!(bash.resolve(|| Some(old.clone())), Some(old.clone()));
+        assert_eq!(other.resolve(|| Some(new.clone())), Some(new.clone()));
+        let cloned = bash.clone();
+        assert_eq!(
+            cloned.resolve(|| panic!("repeated shell lookup")),
+            Some(old.clone())
+        );
+
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(cloned.resolve(|| Some(new.clone())), Some(new.clone()));
+        assert_eq!(
+            bash.resolve(|| panic!("lost replacement")),
+            Some(new.clone())
+        );
+        std::fs::remove_file(&new).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        assert_eq!(bash.resolve(|| None), None);
+        std::fs::write(&old, []).unwrap();
+        assert_eq!(cloned.resolve(|| Some(old.clone())), Some(old));
+    }
+
+    #[test]
+    fn shell_lookup_never_reuses_a_relative_path_or_a_different_root() {
+        let lookup = ShellLookup::default();
+        let relative = PathBuf::from("Cargo.toml");
+        assert_eq!(lookup.resolve(|| Some(relative.clone())), Some(relative));
+        assert_eq!(lookup.resolve(|| None), None);
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let shell = ShellConfig::new(Some("custom.exe"), None);
+        for dir in [&first, &second] {
+            let path = dir.path().join("custom.exe");
+            std::fs::write(&path, []).unwrap();
+            assert_eq!(shell.bash_executable(dir.path()).unwrap(), path);
+        }
+        std::fs::remove_file(first.path().join("custom.exe")).unwrap();
+        assert!(shell.bash_executable(first.path()).is_err());
+    }
 
     #[test]
     fn powershell_launch_defaults_telemetry_after_the_spawn_hook_only() {
