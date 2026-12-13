@@ -1,7 +1,8 @@
 //! Shared read-only package manifest parsing for the CLI and SDK.
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::path::Path;
 
+use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
 use serde_json::{Value, json};
 
@@ -35,6 +36,36 @@ pub fn read_optional_manifest_after_probe(
     let file = options
         .open(&path)
         .map_err(|error| Error::Config(format!("{}: {error}", path.display())))?;
+    read_manifest_file(&path, file).map(Some)
+}
+
+pub(crate) fn read_scoped_manifest(
+    directory: &Dir,
+    root: &Path,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    let path = root.join(name);
+    // Distinguish a missing entry from a present broken symlink. Both
+    // lookups stay relative to the held directory, even after replacement.
+    match directory.symlink_metadata(name) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Config(format!("{}: {error}", path.display()))),
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = directory
+        .open_with(name, &options)
+        .map_err(|error| Error::Config(format!("{}: {error}", path.display())))?;
+    read_manifest_file(&path, file.into_std()).map(Some)
+}
+
+fn read_manifest_file(path: &Path, file: File) -> Result<Vec<u8>> {
     let metadata = file
         .metadata()
         .map_err(|error| Error::Config(format!("{}: {error}", path.display())))?;
@@ -62,13 +93,30 @@ pub fn read_optional_manifest_after_probe(
             path.display()
         )));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 // Mirror installation precedence without running Cargo or loading executables.
 pub fn local_startup_manifest(root: &Path) -> Result<(Value, bool)> {
-    let pi_bytes = read_optional_manifest(root, "pi-package.json")?;
-    let cargo_bytes = read_optional_manifest(root, "Cargo.toml")?;
+    let parsed = local_startup_manifest_with(root, |name| read_optional_manifest(root, name))?;
+    Ok((parsed.manifest, parsed.uses_pi_package_json))
+}
+
+pub(crate) struct PackageManifest {
+    pub manifest: Value,
+    pub has_pi_manifest: bool,
+    pub has_cargo_manifest: bool,
+    uses_pi_package_json: bool,
+}
+
+pub(crate) fn local_startup_manifest_with(
+    root: &Path,
+    mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<PackageManifest> {
+    let pi_bytes = read("pi-package.json")?;
+    let cargo_bytes = read("Cargo.toml")?;
+    let has_pi_manifest = pi_bytes.is_some();
+    let has_cargo_manifest = cargo_bytes.is_some();
     let cargo_manifest = if let Some(bytes) = cargo_bytes {
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| Error::Config(format!("invalid Cargo manifest: {error}")))?;
@@ -87,13 +135,12 @@ pub fn local_startup_manifest(root: &Path) -> Result<(Value, bool)> {
     };
     // Validate a competing Pi package manifest even when a higher-priority
     // native or Cargo manifest supplies the selected resources.
-    let package_manifest = read_optional_pi_package_json(root)?;
-    if let Some(bytes) = pi_bytes {
+    let package_manifest = read_pi_package_json(root, &mut read)?;
+    let (manifest, uses_pi_package_json) = if let Some(bytes) = pi_bytes {
         let manifest = parse_manifest_object(&root.join("pi-package.json"), &bytes, false)?;
         manifest_pi(&manifest)?;
-        return Ok((manifest, false));
-    }
-    if let Some(metadata) = cargo_manifest.as_ref().and_then(|manifest| {
+        (manifest, false)
+    } else if let Some(metadata) = cargo_manifest.as_ref().and_then(|manifest| {
         manifest
             .get("package")
             .and_then(|value| value.get("metadata"))
@@ -102,16 +149,30 @@ pub fn local_startup_manifest(root: &Path) -> Result<(Value, bool)> {
         let name = cargo_manifest
             .as_ref()
             .and_then(|manifest| manifest.get("package"))
-            .and_then(|package| package.get("name"));
-        return Ok((json!({"pi": metadata, "name": name}), false));
-    }
-    let pi_package = package_manifest.is_some();
-    Ok((package_manifest.unwrap_or_else(|| json!({})), pi_package))
+            .and_then(|manifest| manifest.get("name"));
+        (json!({"pi": metadata, "name": name}), false)
+    } else {
+        let pi_package = package_manifest.is_some();
+        (package_manifest.unwrap_or_else(|| json!({})), pi_package)
+    };
+    Ok(PackageManifest {
+        manifest,
+        has_pi_manifest,
+        has_cargo_manifest,
+        uses_pi_package_json,
+    })
 }
 
 // A present manifest is authoritative, including broken links or devices.
 pub fn read_optional_pi_package_json(root: &Path) -> Result<Option<Value>> {
-    read_optional_manifest(root, "package.json")?
+    read_pi_package_json(root, |name| read_optional_manifest(root, name))
+}
+
+fn read_pi_package_json(
+    root: &Path,
+    mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<Value>> {
+    read("package.json")?
         .map(|bytes| parse_pi_package_json(&root.join("package.json"), &bytes))
         .transpose()
 }
@@ -286,4 +347,34 @@ pub fn select_resource_with(filters: &[String], matches: impl Fn(&str, bool) -> 
         included = false;
     }
     included
+}
+
+#[cfg(all(test, unix))]
+mod scoped_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn scoped_manifest_reads_held_directory_after_ambient_root_is_replaced() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("approved");
+        let outside = fixture.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("pi-package.json"), r#"{"version":"approved"}"#).unwrap();
+        fs::write(outside.join("pi-package.json"), r#"{"version":"outside"}"#).unwrap();
+        let approved = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        fs::rename(&root, fixture.path().join("held")).unwrap();
+        symlink(&outside, &root).unwrap();
+
+        let parsed =
+            local_startup_manifest_with(&root, |name| read_scoped_manifest(&approved, &root, name))
+                .unwrap();
+        assert_eq!(parsed.manifest["version"], "approved");
+        assert_eq!(
+            local_startup_manifest(&root).unwrap().0["version"],
+            "outside"
+        );
+    }
 }

@@ -335,17 +335,41 @@ pub struct MarkdownTransformContext {
     pub timestamp: Option<String>,
 }
 
+/// Layout and journal identity of a custom message's fallback Markdown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMarkdownTransformContext {
+    pub available_width: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum MarkdownTransformInput<'a> {
+    Normal(&'a MarkdownTransformContext),
+    Custom(&'a CustomMarkdownTransformContext),
+}
+
 /// Markdown transformers in extension load order.
 #[derive(Clone, Default)]
 pub struct MarkdownTransformers {
     pub(crate) extensions: Vec<std::sync::Arc<dyn crate::Extension>>,
+    pub(crate) custom_extensions: Vec<std::sync::Arc<dyn crate::Extension>>,
 }
 
 impl MarkdownTransformers {
     pub const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
 
+    /// Whether the normal transcript Markdown chain is empty.
     pub fn is_empty(&self) -> bool {
         self.extensions.is_empty()
+    }
+
+    /// Whether any extension opted in to fallback custom-message Markdown.
+    pub fn has_custom(&self) -> bool {
+        !self.custom_extensions.is_empty()
     }
 
     /// Transform Markdown for display. A failed or oversized result leaves the
@@ -357,16 +381,48 @@ impl MarkdownTransformers {
         context: &MarkdownTransformContext,
         timeout: std::time::Duration,
     ) -> Option<String> {
+        self.transform_for(markdown, MarkdownTransformInput::Normal(context), timeout)
+            .await
+    }
+
+    /// Transform fallback custom-message Markdown for display using the same limits.
+    pub async fn transform_custom(
+        &self,
+        markdown: &str,
+        context: &CustomMarkdownTransformContext,
+        timeout: std::time::Duration,
+    ) -> Option<String> {
+        self.transform_for(markdown, MarkdownTransformInput::Custom(context), timeout)
+            .await
+    }
+
+    async fn transform_for(
+        &self,
+        markdown: &str,
+        input: MarkdownTransformInput<'_>,
+        timeout: std::time::Duration,
+    ) -> Option<String> {
         use futures_util::FutureExt;
 
         if markdown.len() > Self::MAX_MARKDOWN_BYTES {
             return None;
         }
+        let extensions = match input {
+            MarkdownTransformInput::Normal(_) => &self.extensions,
+            MarkdownTransformInput::Custom(_) => &self.custom_extensions,
+        };
         let mut transformed: Option<String> = None;
-        for extension in &self.extensions {
+        for extension in extensions {
             let current = transformed.as_deref().unwrap_or(markdown);
             let callback = std::panic::AssertUnwindSafe(async {
-                extension.transform_markdown(current, context).await
+                match input {
+                    MarkdownTransformInput::Normal(context) => {
+                        extension.transform_markdown(current, context).await
+                    }
+                    MarkdownTransformInput::Custom(context) => {
+                        extension.transform_custom_markdown(current, context).await
+                    }
+                }
             })
             .catch_unwind();
             if let Ok(Ok(Ok(Some(next)))) = crate::runtime::time::timeout(timeout, callback).await
@@ -1212,7 +1268,11 @@ mod tests {
             }
 
             fn handles_markdown_transform(&self) -> bool {
-                true
+                self.0 != "custom"
+            }
+
+            fn handles_custom_markdown_transform(&self) -> bool {
+                matches!(self.0, "failure" | "large" | "custom")
             }
 
             async fn transform_markdown(
@@ -1233,11 +1293,29 @@ mod tests {
                     }
                 }
             }
+            async fn transform_custom_markdown(
+                &self,
+                markdown: &str,
+                context: &CustomMarkdownTransformContext,
+            ) -> ExtensionResult<Option<String>> {
+                match self.0 {
+                    "failure" => Err("expected error".into()),
+                    "large" => Ok(Some(
+                        "x".repeat(MarkdownTransformers::MAX_MARKDOWN_BYTES + 1),
+                    )),
+                    "custom" => Ok(Some(format!(
+                        "custom {markdown} [{}]",
+                        context.available_width
+                    ))),
+                    _ => Ok(Some("unexpected legacy callback".into())),
+                }
+            }
         }
 
         let mut registry = crate::Registry::default();
         assert!(registry.markdown_transformers().is_empty());
-        for name in ["prefix", "failure", "large", "suffix"] {
+        assert!(!registry.markdown_transformers().has_custom());
+        for name in ["prefix", "failure", "large", "suffix", "custom"] {
             registry
                 .register(std::sync::Arc::new(Transformer(name)))
                 .unwrap();
@@ -1249,11 +1327,21 @@ mod tests {
             message_id: Some(12),
             timestamp: Some("2026-11-21T07:00:00Z".into()),
         };
-        let rendered = registry
-            .markdown_transformers()
-            .transform("original", &context, std::time::Duration::from_secs(1))
-            .await;
+        let transformers = registry.markdown_transformers();
+        let timeout = std::time::Duration::from_secs(1);
+        let rendered = transformers.transform("original", &context, timeout).await;
         assert_eq!(rendered.as_deref(), Some("prefix original [42]"));
+
+        let context = CustomMarkdownTransformContext {
+            available_width: context.available_width,
+            message_id: context.message_id,
+            timestamp: context.timestamp,
+        };
+        assert!(transformers.has_custom());
+        let rendered = transformers
+            .transform_custom("original", &context, timeout)
+            .await;
+        assert_eq!(rendered.as_deref(), Some("custom original [42]"));
     }
 
     #[tokio::test]

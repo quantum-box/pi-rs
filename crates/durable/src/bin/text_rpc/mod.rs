@@ -6,15 +6,17 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
+use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
-    SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
+    SessionBranchSummaryPlan, Status, Submission, SubmissionKind, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -24,15 +26,22 @@ use uuid::Uuid;
 use super::{RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+// This RPC loop emits user events and reads snapshots serially. A watermark
+// lets the terminal distinguish identical inputs across the snapshot boundary.
+static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ASSISTANT_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Turn {
     submission: Uuid,
+    emitting_answer_id: Option<Uuid>,
+    emitting_message_id: Option<Uuid>,
     users: Vec<Value>,
     partial: String,
     attempt: Option<Uuid>,
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
     foreground_subagents: Vec<Uuid>,
+    retry_backoff: Option<ModelRetryBackoff>,
 }
 
 impl Turn {
@@ -40,12 +49,15 @@ impl Turn {
         emit(&json!({"type":"agent_start"}))?;
         let mut turn = Self {
             submission: input.id,
+            emitting_answer_id: None,
+            emitting_message_id: None,
             users: Vec::new(),
             partial: String::new(),
             attempt: None,
             assistant_open: false,
             emitted_failures: HashSet::new(),
             foreground_subagents: Vec::new(),
+            retry_backoff: None,
         };
         turn.emit_user(input)?;
         Ok(turn)
@@ -53,7 +65,13 @@ impl Turn {
 
     fn emit_user(&mut self, input: &Submission) -> io::Result<()> {
         let user = submission_message(input);
-        emit_committed_message(&user)?;
+        let sequence = USER_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            &json!({"type":"message_start","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
+        emit(
+            &json!({"type":"message_end","message":user,"durableUserEventSequence":sequence,"durableSubmissionId":input.id}),
+        )?;
         self.users.push(user);
         Ok(())
     }
@@ -154,6 +172,11 @@ impl Turn {
                 }),
             )?;
         }
+        if failure.is_none()
+            && let Some(id) = self.emitting_message_id
+        {
+            message["durableMessageId"] = json!(id);
+        }
         if let Some(reason) = failure {
             message["stopReason"] = json!(if reason == "aborted" {
                 "aborted"
@@ -162,7 +185,10 @@ impl Turn {
             });
             message["errorMessage"] = json!(reason);
         }
-        emit(&json!({"type":"message_end","message":message}))?;
+        let sequence = ASSISTANT_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(
+            &json!({"type":"message_end","message":message,"durableCommitted":failure.is_none(),"durableAssistantEventSequence":sequence,"durableAnswerId":if failure.is_none() { self.emitting_answer_id } else { None }}),
+        )?;
         self.partial.clear();
         self.assistant_open = false;
         self.attempt = None;
@@ -182,6 +208,17 @@ impl Turn {
         Ok(())
     }
 
+    fn update_retry_backoff(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+        if self.retry_backoff != backoff {
+            emit(&json!({
+                "type": "durable_model_retry",
+                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+            }))?;
+            self.retry_backoff = backoff;
+        }
+        Ok(())
+    }
+
     fn end(&mut self, text: &str, failure: Option<&str>) -> io::Result<()> {
         if !self.assistant_open || !text.starts_with(&self.partial) {
             self.begin_attempt(None)?;
@@ -196,8 +233,14 @@ impl Turn {
         }))
     }
 
-    fn settle(&mut self, state: &Conversation, failure: Option<String>) -> io::Result<()> {
+    fn settle(
+        &mut self,
+        scheduler: &Scheduler,
+        state: &Conversation,
+        failure: Option<String>,
+    ) -> io::Result<()> {
         self.update_foreground_subagents(Vec::new())?;
+        self.update_retry_backoff(None)?;
         self.emit_retried_attempts(state)?;
         let status = state
             .submissions
@@ -205,7 +248,12 @@ impl Turn {
             .find(|input| input.id == self.submission)
             .map(|input| &input.status);
         match status {
-            Some(Status::Done { answer }) => self.end(answer, None),
+            Some(Status::Done { answer }) => {
+                self.emitting_answer_id = state.answer_id(self.submission);
+                self.emitting_message_id =
+                    answer_occurrence_id(scheduler, state.id, self.submission, answer)?;
+                self.end(answer, None)
+            }
             Some(Status::Unanswered { reason }) => {
                 if let Some(partial) =
                     state.aborted_generations.iter().rev().find(|partial| {
@@ -226,6 +274,121 @@ impl Turn {
     }
 }
 
+// The terminal answer can have entered the transcript before the submission
+// settles, and a later run may already have produced equal text by the time we
+// poll. Resolve at the first committed Done boundary for this submission.
+fn answer_occurrence_id(
+    scheduler: &Scheduler,
+    conversation: Uuid,
+    submission: Uuid,
+    answer: &str,
+) -> io::Result<Option<Uuid>> {
+    let mut cursor = scheduler
+        .committed_view_head(conversation)
+        .map_err(io::Error::other)?;
+    let mut earliest = None;
+    while cursor.position > 0 {
+        let submissions = scheduler
+            .committed_view_submissions(&cursor)
+            .map_err(io::Error::other)?;
+        let is_done = submissions.iter().any(|input| {
+            input.id == submission
+                && matches!(&input.status, Status::Done { answer: value } if value == answer)
+        });
+        if !is_done {
+            break;
+        }
+        earliest = Some(cursor.clone());
+        cursor.position -= 1;
+    }
+    let Some(cursor) = earliest else {
+        return Ok(None);
+    };
+    let frame = scheduler
+        .committed_view_at(&cursor)
+        .map_err(io::Error::other)?;
+    let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+    let Some((index, Message::Assistant { content, .. })) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| matches!(message, Message::Assistant { .. }))
+    else {
+        return Ok(None);
+    };
+    // A tool round may itself terminate the run, making the assistant
+    // message containing those calls the committed final answer.
+    if content != answer {
+        return Ok(None);
+    }
+    Ok(scheduler
+        .committed_message_render_ids(&frame)
+        .map_err(io::Error::other)?
+        .get(index)
+        .copied()
+        .flatten())
+}
+
+struct ActiveCompaction {
+    operation: Uuid,
+    backoff: Option<ModelRetryBackoff>,
+}
+
+impl ActiveCompaction {
+    fn new(operation: Uuid) -> Self {
+        Self {
+            operation,
+            backoff: None,
+        }
+    }
+
+    fn publish_retry(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+        if self.backoff != backoff {
+            emit(&json!({
+                "type": "durable_compaction_retry",
+                "operationId": self.operation,
+                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+            }))?;
+            self.backoff = backoff;
+        }
+        Ok(())
+    }
+}
+
+fn publish_compaction_end(
+    compaction: &mut Option<ActiveCompaction>,
+    state: &Conversation,
+    worker_stopped: bool,
+    failure: Option<&str>,
+    output: impl FnOnce(&Value) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(tracked) = compaction else {
+        return Ok(());
+    };
+    let operation = tracked.operation;
+    let status = state
+        .manual_compactions
+        .iter()
+        .find(|item| item.id == operation)
+        .map(|item| &item.status);
+    let settled = status.is_some_and(|status| {
+        !matches!(
+            status,
+            pi_rs_durable::runtime::ManualCompactionStatus::Running
+        )
+    });
+    if !settled && !worker_stopped {
+        return Ok(());
+    }
+    let error = failure.or((!settled).then_some("compaction worker stopped before settlement"));
+    output(
+        &json!({"type":"durable_compaction_end", "operationId":operation,
+        "status":status, "error":error}),
+    )?;
+    *compaction = None;
+    Ok(())
+}
+
 pub(super) async fn run(
     scheduler: &mut Scheduler,
     mut id: Uuid,
@@ -243,7 +406,9 @@ pub(super) async fn run(
         .running_submission()
         .map(|input| {
             seen.insert(input.id);
-            Turn::start(input)
+            let mut turn = Turn::start(input)?;
+            turn.update_retry_backoff(state.model_retry_backoff())?;
+            Ok::<_, io::Error>(turn)
         })
         .transpose()?;
     let mut tools = if model.has_coding_tools {
@@ -251,7 +416,10 @@ pub(super) async fn run(
     } else {
         None
     };
-    let mut watching = state.has_runnable_input();
+    let mut compaction = state
+        .retryable_manual_compaction()
+        .map(ActiveCompaction::new);
+    let mut watching = state.has_runnable_input() || compaction.is_some();
     if watching {
         scheduler.schedule(id);
     }
@@ -269,6 +437,12 @@ pub(super) async fn run(
                 return Err("interrupted".into());
             }
             received = input.recv(), if input_open => {
+                if let Some(Ok(request)) = &received
+                    && request["type"] == "get_tree"
+                {
+                    reply_tree(scheduler, id, request)?;
+                    continue;
+                }
                 match received {
                     Some(Ok(request)) if summary.is_some()
                         && !matches!(request["type"].as_str(), Some("get_state" | "get_messages" | "get_entries" | "get_tree")) => {
@@ -293,7 +467,7 @@ pub(super) async fn run(
                         Some((request, result))
                     }
                     Some(request) => {
-                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, request).await?;
+                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
                         None
                     }
                     None => {
@@ -313,7 +487,7 @@ pub(super) async fn run(
                 Some((pending.request.clone(), result))
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools).await?;
+                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
                 None
             }
         };
@@ -333,6 +507,7 @@ pub(super) async fn run(
                 tools = child_tools;
                 let mut data = json!({
                     "sessionId": id,
+                    "sessionName": switched.state.session_name(),
                     "model": {"id": provider_model},
                     "messages": switched.history
                 });
@@ -525,35 +700,25 @@ async fn respond(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
+    compaction: &mut Option<ActiveCompaction>,
     request: Result<Value, String>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<bool> {
     let request = match request {
         Ok(request) if request.is_object() => request,
         Ok(_) => {
-            return reply(&Value::Null, Err("RPC request must be an object".into())).map(|_| false);
+            output(&response(
+                &Value::Null,
+                Err("RPC request must be an object".into()),
+            ))?;
+            return Ok(false);
         }
-        Err(error) => return reply(&Value::Null, Err(error)).map(|_| false),
+        Err(error) => {
+            output(&response(&Value::Null, Err(error)))?;
+            return Ok(false);
+        }
     };
     let command = request["type"].as_str().unwrap_or_default();
-    if command == "get_tree" {
-        let result = session_history::snapshot(scheduler, id).and_then(|tree| tree.nested());
-        return match result {
-            Ok(data) => {
-                #[derive(serde::Serialize)]
-                struct TreeResponse<'a> {
-                    #[serde(flatten)]
-                    response: Value,
-                    data: &'a serde_json::value::RawValue,
-                }
-                emit(&TreeResponse {
-                    response: response_envelope(&request, true),
-                    data: &data,
-                })
-            }
-            Err(error) => reply(&request, Err(error)),
-        }
-        .map(|_| false);
-    }
     let mut admitted = false;
     let mut staged_run_start = None;
     let result = match command {
@@ -586,18 +751,65 @@ async fn respond(
                 Some(json!({"disposition": if started { "started" } else { "queued" }}))
             })
         },
+        "durable_compact_with_retry" => {
+            let parsed = (|| -> Result<(usize, Option<&str>), String> {
+                let keep = match request.get("keepRecentTokens") {
+                    None => 0,
+                    Some(value) => value.as_u64().and_then(|value| usize::try_from(value).ok())
+                        .ok_or("keepRecentTokens must be a nonnegative integer")?,
+                };
+                let instructions = match request.get("customInstructions") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return Err("customInstructions must be text".into()),
+                };
+                Ok((keep, instructions))
+            })();
+            match parsed {
+                Err(error) => Err(error),
+                Ok((keep, instructions)) => {
+                    let state = scheduler.conversation(id).map_err(io::Error::other)?;
+                    publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
+                    match scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions) {
+                        Ok(operation) => {
+                            if compaction.is_some() {
+                                // Admission (including a no-op) required idle. Re-read the
+                                // old outcome in case it settled during admission.
+                                let settled = scheduler.conversation(id).map_err(io::Error::other)?;
+                                publish_compaction_end(compaction, &settled, true, None, &mut output)?;
+                            }
+                            *compaction = operation.map(ActiveCompaction::new);
+                            admitted = operation.is_some();
+                            Ok(Some(json!({"operationId":operation})))
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+            }
+        },
+        "durable_cancel_compaction" => {
+            let operation = request["operationId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+            match operation {
+                Some(operation) => scheduler.cancel_waiting_manual_compaction(id, operation).await
+                    .map(|cancelled| Some(json!({"cancelled":cancelled})))
+                    .map_err(|error| error.to_string()),
+                None => Err("operationId must be a UUID".into()),
+            }
+        },
         "clear_queue" => scheduler.clear_input_queue(id).map(|withdrawn| {
             let (mut steering, mut follow_up) = (Vec::new(), Vec::new());
             let mut inputs = Vec::new();
             let include_content = request["includeContent"] == true;
             for input in withdrawn {
                 seen.insert(input.submission.id);
-                let queue = match input.mode {
-                    InputMode::Steer => &mut steering,
-                    InputMode::FollowUp => &mut follow_up,
+                let (queue, mode) = match input.mode {
+                    InputMode::Steer => (&mut steering, "steer"),
+                    InputMode::FollowUp => (&mut follow_up, "followUp"),
                 };
                 if include_content {
-                    inputs.push(submission_message(&input.submission));
+                    let mut message = submission_message(&input.submission);
+                    message["inputMode"] = json!(mode);
+                    inputs.push(message);
                 }
                 let text = input.submission.input_blocks.as_ref()
                     .and_then(|value| value.blocks.first())
@@ -639,28 +851,58 @@ async fn respond(
                 "sessionId": id,
                 "model": {"id": model, "provider":"openai", "api":"openai-responses"},
                 "isStreaming": state.input_run_active(),
-                "isCompacting": false,
+                "isCompacting": state.retryable_manual_compaction().is_some(),
+                "durableCompaction": {"version": 1, "operationId": state.retryable_manual_compaction(), "cancelWaiting": true},
                 "steeringMode": state.queue_modes.steering_mode,
                 "followUpMode": state.queue_modes.follow_up_mode,
+                "durablePendingInputs": 1,
                 "messageCount": messages(&state).len(),
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             });
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
             }
+            if let Some(backoff) = state.model_retry_backoff() {
+                data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            }
+            if let Some(backoff) = state.compaction_retry_backoff() {
+                data["durableCompactionRetry"] =
+                    json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            }
             Some(data)
         }).map_err(|error| error.to_string()),
+        "durable_get_pending_inputs" => scheduler.conversation(id)
+            .map(|state| Some(pending_inputs::snapshot(&state)))
+            .map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
+        "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
+            // The last partial was already emitted on this RPC stream. Check that
+            // its request still owns the active attempt before returning it.
+            let live = active.as_ref()
+                .filter(|turn| turn.assistant_open && turn.attempt.is_some()
+                    && state.copyable_model_request_id(turn.submission) == turn.attempt)
+                .map(|turn| pi_rs_core::trim_ecmascript_whitespace(&turn.partial))
+                .filter(|text| !text.is_empty());
+            Some(live.or_else(|| state.latest_proven_interrupted_text())
+                .or_else(|| last_assistant_text(&state.messages))
+                .map_or_else(|| json!({}), |text| json!({"text": text})))
+        }).map_err(|error| error.to_string()),
+        "get_entries" => session_history::snapshot(scheduler, id)
+            .and_then(|tree| tree.entries_after(request.get("since")))
+            .map(Some),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
-            let mut data = json!({"messages":displayed_messages(scheduler, &state)?});
+            let pending_visible_inputs: Vec<_> = state.submissions.iter()
+                .filter(|input| input.kind == SubmissionKind::Input && input.status != Status::Queued && !seen.contains(&input.id))
+                .map(|input| input.id).collect();
+            let pending_visible_answers: HashSet<_> = state.submissions.iter()
+                .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
+                .filter_map(|input| state.answer_id(input.id)).collect();
+            let mut data = json!({"messages":displayed_messages(scheduler, &state)?, "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durableAssistantEventWatermark": ASSISTANT_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
             Ok(Some(data))
         }).map_err(|error| error.to_string()),
-        "get_entries" => session_history::snapshot(scheduler, id)
-            .and_then(|tree| tree.entries_after(request.get("since")))
-            .map(Some),
         "set_session_label" => (|| {
             let target = request["target"].as_str().and_then(|id| Uuid::parse_str(id).ok())
                 .ok_or("Invalid entry ID for labeling")?;
@@ -676,7 +918,7 @@ async fn respond(
         })(),
         _ => Err("unsupported durable RPC command".into()),
     };
-    reply(&request, result)?;
+    output(&response(&request, result))?;
     if let Some(submission) = staged_run_start {
         // Idle staged inputs precede the new prompt in admission order, but the
         // prompt plays first. Open its event stream before polling both results.
@@ -700,7 +942,11 @@ fn prepare_input_adapter(
     has_image_adapter: bool,
 ) -> Result<Conversation, Error> {
     let state = scheduler.conversation(id)?;
-    if has_image_adapter && state.provider_adapter.is_none() && !state.input_run_active() {
+    if has_image_adapter
+        && state.provider_adapter.is_none()
+        && !state.input_run_active()
+        && state.retryable_manual_compaction().is_none()
+    {
         scheduler.select_provider_adapter(id, true)?;
         return scheduler.conversation(id);
     }
@@ -810,6 +1056,8 @@ fn set_queue_mode(
     Ok(None)
 }
 
+mod pending_inputs;
+
 fn foreground_subagent_view(
     scheduler: &Scheduler,
     parent: Uuid,
@@ -831,25 +1079,20 @@ fn foreground_subagent_view(
     }))
 }
 
-fn response_envelope(request: &Value, success: bool) -> Value {
-    let mut reply = json!({"type":"response","success":success});
+fn response(request: &Value, result: Result<Option<Value>, String>) -> Value {
+    let mut reply = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         reply["command"] = command.clone();
     }
     if let Some(id) = request.get("id") {
         reply["id"] = id.clone();
     }
-    reply
-}
-
-fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
-    let mut reply = response_envelope(request, result.is_ok());
     match result {
         Ok(Some(data)) => reply["data"] = data,
         Err(error) => reply["error"] = json!(error),
         Ok(None) => {}
     }
-    emit(&reply)
+    reply
 }
 
 async fn advance(
@@ -858,6 +1101,8 @@ async fn advance(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
+    compaction: &mut Option<ActiveCompaction>,
+    output: impl FnOnce(&Value) -> io::Result<()>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let running = scheduler
         .worker_activity()
@@ -893,6 +1138,10 @@ async fn advance(
     } else {
         view.state.clone()
     };
+    publish_compaction_end(compaction, &state, !running, failure.as_deref(), output)?;
+    if let Some(tracked) = compaction {
+        tracked.publish_retry(state.compaction_retry_backoff())?;
+    }
     publish_turns(
         scheduler,
         &state,
@@ -901,7 +1150,7 @@ async fn advance(
         tools,
         Some(&view),
         running,
-        failure,
+        failure.clone(),
     )?;
     if let Some(tools) = tools {
         tools.publish_progress(&state, tool_attempt, view.tool_progress.as_ref())?;
@@ -962,6 +1211,7 @@ fn publish_turns(
                 turn.update_foreground_subagents(view.foreground_subagents.clone())?;
             }
             turn.emit_retried_attempts(state)?;
+            turn.update_retry_backoff(state.model_retry_backoff())?;
             if let Some(request_id) = state.model_request_id(turn.submission)
                 && let Some(progress::State::Running(partial)) =
                     view.and_then(|view| view.live.as_ref())
@@ -974,9 +1224,32 @@ fn publish_turns(
         if let Some(tools) = tools {
             tools.finish_pending_turn()?;
         }
-        turn.settle(state, failure.clone())?;
+        turn.settle(scheduler, state, failure.clone())?;
         *active = None;
     }
+}
+
+// A deeply nested tree must stay encoded throughout the response. Passing it
+// through the ordinary Value output would reconstruct a recursive tree.
+fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct TreeResponse<'a> {
+        #[serde(flatten)]
+        response: Value,
+        data: &'a serde_json::value::RawValue,
+    }
+
+    match session_history::snapshot(scheduler, id).and_then(|tree| tree.nested()) {
+        Ok(data) => emit(&TreeResponse {
+            response: response(request, Ok(None)),
+            data: &data,
+        }),
+        Err(error) => reply(request, Err(error)),
+    }
+}
+
+fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
+    emit(&response(request, result))
 }
 
 fn message_update(message: Value, mut event: Value) -> io::Result<()> {
@@ -1023,7 +1296,7 @@ impl ToolEvents {
             .map_err(io::Error::other)?;
         let generation = state.context_generation();
         Ok(Self {
-            delivered: messages_at(state, generation).len(),
+            delivered: messages_at(state, generation, &[]).len(),
             cursor,
             previous_projection: projection_key(state, generation),
             previous_messages: state.messages.clone(),
@@ -1091,20 +1364,25 @@ impl ToolEvents {
         {
             let (snapshot, generation) = projected_snapshot(state, &frame.value)?;
             let projection = projection_key(&snapshot, generation);
-            if generation != self.generation
-                && !snapshot.messages.starts_with(&self.previous_messages)
-            {
-                if self.pending_turn.is_some() {
-                    return Err(io::Error::other(
-                        "context changed during an unfinished tool turn",
-                    ));
+            if snapshot.messages != self.previous_messages || generation != self.generation {
+                let ids = scheduler
+                    .committed_message_render_ids(&frame)
+                    .map_err(io::Error::other)?;
+                if generation != self.generation
+                    && !snapshot.messages.starts_with(&self.previous_messages)
+                {
+                    if self.pending_turn.is_some() {
+                        return Err(io::Error::other(
+                            "context changed during an unfinished tool turn",
+                        ));
+                    }
+                    // All earlier observations were consumed in commit order. The
+                    // replacement contains retained messages and a summary, not a
+                    // new tool turn; later observations begin after this boundary.
+                    self.delivered = messages_at(&snapshot, generation, &ids).len();
+                } else {
+                    self.publish_snapshot(&snapshot, generation, &ids, turn)?;
                 }
-                // All earlier observations were consumed in commit order. The
-                // replacement contains retained messages and a summary, not a
-                // new tool turn; later observations begin after this boundary.
-                self.delivered = messages_at(&snapshot, generation).len();
-            } else {
-                self.publish_snapshot(&snapshot, generation, turn)?;
             }
             self.previous_messages = snapshot.messages;
             self.previous_projection = projection.clone();
@@ -1126,9 +1404,10 @@ impl ToolEvents {
         &mut self,
         state: &Conversation,
         generation: Option<Uuid>,
+        ids: &[Option<Uuid>],
         turn: &mut Turn,
     ) -> io::Result<()> {
-        let history = messages_at(state, generation);
+        let history = messages_at(state, generation, ids);
         for (index, message) in history.iter().enumerate().skip(self.delivered) {
             self.delivered = index + 1;
             if let Some(invocations) = message["durableInvocations"].as_array() {
@@ -1225,7 +1504,21 @@ fn projection_key(state: &Conversation, generation: Option<Uuid>) -> Value {
     })
 }
 
-fn projected_call_id(generation: Option<Uuid>, index: usize, ordinal: usize) -> Uuid {
+fn projected_call_id(
+    occurrence: Option<Uuid>,
+    generation: Option<Uuid>,
+    index: usize,
+    ordinal: usize,
+) -> Uuid {
+    if let Some(occurrence) = occurrence {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"pi-rs durable RPC stable invocation\0");
+        digest.update(occurrence.as_bytes());
+        digest.update((ordinal as u64).to_be_bytes());
+        let bytes = digest.finalize();
+        return Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"));
+    }
     let Some(generation) = generation else {
         return Uuid::from_u128(((index as u128) << 64) | (ordinal as u128 + 1));
     };
@@ -1239,18 +1532,32 @@ fn projected_call_id(generation: Option<Uuid>, index: usize, ordinal: usize) -> 
     Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"))
 }
 
-fn messages(state: &Conversation) -> Vec<Value> {
-    messages_at(state, state.context_generation())
+fn last_assistant_text(messages: &[Message]) -> Option<&str> {
+    let content = messages.iter().rev().find_map(|message| match message {
+        Message::Assistant { content, calls, .. }
+            if calls.is_empty() || !pi_rs_core::trim_ecmascript_whitespace(content).is_empty() =>
+        {
+            Some(content.as_str())
+        }
+        _ => None,
+    })?;
+    let text = pi_rs_core::trim_ecmascript_whitespace(content);
+    (!text.is_empty()).then_some(text)
 }
 
-fn messages_at(state: &Conversation, generation: Option<Uuid>) -> Vec<Value> {
-    project_messages(state, generation, &BTreeMap::new())
+fn messages(state: &Conversation) -> Vec<Value> {
+    messages_at(state, state.context_generation(), &[])
+}
+
+fn messages_at(state: &Conversation, generation: Option<Uuid>, ids: &[Option<Uuid>]) -> Vec<Value> {
+    project_messages(state, generation, ids, &BTreeMap::new())
 }
 
 fn displayed_messages(scheduler: &Scheduler, state: &Conversation) -> Result<Vec<Value>, Error> {
     Ok(project_messages(
         state,
         state.context_generation(),
+        &scheduler.message_render_ids(state)?,
         &scheduler.active_branch_summaries(state)?,
     ))
 }
@@ -1258,6 +1565,7 @@ fn displayed_messages(scheduler: &Scheduler, state: &Conversation) -> Result<Vec
 fn project_messages(
     state: &Conversation,
     generation: Option<Uuid>,
+    ids: &[Option<Uuid>],
     summaries: &BTreeMap<usize, SessionBranchSummary>,
 ) -> Vec<Value> {
     let mut pending: HashMap<&str, VecDeque<Invocation>> = HashMap::new();
@@ -1310,6 +1618,9 @@ fn project_messages(
             )),
             Message::Assistant { content, calls, .. } => {
                 let mut message = text_message("assistant", content);
+                if let Some(Some(id)) = ids.get(index) {
+                    message["durableMessageId"] = json!(id);
+                }
                 if !calls.is_empty() {
                     let invocations: Vec<_> = calls
                         .iter()
@@ -1318,7 +1629,12 @@ fn project_messages(
                             // A transcript-occurrence identity for rendering. Provider
                             // call IDs may repeat in one conversation.
                             let invocation = Invocation {
-                                operation_id: projected_call_id(generation, index, ordinal),
+                                operation_id: projected_call_id(
+                                    ids.get(index).copied().flatten(),
+                                    generation,
+                                    index,
+                                    ordinal,
+                                ),
                                 call: call.clone(),
                             };
                             pending
@@ -1416,4 +1732,388 @@ fn text_message(role: &str, text: &str) -> Value {
         message["stopReason"] = json!("stop");
     }
     message
+}
+
+#[cfg(test)]
+mod compaction_publication_tests {
+    use super::*;
+    use futures_util::{StreamExt, stream};
+    use pi_rs_core::{Model, ModelEvent, ModelRequest, ModelStream};
+    use pi_rs_durable::{
+        recovery::UncertainPolicy,
+        runtime::{Config, Options},
+    };
+
+    struct ModelStub;
+
+    #[async_trait::async_trait]
+    impl Model for ModelStub {
+        async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+            Ok(stream::iter([
+                Ok(ModelEvent::Text("fixture response".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_publishes_previous_compaction_end_before_next_admission_reply() {
+        assert_end_before_next_reply(0, true).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_publishes_previous_compaction_end_before_noop_reply() {
+        assert_end_before_next_reply(usize::MAX, false).await;
+    }
+
+    async fn assert_end_before_next_reply(keep_recent_tokens: usize, expect_operation: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = Scheduler::open_paused(
+            dir.path().join("db"),
+            Options {
+                model: Arc::new(ModelStub),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let mut active = None;
+        let mut seen = HashSet::new();
+        let mut tools = None;
+        let mut compaction = None;
+        for prompt in ["first turn", "second turn"] {
+            seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+            scheduler.wait(id).await.unwrap();
+        }
+
+        let (first_operation, watching, frames) = {
+            let mut call = async |scheduler: &mut Scheduler, seen: &mut HashSet<Uuid>, request| {
+                let mut frames = Vec::new();
+                let watching = respond(
+                    scheduler,
+                    id,
+                    "fixture",
+                    false,
+                    &mut active,
+                    seen,
+                    &mut tools,
+                    &mut compaction,
+                    Ok(request),
+                    |frame| {
+                        frames.push(frame.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                (watching, frames)
+            };
+
+            let (watching, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"durable_compact_with_retry","id":"first"}),
+            )
+            .await;
+            assert!(watching);
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["success"], true);
+            let first_operation =
+                serde_json::from_value::<Uuid>(frames[0]["data"]["operationId"].clone()).unwrap();
+
+            // Settle the worker explicitly. Only the final checks call advance,
+            // so no polling can consume the first tracker's terminal event.
+            scheduler.wait(id).await.unwrap();
+            if expect_operation {
+                for prompt in ["third turn", "fourth turn"] {
+                    seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+                    scheduler.wait(id).await.unwrap();
+                }
+            }
+            let (_, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"get_state","id":"idle"}),
+            )
+            .await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["data"]["isCompacting"], false);
+            assert_eq!(
+                frames[0]["data"]["durableCompaction"]["operationId"],
+                Value::Null
+            );
+
+            let (watching, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"durable_compact_with_retry","id":"next","keepRecentTokens":keep_recent_tokens}),
+            )
+            .await;
+            (first_operation, watching, frames)
+        };
+        assert_eq!(watching, expect_operation);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(
+            frames[0],
+            json!({"type":"durable_compaction_end","operationId":first_operation,"status":"Applied","error":null})
+        );
+        assert_eq!(frames[1]["id"], "next");
+        assert_eq!(frames[1]["success"], true);
+        let next_operation = serde_json::from_value::<Option<Uuid>>(
+            frames[1]["data"].get("operationId").unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(next_operation.is_some(), expect_operation);
+        assert_ne!(next_operation, Some(first_operation));
+        assert_eq!(
+            compaction.as_ref().map(|active| active.operation),
+            next_operation
+        );
+
+        scheduler.wait(id).await.unwrap();
+        let mut ends = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                !advance(
+                    &mut scheduler,
+                    id,
+                    &mut active,
+                    &mut seen,
+                    &mut tools,
+                    &mut compaction,
+                    |frame| {
+                        ends.push(frame.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let expected: Vec<_> = next_operation
+            .into_iter()
+            .map(|operation| json!({"type":"durable_compaction_end","operationId":operation,"status":"Applied","error":null}))
+            .collect();
+        assert_eq!(ends, expected);
+        assert!(compaction.is_none());
+    }
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    use super::*;
+
+    // The public CLI currently does not expose custom keyed tools.
+    #[tokio::test]
+    async fn answer_occurrence_resolves_terminating_and_normal_tool_rounds() {
+        use futures_util::{StreamExt, stream};
+        use pi_rs_core::{
+            CancellationToken, ExtensionState, Model, ModelEvent, ModelRequest, ModelStream,
+            Outcome, ToolCall, ToolContext, ToolReply, ToolSpec,
+        };
+        use pi_rs_durable::{
+            keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
+            recovery::{ReplayPolicy, UncertainPolicy},
+            reset::ToolControl,
+            runtime::{Config, Harness, Options},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct ToolModel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Model for ToolModel {
+            async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                Ok(stream::iter(vec![
+                    Ok(ModelEvent::Text("answer before tool".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                            vec![ToolCall {
+                                id: "call".into(),
+                                name: "stop".into(),
+                                arguments: "{}".into(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        usage: None,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+        struct StopTool(bool);
+        #[async_trait::async_trait]
+        impl KeyedTool for StopTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "stop".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+            async fn invoke(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                _: KeyedHost,
+            ) -> ToolReply {
+                unreachable!()
+            }
+            async fn invoke_controlled(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                _: KeyedHost,
+            ) -> (ToolReply, ToolControl) {
+                (
+                    Outcome::Succeeded("ok".into()).into(),
+                    ToolControl {
+                        terminate: self.0,
+                        ..Default::default()
+                    },
+                )
+            }
+        }
+        for terminate in [false, true] {
+            let options = || Options {
+                model: Arc::new(ToolModel(AtomicUsize::new(0))),
+                tools: vec![
+                    Arc::new(KeyedToolAdapter::new(StopTool(terminate)))
+                        .register(ReplayPolicy::Safe),
+                ],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let mut harness = Harness::open_paused(&db, options()).unwrap();
+            let id = harness
+                .create_conversation(Config {
+                    model: "test".into(),
+                    system_prompt: String::new(),
+                    max_output_tokens: 32,
+                })
+                .unwrap();
+            let submission = harness
+                .submit_and_run(id, None, "prompt".into(), &CancellationToken::new())
+                .await
+                .unwrap();
+            let state = harness.conversation(id).unwrap();
+            assert!(state.submissions.iter().any(|input| input.id == submission
+            && matches!(&input.status, Status::Done { answer } if answer == "answer before tool")));
+            let ids = harness.message_render_ids(&state).unwrap();
+            let assistants: Vec<_> = state
+                .messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, message)| match message {
+                    Message::Assistant { content, calls, .. }
+                        if content == "answer before tool" =>
+                    {
+                        Some((ids[index].unwrap(), calls.is_empty()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(assistants.len(), if terminate { 1 } else { 2 });
+            assert!(!assistants[0].1);
+            if !terminate {
+                assert!(assistants[1].1);
+                assert_ne!(assistants[0].0, assistants[1].0);
+            }
+            let actual_id = assistants.last().unwrap().0;
+            drop(harness);
+            let scheduler = Scheduler::open_paused(&db, options()).unwrap();
+            assert_eq!(
+                answer_occurrence_id(&scheduler, id, submission, "answer before tool").unwrap(),
+                Some(actual_id),
+                "terminal occurrence for terminate={terminate}"
+            );
+            assert_eq!(
+                answer_occurrence_id(&scheduler, id, submission, "different text").unwrap(),
+                None
+            );
+            scheduler.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn tool_identity_follows_occurrence_across_compaction() {
+        let occurrence = Uuid::new_v4();
+        let before = projected_call_id(Some(occurrence), Some(Uuid::new_v4()), 12, 0);
+        let after = projected_call_id(Some(occurrence), Some(Uuid::new_v4()), 2, 0);
+        assert_eq!(before, after);
+        assert_ne!(before, projected_call_id(Some(occurrence), None, 2, 1));
+        assert_ne!(before, projected_call_id(Some(Uuid::new_v4()), None, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod last_assistant_text_tests {
+    use super::*;
+
+    fn assistant(content: &str, with_call: bool) -> Message {
+        Message::Assistant {
+            content: content.into(),
+            calls: if with_call {
+                vec![ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+            replay: None,
+        }
+    }
+
+    #[test]
+    fn skips_textless_tool_calls_but_not_empty_final_replies() {
+        assert_eq!(last_assistant_text(&[]), None);
+        let prior = assistant("  earlier answer \n", false);
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant(" next ", true)]),
+            Some("next")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", false)]),
+            None
+        );
+        assert_eq!(last_assistant_text(&[assistant("\u{feff}", false)]), None);
+        assert_eq!(
+            last_assistant_text(&[assistant("\u{0085}", false)]),
+            Some("\u{0085}")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("\u{feff}", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior, assistant("\u{0085}", true)]),
+            Some("\u{0085}")
+        );
+    }
 }
