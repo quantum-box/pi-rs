@@ -1991,23 +1991,14 @@ pub fn create_local_bash_operations(shell_path: Option<&str>) -> Arc<dyn BashOpe
 }
 
 #[cfg(all(test, unix))]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrainReason {
     Idle,
     Maximum,
 }
 
 #[cfg(all(test, unix))]
-#[derive(Clone, Copy)]
-struct DrainObservation {
-    reason: DrainReason,
-    maximum_interval: Duration,
-    last_activity: std::time::Instant,
-    finished: std::time::Instant,
-}
-
-#[cfg(all(test, unix))]
-type DrainObserver = std::sync::Arc<std::sync::Mutex<Option<DrainObservation>>>;
+type DrainObserver = std::sync::Arc<std::sync::Mutex<Option<DrainReason>>>;
 
 struct LocalBashOperations {
     shell: ShellConfig,
@@ -2066,7 +2057,10 @@ impl BashOperations for LocalBashOperations {
         // already exited. The same deadline bounds the directory check.
         let deadline = async {
             match timeout {
-                Some(value) => tokio::time::sleep(value).await,
+                Some(value) => {
+                    tokio::time::sleep(value).await;
+                    value
+                }
                 None => std::future::pending().await,
             }
         };
@@ -2074,7 +2068,7 @@ impl BashOperations for LocalBashOperations {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
-            _ = &mut deadline => return Err(operation_timeout(timeout.expect("timeout"), None)),
+            timeout = &mut deadline => return Err(operation_timeout(timeout, None)),
             result = check_local_shell_cwd(&cwd, "bash", &cancellation) => result?,
         }
         command
@@ -2099,8 +2093,40 @@ impl BashOperations for LocalBashOperations {
                 let _ = stdin.write_all(input.as_bytes()).await;
             })
         });
-        let mut stdout = process.stdout();
-        let mut stderr = process.stderr();
+        let stdout = process.stdout();
+        let stderr = process.stderr();
+        let status = self
+            .drain_output(
+                (stdout, stderr),
+                &mut process,
+                deadline,
+                spawned_at,
+                &cancellation,
+                &output,
+            )
+            .await?;
+        if let Some(task) = input_task {
+            task.abort();
+        }
+        process.finished = true;
+        Ok(Some(exit_code(status)))
+    }
+}
+
+impl LocalBashOperations {
+    async fn drain_output(
+        &self,
+        (mut stdout, mut stderr): (
+            impl tokio::io::AsyncRead + Unpin,
+            impl tokio::io::AsyncRead + Unpin,
+        ),
+        process: &mut impl DrainProcess,
+        deadline: impl std::future::Future<Output = Duration>,
+        spawned_at: tokio::time::Instant,
+        cancellation: &pi_rs::CancellationToken,
+        output: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<std::process::ExitStatus> {
+        tokio::pin!(deadline);
         let mut stdout_open = true;
         let mut stderr_open = true;
         let mut stdout_buffer = [0u8; 8192];
@@ -2108,137 +2134,99 @@ impl BashOperations for LocalBashOperations {
         let mut shell_exit = None;
         let mut drain_deadline = None;
         let mut drain_max = None;
-        #[cfg(all(test, unix))]
-        let mut last_activity = std::time::Instant::now();
-        #[cfg(all(test, unix))]
-        let mut drain_reason = None;
-        #[cfg(all(test, unix))]
-        let mut maximum_interval = None;
+        // Recreate the wait on each select. A child wrapper may have cached
+        // the exit status before pending on a separate job notification.
+        // Terminate before dropping the pipes on cancellation or timeout.
         'drain: while shell_exit.is_none() || stdout_open || stderr_open {
-            tokio::select! {
+            let (count, buffer) = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => { process.terminate(); return Err(Error::Cancelled); },
-                _ = &mut deadline => {
-                    let timeout = timeout.expect("timeout");
-                    let shell_exit = shell_exit.filter(|_| stdout_open || stderr_open);
+                _ = cancellation.cancelled() => {
                     process.terminate();
-                    return Err(operation_timeout(timeout, shell_exit));
+                    return Err(Error::Cancelled);
+                },
+                timeout = &mut deadline => {
+                    process.terminate();
+                    return Err(operation_timeout(timeout, shell_exit.filter(|_| stdout_open || stderr_open)));
                 },
                 result = process.wait(), if shell_exit.is_none() => {
                     shell_exit = Some((result?, spawned_at.elapsed()));
-                    #[cfg(all(test, unix))]
-                    { last_activity = std::time::Instant::now(); }
                     drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
-                    let max_started = tokio::time::Instant::now();
-                    drain_max = Some(max_started + SHELL_POST_EXIT_MAX);
-                    #[cfg(all(test, unix))]
-                    { maximum_interval = drain_max.map(|deadline| deadline.duration_since(max_started)); }
+                    drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
+                    continue;
                 },
-                _ = async { match drain_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                _ = wait_for_drain_deadline(drain_deadline) => {
                     #[cfg(all(test, unix))]
-                    { drain_reason = Some(DrainReason::Idle); }
+                    if let Some(observer) = &self.drain_observation {
+                        *observer.lock().unwrap() = Some(DrainReason::Idle);
+                    }
                     break;
                 },
-                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                _ = wait_for_drain_deadline(drain_max) => {
                     #[cfg(all(test, unix))]
-                    { drain_reason = Some(DrainReason::Maximum); }
+                    if let Some(observer) = &self.drain_observation {
+                        *observer.lock().unwrap() = Some(DrainReason::Maximum);
+                    }
                     break;
                 },
                 count = stdout.read(&mut stdout_buffer), if stdout_open => {
-                    let count = count?; stdout_open = count != 0;
-                    if count != 0 {
-                        #[cfg(all(test, unix))]
-                        { last_activity = std::time::Instant::now(); }
-                        if shell_exit.is_some() { drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE); }
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = cancellation.cancelled() => { process.terminate(); return Err(Error::Cancelled); },
-                                _ = &mut deadline => {
-                                    let timeout = timeout.expect("timeout");
-                                    let shell_exit = shell_exit.filter(|_| stdout_open || stderr_open);
-                                    process.terminate();
-                                    return Err(operation_timeout(timeout, shell_exit));
-                                },
-                                result = process.wait(), if shell_exit.is_none() => {
-                                    shell_exit = Some((result?, spawned_at.elapsed()));
-                                    #[cfg(all(test, unix))]
-                                    { last_activity = std::time::Instant::now(); }
-                                    drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
-                                    let max_started = tokio::time::Instant::now();
-                                    drain_max = Some(max_started + SHELL_POST_EXIT_MAX);
-                                    #[cfg(all(test, unix))]
-                                    { maximum_interval = drain_max.map(|deadline| deadline.duration_since(max_started)); }
-                                },
-                                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
-                                    #[cfg(all(test, unix))]
-                                    { drain_reason = Some(DrainReason::Maximum); }
-                                    break 'drain;
-                                },
-                                result = output.send(stdout_buffer[..count].to_vec()) => {
-                                    if result.is_err() { return Err(Error::Cancelled); }
-                                    break;
-                                },
-                            }
-                        }
-                    }
+                    let count = count?;
+                    stdout_open = count != 0;
+                    (count, &stdout_buffer)
                 },
                 count = stderr.read(&mut stderr_buffer), if stderr_open => {
-                    let count = count?; stderr_open = count != 0;
-                    if count != 0 {
-                        #[cfg(all(test, unix))]
-                        { last_activity = std::time::Instant::now(); }
-                        if shell_exit.is_some() { drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE); }
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = cancellation.cancelled() => { process.terminate(); return Err(Error::Cancelled); },
-                                _ = &mut deadline => {
-                                    let timeout = timeout.expect("timeout");
-                                    let shell_exit = shell_exit.filter(|_| stdout_open || stderr_open);
-                                    process.terminate();
-                                    return Err(operation_timeout(timeout, shell_exit));
-                                },
-                                result = process.wait(), if shell_exit.is_none() => {
-                                    shell_exit = Some((result?, spawned_at.elapsed()));
-                                    #[cfg(all(test, unix))]
-                                    { last_activity = std::time::Instant::now(); }
-                                    drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
-                                    let max_started = tokio::time::Instant::now();
-                                    drain_max = Some(max_started + SHELL_POST_EXIT_MAX);
-                                    #[cfg(all(test, unix))]
-                                    { maximum_interval = drain_max.map(|deadline| deadline.duration_since(max_started)); }
-                                },
-                                _ = async { match drain_max { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
-                                    #[cfg(all(test, unix))]
-                                    { drain_reason = Some(DrainReason::Maximum); }
-                                    break 'drain;
-                                },
-                                result = output.send(stderr_buffer[..count].to_vec()) => {
-                                    if result.is_err() { return Err(Error::Cancelled); }
-                                    break;
-                                },
-                            }
-                        }
-                    }
+                    let count = count?;
+                    stderr_open = count != 0;
+                    (count, &stderr_buffer)
                 },
+            };
+            if count == 0 {
+                continue;
+            }
+            if shell_exit.is_some() {
+                drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
+            }
+            // Keep watching for exit and the absolute cap while the receiver
+            // applies backpressure. The idle interval applies to pipe reads.
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        process.terminate();
+                        return Err(Error::Cancelled);
+                    },
+                    timeout = &mut deadline => {
+                        process.terminate();
+                        return Err(operation_timeout(timeout, shell_exit.filter(|_| stdout_open || stderr_open)));
+                    },
+                    result = process.wait(), if shell_exit.is_none() => {
+                        shell_exit = Some((result?, spawned_at.elapsed()));
+                        drain_deadline = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_IDLE);
+                        drain_max = Some(tokio::time::Instant::now() + SHELL_POST_EXIT_MAX);
+                    },
+                    _ = wait_for_drain_deadline(drain_max) => {
+                        #[cfg(all(test, unix))]
+                        if let Some(observer) = &self.drain_observation {
+                            *observer.lock().unwrap() = Some(DrainReason::Maximum);
+                        }
+                        break 'drain;
+                    },
+                    result = output.send(buffer[..count].to_vec()) => {
+                        if result.is_err() {
+                            return Err(Error::Cancelled);
+                        }
+                        break;
+                    },
+                }
             }
         }
-        #[cfg(all(test, unix))]
-        if let (Some(observer), Some(reason)) = (&self.drain_observation, drain_reason) {
-            *observer.lock().unwrap() = Some(DrainObservation {
-                reason,
-                maximum_interval: maximum_interval.expect("maximum deadline set"),
-                last_activity,
-                finished: std::time::Instant::now(),
-            });
-        }
-        if let Some(task) = input_task {
-            task.abort();
-        }
-        process.finished = true;
-        let (status, _) = shell_exit.expect("shell status observed");
-        Ok(Some(exit_code(status)))
+        Ok(shell_exit.expect("shell status observed").0)
+    }
+}
+
+async fn wait_for_drain_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -4869,15 +4857,6 @@ impl ProcessGroup {
             finished: false,
         })
     }
-    fn terminate(&mut self) {
-        #[cfg(unix)]
-        if let Some(id) = self.group {
-            unsafe {
-                libc::kill(-(id as i32), libc::SIGKILL);
-            }
-        }
-        let _ = self.child.start_kill();
-    }
     fn stdin(&mut self) -> tokio::process::ChildStdin {
         #[cfg(windows)]
         {
@@ -4908,6 +4887,26 @@ impl ProcessGroup {
             self.child.stderr.take().expect("piped stderr")
         }
     }
+}
+
+trait DrainProcess {
+    fn wait(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send;
+    fn terminate(&mut self);
+}
+
+impl DrainProcess for ProcessGroup {
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.group {
+            unsafe {
+                libc::kill(-(id as i32), libc::SIGKILL);
+            }
+        }
+        let _ = self.child.start_kill();
+    }
+
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
     }
@@ -9387,179 +9386,6 @@ mod tests {
             check_local_shell_cwd(&missing, "PowerShell", &token).await,
             Err(Error::Cancelled)
         ));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn shell_keeps_draining_active_descendants_after_exit() {
-        if !std::process::Command::new("python3")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-        {
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        // Keep the pipes active beyond the idle timeout without sleeping between
-        // writes. An oversleep can make an active pipe look idle. Limit
-        // both the write rate and the total time spent producing output.
-        let command = r#"python3 -c '
-import os
-import time
-
-parent = os.getppid()
-open("ready", "w").close()
-while os.getppid() == parent:
-    time.sleep(.001)
-os.write(1, b"out0\n")
-os.write(2, b"err0\n")
-deadline = time.monotonic() + .30
-while time.monotonic() < deadline:
-    os.write(1, b".")
-    os.write(2, b".")
-    next_write = min(deadline, time.monotonic() + .005)
-    while time.monotonic() < next_write:
-        pass
-os.write(1, b"out11\n")
-os.write(2, b"err11\n")
-' & while [ ! -f ready ]; do sleep .01; done; rm ready; exit 0"#;
-        let local = CodingTool {
-            root: root.path().to_path_buf(),
-            unrestricted: true,
-            shell: ShellConfig::default(),
-            kind: Kind::Bash,
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            local.shell(
-                &json!({"command":command}),
-                &pi_rs::CancellationToken::new(),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(result.status.success());
-        assert!(
-            result.output.script.contains("out11\n"),
-            "reason={}, elapsed={}, output={:?}",
-            result.drain_reason,
-            result.elapsed,
-            result.output.script
-        );
-        assert!(
-            result.output.script.contains("err11\n"),
-            "reason={}, elapsed={}, output={:?}",
-            result.drain_reason,
-            result.elapsed,
-            result.output.script
-        );
-
-        let backend = create_bash_tool(
-            root.path(),
-            ShellConfig::default(),
-            create_local_bash_operations(None),
-        )
-        .unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            backend.invoke(
-                json!({"command":command}),
-                ToolContext {
-                    operation_id: uuid::Uuid::new_v4(),
-                    cancellation: pi_rs::CancellationToken::new(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-        let output = result.tool_content();
-        assert!(
-            output.contains("out11\n"),
-            "backend stdout missing: {output:?}"
-        );
-        assert!(
-            output.contains("err11\n"),
-            "backend stderr missing: {output:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancelled_or_timed_out_shell_bounds_active_descendant_drain() {
-        if !std::process::Command::new("python3")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-        {
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let tool = CodingTool {
-            root: root.path().to_path_buf(),
-            unrestricted: true,
-            shell: ShellConfig::default(),
-            kind: Kind::Bash,
-        };
-        // The child escapes the shell's process group and continues writing after
-        // the shell exits, so killing the group cannot close its inherited pipe.
-        let command = "python3 -c 'import os,time; parent=os.getppid(); os.setsid(); open(\"ready\",\"w\").close();\nwhile os.getppid()==parent: time.sleep(.001)\nopen(\"active\",\"w\").close(); os.write(1,b\"0\\n\"); end=time.monotonic()+2\nwhile time.monotonic()<end:\n os.write(1,b\".\"); until=time.monotonic()+.002\n while time.monotonic()<until: pass' & while [ ! -f ready ]; do sleep .01; done; exit 0";
-        let cancellation = pi_rs::CancellationToken::new();
-        let cancel = cancellation.clone();
-        let ready = root.path().join("active");
-        let task = tokio::spawn(async move {
-            while !ready.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            cancel.cancel();
-        });
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            tool.shell_stream(
-                &json!({"command":command}),
-                &cancellation,
-                &mut |_| {},
-                false,
-                None,
-            ),
-        )
-        .await
-        .expect("cancelled shell kept draining");
-        task.abort();
-        let _ = task.await;
-        let result = result.unwrap();
-        assert!(
-            result.cancelled,
-            "reason={}, elapsed={}, output={:?}",
-            result.drain_reason, result.elapsed, result.output.script
-        );
-        std::fs::remove_file(root.path().join("ready")).unwrap();
-        std::fs::remove_file(root.path().join("active")).unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            tool.shell_stream(
-                &json!({"command":command,"timeout":0.7}),
-                &pi_rs::CancellationToken::new(),
-                &mut |_| {},
-                false,
-                None,
-            ),
-        )
-        .await
-        .expect("timed out shell kept draining");
-        let result = result.unwrap();
-        assert!(
-            result.timed_out && result.output.script.starts_with("0\n"),
-            "reason={}, elapsed={}, output={:?}",
-            result.drain_reason,
-            result.elapsed,
-            result.output.script
-        );
     }
 
     #[tokio::test]

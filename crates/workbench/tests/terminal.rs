@@ -1295,6 +1295,91 @@ sys.stdin.read()
     });
 }
 
+fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("keybindings.json"),
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup":true, "theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, sys
+session = '00000000-0000-0000-0000-000000000001'
+pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
+           {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request['type']
+    if command == 'get_state':
+        data = dict(sessionId=session, durablePendingInputs=1, pendingMessageCount=len(pending))
+    elif command == 'get_messages':
+        data = dict(messages=[])
+    elif command == 'durable_get_pending_inputs':
+        data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'clear_queue':
+        assert request['includeContent'] and pending
+        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        pending = []
+    else:
+        raise AssertionError(command)
+    print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Steering: FIRST-QUEUED")
+                    && frame.contains("Follow-up: [1 image] SECOND-QUEUED")
+                    && frame.contains("Ctrl+Q to edit all queued messages")
+            })
+        });
+        master.write_all(b"LATER-DRAFT").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
+        });
+        master.write_all(b"\x11").unwrap();
+        output_until(&mut master, |text| {
+            assert!(
+                !text.contains("\x1b[3J"),
+                "{mode} cleared scrollback on dequeue"
+            );
+            completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                let Some((_, remaining)) = frame.split_once("FIRST-QUEUED") else {
+                    return false;
+                };
+                let Some((_, remaining)) = remaining.split_once("SECOND-QUEUED") else {
+                    return false;
+                };
+                remaining.contains("LATER-DRAFT")
+                    && !frame.contains("Steering:")
+                    && !frame.contains("edit all queued messages")
+            })
+        });
+    }
+}
+
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1532,6 +1617,89 @@ for line in sys.stdin:
             complete
         });
     }
+}
+
+fn durable_compaction_command_and_cancel_preserve_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+operation = '00000000-0000-0000-0000-000000000042'
+for line in sys.stdin:
+    r = json.loads(line)
+    with open(os.environ['TEST_REQUEST_LOG'], 'a') as f:
+        f.write(json.dumps(r) + '\n')
+    t = r['type']
+    if t == 'get_state':
+        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':False,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+    elif t == 'get_messages':
+        data = {'messages':[]}
+    elif t == 'durable_compact_with_retry':
+        data = {'operationId':operation}
+    elif t == 'durable_cancel_compaction':
+        data = {'cancelled':True}
+    else:
+        data = None
+    response = {'type':'response','command':t,'success':True,'id':r.get('id'),'data':data}
+    print(json.dumps(response), flush=True)
+    if t == 'durable_compact_with_retry':
+        now = int(time.time() * 1000)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+    if t == 'durable_cancel_compaction':
+        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.path().join("requests");
+    let mut command = Command::new(binary);
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("TEST_REQUEST_LOG", &log)
+        .args(["--durable", "--tui"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"/compact instructions\r").unwrap();
+    output_until(&mut master, |text| text.contains("再試行待ち"));
+    master.write_all(b"unsent draft").unwrap();
+    output_until(&mut master, |text| text.contains("unsent draft"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Compaction cancelled") && text.contains("unsent draft")
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    let requests: Vec<serde_json::Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compact = requests
+        .iter()
+        .find(|r| r["type"] == "durable_compact_with_retry")
+        .unwrap();
+    assert_eq!(compact["customInstructions"], "instructions");
+    let cancel = requests
+        .iter()
+        .find(|r| r["type"] == "durable_cancel_compaction")
+        .unwrap();
+    assert_eq!(
+        cancel["operationId"],
+        "00000000-0000-0000-0000-000000000042"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r["type"] == "abort" || r["type"] == "clear_queue")
+    );
 }
 
 fn durable_empty_snapshot_keeps_overtaking_events() {
@@ -3073,6 +3241,250 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
                     })
             });
         }
+    }
+}
+
+fn markdown_show_link_urls_redraws_saved_messages_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let home = workspace.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let settings_path = home.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"terminal":{"hyperlinks":true},"markdown":{"codeBlockIndent":""}}"#,
+        )
+        .unwrap();
+
+        let local = workspace.join("source.md");
+        std::fs::write(&local, "").unwrap();
+        let local_url = reqwest::Url::from_file_path(&local).unwrap();
+        let file_link = format!("\x1b]8;;{local_url}\x1b\\");
+        let session_path = workspace.join("session.jsonl");
+        pi_rs::Session::open(&session_path)
+            .unwrap()
+            .append_user_with_images(
+                "[Local](source.md:23:5) [Missing](missing.md)".into(),
+                vec![],
+                None,
+            )
+            .unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(&workspace)
+                .env("PI_RS_HOME", &home)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&session_path),
+        );
+        let shows_target = |text: &str| text.contains(" (source.md:23:5)");
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains(" (missing.md)");
+            if ready {
+                assert!(text.contains(&file_link), "{mode}: {text}");
+                assert!(!shows_target(text), "{mode}: {text}");
+                assert!(!text.contains("\x1b]8;;missing.md"), "{mode}: {text}");
+            }
+            ready
+        });
+
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Settings"));
+        master.write_all(b"Show link URLs").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "Show link URLs", "false")
+        });
+        master.write_all(b"\r").unwrap();
+        let redrawn = std::cell::Cell::new(false);
+        output_until(&mut master, |text| {
+            redrawn.set(redrawn.get() || (shows_target(text) && text.contains(&file_link)));
+            settings_row_shows(text, "Show link URLs", "true")
+        });
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(saved["markdown"]["showLinkUrls"], true);
+        assert_eq!(saved["markdown"]["codeBlockIndent"], "");
+        master.write_all(b"\x03").unwrap();
+        if !redrawn.get() {
+            output_until(&mut master, |text| {
+                shows_target(text) && text.contains(&file_link)
+            });
+        }
+    }
+}
+
+fn markdown_show_link_urls_respects_trusted_project_override() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let home = workspace.join("home");
+    let project = workspace.join(".pi");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let user_settings = home.join("settings.json");
+    let project_settings = project.join("settings.json");
+    let user_contents =
+        br#"{"radiusIntroShown":true,"terminal":{"hyperlinks":true},"markdown":{"showLinkUrls":true}}"#;
+    let project_contents = br#"{"markdown":{"showLinkUrls":false}}"#;
+    std::fs::write(&user_settings, user_contents).unwrap();
+    std::fs::write(&project_settings, project_contents).unwrap();
+
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--session",
+            ])
+            .arg(workspace.join("session.jsonl")),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Settings"));
+    master.write_all(b"Show link URLs").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Show link URLs", "false (project)")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        strip_sgr(text).contains("Show link URLs is set by the project")
+    });
+    assert_eq!(
+        std::fs::read(user_settings).unwrap().as_slice(),
+        user_contents
+    );
+    assert_eq!(
+        std::fs::read(project_settings).unwrap().as_slice(),
+        project_contents
+    );
+}
+
+fn markdown_links_follow_restored_imported_session_workspaces() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let launch = root.join("launch");
+    let home = root.join("user-home");
+    let agent = root.join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        br#"{"terminal":{"hyperlinks":true}}"#,
+    )
+    .unwrap();
+    let absolute = root.join("absolute");
+    let absolute_with_parent = root.join("missing/../absolute");
+    let actual = root.join("actual");
+    std::fs::create_dir_all(actual.join("sub")).unwrap();
+    std::fs::create_dir(&launch).unwrap();
+    std::os::unix::fs::symlink("../actual/sub", launch.join("ref")).unwrap();
+    std::os::unix::fs::symlink("actual/sub", root.join("alias")).unwrap();
+    std::fs::write(actual.join("notes.md"), "wrong target").unwrap();
+    let cases = [
+        ("../alias", root.join("alias")),
+        ("~/project", home.join("project")),
+        ("~/missing/../project", home.join("project")),
+        ("~/literal", launch.join("~/literal")),
+        ("~literal", launch.join("~literal")),
+        (".", launch.clone()),
+        ("ref/..", actual),
+        ("relative", launch.join("relative")),
+        ("missing/../relative", launch.join("relative")),
+        (absolute.to_str().unwrap(), absolute.clone()),
+        (absolute_with_parent.to_str().unwrap(), absolute.clone()),
+    ];
+    std::fs::create_dir_all(home.join("literal")).unwrap();
+    for (index, (stored_cwd, expected_cwd)) in cases.into_iter().enumerate() {
+        std::fs::create_dir_all(&expected_cwd).unwrap();
+        let (file, href) = if stored_cwd == "../alias" {
+            (root.join("notes.md"), "../notes.md")
+        } else {
+            (expected_cwd.join("source.md"), "source.md:23")
+        };
+        std::fs::write(&file, "").unwrap();
+        let url = reqwest::Url::from_file_path(file).unwrap();
+        let osc_link = format!("\x1b]8;;{url}\x1b\\");
+        let header = json!({"type":"session","version":3,"cwd":stored_cwd});
+        let message = json!({
+            "type":"message", "id":"user", "parentId":null,
+            "message":{"role":"user","content":format!("[Restored source]({href})")},
+        });
+        let source = root.join(format!("upstream-{index}.jsonl"));
+        let directory = root.join(format!("sessions-{index}"));
+        std::fs::create_dir(&directory).unwrap();
+        let session = directory.join("imported.jsonl");
+        std::fs::write(&source, format!("{header}\n{message}\n")).unwrap();
+        super::sessions::import(&source, &session).unwrap();
+        assert_eq!(
+            pi_rs::Session::snapshot(&session)
+                .unwrap()
+                .working_directory(),
+            Some(stored_cwd)
+        );
+
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            command
+                .current_dir(&launch)
+                .env("HOME", &home)
+                .env("PI_RS_HOME", &agent)
+                .env("TERM", "xterm-256color")
+                .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"]);
+            command
+        };
+        let inspected = |command: &mut Command| {
+            let output = command.arg("inspect").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{stored_cwd}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(stored_cwd));
+        };
+        if stored_cwd == "~/project" || stored_cwd.contains("missing/..") {
+            inspected(command().arg("--session").arg(&session));
+        }
+        if stored_cwd == "~/project" {
+            inspected(
+                command()
+                    .current_dir(&expected_cwd)
+                    .arg("--session-dir")
+                    .arg(&directory)
+                    .arg("--continue"),
+            );
+        }
+        let (mut master, _process) = spawn_capability_test_terminal(
+            command()
+                .args(["--tui-mode", "regular", "--session"])
+                .arg(&session),
+        );
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains("Restored source");
+            if ready {
+                assert!(text.contains(&osc_link), "{stored_cwd}: {text}");
+                assert!(
+                    !text.contains(&format!(" ({href})")),
+                    "{stored_cwd}: {text}"
+                );
+            }
+            ready
+        });
     }
 }
 
@@ -8607,6 +9019,10 @@ fn llama_idle_model_selection_refreshes_thinking_after_sleep() {
                 r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
             ),
             (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"plain"}"#,
+            ),
+            (
                 "/router/models",
                 r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
             ),
@@ -11728,9 +12144,11 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
+        durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_empty_snapshot_keeps_overtaking_events,
+        durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
@@ -11750,6 +12168,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         model_command_preserves_qualified_literal_and_unlisted_routes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
+        markdown_show_link_urls_redraws_saved_messages_in_both_modes,
+        markdown_show_link_urls_respects_trusted_project_override,
+        markdown_links_follow_restored_imported_session_workspaces,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
         terminal_resume_prompts_again_for_a_shared_workspace,
         terminal_resume_prompts_again_for_shared_project_configuration,

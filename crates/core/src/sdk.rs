@@ -1,4 +1,6 @@
 //! Owned session API for embedding the agent in long-lived native applications.
+mod session_switch;
+
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
 use std::cell::RefCell;
@@ -11,9 +13,9 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::{
-    Agent, CancellationToken, Compaction, Error, Extension, InputKind, Limits, MemoryStore,
-    Message, Model, ModelRequest, Notification, Observer, QueuedInput, QueuedMessage, Record,
-    Registry, Result, Session,
+    Agent, CancellationToken, Compaction, Error, Extension, InputKind, InputSource, Limits,
+    MemoryStore, Message, Model, ModelRequest, Notification, Observer, QueuedInput, QueuedMessage,
+    Record, Registry, Result, Session,
 };
 
 /// Owned notifications. Request and record payloads can include private context.
@@ -59,11 +61,20 @@ pub enum SessionEvent {
     },
 }
 
+/// The new effective thinking level committed by an SDK selection.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct ThinkingLevelChanged {
+    pub level: String,
+}
+
 /// A live partial tool result for presentation. Arguments and results may contain private data.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ToolProgressUpdate {
+    /// Journal identity of this invocation, even if a provider reuses its call ID.
+    pub operation_id: Uuid,
     pub tool_call_id: String,
     pub tool_name: String,
     /// The scheduler's bounded argument preview, or null when unavailable.
@@ -99,6 +110,122 @@ pub enum AssistantContentUpdate {
     ReasoningStart { redacted: bool },
     ReasoningDelta { delta: String },
     ReasoningEnd { content: String },
+}
+
+/// Transient retry phases for a model-generated SDK branch summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BranchSummaryRetryEvent {
+    Scheduled {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    AttemptStarted,
+    Finished,
+}
+
+// Pi adds the source only to the attempt-start event. Keep that constant
+// out of the Rust API while preserving the payload for Tauri consumers.
+impl serde::Serialize for BranchSummaryRetryEvent {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = match self {
+            Self::Scheduled { .. } => 5,
+            Self::AttemptStarted => 2,
+            Self::Finished => 1,
+        };
+        let mut event = serializer.serialize_struct("BranchSummaryRetryEvent", len)?;
+        match self {
+            Self::Scheduled {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error_message,
+            } => {
+                event.serialize_field("type", "summarization_retry_scheduled")?;
+                event.serialize_field("attempt", attempt)?;
+                event.serialize_field("maxAttempts", max_attempts)?;
+                event.serialize_field("delayMs", delay_ms)?;
+                event.serialize_field("errorMessage", error_message)?;
+            }
+            Self::AttemptStarted => {
+                event.serialize_field("type", "summarization_retry_attempt_start")?;
+                event.serialize_field("source", "branchSummary")?;
+            }
+            Self::Finished => {
+                event.serialize_field("type", "summarization_retry_finished")?;
+            }
+        }
+        event.end()
+    }
+}
+
+tokio::task_local! {
+    static BRANCH_SUMMARY_RETRY_EVENTS: BranchSummaryRetrySink;
+}
+
+struct BranchSummaryRetrySink {
+    status: crate::agent::CompactionStatus,
+    sender: broadcast::WeakSender<BranchSummaryRetryEvent>,
+}
+
+// Capture the sender at the first scheduled retry. It remains available to
+// Drop even if the navigation future is dropped outside the task-local scope.
+#[derive(Default)]
+pub(crate) struct BranchSummaryRetryPublication(
+    Option<broadcast::WeakSender<BranchSummaryRetryEvent>>,
+);
+
+impl BranchSummaryRetryPublication {
+    pub(crate) fn scheduled(
+        &mut self,
+        session: &Session,
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        message: &str,
+    ) {
+        if self.0.is_none() {
+            self.0 = BRANCH_SUMMARY_RETRY_EVENTS
+                .try_with(|scope| {
+                    scope
+                        .status
+                        .same_session(&session.compaction_status)
+                        .then(|| scope.sender.clone())
+                })
+                .ok()
+                .flatten();
+        }
+        self.publish(|| BranchSummaryRetryEvent::Scheduled {
+            attempt,
+            max_attempts,
+            delay_ms,
+            error_message: message.to_owned(),
+        });
+    }
+
+    pub(crate) fn attempt_started(&self) {
+        self.publish(|| BranchSummaryRetryEvent::AttemptStarted);
+    }
+
+    fn publish(&self, event: impl FnOnce() -> BranchSummaryRetryEvent) {
+        if let Some(sender) = self.0.as_ref().and_then(broadcast::WeakSender::upgrade)
+            && sender.receiver_count() != 0
+        {
+            let _ = sender.send(event());
+        }
+    }
+}
+
+impl Drop for BranchSummaryRetryPublication {
+    fn drop(&mut self) {
+        self.publish(|| BranchSummaryRetryEvent::Finished);
+    }
 }
 
 /// Transient progress of a native SDK compaction.
@@ -480,6 +607,23 @@ pub struct ModelCycleResult {
     pub model: String,
     pub thinking: String,
     pub is_scoped: bool,
+}
+
+/// Read-only picker state for the current session model in a host catalog.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionThinkingOptions {
+    pub provider: String,
+    pub model: String,
+    /// The effective selection on the current branch, even if the catalog changed.
+    pub level: String,
+    /// The catalog's reasoning flag, if supplied.
+    pub supports_thinking: Option<bool>,
+    /// Host order, or Pi defaults when only the reasoning flag is known.
+    /// An empty list disables all choices. None means no information is available.
+    pub levels: Option<Vec<String>>,
+    /// Whether the host supplied an explicit list, including an empty one.
+    pub levels_declared: bool,
 }
 
 /// Host-authorized effective thinking levels for one exact provider and model.
@@ -1360,6 +1504,7 @@ pub struct SessionControl {
     // Reload spans two admissions. Keep it cancellable without making cloned
     // input controls interpret the handoff as a streaming model operation.
     reload_active: Arc<Mutex<Option<CancellationToken>>>,
+    branch_summary_active: Arc<Mutex<Option<CancellationToken>>>,
     shutdown: CancellationToken,
     auto_compaction: crate::AutoCompactionControl,
     compaction_status: crate::agent::CompactionStatus,
@@ -1589,33 +1734,80 @@ impl SessionControl {
     }
 
     pub async fn steer(&self, content: impl Into<String>) -> Result<Uuid> {
-        self.enqueue(InputKind::Steer, content.into(), Vec::new())
-            .await
+        self.enqueue(
+            InputKind::Steer,
+            content.into(),
+            Vec::new(),
+            InputSource::Extension,
+        )
+        .await
     }
     pub async fn follow_up(&self, content: impl Into<String>) -> Result<Uuid> {
-        self.enqueue(InputKind::FollowUp, content.into(), Vec::new())
-            .await
+        self.enqueue(
+            InputKind::FollowUp,
+            content.into(),
+            Vec::new(),
+            InputSource::Extension,
+        )
+        .await
     }
     pub async fn steer_with_images(
         &self,
         content: impl Into<String>,
         images: Vec<crate::ImageContent>,
     ) -> Result<Uuid> {
-        self.enqueue(InputKind::Steer, content.into(), images).await
+        self.enqueue(
+            InputKind::Steer,
+            content.into(),
+            images,
+            InputSource::Extension,
+        )
+        .await
     }
     pub async fn follow_up_with_images(
         &self,
         content: impl Into<String>,
         images: Vec<crate::ImageContent>,
     ) -> Result<Uuid> {
-        self.enqueue(InputKind::FollowUp, content.into(), images)
+        self.enqueue(
+            InputKind::FollowUp,
+            content.into(),
+            images,
+            InputSource::Extension,
+        )
+        .await
+    }
+
+    /// Queue steering input with an explicit source for extension input hooks.
+    /// Submissions within the session's callback scope use [InputSource::Extension].
+    pub async fn steer_with_source(
+        &self,
+        content: impl Into<String>,
+        images: Vec<crate::ImageContent>,
+        source: InputSource,
+    ) -> Result<Uuid> {
+        self.enqueue(InputKind::Steer, content.into(), images, source)
             .await
     }
+
+    /// Queue a follow-up with an explicit source for extension input hooks.
+    /// Submissions within the session's callback scope use [InputSource::Extension].
+    pub async fn follow_up_with_source(
+        &self,
+        content: impl Into<String>,
+        images: Vec<crate::ImageContent>,
+        source: InputSource,
+    ) -> Result<Uuid> {
+        self.enqueue(InputKind::FollowUp, content.into(), images, source)
+            .await
+    }
+
     async fn enqueue(
         &self,
         kind: InputKind,
         content: String,
         images: Vec<crate::ImageContent>,
+        source: InputSource,
     ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         let mut message = QueuedMessage {
@@ -1639,12 +1831,12 @@ impl SessionControl {
                 .as_ref()
                 .is_some_and(|token| !token.is_cancelled());
             if !streaming {
-                return self.enqueue_idle(message, hooks, order).await;
+                return self.enqueue_idle(message, source, hooks, order).await;
             }
             let event = crate::InputEvent {
                 text: message.input.content,
                 images: message.images,
-                source: crate::InputSource::Extension,
+                source,
                 streaming_behavior: streaming.then_some(kind),
             };
             let prepared = tokio::select! {
@@ -1692,7 +1884,7 @@ impl SessionControl {
             let event = crate::InputEvent {
                 text: std::mem::take(&mut message.input.content),
                 images: std::mem::take(&mut message.images),
-                source: crate::InputSource::Extension,
+                source: InputSource::Extension,
                 streaming_behavior: None,
             };
             let prepared = tokio::select! {
@@ -1716,6 +1908,7 @@ impl SessionControl {
     async fn enqueue_idle(
         &self,
         mut message: QueuedMessage,
+        source: InputSource,
         hooks: InputHooks,
         order: InputPermit,
     ) -> Result<Uuid> {
@@ -1808,7 +2001,7 @@ impl SessionControl {
         let event = crate::InputEvent {
             text: std::mem::take(&mut message.input.content),
             images: std::mem::take(&mut message.images),
-            source: crate::InputSource::Extension,
+            source,
             streaming_behavior: None,
         };
         let states = journal.extension_states();
@@ -2230,6 +2423,24 @@ impl SessionControl {
             if let Some(active) = operation.lock().expect("session control").as_ref() {
                 active.cancel();
             }
+        }
+    }
+
+    /// Cancel a pending tree-navigation hook or branch summary.
+    ///
+    /// The target exists during tree preparation and expires when the branch
+    /// transition starts committing.
+    pub fn abort_branch_summary(&self) {
+        let Ok(_guard) = self.scoped_guard() else {
+            return;
+        };
+        if let Some(summary) = self
+            .branch_summary_active
+            .lock()
+            .expect("branch summary control")
+            .as_ref()
+        {
+            summary.cancel();
         }
     }
 
@@ -2671,9 +2882,11 @@ impl SessionBuilder {
             None => true,
         };
         let (sender, input) = mpsc::channel(32);
+        let (thinking_level_changes, _) = broadcast::channel(32);
         let (tool_progress, _) = broadcast::channel(32);
         let (assistant_content, _) = broadcast::channel(64);
         let (compaction_events, _) = broadcast::channel(32);
+        let (branch_summary_retry, _) = broadcast::channel(32);
         let (model_tool_calls, _) = broadcast::channel(64);
         let compaction_status = session.compaction_status.clone();
         let events = Arc::new(SessionEvents {
@@ -2695,6 +2908,7 @@ impl SessionBuilder {
         let input = Arc::new(tokio::sync::Mutex::new(input));
         let mut registry = self.registry;
         registry.isolate_mcp_runtime();
+        registry.isolate_tool_runtime();
         let registry = Arc::new(registry);
         let owner = Arc::new(SessionOwner {
             id: Uuid::new_v4(),
@@ -2732,13 +2946,17 @@ impl SessionBuilder {
             tool_progress: Some(tool_progress),
             assistant_content: Some(assistant_content),
             compaction_events: Some(compaction_events),
+            branch_summary_retry: Some(branch_summary_retry),
             model_tool_calls: Some(model_tool_calls),
+            thinking_level_changes: Some(thinking_level_changes),
+            thinking_level_before_revocation: None,
             control: SessionControl {
                 scope: None,
                 owner,
                 input: sender,
                 active: Arc::new(Mutex::new(None)),
                 reload_active: Arc::new(Mutex::new(None)),
+                branch_summary_active: Arc::new(Mutex::new(None)),
                 shutdown: CancellationToken::new(),
                 auto_compaction,
                 compaction_status,
@@ -2788,7 +3006,11 @@ pub struct AgentSession {
     tool_progress: Option<broadcast::Sender<Arc<ToolProgressUpdate>>>,
     assistant_content: Option<broadcast::Sender<Arc<AssistantContentEvent>>>,
     compaction_events: Option<broadcast::Sender<Arc<CompactionEvent>>>,
+    branch_summary_retry: Option<broadcast::Sender<BranchSummaryRetryEvent>>,
     model_tool_calls: Option<broadcast::Sender<Arc<ModelToolCallEvent>>>,
+    thinking_level_changes: Option<broadcast::Sender<ThinkingLevelChanged>>,
+    // Keep the last effective level while a specific journal binding is revoked.
+    thinking_level_before_revocation: Option<(Uuid, String)>,
     closed: bool,
     close_shutdown: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     reload_shutdown: Option<tokio::sync::oneshot::Receiver<ReloadShutdown>>,
@@ -3068,6 +3290,19 @@ impl AgentSession {
         }
     }
 
+    /// Subscribe before navigating with a model-generated branch summary.
+    ///
+    /// A sequence begins only if a retry is scheduled and ends once with
+    /// [BranchSummaryRetryEvent::Finished], including when navigation is dropped.
+    /// The stream retains up to 32 events, reports lag, and closes when the
+    /// session closes or is dropped.
+    pub fn subscribe_branch_summary_retry(&self) -> broadcast::Receiver<BranchSummaryRetryEvent> {
+        match &self.branch_summary_retry {
+            Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
     /// Observe model tool-call generation as it happens.
     ///
     /// Subscribe before the prompt to receive updates from the beginning. A
@@ -3080,6 +3315,21 @@ impl AgentSession {
     pub fn subscribe_model_tool_calls(&self) -> broadcast::Receiver<Arc<ModelToolCallEvent>> {
         match &self.model_tool_calls {
             Some(events) => events.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Subscribe to effective thinking level changes from the SDK model and thinking
+    /// level setters and cycling methods.
+    ///
+    /// The event is published after the binding is committed and before selection
+    /// hooks. Subscribe before changing the level or model. The stream retains up
+    /// to 32 events and slow receivers get a broadcast lag error. Closing or
+    /// dropping the session lets receivers drain buffered events before reporting
+    /// closure.
+    pub fn subscribe_thinking_level_changes(&self) -> broadcast::Receiver<ThinkingLevelChanged> {
+        match &self.thinking_level_changes {
+            Some(changes) => changes.subscribe(),
             None => broadcast::channel(1).1,
         }
     }
@@ -3450,6 +3700,44 @@ impl AgentSession {
             .unwrap_or_else(|| "off".into()))
     }
 
+    /// Read the current thinking selection and its display choices together.
+    ///
+    /// Uses the same session checks as [Self::thinking_level]. Returns `None`
+    /// for provider-less history and for identities outside this catalog.
+    /// Defaults describe Pi's picker. Hosts still authorize and bind any change.
+    pub fn thinking_options(
+        &self,
+        catalog: &crate::ModelCatalog,
+    ) -> Result<Option<SessionThinkingOptions>> {
+        let level = self.thinking_level()?;
+        let Some(provider) = self.model_provider.as_deref() else {
+            return Ok(None);
+        };
+        let Some(entry) = catalog.find(provider, &self.model_name) else {
+            return Ok(None);
+        };
+        let supports_thinking = entry.info.and_then(|info| info.reasoning);
+        let declared = catalog.thinking_levels(entry.provider, entry.model);
+        let levels = match (declared, supports_thinking) {
+            (Some(levels), _) => Some(levels.to_vec()),
+            (None, Some(true)) => Some(
+                ["off", "minimal", "low", "medium", "high"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            (None, Some(false)) => Some(vec!["off".into()]),
+            (None, None) => None,
+        };
+        Ok(Some(SessionThinkingOptions {
+            provider: entry.provider.to_owned(),
+            model: entry.model.to_owned(),
+            level,
+            supports_thinking,
+            levels,
+            levels_declared: declared.is_some(),
+        }))
+    }
+
     fn registered_model_level(&self, journal: &Session) -> Result<Option<String>> {
         let selection = journal.model_identity_at(journal.head());
         let matches_selection = selection.as_ref().is_none_or(|(provider, name, _)| {
@@ -3562,7 +3850,18 @@ impl AgentSession {
         } = selection;
         let provider = provider.as_deref();
         let count = journal.records().len();
-        let revoked = if let (Some(provider), Some(thinking)) = (provider, thinking) {
+        let previous_level = self
+            .thinking_level_before_revocation
+            .as_ref()
+            .filter(|(binding_id, _)| {
+                !self.model_identity_resolved
+                    && journal.model_binding_id_at(journal.head()) == Some(*binding_id)
+            })
+            .map_or_else(
+                || committed_thinking_level(journal),
+                |(_, level)| level.clone(),
+            );
+        let revoked_binding = if let (Some(provider), Some(thinking)) = (provider, thinking) {
             let exact = CycledModelSelection {
                 id: Uuid::new_v4(),
                 provider: provider.into(),
@@ -3576,7 +3875,7 @@ impl AgentSession {
                 false,
                 || journal.select_cycled_model(&exact, thinking_only),
             )?;
-            revoked
+            revoked.then_some(exact.id)
         } else {
             let replaces_selected_client =
                 journal.model_identity_at(journal.head()).is_some_and(
@@ -3604,7 +3903,7 @@ impl AgentSession {
                     client.clone(),
                 )?;
             }
-            false
+            None
         };
         if count != journal.records().len()
             && let (Some(events), Some(record)) = (&self.events, journal.records().last())
@@ -3614,12 +3913,24 @@ impl AgentSession {
         self.model = client.clone();
         self.model_name = name.clone();
         self.model_provider = provider.map(str::to_owned);
-        self.model_identity_resolved = !revoked;
+        self.model_identity_resolved = revoked_binding.is_none();
         self.refresh_run_config();
-        if revoked {
+        if let Some(binding_id) = revoked_binding {
+            self.thinking_level_before_revocation = Some((binding_id, previous_level));
             return Err(Error::Config(
                 "model client was revoked during selection".into(),
             ));
+        }
+        self.thinking_level_before_revocation = None;
+        if let Some(sender) = self
+            .thinking_level_changes
+            .as_ref()
+            .filter(|sender| sender.receiver_count() != 0)
+        {
+            let level = committed_thinking_level(journal);
+            if level != previous_level {
+                let _ = sender.send(ThinkingLevelChanged { level });
+            }
         }
         Ok(())
     }
@@ -4429,6 +4740,12 @@ impl AgentSession {
             InputHooks::new(&self.registry, &journal);
         Ok(())
     }
+    /// Check the current registry for declared handlers by exact Pi event name.
+    /// See [`Registry::has_extension_handlers`] for legacy hook limitations.
+    pub fn has_extension_handlers(&self, event_type: &str) -> bool {
+        self.registry.has_extension_handlers(event_type)
+    }
+
     /// Server declarations owned by the loaded extensions.
     pub fn registered_mcp_servers(&self) -> Vec<crate::RegisteredMcpServer> {
         self.registry.registered_mcp_servers()
@@ -4843,29 +5160,50 @@ impl AgentSession {
                 revoked: revoked.clone(),
             }),
         };
-        let mut result = agent
-            .navigate_tree_with_resolution(
-                &mut journal,
-                selected,
-                options,
-                &active.token,
-                &mut observer,
-                tree_resolution,
+        let cancellation = crate::agent::TreeNavigationCancellation {
+            run: &active.token,
+            branch_summary: target.map(|_| {
+                BranchSummaryAbort::register(&self.control.branch_summary_active, &active.token)
+            }),
+        };
+        let retry_sink = BranchSummaryRetrySink {
+            status: journal.compaction_status.clone(),
+            sender: self
+                .branch_summary_retry
+                .as_ref()
+                .expect("open session")
+                .downgrade(),
+        };
+        let mut result = BRANCH_SUMMARY_RETRY_EVENTS
+            .scope(
+                retry_sink,
+                agent.navigate_tree_with_resolution(
+                    &mut journal,
+                    selected,
+                    options,
+                    cancellation,
+                    &mut observer,
+                    tree_resolution,
+                ),
             )
             .await;
-        if result.is_ok()
-            || journal.records()[first_record..].iter().any(|record| {
-                matches!(
-                    &record.event,
-                    crate::Event::BranchModelSelected { .. }
-                        | crate::Event::BranchSummary {
-                            target: Some(_),
-                            ..
-                        }
-                        | crate::Event::Checkout { .. }
-                )
-            })
-        {
+        let transition_committed = journal.records()[first_record..].iter().any(|record| {
+            matches!(
+                &record.event,
+                crate::Event::BranchModelSelected { .. }
+                    | crate::Event::BranchSummary {
+                        target: Some(_),
+                        ..
+                    }
+                    | crate::Event::Checkout { .. }
+            )
+        });
+        // The agent has released the branch cancellation slot. Prefer a
+        // cancellation accepted during preparation over a simultaneous error.
+        if result.is_err() && !transition_committed && active.token.is_cancelled() {
+            result = Err(Error::Cancelled);
+        }
+        if result.is_ok() || transition_committed {
             *self.control.input_hooks.lock().expect("SDK input hooks") =
                 InputHooks::new(&self.registry, &journal);
             if !revoked.load(std::sync::atomic::Ordering::SeqCst)
@@ -5499,6 +5837,7 @@ impl AgentSession {
         );
         let mut fork_registry = self.registry.as_ref().clone();
         fork_registry.isolate_mcp_runtime();
+        fork_registry.clear_dynamic_tools();
         fork.registry = Arc::new(fork_registry);
         fork.extension_registration_scope = self.extension_registration_scope.clone();
         fork.exclusive_extensions = self.exclusive_extensions;
@@ -5597,7 +5936,7 @@ impl AgentSession {
             Some(input.into()),
             None,
             Uuid::new_v4(),
-            true,
+            Some(InputSource::Extension),
             false,
             &mut |_| {},
         )
@@ -5613,7 +5952,25 @@ impl AgentSession {
             Some(text.into()),
             Some(images),
             Uuid::new_v4(),
-            true,
+            Some(InputSource::Extension),
+            false,
+            &mut |_| {},
+        )
+        .await
+    }
+    /// Submit a host prompt with a source for extension input hooks.
+    /// Pass an empty image list for a text-only prompt. Source is hook metadata.
+    pub async fn prompt_with_source(
+        &mut self,
+        text: impl Into<String>,
+        images: Vec<crate::ImageContent>,
+        source: InputSource,
+    ) -> Result<String> {
+        self.run_input(
+            Some(text.into()),
+            (!images.is_empty()).then_some(images),
+            Uuid::new_v4(),
+            Some(source),
             false,
             &mut |_| {},
         )
@@ -5628,7 +5985,7 @@ impl AgentSession {
             Some(input.into()),
             None,
             Uuid::new_v4(),
-            true,
+            Some(InputSource::Extension),
             false,
             observer,
         )
@@ -5692,7 +6049,7 @@ impl AgentSession {
                 None,
                 None,
                 run_id.unwrap_or_else(Uuid::new_v4),
-                false,
+                None,
                 true,
                 &mut |_| {},
             )
@@ -5716,7 +6073,7 @@ impl AgentSession {
         run_id: Uuid,
         observer: &mut Observer<'_>,
     ) -> Result<String> {
-        self.run_input(input, None, run_id, false, false, observer)
+        self.run_input(input, None, run_id, None, false, observer)
             .await
     }
     /// Run with ordered provider text and reasoning item events.
@@ -5726,7 +6083,7 @@ impl AgentSession {
         run_id: Uuid,
         observer: &mut crate::AgentObserver<'_>,
     ) -> Result<String> {
-        self.run_input_with_events(input, None, run_id, false, false, observer)
+        self.run_input_with_events(input, None, run_id, None, false, observer)
             .await
     }
 
@@ -5735,7 +6092,7 @@ impl AgentSession {
         input: Option<String>,
         images: Option<Vec<crate::ImageContent>>,
         run_id: Uuid,
-        prepare: bool,
+        input_source: Option<InputSource>,
         already_started: bool,
         observer: &mut Observer<'_>,
     ) -> Result<String> {
@@ -5751,7 +6108,7 @@ impl AgentSession {
             input,
             images,
             run_id,
-            prepare,
+            input_source,
             already_started,
             &mut adapter,
         )
@@ -5762,7 +6119,7 @@ impl AgentSession {
         mut input: Option<String>,
         mut images: Option<Vec<crate::ImageContent>>,
         run_id: Uuid,
-        prepare: bool,
+        input_source: Option<InputSource>,
         already_started: bool,
         observer: &mut crate::AgentObserver<'_>,
     ) -> Result<String> {
@@ -5770,7 +6127,7 @@ impl AgentSession {
             false
         } else {
             let correlated_preflight =
-                (!prepare && input.is_none() && images.is_none()).then_some(run_id);
+                (input_source.is_none() && input.is_none() && images.is_none()).then_some(run_id);
             let (_, error, resume_preflight) = self
                 .start_with_fallback(None, true, false, correlated_preflight)
                 .await?;
@@ -5827,11 +6184,13 @@ impl AgentSession {
             limits: config.limits.clone(),
         };
         let run = async {
-            if prepare && self.registry.has_input_hooks() {
+            if let Some(source) = input_source
+                && self.registry.has_input_hooks()
+            {
                 let event = crate::InputEvent {
                     text: input.take().unwrap_or_default(),
                     images: images.take().unwrap_or_default(),
-                    source: crate::InputSource::Extension,
+                    source,
                     streaming_behavior: None,
                 };
                 let prepared = prepare_idle_input_with_host(
@@ -5961,7 +6320,7 @@ impl AgentSession {
             system_prompt: &self.system_prompt,
             limits: self.limits.clone(),
         };
-        let trigger = agent.extension_command_with_trigger(
+        let submission = agent.extension_command_with_submission(
             &mut *self
                 .session
                 .try_lock()
@@ -5974,10 +6333,15 @@ impl AgentSession {
                 emit(&events, &event);
             },
         )?;
-        if trigger {
-            self.resume().await.map(Some)
-        } else {
-            Ok(None)
+        match submission {
+            crate::ExtensionCommandSubmission::Handled => Ok(None),
+            crate::ExtensionCommandSubmission::TriggerCustomMessage => {
+                self.resume().await.map(Some)
+            }
+            crate::ExtensionCommandSubmission::UserMessage(input) => self
+                .prompt_with_source(input.text, input.images, input.source)
+                .await
+                .map(Some),
         }
     }
     pub fn compact(&mut self, compaction: Compaction) -> Result<()> {
@@ -6129,105 +6493,12 @@ impl AgentSession {
     pub async fn close(&mut self) -> Result<()> {
         if !self.closed {
             let reload_result = self.finish_reload_shutdown().await;
-            self.closed = true;
-            drop(self.tool_progress.take());
-            drop(self.assistant_content.take());
-            let compaction_events = self.compaction_events.take();
-            drop(self.model_tool_calls.take());
-            self.control.owner.closed.cancel();
-            self.control.request_shutdown();
-
-            let registry = std::mem::take(&mut self.registry);
-            let registration_scope = std::mem::take(&mut self.extension_registration_scope);
-            let exclusive_extensions = self.exclusive_extensions;
-            let mut retired = std::mem::take(&mut self.retired_extensions);
-            let control = self.control.clone();
-            let session = self.session.clone();
-            let input = self.input.clone();
-            let events = self.events.take();
-            let timeout = self.limits.tool_timeout;
-            let session_id = self.session_id;
-            let (send, receive) = tokio::sync::oneshot::channel();
-            self.close_shutdown = Some(receive);
-
-            let shutdown = async move {
-                {
-                    let mut input = input.lock().await;
-                    input.close();
-                    while input.try_recv().is_ok() {}
-                }
-                // Active cloned controls hold the input receiver until their
-                // compaction scope has delivered its terminal events.
-                drop(compaction_events);
-                let notification_result = {
-                    // A rename can outlive its journal acknowledgement. Drain
-                    // that callback lane before Quit or connection shutdown.
-                    let _callbacks = control.reload_callbacks.write().await;
-                    *control.input_hooks.lock().expect("SDK input hooks") = InputHooks::default();
-                    // Let cancelled cloned controls leave the final startup cursor.
-                    let mut journal = session.lock().await;
-                    let completed = control
-                        .owner
-                        .pending_start
-                        .lock()
-                        .expect("session startup")
-                        .as_ref()
-                        .map(|startup| startup.completed_hooks.load(Ordering::Relaxed));
-                    let result = if completed != Some(0) && registry.has_session_lifecycle_hooks() {
-                        crate::lifecycle::notify_idle_session_entries(
-                            &registry,
-                            &mut journal,
-                            crate::LifecycleEvent::SessionShutdown {
-                                reason: crate::SessionShutdownReason::Quit,
-                                target_session_file: None,
-                            },
-                            timeout,
-                            &mut |notification| {
-                                if let Some(events) = &events {
-                                    emit(events, &notification);
-                                }
-                            },
-                            completed,
-                            None,
-                        )
-                        .await
-                    } else {
-                        Ok(())
-                    };
-                    // A new owner can reopen the same UUID as soon as the
-                    // journal writer is released, and install new bindings.
-                    registry.remove_session_branch_models(session_id);
-                    journal.close_store();
-                    result
-                };
-                let mut failure = None;
-                if let Some(shutdown) =
-                    ExtensionShutdown::release(&registry, registration_scope, exclusive_extensions)
-                {
-                    for extension in registry.extensions.iter().rev() {
-                        let result = Self::shutdown_extension(extension, timeout, &shutdown).await;
-                        if let Err(error) = crate::extension::hook(extension.as_ref(), result) {
-                            failure.get_or_insert(error);
-                        }
-                    }
-                }
-                Self::dispose_retired_extensions(&mut retired, timeout, events.as_deref()).await;
-                drop(registry);
-                drop(retired);
-                drop(session);
-                if let Some(events) = events {
-                    let _ = events.regular.send(SessionEvent::Closed);
-                }
-                let _ = send.send(
-                    reload_result
-                        .and(notification_result)
-                        .and(failure.map_or(Ok(()), Err)),
-                );
-            };
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            tokio::spawn(shutdown);
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            wasm_bindgen_futures::spawn_local(shutdown);
+            self.close_shutdown = Some(self.begin_close(
+                reload_result,
+                crate::SessionShutdownReason::Quit,
+                None,
+                None,
+            ));
         }
 
         let Some(shutdown) = &mut self.close_shutdown else {
@@ -6236,6 +6507,117 @@ impl AgentSession {
         let result = shutdown.await;
         self.close_shutdown = None;
         result.map_err(|_| Error::Session("session shutdown task did not complete".into()))?
+    }
+
+    fn begin_close(
+        &mut self,
+        reload_result: Result<()>,
+        reason: crate::SessionShutdownReason,
+        target_session_file: Option<PathBuf>,
+        next_order: Option<InputPermit>,
+    ) -> tokio::sync::oneshot::Receiver<Result<()>> {
+        self.closed = true;
+        drop(self.tool_progress.take());
+        drop(self.assistant_content.take());
+        let compaction_events = self.compaction_events.take();
+        drop(self.branch_summary_retry.take());
+        drop(self.model_tool_calls.take());
+        drop(self.thinking_level_changes.take());
+        self.control.owner.closed.cancel();
+        self.control.request_shutdown();
+
+        let registry = std::mem::take(&mut self.registry);
+        let registration_scope = std::mem::take(&mut self.extension_registration_scope);
+        let exclusive_extensions = self.exclusive_extensions;
+        let mut retired = std::mem::take(&mut self.retired_extensions);
+        let control = self.control.clone();
+        let session = self.session.clone();
+        let input = self.input.clone();
+        let events = self.events.take();
+        let timeout = self.limits.tool_timeout;
+        let session_id = self.session_id;
+        let (send, receive) = tokio::sync::oneshot::channel();
+
+        let shutdown = async move {
+            {
+                let mut input = input.lock().await;
+                input.close();
+                while input.try_recv().is_ok() {}
+            }
+            // Active cloned controls hold the input receiver until their
+            // compaction scope has delivered its terminal events.
+            drop(compaction_events);
+            let notification_result = {
+                // A rename can outlive its journal acknowledgement. Drain
+                // that callback lane before lifecycle or connection shutdown.
+                let _callbacks = control.reload_callbacks.write().await;
+                *control.input_hooks.lock().expect("SDK input hooks") = InputHooks::default();
+                // Let cancelled cloned controls leave the final startup cursor.
+                let mut journal = session.lock().await;
+                let completed = control
+                    .owner
+                    .pending_start
+                    .lock()
+                    .expect("session startup")
+                    .as_ref()
+                    .map(|startup| startup.completed_hooks.load(Ordering::Relaxed));
+                let result = if completed != Some(0) && registry.has_session_lifecycle_hooks() {
+                    crate::lifecycle::notify_idle_session_entries(
+                        &registry,
+                        &mut journal,
+                        crate::LifecycleEvent::SessionShutdown {
+                            reason,
+                            target_session_file,
+                        },
+                        timeout,
+                        &mut |notification| {
+                            if let Some(events) = &events {
+                                emit(events, &notification);
+                            }
+                        },
+                        completed,
+                        None,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                };
+                // A new owner can reopen the same UUID as soon as the
+                // journal writer is released, and install new bindings.
+                registry.remove_session_branch_models(session_id);
+                journal.close_store();
+                result
+            };
+            let mut failure = None;
+            if let Some(shutdown) =
+                ExtensionShutdown::release(&registry, registration_scope, exclusive_extensions)
+            {
+                for extension in registry.extensions.iter().rev() {
+                    let result = Self::shutdown_extension(extension, timeout, &shutdown).await;
+                    if let Err(error) = crate::extension::hook(extension.as_ref(), result) {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            Self::dispose_retired_extensions(&mut retired, timeout, events.as_deref()).await;
+            drop(registry);
+            drop(retired);
+            drop(session);
+            if let Some(events) = events {
+                let _ = events.regular.send(SessionEvent::Closed);
+            }
+            drop(next_order);
+            let _ = send.send(
+                reload_result
+                    .and(notification_result)
+                    .and(failure.map_or(Ok(()), Err)),
+            );
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        tokio::spawn(shutdown);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        wasm_bindgen_futures::spawn_local(shutdown);
+        receive
     }
     fn refresh_run_config(&self) {
         *self.control.owner.config.lock().expect("run config") = RunConfig {
@@ -6284,6 +6666,14 @@ impl AgentSession {
         ActiveRun::register(&self.control.active, token)
     }
 }
+
+fn committed_thinking_level(journal: &Session) -> String {
+    journal
+        .model_identity_at(journal.head())
+        .and_then(|(_, _, level)| level)
+        .unwrap_or_else(|| "off".into())
+}
+
 impl Drop for AgentSession {
     fn drop(&mut self) {
         self.control.owner.closed.cancel();
@@ -6504,6 +6894,21 @@ async fn prepare_idle_input_with_host(
         }
     }
 }
+pub(crate) struct BranchSummaryAbort<'a>(&'a Mutex<Option<CancellationToken>>);
+
+impl<'a> BranchSummaryAbort<'a> {
+    fn register(slot: &'a Mutex<Option<CancellationToken>>, token: &CancellationToken) -> Self {
+        *slot.lock().expect("branch summary control") = Some(token.clone());
+        Self(slot)
+    }
+}
+
+impl Drop for BranchSummaryAbort<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().expect("branch summary control") = None;
+    }
+}
+
 struct ActiveRun {
     token: CancellationToken,
     state: Arc<Mutex<Option<CancellationToken>>>,
@@ -6636,8 +7041,10 @@ fn emit(events: &SessionEvents, notification: &Notification<'_>) {
     {
         if let Some(progress) = events.tool_progress.upgrade()
             && progress.receiver_count() != 0
+            && let Ok(operation_id) = crate::agent::TOOL_PROGRESS_OPERATION_ID.try_with(|id| *id)
         {
             let _ = progress.send(Arc::new(ToolProgressUpdate {
+                operation_id,
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 args: args.clone(),
@@ -7297,6 +7704,126 @@ mod tests {
             level: level.into(),
             client: Arc::new(WaitingModel),
         }
+    }
+
+    #[tokio::test]
+    async fn sdk_thinking_options_preserve_provider_order_and_effective_branch_selection() {
+        let mut models = crate::ModelCatalogBuilder::new();
+        for provider in ["fixture", "Fixture"] {
+            models
+                .register_with_info(
+                    provider,
+                    "shared",
+                    Arc::new(WaitingModel),
+                    crate::CatalogModelInfo {
+                        reasoning: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        models.set_thinking_levels("Fixture", "shared", []).unwrap();
+        let levels = ["off", "high", "low"];
+        models
+            .set_thinking_levels("fixture", "shared", levels.map(str::to_owned))
+            .unwrap();
+        let catalog = models.build();
+        let mut session = catalog
+            .session_builder("fixture", "shared")
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let before = session.journal().unwrap().head();
+        let initial = session.thinking_options(&catalog).unwrap().unwrap();
+        assert_eq!(initial.level, "off");
+        assert_eq!(initial.levels.as_deref().unwrap(), levels);
+        assert!(initial.levels_declared);
+        assert_eq!(initial.supports_thinking, Some(true));
+        assert_eq!(session.journal().unwrap().head(), before);
+        session
+            .set_thinking_level(
+                thinking_capabilities(&levels),
+                "max",
+                |provider, model, _| Ok(thinking_client(provider, model, "high")),
+            )
+            .await
+            .unwrap();
+        let changed = session.thinking_options(&catalog).unwrap().unwrap();
+        assert_eq!(changed.level, "high");
+        session.checkout(before).unwrap();
+        assert_eq!(
+            session.thinking_options(&catalog).unwrap().unwrap(),
+            initial
+        );
+        let other = catalog
+            .session_builder("Fixture", "shared")
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let disabled = other.thinking_options(&catalog).unwrap().unwrap();
+        assert!(disabled.levels_declared);
+        assert_eq!(disabled.levels, Some(vec![]));
+        assert!(
+            session
+                .thinking_options(&crate::ModelCatalog::default())
+                .unwrap()
+                .is_none()
+        );
+        let busy = session.journal().unwrap();
+        assert!(session.thinking_options(&catalog).is_err());
+        drop(busy);
+        session.close().await.unwrap();
+        assert!(session.thinking_options(&catalog).is_err());
+    }
+
+    #[test]
+    fn sdk_thinking_options_distinguish_defaults_unknown_and_providerless_models() {
+        let mut models = crate::ModelCatalogBuilder::new();
+        for (name, reasoning) in [
+            ("enabled", Some(true)),
+            ("disabled", Some(false)),
+            ("unknown", None),
+        ] {
+            models
+                .register_with_info(
+                    "fixture",
+                    name,
+                    Arc::new(WaitingModel),
+                    crate::CatalogModelInfo {
+                        reasoning,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let catalog = models.build();
+        for (name, flag, expected) in [
+            (
+                "enabled",
+                Some(true),
+                Some(vec!["off", "minimal", "low", "medium", "high"]),
+            ),
+            ("disabled", Some(false), Some(vec!["off"])),
+            ("unknown", None, None),
+        ] {
+            let session = catalog
+                .session_builder("fixture", name)
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            let options = session.thinking_options(&catalog).unwrap().unwrap();
+            assert_eq!(options.supports_thinking, flag);
+            assert_eq!(
+                options.levels,
+                expected.map(|v| v.into_iter().map(str::to_owned).collect())
+            );
+            assert!(!options.levels_declared);
+            assert!(catalog.thinking_levels("fixture", name).is_none());
+        }
+        let legacy = SessionBuilder::new(Arc::new(WaitingModel), "enabled")
+            .in_memory()
+            .unwrap();
+        assert!(legacy.thinking_options(&catalog).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -20560,13 +21087,19 @@ mod tests {
             _: Option<&crate::ExtensionState>,
             _: Arc<dyn crate::ToolHost>,
         ) -> crate::ExtensionResult<crate::InputAction> {
+            let expected_source = if event.text == "parent" {
+                InputSource::Interactive
+            } else {
+                InputSource::Extension
+            };
+            assert_eq!(event.source, expected_source);
             self.events.lock().unwrap().push(event.text.clone());
             if event.text == "parent" {
                 self.entered.notify_one();
                 self.release.notified().await;
                 let control = self.control.lock().unwrap().clone().unwrap();
                 control
-                    .steer("child")
+                    .steer_with_source("child", Vec::new(), InputSource::Rpc)
                     .await
                     .map_err(|error| error.to_string())?;
                 control
@@ -20599,18 +21132,21 @@ mod tests {
         let parent = control.clone();
         let external = control.clone();
         let (first, second) = platform_time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(parent.steer("parent"), async {
-                entered.notified().await;
-                let task = tokio::spawn(async move { external.follow_up("external").await });
-                loop {
-                    if control.input_order.state.lock().unwrap().next >= 2 {
-                        break;
+            tokio::join!(
+                parent.steer_with_source("parent", Vec::new(), InputSource::Interactive),
+                async {
+                    entered.notified().await;
+                    let task = tokio::spawn(async move { external.follow_up("external").await });
+                    loop {
+                        if control.input_order.state.lock().unwrap().next >= 2 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
                     }
-                    tokio::task::yield_now().await;
+                    release.notify_one();
+                    task.await.unwrap()
                 }
-                release.notify_one();
-                task.await.unwrap()
-            })
+            )
         })
         .await
         .expect("scoped idle control deadlocked");

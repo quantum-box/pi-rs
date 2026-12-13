@@ -674,10 +674,10 @@ deadline. After the deadline the worker cannot start a new attempt. An admitted
 request can still persist a rotated credential after timeout or cancellation. Live Kimi acceptance remains
 open.
 
-On terminals without OSC 8 support, Markdown links use the reference's text
-fallback: link text is underlined and destinations appear in parentheses only
-when they differ from the visible URL or email address. Supported terminals use
-OSC 8 hyperlinks, as described in the terminal capabilities checkpoint below.
+On terminals without OSC 8 support, openable Markdown links retain the
+underlined label and print the target when it differs from the displayed text.
+Unresolved links display the label without link styling and print the target
+under the same rule.
 
 MiniMax and MiniMax CN use their separate Pi v1.5.0 Messages endpoints and
 `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY` credentials. Their bundled catalogs
@@ -760,6 +760,9 @@ RPC validates images before command dispatch. An idle command that triggers a
 model turn reports `handled` before that turn completes, as in Pi. Commands
 submitted while a turn is active cannot yet execute immediately. A normal model turn returns
 `started` before completion. Wait for `agent_settled` to know the run is idle.
+RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
+wait and clears it when the run settles. Manual compaction reports
+`isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start`. Each `agent_end` carries the messages
@@ -832,7 +835,9 @@ Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
 view. `get_entries` compares `since` to string IDs without coercion and uses
-JavaScript string conversion in the not-found diagnostic. Set `includeNative: true` for the native entries or tree and the native
+JavaScript string conversion in the not-found diagnostic. Idle sessions and
+active prompts return the same cursor error text and preserve the request ID.
+Set `includeNative: true` for the native entries or tree and the native
 leaf ID. Newly committed entries are emitted as `entry_appended` with those
 same IDs. Full malformed-JSON preview fidelity and additional session events
 remain in progress.
@@ -1085,10 +1090,22 @@ changes rerender the active presentation with the host theme. Live tool
 calls render progressively parsed arguments and execution updates render
 partial content before the committed result.
 
+Like Pi's [handler lookup](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L4630-L4632),
+`AgentSession::has_extension_handlers` and `Registry::has_extension_handlers`
+query declared subscriptions by exact event name without invoking handlers.
+Pi stores per-event callbacks. Rust uses the extension's opt-in flags,
+including grouped lifecycle events. The query excludes implicit legacy
+methods without flags and SDK broadcast receivers. Tool progress requires
+all three opt-ins on one extension, matching lifecycle dispatch.
+
 Rust SDK hosts can opt in to live `tool_execution_update` payloads with
 `AgentSession::subscribe_tool_progress()`. Direct and control-triggered runs
 forward the scheduler's partial results, including parent call IDs for nested
-tools. The bounded stream reports lag and closes with the session. Final tool
+tools. The Rust update also carries the journal operation ID so a delayed
+receiver can distinguish repeated provider call IDs. This extra identity is
+local to the SDK. Pi's [extension event fields](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L1453-L1461)
+and the native JSON and RPC projections stay unchanged.
+The bounded stream reports lag and closes with the session. Final tool
 results stay on the existing record stream. The JavaScript browser wrapper
 continues to return completed prompt and resume results.
 [Pinned Pi event dispatch](https://github.com/earendil-works/pi/blob/bf3f6a2228710cf457604f74b0aceb7bcc8a6b9e/packages/coding-agent/src/core/agent-session.ts#L1209-L1213)
@@ -1410,9 +1427,10 @@ On hyperlink-capable terminals, destinations beyond Pi's 8,192 UTF-16 unit
 limit retain their visible link text without OSC 8. Wrapping therefore cannot
 repeat a very long destination on every line.
 [Pinned Pi hyperlink limit](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/tui/src/terminal-image.ts#L795-L815)
-Bare HTTP, HTTPS and FTP URLs, `www.` links and email addresses receive link
-styling and the same terminal-dependent behavior. Bare URLs stop before CJK
-punctuation while explicit links retain it in their destination. Markdown
+Bare HTTP and HTTPS URLs, `www.` links and email addresses use the same
+terminal-dependent behavior. FTP URLs and other unsupported schemes render as
+ordinary text. Bare URLs stop before CJK punctuation while explicit links
+retain it in their destination. Markdown
 delimiters inside bare links are treated as URL text before inline formatting,
 while explicit links and code spans retain their normal interpretation.
 Bare email links support ASCII dot-atom and quoted local parts, including
@@ -3314,8 +3332,16 @@ has no separate default timeout, while the caller's configured tool deadline
 continues to apply. A shell that exits while descendants hold its output pipes
 returns after both pipes close or 100 ms without further output. Output from
 an active descendant resets that idle period. Unlike Pi, pi-rs also caps the
-post-exit drain at two seconds to bound continuously writing descendants. Unit and CLI fixtures cover line/byte
-limits, file recovery, Unicode boundaries, timeout output and inherited pipes.
+post-exit drain at two seconds to bound continuously writing descendants.
+Paused-clock tests exercise that cap with ready readers and with output
+backpressure. Gated real-process fixtures check both shell paths across
+three idle windows, including stdout and stderr after exit, explicit
+timeout and process-group cleanup. A separate paused-clock fixture verifies
+the cancellation and timeout results after reaping the shell while a writer
+in another process group keeps supplying stdout and stderr. The test
+synchronizes each write and reaps the detached writer during cleanup.
+Unit and CLI fixtures also cover line and byte limits, file recovery and
+Unicode boundaries.
 
 If a local model shell exits before its timeout while background processes
 hold the output pipes open, the diagnostic includes the shell's exit code
@@ -3377,6 +3403,9 @@ a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
 asynchronously. An in-flight model request and its response metadata keep the
 original level. The next model
 request, including a follow-up within the same run, uses the new selection.
+For a live llama.cpp router selection, the response reports the worker's
+effective level in `data.level`. The change event and state use that same
+level, even if the router's capabilities changed during selection.
 RPC selection leaves the global default alone and retains native validation
 for invalid input and model-specific clamping.
 
@@ -3617,6 +3646,25 @@ round trip and individual journal entries. A cancellation fixture verifies that
 the native process and nested shell stop before a delayed side effect. Frames
 are bounded to 4 MiB. Native invocation uses the host's tool deadline, while
 legacy metadata hooks retain their existing bounded execution.
+
+### Runtime tool registration
+
+An extension can publish a tool during `session_start` or from an idle
+extension command. Like Pi's `/add-echo-tool` example, the callback and the next model
+request can see the new tool without reloading the extension. The Rust SDK
+reports the tool's owner, source and active status through its normal inventory
+APIs. The command and startup paths work through the terminal, RPC and the
+embedded Rust session.
+
+The host applies its normal name and input-schema checks and tool selection.
+An extension can replace its own tool by name. Native pi-rs rejects a name
+owned by a different extension. Native tool loadouts and the terminal's
+tool listing use the Rust tool description. Executable extensions negotiate
+runtime registration through the versioned native protocol and resolve each
+invocation by name, since a later request can run in a different process.
+A full reload can register tools again during its startup callback. The tool
+definitions live in the registry instead of the session journal.
+[Pi dynamic tools example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/dynamic-tools.ts)
 
 ### Markdown presentation checkpoint
 
@@ -5709,13 +5757,26 @@ The Rust SDK exposes the active branch's effective level with
 `AgentSession::thinking_level()`, matching Pi's `AgentSession.thinkingLevel`.
 It checks the session's exact registered client binding before reporting the
 selection and uses `off` when the branch has no explicit level.
+`AgentSession::thinking_options(&catalog)` also returns the active model's
+reasoning flag and display choices, following Pi's
+[session methods](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/coding-agent/src/core/agent-session.ts#L2899-L2913)
+and [default levels](https://github.com/earendil-works/pi/blob/c37506648fd2a4327296e577ec7b4fd19d173840/packages/ai/src/models.ts#L1312-L1325).
+Native hosts can supply their own ordered list, including an empty list,
+which takes precedence. Missing reasoning metadata remains unknown. Only
+the exact provider and model from the supplied snapshot can supply choices.
+Display defaults leave the catalog and explicit client binding policy unchanged.
 The SDK also supports standalone thinking changes on the active
 provider-qualified model. Hosts supply the ordered capabilities, clamp policy,
 and an explicitly identified client. An effective change journals the exact
-binding and emits only the thinking selection hook. Native journals preserve a
-binding ID so hosts can restore distinct clients for repeated selections at the
-same level. The SDK leaves global defaults to the host. Native RPC retains its
-host-managed capability and provider resolution.
+binding and emits the thinking selection hook. Like Pi's
+`thinking_level_changed`, the dedicated Rust SDK subscription publishes the
+committed effective level before selection hooks, including on model switches
+that change the level. Native journals preserve a binding ID so hosts can
+restore distinct clients for repeated selections at the same level. The SDK
+leaves global defaults to the host. Native RPC retains its host-managed
+capability and provider resolution.
+[Pi thinking-level change notification](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L2858-L2879)
+
 Native RPC acknowledges a thinking change after queueing its extension
 notification, including during streaming. Native selection callbacks run in
 mutation order, so a subsequent model callback waits for earlier thinking
@@ -5862,6 +5923,13 @@ user records, including image-only inputs. Imported picker entries use the
 journal ID of the source entry.
 
 ### Branch summary checkpoint
+
+Pi exposes `abortBranchSummary()` for the tree preparation hook and branch
+summarization. Native hosts can use `SessionControl::abort_branch_summary()`
+while the owned session navigates the tree. It targets preparation up to the
+commit boundary. The SDK reports cancellation as `Error::Cancelled` and
+retains the selected branch and any extension writes already committed.
+[Upstream cancellation and navigation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L4269-L4396)
 
 Selecting a different tree position offers checkout without a summary, model
 summarization, or summarization with custom instructions. The
@@ -6700,6 +6768,42 @@ The SDK tests cover handled and transformed queued input, image
 attachments, fork and checkout state, delivery mode during a run and
 clearing the resulting queue.
 
+The Rust SDK accepts an explicit input source through
+`AgentSession::prompt_with_source`, `SessionControl::steer_with_source` and
+`SessionControl::follow_up_with_source`. As in Pi, input hooks see that
+source before they handle or transform the input. The source is transient
+hook metadata. Committed input, attachments, queue modes and notifications
+follow the existing SDK paths. Pi defaults host input to interactive. The
+existing Rust SDK methods and submissions in a session's callback scope use
+`InputSource::Extension`.
+[Pi prompt input](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2281-L2298) ·
+[Pi steering and follow-ups](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2412-L2471)
+
+### Extension user input
+
+An extension command can return `ExtensionCommandAction::SendUserMessage` to
+start a model turn from text or text-and-image blocks. The command path is
+available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
+RPC. The host normalizes text blocks with newlines, runs input hooks with
+`InputSource::Extension`, and journals the result as a user message.
+A handled input does not start a turn. An idle command can submit one initial
+user message.
+
+A Workbench extension can opt specific commands into execution during an
+agent run through `command_accepts_active_input`. These commands read a
+snapshot of extension state and return user input effects with explicit
+`steer` or `followUp` delivery. The worker acknowledges them after the
+session owner records the queue entries. The same delivery modes are
+available to model-invoked tools through `ToolHost::send_user_message` on
+the native agent. The executable protocol advertises `active_input_commands`
+and negotiates the tool host call with `has_user_messages`. The browser SDK
+does not load native executable extensions.
+
+Extension input is literal. Pi also provides opt-in prompt-template,
+skill, and slash-command expansion, and supports user-input sends from
+additional lifecycle callbacks. Those surfaces remain open in Rust.
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+
 ### Active-run native custom messages
 
 A native tool or supported extension callback can call `ToolHost::send_message`
@@ -7380,13 +7484,23 @@ for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes and asynchronous model lists keep new metadata in memory.
 Explicit CLI discovery and idle model selection can update the shared cache.
-Loaded chat models, including models that also output decisions, get a bounded
-same-router `GET /props?model=…&autoload=false` probe. A chat template containing
-`enable_thinking` offers `off` and `medium` and sends `enable_thinking` and
-`preserve_thinking` in `chat_template_kwargs`. Sleeping, unloaded, and
-decision-only models skip this probe. Sleeping chat models retain a previously
-observed capability for the same router, credential, and model. Native discovery
-caps the template probe batch at two seconds and still publishes available
+Loaded and sleeping chat models, including models that also output decisions,
+get a bounded same-router `GET /props?model=…&autoload=false` probe. The catalog
+uses the sleeping model's cached router properties and issues no load or wake
+command. Templates reporting recognized `reasoning_effort_levels` offer `off`
+and exactly those active levels. Requests send `enable_thinking` and the chosen
+`reasoning_effort` in `chat_template_kwargs`. Off sends `"none"` only when the
+template advertises it. With no recognized active levels, a template containing
+`enable_thinking` still offers `off` and `medium` and sends `enable_thinking` and
+`preserve_thinking`. Templates with neither recognized active levels nor an
+`enable_thinking` marker expose no thinking control. Decision-only models skip
+template discovery. An unloaded chat model is listed only when router autoload
+is confirmed and its status has no failure. It reuses previously observed
+thinking for the same router, credential, and model without a model-specific
+probe. If a request hook rewrites the model, the resulting request uses the
+final model's confirmed template settings. Unknown models on the same router
+receive no auto-detected thinking kwargs. Native discovery caps the template
+probe batch at two seconds and still publishes available
 model metadata when a probe fails or exceeds the time limit. Read-only
 refreshes retain the last known
 capability in memory for the same router, resolved credential, and model, with
@@ -7866,6 +7980,44 @@ detection. Existing non-boolean values in `terminal.hyperlinks` and
 Both transcript modes redraw Markdown links after `/reload`. Returning from
 a boolean hyperlink override to automatic mode refreshes detection, including
 the tmux client capability probe. Subsequent draws reuse the detected result.
+
+In both transcript modes, Markdown accepts `http:`, `https:`, `mailto:` and
+`file:` destinations. Relative and absolute paths that exist resolve to
+`file://` URLs against the session's working directory. A trailing line or
+column reference such as `:12:3` or `#L12-L14` is removed from the opened URL.
+Missing paths and unsupported schemes keep the label's surrounding Markdown
+style and display the original target in `mdLinkUrl` when it differs from the
+label. Openable links use the theme's link styling. Displayed targets inherit
+surrounding bold, italic, and strikethrough formatting. The
+`markdown.showLinkUrls` boolean defaults to `false`. Turning on **Show link
+URLs** in `/settings` redraws existing messages and prints the original
+target after clickable labels when the label does not already show it.
+A trusted project setting takes precedence over the user preference, as in Pi.
+When a trusted project defines `markdown.showLinkUrls`, pi-rs labels the
+effective value as project-controlled and the picker leaves both settings
+files untouched.
+Full built-in and extension changelogs use this setting and the same
+session-relative link resolver. Relative session directories are resolved
+against the host's current directory before converting paths to absolute file
+URLs. pi-rs gives an existing literal working directory precedence, including
+one whose name starts with a tilde. It resolves parent components in existing
+literal directories through the filesystem, preserving the restored directory
+when a symlink precedes `..`. A later symlink remains literal, so a session
+restored from `../alias` resolves a link to `../notes.md` beside the alias.
+If the literal directory does not exist, pi-rs
+expands saved `~` and `~/...` or resolves `..` lexically in other relative and
+absolute paths, then checks the resulting directory.
+On Windows a drive-relative link on the same drive uses the session directory.
+Angle-bracketed and bare email links preserve the visible address and
+percent-encode characters such as a literal `%` in the opened address.
+The same encoding applies inside strikethrough. Explicit `mailto:`
+destinations retain their existing encoding.
+[Pinned Pi settings merge and persistence](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/settings-manager.ts#L645-L659).
+[Pinned Pi link rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/markdown.ts#L942-L960),
+[Markdown settings](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1591-L1597),
+and [changelog rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2483-L2492).
+[Pinned Pi session cwd normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/session-manager.ts#L1800-L1822)
+and [path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/utils/paths.ts#L118-L146).
 
 ### Terminal color capability
 
@@ -8611,6 +8763,20 @@ pre-navigation extension hook. Branch-local input extension state and
 model selection are restored after navigation. Subscribers receive the
 committed records, and `SessionControl::abort` cancels a pending summary.
 
+`AgentSession::subscribe_branch_summary_retry` exposes the branch-summary
+retry phases on a bounded SDK stream. A scheduled retry emits `Scheduled`
+with the attempt, maximum attempts, delay and error. `AttemptStarted` marks
+the end of backoff and the start of retry preparation. Every sequence ends
+with one `Finished`, including preparation errors, cancellation and dropped
+navigation futures. Branch summaries that schedule no retry publish no phases.
+The generic retry notifications and the compaction stream keep their
+existing scope. `abort_branch_summary()` or `abort_retry()` during backoff
+ends the sequence before another request or branch transition.
+Serialized events match Pi's three `summarization_retry_*` payloads,
+including `source: "branchSummary"` only when a retry attempt starts.
+[Pi retry callbacks](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994) ·
+[Pi branch-summary wiring](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4311-L4323)
+
 ### Session lifecycle extension checkpoint
 
 Native extensions that opt into session lifecycle events receive
@@ -8714,8 +8880,15 @@ Native extensions can cancel new sessions, resumes, and forks through
 are configured, the terminal and RPC start a worker for the first
 transition even before a model request. A veto keeps the active journal and skips creating
 the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the same fork
-hook through `AgentSession::fork_with_hooks`.
+position immediately before it. The owned SDK exposes the fork hook through
+`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+`new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
+`Error::Cancelled` before destination journal I/O. After an accepted switch,
+`session_shutdown` on the source precedes `session_start` on the destination.
+SDK hosts supply the destination builder, including the model and extensions,
+and select the native journal path or in-memory storage for a new session.
+They rebind controls and subscriptions to the new session. The browser
+JavaScript API retains its separate, host-managed storage and session handles.
 
 ### Tool-call argument mutation checkpoint
 

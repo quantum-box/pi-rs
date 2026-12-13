@@ -41,7 +41,7 @@ impl From<Error> for CommandDispatchError {
 }
 
 impl CommandDispatchError {
-    fn into_error(self) -> Error {
+    pub fn into_error(self) -> Error {
         match self {
             Self::Callback { id, message } => Error::Extension { id, message },
             Self::Other(error) => error,
@@ -54,6 +54,7 @@ enum CommandInvocation {
     Host,
     Trigger,
     Rpc,
+    Submit { rpc: bool },
 }
 
 // Provider replay may contain private thinking and opaque signatures. Hooks and
@@ -483,6 +484,11 @@ pub struct TreeNavigationOptions<'a> {
     pub summary: Option<BranchSummaryOptions<'a>>,
     pub replace_instructions: bool,
     pub label: Option<&'a str>,
+}
+
+pub(crate) struct TreeNavigationCancellation<'a> {
+    pub(crate) run: &'a CancellationToken,
+    pub(crate) branch_summary: Option<crate::sdk::BranchSummaryAbort<'a>>,
 }
 
 pub(crate) struct TreeModelResolution {
@@ -1715,8 +1721,7 @@ impl Agent<'_> {
                                         OperationState::Finished(Outcome::Pending { .. })
                                     ) && !self
                                         .registry
-                                        .tools
-                                        .get(&invocation.call.name)
+                                        .tool(&invocation.call.name)
                                         .is_some_and(|tool| tool.tool.can_poll())
                                 })
                         {
@@ -1898,8 +1903,7 @@ impl Agent<'_> {
                             matches!(state, OperationState::Finished(Outcome::Pending { .. }))
                                 && !self
                                     .registry
-                                    .tools
-                                    .get(&invocation.call.name)
+                                    .tool(&invocation.call.name)
                                     .is_some_and(|tool| tool.tool.can_poll())
                         })
                 {
@@ -2137,6 +2141,7 @@ impl Agent<'_> {
         }
 
         let mut runtime_registry = self.registry.clone();
+        runtime_registry.isolate_tool_runtime();
         let mut runtime_prompt = self.system_prompt.to_owned();
         // Durable requests already consumed the same run's limits before a
         // restart. Pending replies and saved summaries are charged below when
@@ -2231,6 +2236,7 @@ impl Agent<'_> {
             } }).await?;
             if let Some(update) = update {
                 runtime_registry = update.registry;
+                runtime_registry.isolate_tool_runtime();
                 if let Some(prompt) = update.system_prompt {
                     runtime_prompt = prompt;
                 }
@@ -2994,7 +3000,10 @@ impl Agent<'_> {
                 }).await
             };
             let dispatch_update = match dispatch_update {
-                Ok(update) => update,
+                Ok(update) => update.map(|mut update| {
+                    update.registry.isolate_tool_runtime();
+                    update
+                }),
                 Err(error) => {
                     recover_unstarted(session, observer)?;
                     return Err(error);
@@ -5070,10 +5079,8 @@ impl Agent<'_> {
             let prepared = if marked {
                 let tool = self
                     .registry
-                    .tools
-                    .get(&invocation.call.name)
+                    .tool(&invocation.call.name)
                     .filter(|tool| tool.tool.can_poll())
-                    .cloned()
                     .ok_or(Error::PendingOperation(invocation.operation_id))?;
                 let identity = turn_scheduler::turn_recovery_identity(&tool)
                     .map_err(|_| Error::PendingOperation(invocation.operation_id))?;
@@ -5174,8 +5181,7 @@ impl Agent<'_> {
                                 .ok_or(Error::PendingOperation(invocation.operation_id))?;
                             let tool = self
                                 .registry
-                                .tools
-                                .get(&invocation.call.name)
+                                .tool(&invocation.call.name)
                                 .ok_or(Error::PendingOperation(invocation.operation_id))?;
                             let (proven, _) = session
                                 .execution_provenance(
@@ -5361,8 +5367,7 @@ impl Agent<'_> {
             8 * 1024 * 1024
         } else {
             self.registry
-                .tools
-                .get(&invocation.call.name)
+                .tool(&invocation.call.name)
                 .map_or(1024 * 1024, |tool| {
                     tool.tool.output_limit().min(8 * 1024 * 1024)
                 })
@@ -5389,8 +5394,7 @@ impl Agent<'_> {
         let operation_id = invocation.operation_id;
         let event_metadata = if allow_event_metadata {
             self.registry
-                .tools
-                .get(&invocation.call.name)
+                .tool(&invocation.call.name)
                 .and_then(|registered| registered.tool.event_structured_content(&outcome))
                 .filter(|value| {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max_output_bytes)
@@ -5437,13 +5441,11 @@ impl Agent<'_> {
             if serde_json::to_vec(&update)?.len() > 4 * 1024 * 1024 {
                 return Err(Error::Config("tool state exceeds size limit".into()));
             }
-            let owner = &self
+            let tool = self
                 .registry
-                .tools
-                .get(name)
-                .ok_or_else(|| Error::Config("tool state has no owning extension".into()))?
-                .owner;
-            changes.insert(owner.clone(), update);
+                .tool(name)
+                .ok_or_else(|| Error::Config("tool state has no owning extension".into()))?;
+            changes.insert(tool.owner.clone(), update);
         }
         for extension in &self.registry.extensions {
             if let Some(state) = hook(
@@ -5462,6 +5464,25 @@ impl Agent<'_> {
         Ok(changes)
     }
 
+    /// Run extension-origin input through the session's input hooks.
+    pub async fn prepare_extension_user_input(
+        &self,
+        session: &Session,
+        event: crate::InputEvent,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::InputEvent>> {
+        let states = session.extension_states();
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            prepared = self.registry.prepare_input(event, &states) => prepared,
+        }?;
+        if let Some(input) = &prepared {
+            Session::user_input_event(input.text.clone(), input.images.clone(), None)?;
+        }
+        Ok(prepared)
+    }
+
     /// Execute a discovered slash command before treating input as model text.
     pub fn try_extension_command(
         &self,
@@ -5469,23 +5490,14 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(false);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
             return Ok(false);
         };
         self.extension_command(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
         )?;
         Ok(true)
@@ -5498,23 +5510,14 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> Result<Option<bool>> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(None);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
             return Ok(None);
         };
         self.extension_command_with_trigger(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
         )
         .map(Some)
@@ -5527,25 +5530,43 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> std::result::Result<Option<bool>, CommandDispatchError> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(None);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
             return Ok(None);
         };
         self.extension_command_inner(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
             CommandInvocation::Rpc,
+        )
+        .map(|outcome| {
+            Some(matches!(
+                outcome,
+                crate::ExtensionCommandSubmission::TriggerCustomMessage
+            ))
+        })
+    }
+
+    /// Dispatch a slash command with support for extension-origin user input.
+    pub fn try_extension_command_with_submission(
+        &self,
+        session: &mut Session,
+        input: &str,
+        rpc: bool,
+        observer: &mut Observer<'_>,
+    ) -> std::result::Result<Option<crate::ExtensionCommandSubmission>, CommandDispatchError> {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
+            return Ok(None);
+        };
+        self.extension_command_inner(
+            session,
+            &command.extension_id,
+            &command.name,
+            arguments,
+            observer,
+            CommandInvocation::Submit { rpc },
         )
         .map(Some)
     }
@@ -5588,6 +5609,34 @@ impl Agent<'_> {
             observer,
             CommandInvocation::Trigger,
         )
+        .map(|outcome| {
+            matches!(
+                outcome,
+                crate::ExtensionCommandSubmission::TriggerCustomMessage
+            )
+        })
+        .map_err(CommandDispatchError::into_error)
+    }
+
+    /// Execute an extension command and return its request for a model turn, if any.
+    /// For a user message, the host must run its ordinary user input hooks and
+    /// start the turn with the supplied extension source.
+    pub fn extension_command_with_submission(
+        &self,
+        session: &mut Session,
+        extension_id: &str,
+        command: &str,
+        arguments: &str,
+        observer: &mut Observer<'_>,
+    ) -> Result<crate::ExtensionCommandSubmission> {
+        self.extension_command_inner(
+            session,
+            extension_id,
+            command,
+            arguments,
+            observer,
+            CommandInvocation::Submit { rpc: false },
+        )
         .map_err(CommandDispatchError::into_error)
     }
 
@@ -5599,7 +5648,8 @@ impl Agent<'_> {
         arguments: &str,
         observer: &mut Observer<'_>,
         invocation: CommandInvocation,
-    ) -> std::result::Result<bool, CommandDispatchError> {
+    ) -> std::result::Result<crate::ExtensionCommandSubmission, CommandDispatchError> {
+        use crate::{ExtensionCommandAction as Action, ExtensionCommandSubmission as Submission};
         ensure_settled(session.operations())?;
         let extension = self
             .registry
@@ -5610,43 +5660,84 @@ impl Agent<'_> {
             })
             .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))?;
         let states = self.migrate(session, observer)?;
-        let result = if matches!(invocation, CommandInvocation::Rpc) {
+        let rpc = matches!(
+            invocation,
+            CommandInvocation::Rpc | CommandInvocation::Submit { rpc: true }
+        );
+        let classified = |error| match error {
+            crate::CommandCallbackFailure::Callback(message) if rpc => {
+                CommandDispatchError::Callback {
+                    id: extension_id.into(),
+                    message,
+                }
+            }
+            crate::CommandCallbackFailure::Callback(message)
+            | crate::CommandCallbackFailure::Transport(message) => {
+                CommandDispatchError::Other(Error::Extension {
+                    id: extension_id.into(),
+                    message,
+                })
+            }
+        };
+        let previous = states.get(extension_id);
+        let registration = extension
+            .supports_dynamic_tool_commands()
+            .then(|| crate::extension::RegistrationScope::new(self.registry, extension_id))
+            .flatten();
+        let result = if let Some(registration) = registration {
             extension
-                .command_effects_classified(command, arguments, states.get(extension_id))
-                .map_err(|error| match error {
-                    crate::CommandCallbackFailure::Callback(message) => {
-                        CommandDispatchError::Callback {
-                            id: extension_id.into(),
-                            message,
-                        }
-                    }
-                    crate::CommandCallbackFailure::Transport(message) => {
-                        CommandDispatchError::Other(Error::Extension {
-                            id: extension_id.into(),
-                            message,
-                        })
-                    }
-                })?
+                .command_effects_with_tool_registration(
+                    command,
+                    arguments,
+                    previous,
+                    registration.host(None),
+                )
+                .map_err(classified)?
+        } else if rpc {
+            extension
+                .command_effects_classified(command, arguments, previous)
+                .map_err(classified)?
         } else {
             hook(
                 extension.as_ref(),
-                extension.command_effects(command, arguments, states.get(extension_id)),
+                extension.command_effects(command, arguments, previous),
             )?
         };
+        // Validate every action before committing any of the command's effects.
         let mut trigger = false;
+        let mut user_message = None;
         for action in &result.actions {
             match action {
-                crate::ExtensionCommandAction::Entry { entry } => {
-                    crate::journal::validate_custom_entry(entry)?
+                Action::Entry { entry } => crate::journal::validate_custom_entry(entry)?,
+                Action::Message { message } | Action::TriggerMessage { message } => {
+                    crate::journal::validate_custom_message(message)?;
+                    trigger |= matches!(action, Action::TriggerMessage { .. });
                 }
-                crate::ExtensionCommandAction::Message { message }
-                | crate::ExtensionCommandAction::TriggerMessage { message } => {
-                    crate::journal::validate_custom_message(message)?
+                Action::SendUserMessage { .. }
+                    if !matches!(invocation, CommandInvocation::Submit { .. }) =>
+                {
+                    return Err(Error::Config(
+                        "extension command requires a host that supports user input submission"
+                            .into(),
+                    )
+                    .into());
+                }
+                Action::SendUserMessage { message } => {
+                    if user_message.is_some() {
+                        return Err(Error::Config(
+                            "extension command can submit one initial user message".into(),
+                        )
+                        .into());
+                    }
+                    user_message = Some(message.clone().into_input(false)?);
                 }
             }
-            if matches!(action, crate::ExtensionCommandAction::TriggerMessage { .. }) {
-                trigger = true;
-            }
+        }
+        if trigger && user_message.is_some() {
+            return Err(Error::Config(
+                "a command cannot combine custom and user turn triggers".into(),
+            )
+            .into());
         }
         if trigger && matches!(invocation, CommandInvocation::Host) {
             return Err(Error::Config(
@@ -5665,15 +5756,19 @@ impl Agent<'_> {
         }
         for action in result.actions {
             let event = match action {
-                crate::ExtensionCommandAction::Entry { entry } => Event::CustomEntry { entry },
-                crate::ExtensionCommandAction::Message { message }
-                | crate::ExtensionCommandAction::TriggerMessage { message } => {
+                Action::Entry { entry } => Event::CustomEntry { entry },
+                Action::Message { message } | Action::TriggerMessage { message } => {
                     Event::CustomMessage { message }
                 }
+                Action::SendUserMessage { .. } => continue,
             };
             commit(session, event, observer)?;
         }
-        Ok(trigger)
+        Ok(match user_message {
+            Some(input) => Submission::UserMessage(input),
+            None if trigger => Submission::TriggerCustomMessage,
+            None => Submission::Handled,
+        })
     }
 
     /// Replace older context with a supplied summary, preserving the original journal.
@@ -5909,8 +6004,18 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
-        self.navigate_tree_with_resolution(session, selected, options, cancel, observer, None)
-            .await
+        self.navigate_tree_with_resolution(
+            session,
+            selected,
+            options,
+            TreeNavigationCancellation {
+                run: cancel,
+                branch_summary: None,
+            },
+            observer,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn navigate_tree_with_resolution(
@@ -5918,7 +6023,7 @@ impl Agent<'_> {
         session: &mut Session,
         selected: u64,
         options: TreeNavigationOptions<'_>,
-        cancel: &CancellationToken,
+        cancellation: TreeNavigationCancellation<'_>,
         observer: &mut Observer<'_>,
         resolution: Option<TreeModelResolution>,
     ) -> Result<()> {
@@ -5927,7 +6032,7 @@ impl Agent<'_> {
             session,
             selected,
             options,
-            cancel,
+            cancellation,
             &mut adapter,
             resolution,
         )
@@ -5939,10 +6044,14 @@ impl Agent<'_> {
         session: &mut Session,
         selected: u64,
         options: TreeNavigationOptions<'_>,
-        cancel: &CancellationToken,
+        cancellation: TreeNavigationCancellation<'_>,
         observer: &mut Observer<'_>,
         resolution: Option<TreeModelResolution>,
     ) -> Result<()> {
+        let TreeNavigationCancellation {
+            run: cancel,
+            branch_summary,
+        } = cancellation;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -6088,6 +6197,9 @@ impl Agent<'_> {
         } else {
             None
         };
+        // Close the targeted cancellation window before checking its token.
+        // A cancel that acquired the same slot first is observed before commit.
+        drop(branch_summary);
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -6351,10 +6463,14 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<Reply> {
         let control = session.retry_control();
+        let mut retry_events = crate::sdk::BranchSummaryRetryPublication::default();
         let mut retries = 0_u32;
         let outcome = loop {
             if cancel.is_cancelled() {
                 break Err(Error::Cancelled);
+            }
+            if retries > 0 {
+                retry_events.attempt_started();
             }
             let prepared = self
                 .prepare_attempt::<AgentInput>(
@@ -6394,11 +6510,19 @@ impl Agent<'_> {
                 delay_ms,
                 error_message: message.clone(),
             }));
+            retry_events.scheduled(session, retries, settings.max_retries, delay_ms, message);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                 _ = waiting.cancel.cancelled() => break Err(Error::Cancelled),
                 _ = platform_time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+            // Close backoff admission before checking for a retry cancellation
+            // that raced the timer. Accepted cancellation must win the handoff.
+            let retry_cancel = waiting.cancel.clone();
+            drop(waiting);
+            if retry_cancel.is_cancelled() {
+                break Err(Error::Cancelled);
             }
         };
         if retries > 0 {
@@ -8469,6 +8593,7 @@ impl ToolHost for LifecycleMessageHost {
 
 #[derive(Clone)]
 struct NestedHost {
+    user_messages: mpsc::Sender<crate::extension_user_input::UserMessageRequest>,
     classifier: Option<Arc<dyn crate::Classifier>>,
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
@@ -8482,6 +8607,7 @@ struct NestedHost {
 }
 #[derive(Clone)]
 struct ProgressReporter {
+    operation_id: Uuid,
     sender: ProgressSink,
     tool_call_id: String,
     tool_name: String,
@@ -8502,7 +8628,7 @@ impl ProgressReporter {
         let mut settlement = self.settlement.lock().expect("tool progress settlement");
         settlement.closed = true;
         let mut pending = settlement.pending.take()?;
-        if let TurnProgress::Event(event) = &mut pending
+        if let TurnProgress::Event(_, event) = &mut pending
             && let crate::LifecycleEvent::ToolExecutionUpdate { partial_result, .. } =
                 event.as_mut()
             && let Some(count) = partial_result.pointer_mut("/details/omittedCalls")
@@ -8534,7 +8660,7 @@ impl ProgressReporter {
         // without allocating a second copy of its serialized representation.
         serde_json::to_writer(ProgressSizeLimit(1024 * 1024 - counter_bytes), &event)
             .map_err(|_| "tool progress event exceeds size limit".to_owned())?;
-        Ok(TurnProgress::Event(Box::new(event)))
+        Ok(TurnProgress::Event(self.operation_id, Box::new(event)))
     }
 
     fn report(
@@ -8588,12 +8714,22 @@ impl std::io::Write for ProgressSizeLimit {
 enum ProgressSink {
     Turn(mpsc::Sender<TurnProgress>),
 }
+// Scope the operation ID only while the synchronous observer runs. The
+// public lifecycle payload and the RPC tool-attempt marker stay unchanged.
+tokio::task_local! {
+    pub(crate) static TOOL_PROGRESS_OPERATION_ID: Uuid;
+}
+
+fn notify_tool_update(observer: &mut Observer<'_>, id: Uuid, event: &crate::LifecycleEvent) {
+    TOOL_PROGRESS_OPERATION_ID.sync_scope(id, || observer(Notification::ToolProgress(event)));
+}
+
 enum TurnProgress {
     Custom(
         crate::QueuedCustomMessage,
         oneshot::Sender<std::result::Result<(), String>>,
     ),
-    Event(Box<crate::LifecycleEvent>),
+    Event(Uuid, Box<crate::LifecycleEvent>),
     Flush(oneshot::Sender<()>),
 }
 #[async_trait::async_trait]
@@ -8708,6 +8844,22 @@ impl ToolHost for NestedHost {
             _ = self.cancellation.cancelled() => Err("custom message cancelled".into()),
         }
     }
+    fn supports_user_messages(&self) -> bool {
+        !self.user_messages.is_closed() && !self.cancellation.is_cancelled()
+    }
+
+    async fn send_user_message(
+        &self,
+        message: crate::ExtensionUserMessage,
+    ) -> crate::ExtensionResult<()> {
+        crate::extension_user_input::UserMessageRequest::submit(
+            &self.user_messages,
+            message,
+            &self.cancellation,
+        )
+        .await
+    }
+
     async fn call(&self, name: &str, arguments: serde_json::Value) -> Outcome {
         self.call_batch(vec![(name.into(), arguments)])
             .await
@@ -9440,7 +9592,8 @@ pub(crate) fn queue_input(
             }
             return Ok(());
         }
-        AgentInput::Enqueue { message, reply } => {
+        AgentInput::Enqueue { message, reply }
+        | AgentInput::EnqueueAndContinue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
@@ -14686,6 +14839,7 @@ mod nested_host_tests {
         let parent = CancellationToken::new();
         let invocation = parent.child_token();
         let host = Arc::new(NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -14735,6 +14889,7 @@ mod nested_host_tests {
         let (requests, mut incoming) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -14772,6 +14927,7 @@ mod nested_host_tests {
     async fn batch_retains_invalid_argument_positions_without_dispatching_them() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -14808,6 +14964,7 @@ mod nested_host_tests {
     async fn prevalidated_oversized_calls_preserve_order_and_consume_call_budget() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -16773,7 +16930,7 @@ mod pending_decision_recovery_tests {
             .register(Arc::new(CaptureHook(observed.clone())))
             .unwrap();
         let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-        let spec = registry.tools.get("job").unwrap().spec.clone();
+        let spec = registry.tool("job").unwrap().spec.clone();
         let request = ModelRequest {
             model: "fixture".into(),
             messages: vec![],
@@ -17293,7 +17450,7 @@ mod pending_decision_recovery_tests {
             .register(Arc::new(PollExtension(count.clone())))
             .unwrap();
         let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-        let spec = registry.tools.get("job").unwrap().spec.clone();
+        let spec = registry.tool("job").unwrap().spec.clone();
         let request = ModelRequest {
             model: "fixture".into(),
             messages: vec![],

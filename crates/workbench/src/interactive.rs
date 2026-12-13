@@ -105,6 +105,14 @@ pub(super) fn session_path(
         .join(format!("{}.jsonl", uuid::Uuid::new_v4()))
 }
 
+fn session_workspace_matches(session: &Session, workspace: &Path) -> bool {
+    session
+        .working_directory()
+        .and_then(|cwd| pi_rs_workbench::resolve_session_workspace(cwd).ok())
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .is_some_and(|cwd| cwd == workspace)
+}
+
 pub(super) fn latest_session(
     example: &std::path::Path,
     workspace: &std::path::Path,
@@ -123,12 +131,7 @@ pub(super) fn latest_session(
         })
         .filter(|entry| {
             Session::snapshot(entry.path()).is_ok_and(|session| {
-                session.host_binding().is_none()
-                    && session.working_directory().is_some_and(|cwd| {
-                        std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace)
-                    })
+                session.host_binding().is_none() && session_workspace_matches(&session, &workspace)
             })
         })
         .filter_map(|entry| {
@@ -699,6 +702,7 @@ struct RegularLayout {
     hide_thinking: bool,
     output: TranscriptOptions<'static>,
     code_block_indent: String,
+    link_cwd: PathBuf,
 }
 
 struct RegularOverlay {
@@ -1765,6 +1769,7 @@ struct View {
     durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
+    durable_queue: durable::InputQueue,
 }
 fn append_indexed(
     items: &mut std::collections::BTreeMap<u64, String>,
@@ -5560,6 +5565,15 @@ render_call_id: None,
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             above.truncate(widget_space - below.len());
+            if !modal && !searching {
+                self.durable_queue.append(
+                    &mut above,
+                    theme,
+                    self.durable_queue.dequeue_binding(self, args, keys),
+                    width,
+                    widget_space - below.len(),
+                );
+            }
             (above, below)
         };
         let body_height = available.saturating_sub(above.len() + below.len());
@@ -5869,6 +5883,7 @@ render_call_id: None,
         TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, streaming)
         }
     }
@@ -5888,6 +5903,8 @@ render_call_id: None,
             hidden_thinking_label: None,
             code_block_indent: None,
             hyperlinks,
+            link_cwd: None,
+            show_link_urls: args.settings.show_link_urls(),
             notices: args.settings.notices(),
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
@@ -6045,6 +6062,7 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, false)
         };
         let (width, height) = terminal::size()?;
@@ -6065,6 +6083,7 @@ render_call_id: None,
 
     fn regular_overlay(
         &self,
+        args: &Cli,
         theme: &Theme,
         width: usize,
         dialog_height: usize,
@@ -6082,6 +6101,15 @@ render_call_id: None,
         let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
         let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
         widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        if self.picker.is_none() {
+            self.durable_queue.append(
+                &mut widgets,
+                theme,
+                self.durable_queue.dequeue_binding(self, args, keys),
+                width,
+                dialog_height.saturating_sub(1),
+            );
+        }
         let keep = dialog_height - widgets.len();
         let (rows, cursor) = if let Some(picker) = &self.picker {
             let picker_height = if minimum_rows > 0 {
@@ -6132,6 +6160,7 @@ render_call_id: None,
             hide_thinking: self.hide_thinking,
             output: base_output,
             code_block_indent: args.settings.code_block_indent().to_owned(),
+            link_cwd: args.workspace.clone(),
         };
         // An image setting can change without affecting any rows in the
         // restored transcript. Keep scrollback in that case.
@@ -6178,6 +6207,7 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..base_output
         };
         let render_entry = |entry: &Entry| {
@@ -6213,7 +6243,7 @@ render_call_id: None,
             widgets,
             rows: overlay,
             cursor: modal_cursor,
-        } = self.regular_overlay(theme, width, dialog_height, height, keys);
+        } = self.regular_overlay(args, theme, width, dialog_height, height, keys);
         let keep = dialog_height - widgets.len();
         let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
@@ -7177,9 +7207,7 @@ fn slash(
                             .collect::<Vec<_>>()
                             .join(" ");
                         let cwd = session.working_directory().unwrap_or_default();
-                        let local = std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace);
+                        let local = session_workspace_matches(&session, &workspace);
                         let mut document = super::ui::session_search::Document::from_session(
                             &session,
                             cwd.into(),
@@ -11851,6 +11879,15 @@ fn settings_wheel_lines(value: &Value) -> Option<u64> {
         .map(|value| value.clamp(1.0, 100.0).floor() as u64)
 }
 
+fn project_sets_show_link_urls(args: &Cli) -> bool {
+    args.trusted
+        && args
+            .settings
+            .stored_layer(&args.workspace.join(".pi"))
+            .and_then(|layer| layer["markdown"]["showLinkUrls"].as_bool())
+            .is_some()
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -12092,6 +12129,21 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
                     "final" => "streaming",
                     _ => "off",
                 }),
+            ),
+        },
+        Item {
+            label: format!(
+                "Show link URLs · {}{}",
+                args.settings.show_link_urls(),
+                if project_sets_show_link_urls(args) {
+                    " (project)"
+                } else {
+                    ""
+                },
+            ),
+            selection: Selection::Setting(
+                "markdown.showLinkUrls".into(),
+                json!(!args.settings.show_link_urls()),
             ),
         },
         Item {
@@ -12626,6 +12678,11 @@ fn select(
                 args.settings
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
+                if member == "showLinkUrls" && project_sets_show_link_urls(args) {
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
+                }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("warnings.") {
@@ -12934,13 +12991,7 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
     } else if let Some(cwd) = session.working_directory() {
-        let path = PathBuf::from(cwd);
-        if !path.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
-        args.workspace = path;
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     }
     let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
@@ -19400,7 +19451,9 @@ exit {exit}
     #[test]
     fn regular_resume_picker_reserves_rows_before_widgets() {
         use super::*;
+        use clap::Parser;
 
+        let args = Cli::parse_from(["pi"]);
         let theme = Theme::system();
         let keys = Keys::default();
         let directory = tempfile::tempdir().unwrap();
@@ -19453,7 +19506,7 @@ exit {exit}
                 widgets,
                 mut rows,
                 cursor,
-            } = view.regular_overlay(&theme, 16, height, 7, &keys);
+            } = view.regular_overlay(&args, &theme, 16, height, 7, &keys);
             assert_eq!(widgets.len(), height - 2);
             assert_eq!(rows.len(), 2);
             assert_eq!(cursor, Some((0, 3)));
@@ -19485,7 +19538,7 @@ exit {exit}
             widgets,
             rows,
             cursor,
-        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
         assert_eq!(widgets.len(), 1);
         assert!(cursor.is_none());
         assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
@@ -19507,7 +19560,7 @@ exit {exit}
             widgets,
             rows,
             cursor,
-        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
         assert_eq!(widgets.len(), 1);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].spans[0].text, "Rename session");

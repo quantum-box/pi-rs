@@ -4469,6 +4469,10 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
 }
 
 #[cfg(unix)]
+#[path = "cli/extension_user_input.rs"]
+mod extension_user_input;
+
+#[cfg(unix)]
 #[test]
 fn extension_command_can_trigger_model_in_print_and_json_modes() {
     use std::os::unix::fs::PermissionsExt;
@@ -6340,6 +6344,8 @@ async fn headless_streams_delimit_retried_model_attempts() {
         ("rpc", 2, false),
         ("rpc", 1, true),
     ] {
+        let check_compaction = mode == "rpc" && rejects == 1 && !abort_retry;
+        let (finish_compaction, compaction_gate) = tokio::sync::oneshot::channel();
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -6354,12 +6360,19 @@ async fn headless_streams_delimit_retried_model_attempts() {
             root.path().join("settings.json"),
             json!({"retry":{"enabled":true,"maxRetries":1,
                 "baseDelayMs":if abort_retry { 60000 } else { 0 },
-                "provider":{"maxRetries":0}}})
+                "provider":{"maxRetries":0}},
+                "compaction":{"keepRecentTokens":1}})
             .to_string(),
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            for attempt in 0..if abort_retry { 1 } else { 2 } {
+            let mut compaction_gate = Some(compaction_gate);
+            let requests = if abort_retry {
+                1
+            } else {
+                2 + usize::from(check_compaction)
+            };
+            for attempt in 0..requests {
                 let (mut socket, _) =
                     tokio::time::timeout(Duration::from_secs(30), listener.accept())
                         .await
@@ -6382,6 +6395,9 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     }
                 }
                 request.read_exact(&mut vec![0; length]).await.unwrap();
+                if attempt == 2 {
+                    compaction_gate.take().unwrap().await.unwrap();
+                }
                 let (status, content_type, body) = if attempt < rejects {
                     (
                         "503 Service Unavailable",
@@ -6451,6 +6467,17 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     input
                         .as_mut()
                         .expect("RPC stdin")
+                        .write_all(b"{\"id\":\"retry-state\",\"type\":\"get_state\"}\n")
+                        .await
+                        .unwrap();
+                }
+                if kind == "response" && event["id"] == "retry-state" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(event["data"]["isStreaming"], true, "{event}");
+                    assert_eq!(event["data"]["isCompacting"], false, "{event}");
+                    input
+                        .as_mut()
+                        .expect("RPC stdin")
                         .write_all(b"{\"id\":\"cancel-retry\",\"type\":\"abort_retry\"}\n")
                         .await
                         .unwrap();
@@ -6478,6 +6505,56 @@ async fn headless_streams_delimit_retried_model_attempts() {
                     && (!abort_retry || acknowledged_abort)
                 {
                     break;
+                }
+            }
+            if let Some(input) = input.as_mut() {
+                let mut next = async |key: &str, value: &str| {
+                    loop {
+                        let line = output.next_line().await.unwrap().expect("RPC stdout");
+                        let event: Value = serde_json::from_str(&line).unwrap();
+                        if event[key] == value {
+                            break event;
+                        }
+                    }
+                };
+                input
+                    .write_all(b"{\"id\":\"settled-state\",\"type\":\"get_state\"}\n")
+                    .await
+                    .unwrap();
+                let state = next("id", "settled-state").await;
+                assert_eq!(state["success"], true, "{state}");
+                assert_eq!(state["data"]["isStreaming"], false, "{state}");
+                assert_eq!(state["data"]["isCompacting"], false, "{state}");
+
+                if check_compaction {
+                    input
+                        .write_all(b"{\"id\":\"compact\",\"type\":\"compact\"}\n")
+                        .await
+                        .unwrap();
+                    let start = next("type", "compaction_start").await;
+                    assert_eq!(start["reason"], "manual", "{start}");
+                    input
+                        .write_all(b"{\"id\":\"compaction-state\",\"type\":\"get_state\"}\n")
+                        .await
+                        .unwrap();
+                    let state = next("id", "compaction-state").await;
+                    assert_eq!(state["success"], true, "{state}");
+                    assert_eq!(state["data"]["isStreaming"], false, "{state}");
+                    assert_eq!(state["data"]["isCompacting"], true, "{state}");
+                    finish_compaction.send(()).unwrap();
+                    let end = next("type", "compaction_end").await;
+                    assert_eq!(end["reason"], "manual", "{end}");
+                    let compact = next("id", "compact").await;
+                    assert_eq!(compact["success"], true, "{compact}");
+
+                    input
+                        .write_all(b"{\"id\":\"compacted-state\",\"type\":\"get_state\"}\n")
+                        .await
+                        .unwrap();
+                    let state = next("id", "compacted-state").await;
+                    assert_eq!(state["success"], true, "{state}");
+                    assert_eq!(state["data"]["isStreaming"], false, "{state}");
+                    assert_eq!(state["data"]["isCompacting"], false, "{state}");
                 }
             }
         })
@@ -9578,6 +9655,161 @@ fn api_key_override_reaches_direct_and_rpc_requests_without_persistence() {
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
     server.join().unwrap();
+}
+
+#[tokio::test]
+async fn rpc_get_entries_cursor_errors_match_while_idle_and_streaming() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("session.jsonl");
+    let entry_id = {
+        let mut session = Session::open(&journal).unwrap();
+        session
+            .append_user_with_images("earlier input".into(), Vec::new(), None)
+            .unwrap();
+        session.head().to_string()
+    };
+    let (release, gate) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (endpoint, fixture) = model_fixture_with_gate_timeout(
+        None,
+        "stop",
+        None,
+        Some(gate),
+        Duration::from_secs(30),
+        Some(stop.clone()),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path().join("home"))
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .arg("--session")
+        .arg(&journal)
+        .args([
+            "--mode",
+            "rpc",
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--endpoint",
+            &endpoint,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next_event = async || -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(12), lines.next_line())
+            .await
+            .expect("RPC event timed out")
+            .unwrap()
+            .expect("RPC stdout closed");
+        serde_json::from_str(&line).unwrap()
+    };
+    let mut responses = Vec::new();
+    let requests = [
+        (json!({"type":"get_state","id":"before"}), None),
+        (
+            json!({"type":"get_entries","id":"missing","since":"__missing__"}),
+            Some("Entry not found: __missing__".to_owned()),
+        ),
+        (
+            json!({"type":"get_entries","id":17,"since":entry_id.parse::<u64>().unwrap()}),
+            Some(format!("Entry not found: {entry_id}")),
+        ),
+        (
+            json!({"type":"get_entries","id":null,"since":null}),
+            Some("Entry not found: null".to_owned()),
+        ),
+        (
+            json!({"type":"get_entries","since":[1,null,[true,2],{}]}),
+            Some("Entry not found: 1,,true,2,[object Object]".to_owned()),
+        ),
+        (
+            json!({"type":"get_entries","id":"","since":{"toString":0}}),
+            Some("Cannot convert object to primitive value".to_owned()),
+        ),
+        (
+            json!({"type":"get_entries","id":"valid","since":entry_id}),
+            None,
+        ),
+        (json!({"type":"get_state","id":"after"}), None),
+    ];
+    for (phase, streaming) in [
+        ("before prompt", false),
+        ("streaming", true),
+        ("after settlement", false),
+    ] {
+        if streaming {
+            input
+                .write_all(b"{\"type\":\"prompt\",\"id\":\"start\",\"message\":\"same input\"}\n")
+                .await
+                .unwrap();
+            while next_event().await["record"]["event"]["type"] != "model_requested" {}
+        } else if phase == "after settlement" {
+            release.send(()).unwrap();
+            while next_event().await["type"] != "agent_settled" {}
+        }
+        for (request, _) in &requests {
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        for (request, error) in &requests {
+            let response = loop {
+                let event = next_event().await;
+                assert_ne!(event["type"], "agent_settled", "{phase}: {event}");
+                if event["type"] == "response" {
+                    break event;
+                }
+            };
+            if let Some(error) = error {
+                let mut expected = json!({
+                    "type":"response","command":"get_entries","success":false,"error":error,
+                });
+                if let Some(id) = request.get("id") {
+                    expected["id"] = id.clone();
+                }
+                responses.push((phase, response, expected));
+            } else {
+                assert_eq!(response["command"], request["type"], "{phase}: {response}");
+                assert_eq!(response.get("id"), request.get("id"), "{phase}: {response}");
+                assert_eq!(response["success"], true, "{phase}: {response}");
+                if request["type"] == "get_state" {
+                    assert_eq!(
+                        response["data"]["isStreaming"], streaming,
+                        "{phase}: {response}"
+                    );
+                } else {
+                    let entries = response["data"]["entries"].as_array().unwrap();
+                    assert!(entries.iter().all(|entry| entry["id"] != entry_id));
+                    assert_eq!(entries.is_empty(), phase == "before prompt");
+                }
+            }
+        }
+    }
+    input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+    drop(input);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(12), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    stop.store(true, Ordering::Relaxed);
+    fixture.join().unwrap();
+    for (phase, actual, expected) in responses {
+        assert_eq!(actual, expected, "{phase}");
+    }
 }
 
 #[test]

@@ -106,7 +106,8 @@
       "type": "object",
       "properties": {
         "codeBlockIndent": { "type": "string", "default": "  " },
-        "mermaid": { "enum": ["off", "final", "streaming"] }
+        "mermaid": { "enum": ["off", "final", "streaming"] },
+        "showLinkUrls": { "type": "boolean", "default": false }
       }
     },
     "terminal": {
