@@ -1196,9 +1196,10 @@ Tauri command while manual or automatic compaction is preparing its commit.
 An aborted manual request returns cancellation. Aborting an optional threshold
 summary lets the active prompt proceed within its remaining limits. Aborting
 overflow recovery ends that recovery attempt. If the provider already produced
-a successful answer, the answer stays available. If an observer cancels after
-the summary model reports an error or a truncated answer, the SDK records
-the skipped recovery and returns that answer once usage settlement succeeds.
+a successful answer, the answer stays available. If compaction cancellation
+coincides with a summary model preparation error, the SDK records the skipped
+recovery and returns that answer. Cancellation after the summary model reports
+an error or a truncated answer also skips recovery once usage settlement succeeds.
 A failed retention checkpoint reports the original journal error, even if the
 host requests cancellation during the write. Settlement failures and hard
 budget errors still propagate. Branch summaries use separate cancellation.
