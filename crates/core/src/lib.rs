@@ -10,6 +10,7 @@ mod context_fingerprint;
 mod context_replay;
 mod extension;
 mod extension_boundary;
+mod extension_user_input;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod host_auth;
 mod journal;
@@ -52,6 +53,9 @@ pub use extension::*;
 pub use extension_boundary::{
     AgentActivityOutcome, AgentBeforeSettle, BoundaryContext, BoundaryDecision, BoundaryDraft,
     TurnEndBoundary,
+};
+pub use extension_user_input::{
+    ExtensionCommandSubmission, ExtensionUserMessage, UserMessageDelivery,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use host_auth::*;

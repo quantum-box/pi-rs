@@ -84,6 +84,12 @@ pub enum AgentInput {
         message: QueuedMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Start a queued continuation if the active run has just settled.
+    #[doc(hidden)]
+    EnqueueAndContinue {
+        message: QueuedMessage,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     EnqueueCustom {
         message: crate::QueuedCustomMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,

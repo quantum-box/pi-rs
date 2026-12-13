@@ -6414,7 +6414,7 @@ impl AgentSession {
             system_prompt: &self.system_prompt,
             limits: self.limits.clone(),
         };
-        let trigger = agent.extension_command_with_trigger(
+        let submission = agent.extension_command_with_submission(
             &mut *self
                 .session
                 .try_lock()
@@ -6427,10 +6427,15 @@ impl AgentSession {
                 emit(&events, &event);
             },
         )?;
-        if trigger {
-            self.resume().await.map(Some)
-        } else {
-            Ok(None)
+        match submission {
+            crate::ExtensionCommandSubmission::Handled => Ok(None),
+            crate::ExtensionCommandSubmission::TriggerCustomMessage => {
+                self.resume().await.map(Some)
+            }
+            crate::ExtensionCommandSubmission::UserMessage(input) => self
+                .prompt_with_source(input.text, input.images, input.source)
+                .await
+                .map(Some),
         }
     }
     pub fn compact(&mut self, compaction: Compaction) -> Result<()> {

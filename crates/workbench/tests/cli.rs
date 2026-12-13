@@ -4469,6 +4469,10 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
 }
 
 #[cfg(unix)]
+#[path = "cli/extension_user_input.rs"]
+mod extension_user_input;
+
+#[cfg(unix)]
 #[test]
 fn extension_command_can_trigger_model_in_print_and_json_modes() {
     use std::os::unix::fs::PermissionsExt;

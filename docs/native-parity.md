@@ -6695,6 +6695,31 @@ existing Rust SDK methods and submissions in a session's callback scope use
 [Pi prompt input](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2281-L2298) ·
 [Pi steering and follow-ups](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2412-L2471)
 
+### Extension user input
+
+An extension command can return `ExtensionCommandAction::SendUserMessage` to
+start a model turn from text or text-and-image blocks. The command path is
+available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
+RPC. The host normalizes text blocks with newlines, runs input hooks with
+`InputSource::Extension`, and journals the result as a user message.
+A handled input does not start a turn. An idle command can submit one initial
+user message.
+
+A Workbench extension can opt specific commands into execution during an
+agent run through `command_accepts_active_input`. These commands read a
+snapshot of extension state and return user input effects with explicit
+`steer` or `followUp` delivery. The worker acknowledges them after the
+session owner records the queue entries. The same delivery modes are
+available to model-invoked tools through `ToolHost::send_user_message` on
+the native agent. The executable protocol advertises `active_input_commands`
+and negotiates the tool host call with `has_user_messages`. The browser SDK
+does not load native executable extensions.
+
+Extension input is literal. Pi also provides opt-in prompt-template,
+skill, and slash-command expansion, and supports user-input sends from
+additional lifecycle callbacks. Those surfaces remain open in Rust.
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+
 ### Active-run native custom messages
 
 A native tool or supported extension callback can call `ToolHost::send_message`
