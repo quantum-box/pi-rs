@@ -3569,17 +3569,23 @@ async fn execute(
     if !matches!(command, Command::Run { .. } | Command::Resume) {
         run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
     }
+        use pi_rs::ExtensionCommandSubmission as Submission;
+        let mut extension_input = None;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
+            let submission = runtime.agent(&args, &session).extension_command_with_submission(
                 &mut session, extension_id, extension_command, arguments,
                 &mut observer,
             )?;
-            if !trigger { return Ok(()); }
+            match submission {
+                Submission::Handled => return Ok(()),
+                Submission::TriggerCustomMessage => {}
+                Submission::UserMessage(input) => extension_input = Some(input),
+            }
             if !args.model_explicit && args.model_is_literal && !args.model.is_empty() {
                 args.verify_saved_model_route().await?;
             }
@@ -3712,7 +3718,8 @@ async fn execute(
     } else {
         pending_cli_trigger(&args, &session)
     };
-    let supersedes_resume = input.is_none()
+    let supersedes_resume = extension_input.is_none()
+        && input.is_none()
         && startup_trigger.is_some_and(|id| session.tree_trigger_handoff_target(id).is_none());
     let (_startup_sender, mut startup_inputs) = mpsc::channel(1);
     let startup = startup_trigger.map(|id| (None, None, Some(id)));
@@ -3762,6 +3769,7 @@ async fn execute(
             }
         };
         let mut observer = |event: Notification<'_>| event_observer(pi_rs::AgentEvent::Notification(event));
+        let mut command_input = if index == Some(0) { extension_input.take() } else { None };
         if let Some(prompt) = &mut input {
             if index == Some(0) && skip_initial_prompt {
                 continue;
@@ -3772,9 +3780,12 @@ async fn execute(
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            if images.is_empty() && let Some(trigger) = agent.try_extension_command_with_trigger(&mut session, prompt, &mut observer)? {
-                if !trigger { continue; }
-                input = None;
+            if images.is_empty() && let Some(submission) = agent.try_extension_command_with_submission(&mut session, prompt, false, &mut observer).map_err(pi_rs::CommandDispatchError::into_error)? {
+                match submission {
+                    Submission::Handled => continue,
+                    Submission::TriggerCustomMessage => input = None,
+                    Submission::UserMessage(event) => command_input = Some(event),
+                }
             } else {
             if registry.has_input_hooks() {
                 let event = pi_rs::InputEvent {
@@ -3805,6 +3816,13 @@ async fn execute(
                 *prompt = expanded;
             }
             }
+        }
+        if let Some(event) = command_input {
+            let Some(event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
+                continue;
+            };
+            input = Some(event.text);
+            images = event.images;
         }
         let run_id = input_trigger.or_else(|| {
             if index == Some(0) {
