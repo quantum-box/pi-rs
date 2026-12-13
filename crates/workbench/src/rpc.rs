@@ -91,8 +91,8 @@ pub(super) fn run(
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     // Subscribe before an extension can append entries, even if the first
     // command will be a read that normally never starts a worker.
-    let mut pending_start =
-        Worker::extension_worker(&mut worker, &args)?.map(|_| PendingStart::Initial);
+    let mut pending_start = Worker::extension_worker(&mut worker, &args)?
+        .map(|_| PendingStart::Initial);
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
     let mut pending_shutdown = None;
@@ -116,9 +116,7 @@ pub(super) fn run(
         if transition.is_some() {
             let boundary = accepted.load(Ordering::Acquire);
             while received < boundary {
-                let Ok(line) = receiver.recv() else {
-                    break;
-                };
+                let Ok(line) = receiver.recv() else { break; };
                 received += 1;
                 let request = match parse_request(&line?) {
                     Ok(request) => request,
@@ -162,18 +160,9 @@ pub(super) fn run(
                 let (request, _) = transition.take().expect("pending transition");
                 let mut previous = None;
                 let result = result.and_then(|mut next| {
-                    let reason = if request["type"] == "new_session" {
-                        pi_rs::SessionStartReason::New
-                    } else {
-                        pi_rs::SessionStartReason::Resume
-                    };
+                    let reason = if request["type"] == "new_session" { pi_rs::SessionStartReason::New } else { pi_rs::SessionStartReason::Resume };
                     if request["type"] == "new_session" {
-                        finish_new_session(
-                            &mut next,
-                            request["parentSession"]
-                                .as_str()
-                                .filter(|path| !path.is_empty()),
-                        )?;
+                        finish_new_session(&mut next, request["parentSession"].as_str().filter(|path| !path.is_empty()))?;
                     }
                     let replaced = Worker::transition_rpc(&mut worker, &args, &next, reason)?;
                     let prior = std::mem::replace(&mut args, next);
@@ -427,7 +416,7 @@ pub(super) fn run(
                 Ok(line) => {
                     received += 1;
                     line?
-                }
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
@@ -898,12 +887,7 @@ pub(super) fn run(
                     return Ok(data);
                 }
                 if let Some(prior) = &previous {
-                    replaced = Worker::transition_rpc(
-                        &mut worker,
-                        prior,
-                        &args,
-                        pi_rs::SessionStartReason::Fork,
-                    )?;
+                    replaced = Worker::transition_rpc(&mut worker, prior, &args, pi_rs::SessionStartReason::Fork)?;
                 }
                 Ok(data)
             });
@@ -935,18 +919,11 @@ pub(super) fn run(
                 }
             }
         }
-        if result.is_err()
-            && let Some(prior) = previous
-        {
+        if result.is_err() && let Some(prior) = previous {
             args = *prior;
             response(&request, result)?;
         } else {
-            respond_after_start(
-                &mut pending_start,
-                previous.filter(|_| replaced),
-                request,
-                result,
-            )?;
+            respond_after_start(&mut pending_start, previous.filter(|_| replaced), request, result)?;
         }
     }
     drop(worker);
@@ -1101,9 +1078,7 @@ fn cancel_startup_operations(
 
 fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
     if previous.thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
-        emit(
-            json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}),
-        )?;
+        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
     }
     Ok(())
 }
@@ -1116,11 +1091,7 @@ fn respond_after_start(
 ) -> Result<()> {
     match (previous, result) {
         (Some(previous), Ok(data)) => {
-            *pending = Some(PendingStart::Replacement {
-                request,
-                data,
-                previous,
-            });
+            *pending = Some(PendingStart::Replacement { request, data, previous });
             Ok(())
         }
         (_, other) => response(&request, other),
@@ -1364,9 +1335,7 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     if request["message"].as_str().is_none() && images.is_empty() {
         return Err(Error::Config("message or images are required".into()));
     }
-    let active = worker
-        .as_ref()
-        .is_some_and(|worker| worker.operation_busy());
+    let active = worker.as_ref().is_some_and(|worker| worker.operation_busy());
     let streaming_kind = match request["streamingBehavior"].as_str() {
         Some("steer") => Some(InputKind::Steer),
         Some("followUp") => Some(InputKind::FollowUp),
@@ -1374,30 +1343,21 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     };
     if name == "prompt" && active && images.is_empty() && message.starts_with('/') {
         let fallback = streaming_kind.map(|kind| QueuedMessage {
-            input: QueuedInput {
-                id: uuid::Uuid::new_v4(),
-                kind,
-                content: message.into(),
-            },
+            input: QueuedInput { id: uuid::Uuid::new_v4(), kind, content: message.into() },
             images: Vec::new(),
         });
-        return Worker::control(
-            worker,
-            args,
-            json!({
-                "type": "active_input_command", "content": message, "fallback": fallback, "id": request.get("id"),
-            }),
-        );
+        return Worker::control(worker, args, json!({
+            "type": "active_input_command", "content": message, "fallback": fallback, "id": request.get("id"),
+        }));
     }
-    let queue_kind =
-        match name {
-            "steer" => Some(InputKind::Steer),
-            "follow_up" => Some(InputKind::FollowUp),
-            _ if active => Some(streaming_kind.ok_or_else(|| {
-                Error::Config("streamingBehavior is required while running".into())
-            })?),
-            _ => None,
-        };
+    let queue_kind = match name {
+        "steer" => Some(InputKind::Steer),
+        "follow_up" => Some(InputKind::FollowUp),
+        _ if active => Some(streaming_kind.ok_or_else(|| Error::Config(
+            "streamingBehavior is required while running".into(),
+        ))?),
+        _ => None,
+    };
     if let Some(kind) = queue_kind {
         let queued = QueuedMessage {
             input: QueuedInput {
