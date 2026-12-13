@@ -10899,6 +10899,8 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
         .and_then(|attempt| u32::try_from(attempt).ok())
         .filter(|attempt| *attempt > 0)
         .or_else(|| {
+            // The saved preflight plan follows pre-start compaction and
+            // precedes the response loop, which has its own retry count.
             let mut preceding =
                 branch[..index]
                     .iter()
@@ -10910,6 +10912,10 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
                         }
                         Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => {
                             false
+                        }
+                        Event::SourceEntry { ref format, .. } => {
+                            record.run_id != Some(run_id)
+                                || format != crate::before_agent_start::PLAN_FORMAT
                         }
                         _ => true,
                     });
@@ -12421,15 +12427,15 @@ mod tree_tests {
     }
 
     #[test]
-    fn legacy_retry_after_threshold_skip_requires_countable_prior_failures() {
-        let fail_request = |session: &mut Session, partial: &str, summary: bool| {
+    fn legacy_retry_requires_countable_prior_response_failures() {
+        let request = |session: &mut Session| {
             let request_id = Uuid::new_v4();
             session
                 .append(Event::ModelRequested {
                     model: "fixture".into(),
                     messages: 1,
                     tools: 0,
-                    max_output_tokens: if summary { 32 } else { 64 },
+                    max_output_tokens: 64,
                     request_id: Some(request_id),
                     context_head: Some(session.head()),
                     context_sha256: None,
@@ -12438,6 +12444,10 @@ mod tree_tests {
                     tool_decision: None,
                 })
                 .unwrap();
+            request_id
+        };
+        let fail_request = |session: &mut Session, partial: &str, summary: bool| {
+            let request_id = request(session);
             if !summary && !partial.is_empty() {
                 session
                     .append(Event::SourceEntry {
@@ -12471,12 +12481,20 @@ mod tree_tests {
                 .unwrap();
         };
 
-        for (legacy, first_partial, expected) in [
-            (true, "", None),
-            (true, "first partial response", Some(2)),
-            (false, "", Some(2)),
+        for (prestart, legacy, prior_response, expected) in [
+            (false, true, Some(""), None),
+            (false, true, Some("first partial response"), Some(2)),
+            (false, false, Some(""), Some(2)),
+            (true, true, None, Some(1)),
+            (true, true, Some(""), None),
         ] {
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let retain_from = prestart.then(|| {
+                seed_compaction_history(&mut session);
+                let first_kept = session.head() + 1;
+                seed_compaction_history(&mut session);
+                first_kept
+            });
             let run_id = Uuid::new_v4();
             session.set_run_id(Some(run_id));
             session
@@ -12485,6 +12503,46 @@ mod tree_tests {
                     initial: Some("question".into()),
                 })
                 .unwrap();
+            if let Some(retain_from) = retain_from {
+                // The old writer finished both summary attempts before
+                // saving the plan and accepting the initial text input.
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::before_agent_start::COMPACTION_FORMAT.into(),
+                        entry: serde_json::Value::Null,
+                    })
+                    .unwrap();
+                fail_request(&mut session, "", true);
+                let request_id = request(&mut session);
+                session
+                    .append(Event::ModelFinished {
+                        request_id,
+                        metadata: ModelMetadata::default(),
+                        usage: UsageReport::Estimated { output_tokens: 64 },
+                        failure: None,
+                        partial: "summary".into(),
+                        reply: None,
+                    })
+                    .unwrap();
+                session
+                    .append(Event::Compacted {
+                        summary: "summary".into(),
+                        system_prompt: None,
+                        retain_from: Some(retain_from),
+                        tokens_before: Some(32),
+                        states: ExtensionStates::new(),
+                        usage: None,
+                        usage_metadata: None,
+                    })
+                    .unwrap();
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::before_agent_start::PLAN_FORMAT.into(),
+                        entry: serde_json::to_value(crate::before_agent_start::Plan::default())
+                            .unwrap(),
+                    })
+                    .unwrap();
+            }
             session
                 .append(Event::User {
                     content: "question".into(),
@@ -12492,23 +12550,27 @@ mod tree_tests {
                 })
                 .unwrap();
 
-            let first = fail_request(&mut session, first_partial, false);
-            if !legacy || !first_partial.is_empty() {
-                schedule(&mut session, first, (!legacy).then_some(1));
+            if let Some(partial) = prior_response {
+                let first = fail_request(&mut session, partial, false);
+                if !legacy || !partial.is_empty() {
+                    schedule(&mut session, first, (!legacy).then_some(1));
+                }
             }
-            let second = fail_request(&mut session, "partial response", false);
-            schedule(&mut session, second, (!legacy).then_some(2));
-            let summary = fail_request(&mut session, "partial summary", true);
-            let mut entry = serde_json::json!({"route": null});
-            if !legacy {
-                entry["summaryRequestIds"] = serde_json::json!([summary]);
+            let last = fail_request(&mut session, "partial response", false);
+            schedule(&mut session, last, (!legacy).then_some(2));
+            if !prestart {
+                let summary = fail_request(&mut session, "partial summary", true);
+                let mut entry = serde_json::json!({"route": null});
+                if !legacy {
+                    entry["summaryRequestIds"] = serde_json::json!([summary]);
+                }
+                session
+                    .append(Event::SourceEntry {
+                        format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
+                        entry,
+                    })
+                    .unwrap();
             }
-            session
-                .append(Event::SourceEntry {
-                    format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
-                    entry,
-                })
-                .unwrap();
 
             let journal = Session::from_records(session.records().to_vec()).unwrap();
             assert_eq!(
@@ -12517,8 +12579,8 @@ mod tree_tests {
                     retry.request_id,
                     retry.attempt
                 )),
-                expected.map(|attempt| (run_id, second, attempt)),
-                "legacy={legacy}, first partial={first_partial:?}"
+                expected.map(|attempt| (run_id, last, attempt)),
+                "prestart={prestart}, legacy={legacy}, prior response={prior_response:?}"
             );
         }
     }
