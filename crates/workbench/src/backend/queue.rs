@@ -56,6 +56,11 @@ impl Processor {
                     images,
                 };
                 let result = async {
+                    if message.images.is_empty()
+                        && self.active_input_command(&message.input.content).await?
+                    {
+                        return Ok(());
+                    }
                     if let Some(message) = self.prepare(message, InputSource::Interactive).await? {
                         self.inputs
                             .try_send(message.into())
@@ -78,6 +83,22 @@ impl Processor {
                 Ok(None) => control_response(&command, id, Ok(json!({"disposition":"handled"}))),
                 Err(error) => control_response(&command, id, Err(error)),
             },
+            Request::ActiveInputCommand { content, fallback, id } => {
+                match self.active_input_command(&content).await {
+                    Ok(true) => control_response("prompt", id, Ok(json!({"disposition":"handled"}))),
+                    Ok(false) => match fallback {
+                        Some(message) => match self.prepare(message, InputSource::Rpc).await {
+                            Ok(Some(message)) => self.queue_rpc(message, "prompt".into(), id),
+                            Ok(None) => control_response("prompt", id, Ok(json!({"disposition":"handled"}))),
+                            Err(error) => control_response("prompt", id, Err(error)),
+                        },
+                        None => control_response("prompt", id, Err(Error::Config(
+                            "streamingBehavior is required while running".into(),
+                        ))),
+                    },
+                    Err(error) => control_response("prompt", id, Err(error)),
+                }
+            }
             Request::ClearQueue { id } => self.clear(id),
             Request::SetSessionName { name, id } => self.rename(name, id),
             Request::SetSessionLabel { target, label, id } => self.set_label(target, label, id),
@@ -94,6 +115,69 @@ impl Processor {
             }
             _ => unreachable!("only queue requests are routed to this task"),
         }
+    }
+
+    async fn active_input_command(&self, content: &str) -> Result<bool> {
+        if !content.starts_with('/') || !self.registry.has_active_input_commands() {
+            return Ok(false);
+        }
+        let (generation, cancellation) = {
+            let state = self.active.lock().expect("worker control");
+            let Some(cancellation) = state.token.as_ref().filter(|_| state.agent_active) else {
+                return Ok(false);
+            };
+            (state.operation_generation, cancellation.clone())
+        };
+        let records = self.snapshot.lock().expect("session snapshot").records.clone();
+        let states = Session::from_records(records)?.extension_states();
+        let registry = self.registry.clone();
+        let command_states = states.clone();
+        let content = content.to_owned();
+        let command = tokio::task::spawn_blocking(move || registry.active_input_command(&content, &command_states));
+        let events = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+            result = tokio::time::timeout(self.lifecycle_timeout, command) => result
+                .map_err(|_| Error::Config("active input command timed out".into()))?
+                .map_err(|error| Error::Config(format!("active input command failed: {error}")))??,
+        };
+        let Some(events) = events else {
+            return Ok(false);
+        };
+        let mut submissions = Vec::with_capacity(events.len());
+        for event in events {
+            let kind = event.streaming_behavior.expect("active command delivery");
+            let prepared = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
+                    .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
+            };
+            if let Some(input) = prepared {
+                let message = QueuedMessage {
+                    input: QueuedInput { id: Uuid::new_v4(), kind, content: input.text },
+                    images: input.images,
+                };
+                message.validate()?;
+                submissions.push(message);
+            }
+        }
+        let replies = {
+            let state = self.active.lock().expect("worker control");
+            if !state.agent_active || state.operation_generation != generation || cancellation.is_cancelled() {
+                return Err(Error::Config("the active run finished before the extension command submitted input".into()));
+            }
+            let permits = self.inputs.try_reserve_many(submissions.len()).map_err(|_| queue_full())?;
+            permits.zip(submissions).map(|(permit, message)| {
+                let (reply, response) = oneshot::channel();
+                permit.send(AgentInput::EnqueueAndContinue { message, reply });
+                response
+            }).collect::<Vec<_>>()
+        };
+        for reply in replies {
+            reply.await.map_err(|_| Error::Config("user message acknowledgement was lost".into()))??;
+        }
+        Ok(true)
     }
 
     async fn prepare(
@@ -368,6 +452,7 @@ pub(super) fn reject(request: Request) {
         Request::QueueInput { command, id, .. } => {
             control_response(&command, id, Err(queue_full()))
         }
+        Request::ActiveInputCommand { id, .. } => control_response("prompt", id, Err(queue_full())),
         Request::ClearQueue { id } => control_response("clear_queue", id, Err(queue_full())),
         Request::SetSessionName { id, .. } => {
             control_response("set_session_name", id, Err(queue_full()))

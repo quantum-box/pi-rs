@@ -230,6 +230,184 @@ fn progress_session(release: Option<Arc<Notify>>, nested: bool) -> AgentSession 
     .unwrap()
 }
 
+#[test]
+fn registry_queries_keep_independent_event_opt_ins_separate() {
+    struct Independent;
+    impl Extension for Independent {
+        fn id(&self) -> &str {
+            "independent"
+        }
+
+        fn handles_mcp_servers_change(&self) -> bool {
+            true
+        }
+
+        fn handles_cache_warming(&self) -> bool {
+            true
+        }
+
+        fn handles_turn_end_boundary(&self) -> bool {
+            true
+        }
+
+        fn handles_custom_message_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_session_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_model_selection(&self) -> bool {
+            true
+        }
+
+        fn handles_tool_execution_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_tool_execution_updates(&self) -> bool {
+            true
+        }
+    }
+
+    let mut registry = Registry::default();
+    assert!(!registry.has_extension_handlers("mcp_servers_change"));
+    assert!(!registry.has_extension_handlers("cache_warming_decision"));
+    registry.register(Arc::new(Independent)).unwrap();
+    assert_eq!(
+        registry.has_extension_handlers("cache_warming_decision"),
+        registry.has_cache_warming_hooks()
+    );
+    for event in [
+        "mcp_servers_change",
+        "cache_warming_decision",
+        "turn_end",
+        "message_start",
+        "message_end",
+    ] {
+        assert!(registry.has_extension_handlers(event), "{event}");
+    }
+    // No general lifecycle opt-in, and custom messages have no deltas.
+    for event in [
+        "agent_start",
+        "turn_start",
+        "message_update",
+        "session_start",
+        "model_select",
+        "thinking_level_select",
+        "tool_execution_start",
+        "tool_execution_update",
+        "tool_execution_end",
+    ] {
+        assert!(!registry.has_extension_handlers(event), "{event}");
+    }
+    assert_eq!(
+        registry.has_extension_handlers("session_start"),
+        registry.has_session_lifecycle_hooks()
+    );
+    assert_eq!(
+        registry.has_extension_handlers("model_select"),
+        registry.has_model_selection_hooks()
+    );
+}
+
+struct ToolLifecycle {
+    id: &'static str,
+    boundaries: bool,
+    updates: bool,
+    observed: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl Extension for ToolLifecycle {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_tool_execution_lifecycle(&self) -> bool {
+        self.boundaries
+    }
+
+    fn handles_tool_execution_updates(&self) -> bool {
+        self.updates
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &pi_rs_core::LifecycleEvent,
+        _: Option<&ExtensionState>,
+    ) -> pi_rs_core::ExtensionResult<()> {
+        if event.kind().starts_with("tool_execution_") {
+            self.observed.lock().unwrap().push(event.kind());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn handler_queries_follow_actual_tool_events_and_reload() {
+    let listener = |id, boundaries, updates| {
+        Arc::new(ToolLifecycle {
+            id,
+            boundaries,
+            updates,
+            observed: Default::default(),
+        })
+    };
+    let mut session = progress_session(None, false);
+    assert!(!session.has_extension_handlers("tool_execution_start"));
+    assert!(!session.has_extension_handlers("tool_execution_update"));
+    let _host_receiver = session.subscribe_tool_progress();
+    assert!(!session.has_extension_handlers("tool_execution_update"));
+    let edges = listener("edges", true, false);
+    let updates_only = listener("updates-only", false, true);
+    session.register_extension(edges.clone()).unwrap();
+    session.register_extension(updates_only.clone()).unwrap();
+    assert!(session.has_extension_handlers("tool_execution_start"));
+    assert!(session.has_extension_handlers("tool_execution_end"));
+    assert!(!session.has_extension_handlers("tool_execution_update"));
+    assert!(!session.has_extension_handlers("Tool_execution_start"));
+    assert!(!session.has_extension_handlers("tool_execution_end "));
+    assert!(!session.has_extension_handlers("unknown_event"));
+    assert!(edges.observed.lock().unwrap().is_empty());
+
+    session.prompt("one").await.unwrap();
+    assert_eq!(
+        *edges.observed.lock().unwrap(),
+        ["tool_execution_start", "tool_execution_end"]
+    );
+    assert!(updates_only.observed.lock().unwrap().is_empty());
+
+    let all = listener("all", true, true);
+    session.register_extension(all.clone()).unwrap();
+    assert!(session.has_extension_handlers("tool_execution_update"));
+    assert!(all.observed.lock().unwrap().is_empty());
+    session.prompt("two").await.unwrap();
+    assert_eq!(
+        *all.observed.lock().unwrap(),
+        [
+            "tool_execution_start",
+            "tool_execution_update",
+            "tool_execution_end"
+        ]
+    );
+    session
+        .reload(&RegistryUpdate {
+            registry: Registry::default(),
+            system_prompt: None,
+        })
+        .await
+        .unwrap();
+    assert!(!session.has_extension_handlers("tool_execution_start"));
+    assert!(!session.has_extension_handlers("tool_execution_update"));
+    assert!(!session.has_extension_handlers("tool_execution_end"));
+}
+
 #[tokio::test]
 async fn progress_before_finish() {
     let release = Arc::new(Notify::new());
@@ -324,6 +502,30 @@ async fn thinking_change_preserves_progress_results_and_assistant_reply() {
 }
 
 #[tokio::test]
+async fn buffered_progress_distinguishes_reused_call_ids_without_regular_subscribers() {
+    let mut session = progress_session(None, false);
+    let mut progress = session.subscribe_tool_progress();
+    for prompt in ["first", "second"] {
+        assert_eq!(session.prompt(prompt).await.unwrap(), "done");
+    }
+    // Read only after both results have committed, as a delayed renderer would.
+    let first = progress.try_recv().unwrap();
+    let second = progress.try_recv().unwrap();
+    assert_eq!(first.tool_call_id, second.tool_call_id);
+    assert_ne!(first.operation_id, second.operation_id);
+    let journal = session.journal().unwrap();
+    let finished: Vec<_> = journal
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::ToolFinished { operation_id, .. } => Some(*operation_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, [first.operation_id, second.operation_id]);
+}
+
+#[tokio::test]
 async fn nested_progress_in_triggered_run() {
     let release = Arc::new(Notify::new());
     let mut session = progress_session(Some(release.clone()), true);
@@ -345,13 +547,21 @@ async fn nested_progress_in_triggered_run() {
         assert_eq!(update.args, json!({"value":9}));
         assert_eq!(update.partial_result["details"], json!({"step":1}));
         release.notify_one();
+        update
     };
-    let (queued, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (queued, update) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(control.follow_up("trigger a turn"), read)
     })
     .await
     .unwrap();
     queued.unwrap();
+    let journal = session.journal().unwrap();
+    assert!(journal.records().iter().any(|record| matches!(
+        &record.event, Event::ToolPlanned { invocation, parent_operation }
+            if invocation.call.id == update.tool_call_id
+                && invocation.operation_id == update.operation_id
+                && *parent_operation != update.operation_id
+    )));
     assert_eq!(
         progress.try_recv().unwrap_err(),
         broadcast::error::TryRecvError::Empty

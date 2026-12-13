@@ -265,6 +265,10 @@ pub enum ExtensionCommandAction {
     TriggerMessage {
         message: CustomMessage,
     },
+    /// Submit an idle command's input as a user prompt.
+    SendUserMessage {
+        message: crate::ExtensionUserMessage,
+    },
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -606,6 +610,18 @@ pub trait ToolHost: Send + Sync {
         _delivery: CustomMessageDelivery,
     ) -> ExtensionResult<()> {
         Err("custom message delivery is unavailable".into())
+    }
+    /// Whether this host can submit user input during the current run.
+    fn supports_user_messages(&self) -> bool {
+        false
+    }
+    /// Submit text and images as user input at the selected queue boundary.
+    /// The delivery mode is required during a run.
+    async fn send_user_message(
+        &self,
+        _message: crate::ExtensionUserMessage,
+    ) -> ExtensionResult<()> {
+        Err("user message delivery is unavailable".into())
     }
     /// Whether this callback can persist non-message custom entries.
     fn supports_custom_entries(&self) -> bool {
@@ -1537,6 +1553,12 @@ pub trait Extension: Send + Sync {
 
     /// Opt in to returning ordered entries and messages from commands.
     fn supports_command_effects(&self) -> bool {
+        false
+    }
+
+    /// Whether this command can be invoked while an agent run owns the session.
+    /// While active it may only return user input effects with explicit delivery.
+    fn command_accepts_active_input(&self, _name: &str) -> bool {
         false
     }
 
@@ -3361,6 +3383,46 @@ impl Registry {
         Ok(cancelled)
     }
 
+    /// Does an extension opt into this exact Pi event name?
+    ///
+    /// This checks declared capabilities without delivering the event. Unknown
+    /// names and legacy methods without an opt-in flag (such as `context`
+    /// and `before_request`) are not advertised. A false result must not be
+    /// used to skip policy or context hooks.
+    pub fn has_extension_handlers(&self, event_type: &str) -> bool {
+        self.extensions.iter().any(|item| {
+            let extension = item.as_ref();
+            match event_type {
+                "input" => extension.handles_input(),
+                "before_agent_start" => extension.handles_before_agent_start(),
+                "user_bash" => {
+                    extension.handles_user_bash() || extension.handles_user_bash_operations()
+                }
+                "resources_discover" => extension.handles_resource_discovery(),
+                "session_before_switch" | "session_before_fork" => {
+                    extension.handles_session_transitions()
+                }
+                "session_before_tree" => extension.handles_tree_navigation(),
+                "session_before_compact" => extension.handles_before_summary_compaction(),
+                "context_with_system" => extension.handles_context_with_system(),
+                "cache_warming_decision" => extension.handles_cache_warming(),
+                "before_provider_headers" => extension.handles_before_provider_headers(),
+                "after_provider_response" => extension.handles_after_provider_response(),
+                "provider_stream_event" => extension.handles_provider_stream_event(),
+                "agent_before_settle" => extension.handles_agent_before_settle(),
+                "turn_end" if extension.handles_turn_end_boundary() => true,
+                "message_start" | "message_end" => {
+                    extension.handles_message_lifecycle()
+                        || extension.handles_custom_message_lifecycle()
+                }
+                "message_update" => extension.handles_message_lifecycle(),
+                "tool_call" => extension.handles_tool_call(),
+                "tool_result" => extension.handles_tool_result(),
+                _ => crate::lifecycle::handles_event(extension, event_type),
+            }
+        })
+    }
+
     pub fn has_session_lifecycle_hooks(&self) -> bool {
         self.extensions
             .iter()
@@ -3561,6 +3623,67 @@ impl Registry {
             Some(refresher) => refresher.refresh_for_dispatch(self).await,
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn resolve_extension_command<'a>(
+        &self,
+        input: &'a str,
+    ) -> Option<(RegisteredCommand, &'a str)> {
+        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let name = name.strip_prefix('/')?;
+        let command = self
+            .registered_commands()
+            .into_iter()
+            .find(|command| command.invocation_name == name)?;
+        Some((command, arguments.trim_start()))
+    }
+
+    /// Whether the host needs to process active user input commands off its input reader.
+    pub fn has_active_input_commands(&self) -> bool {
+        self.extensions.iter().any(|extension| {
+            extension
+                .command_names()
+                .into_iter()
+                .any(|name| extension.command_accepts_active_input(name))
+        })
+    }
+
+    /// Dispatch an opted-in user input command against a snapshot of branch state.
+    /// The caller submits the resulting inputs through the session owner.
+    pub fn active_input_command(
+        &self,
+        input: &str,
+        states: &ExtensionStates,
+    ) -> crate::Result<Option<Vec<InputEvent>>> {
+        let Some((command, arguments)) = self.resolve_extension_command(input) else {
+            return Ok(None);
+        };
+        let Some(extension) = self.extensions.iter().find(|extension| {
+            extension.id() == command.extension_id
+                && extension.command_accepts_active_input(&command.name)
+        }) else {
+            return Ok(None);
+        };
+        let effects = hook(
+            extension.as_ref(),
+            extension.command_effects(&command.name, arguments, states.get(&command.extension_id)),
+        )?;
+        if effects.state.is_some() {
+            return Err(Error::Config(
+                "active input commands cannot update extension state".into(),
+            ));
+        }
+        effects
+            .actions
+            .into_iter()
+            .map(|action| match action {
+                ExtensionCommandAction::SendUserMessage { message } => message.into_input(true),
+                _ => Err(Error::Config(
+                    "active input commands can only submit user messages".into(),
+                )),
+            })
+            .collect::<crate::Result<_>>()
+            .map(Some)
     }
 
     /// Resolve command collisions in extension registration order, as Pi does.
