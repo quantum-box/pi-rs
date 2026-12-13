@@ -5971,11 +5971,12 @@ fn check_terminal_extension_images(switch_model: bool) {
         let journal = root.path().join("session.jsonl");
         let home = root.path().join("home");
         std::fs::create_dir(&home).unwrap();
+        // Leave room for the default auto-compaction reserve before image delivery.
         std::fs::write(
             home.join("models.json"),
             br#"{"providers":{"ollama":{"models":[
-                {"id":"fixture","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":16}}}},
-                {"id":"wide","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":24}}}}
+                {"id":"fixture","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":16}}}},
+                {"id":"wide","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":24}}}}
             ]}}}"#,
         )
         .unwrap();
