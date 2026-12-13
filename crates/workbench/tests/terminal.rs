@@ -14671,9 +14671,11 @@ fn large_edit_preview_matches_the_full_execution_diff() {
                     "--terminal-managed-worker",
                     "--stdin-control",
                     "--trace",
-                    "--no-session",
-                    "--extension",
+                    "--session",
                 ])
+                // The internal worker receives the session path from its host.
+                .arg(root.path().join("session.jsonl"))
+                .arg("--extension")
                 .arg(extension)
                 .arg("serve")
                 .stdin(Stdio::piped())
