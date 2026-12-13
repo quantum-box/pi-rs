@@ -4351,7 +4351,9 @@ applies to its package availability check. The native check compares the
 cached commit with the declared remote's `HEAD`, matching native installs.
 It uses the user and trusted project settings after the startup trust decision.
 Project package deltas follow resource resolution to the first usable matching
-user checkout. The check honors offline mode and skips transient, local, Cargo,
+user checkout, even if that checkout is pinned. The notification checks
+the cached manifest without scanning the package's resource directories.
+The check honors offline mode and skips transient, local, Cargo,
 pinned and invalid cache entries. Git probes use a ten-second
 overall deadline, at most four concurrent checks, and non-interactive Git and
 SSH. They require a matching cached origin and use the declared transport

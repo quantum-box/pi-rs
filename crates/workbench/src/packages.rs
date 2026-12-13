@@ -1028,13 +1028,20 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             .filter(|entry| entry.transient)
             .collect());
     }
-    configured_resource_declarations(args, &index()?, &args.extensions)
+    let cached = index()?;
+    configured_resource_declarations(args, &args.extensions, |source| {
+        cached
+            .get(&key(source))
+            .and_then(|value| serde_json::from_value::<Installed>(value.clone()).ok())
+            .and_then(revalidate_cached_package)
+            .is_some()
+    })
 }
 
 fn configured_resource_declarations(
     args: &Cli,
-    cached: &serde_json::Map<String, Value>,
     extensions: &[String],
+    available: impl Fn(&str) -> bool,
 ) -> Result<Vec<Declaration>> {
     let agent = config::agent_dir();
     let project = args.workspace.join(".pi");
@@ -1089,15 +1096,10 @@ fn configured_resource_declarations(
             let first = users
                 .iter()
                 .find(|user| source_identity(&user.source) == identity);
-            let available = users.iter().find(|user| {
-                source_identity(&user.source) == identity
-                    && cached
-                        .get(&key(&user.source))
-                        .and_then(|value| serde_json::from_value::<Installed>(value.clone()).ok())
-                        .and_then(revalidate_cached_package)
-                        .is_some()
+            let installed = users.iter().find(|user| {
+                source_identity(&user.source) == identity && available(&user.source)
             });
-            if let Some(user) = available.or(first) {
+            if let Some(user) = installed.or(first) {
                 entry.source = user.source.clone();
             }
         }
@@ -1933,8 +1935,7 @@ mod tests {
         assert_eq!(launch.len(), 1);
         assert!(launch[0].transient);
         assert_eq!(launch[0].source, args.extensions[0]);
-        let updates =
-            configured_resource_declarations(&args, &serde_json::Map::new(), &[]).unwrap();
+        let updates = configured_resource_declarations(&args, &[], |_| false).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].source, source);
         assert!(!updates[0].transient);

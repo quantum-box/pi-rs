@@ -105,19 +105,46 @@ fn candidates(
     let Ok(installed) = index() else {
         return Vec::new();
     };
+    installed_candidates(args, &cache, &installed, cancel, deadline)
+}
+
+fn installed_candidates(
+    args: &Cli,
+    cache: &Path,
+    installed: &serde_json::Map<String, serde_json::Value>,
+    cancel: &CancellationToken,
+    deadline: std::time::Instant,
+) -> Vec<Candidate> {
+    // The check only needs a valid checkout and its manifest. Loading all
+    // resources again would walk the entire package tree during shutdown.
+    let active = || !cancel.is_cancelled() && std::time::Instant::now() < deadline;
+    let available = |source: &str| {
+        if !active() || !source.starts_with("git:") {
+            return false;
+        }
+        let Some(value) = installed.get(&key(source)) else {
+            return false;
+        };
+        let Some(root) = value["root"].as_str().map(Path::new) else {
+            return false;
+        };
+        value["source"] == source
+            && root.is_dir()
+            && super::local_startup_manifest(root)
+                .is_ok_and(|(manifest, _)| super::manifest_pi(&manifest).is_ok())
+    };
     // Temporary -e sources do not shadow configured packages in the notice.
-    let Ok(declarations) = configured_resource_declarations(args, &installed, &[]) else {
+    let Ok(declarations) = configured_resource_declarations(args, &[], available) else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
     declarations
         .into_iter()
-        .take_while(|_| !cancel.is_cancelled() && std::time::Instant::now() < deadline)
-        .filter_map(|entry| {
-            let candidate = candidate(&entry.source, &cache, &installed)?;
-            seen.insert(source_identity(&entry.source))
-                .then_some(candidate)
-        })
+        .take_while(|_| active())
+        // The first selected checkout wins even when it is pinned. A later
+        // user declaration cannot turn that pin into an update candidate.
+        .filter(|entry| seen.insert(source_identity(&entry.source)))
+        .filter_map(|entry| candidate(&entry.source, cache, installed))
         .collect()
 }
 
@@ -356,4 +383,63 @@ fn git(directory: &Path) -> Command {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_ALLOW_PROTOCOL", "");
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use serde_json::json;
+
+    #[test]
+    fn package_update_notice_respects_the_first_usable_project_delta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = dunce::canonicalize(tmp.path()).unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.trusted = true;
+        args.workspace = cache.join("project");
+        let source = "git:https://example.invalid/team/repo.git";
+        let pin = format!("{source}#v1");
+        args.settings = serde_json::from_value(json!({
+            "value": {},
+            "resource_layers": [
+                [config::agent_dir(), {"packages": [pin, source]}],
+                [args.workspace.join(".pi"), {"packages": [
+                    {"source": format!("{source}#project"), "autoload": false}
+                ]}]
+            ],
+            "diagnostics": [],
+            "live_auto_retry": null,
+            "live_auto_compaction": null
+        }))
+        .unwrap();
+
+        let mut index = serde_json::Map::new();
+        for name in [pin.as_str(), source] {
+            let root = cache.join(key(name)).join("install-fixture/source");
+            let git = root.join(".git");
+            std::fs::create_dir_all(git.join("objects")).unwrap();
+            std::fs::write(git.join("config"), "").unwrap();
+            std::fs::write(git.join("HEAD"), "").unwrap();
+            std::fs::write(root.join("pi-package.json"), "{}").unwrap();
+            index.insert(
+                key(name),
+                json!({"source": name, "root": root, "resources": {}}),
+            );
+        }
+        let cancel = CancellationToken::new();
+        let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
+        let select = |deadline| installed_candidates(&args, &cache, &index, &cancel, deadline);
+        assert!(
+            select(deadline).is_empty(),
+            "the selected checkout is pinned"
+        );
+        std::fs::rename(cache.join(key(&pin)), cache.join("old-pin")).unwrap();
+        let selected = select(deadline);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "example.invalid/team/repo");
+        assert!(select(std::time::Instant::now()).is_empty());
+        cancel.cancel();
+        assert!(select(deadline).is_empty());
+    }
 }
