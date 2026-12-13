@@ -1084,12 +1084,7 @@ fn update_object_using_lock(
     } else {
         path.with_extension("lock")
     };
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
+    let lock = open_json_writer_lock(&lock_path)?;
     if block_on_lock {
         lock.lock()?;
     } else {
@@ -1109,6 +1104,21 @@ fn update_object_using_lock(
     }
     write_json_with_guard(path, &value, shared)?;
     Ok(true)
+}
+
+pub(super) fn lock_json_writer(lock_path: &Path) -> Result<std::fs::File> {
+    let lock = open_json_writer_lock(lock_path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn open_json_writer_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
 }
 
 pub(super) async fn update_auth_object(

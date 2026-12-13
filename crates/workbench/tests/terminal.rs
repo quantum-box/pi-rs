@@ -1290,6 +1290,91 @@ sys.stdin.read()
     });
 }
 
+fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("keybindings.json"),
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup":true, "theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, sys
+session = '00000000-0000-0000-0000-000000000001'
+pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
+           {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request['type']
+    if command == 'get_state':
+        data = dict(sessionId=session, durablePendingInputs=1, pendingMessageCount=len(pending))
+    elif command == 'get_messages':
+        data = dict(messages=[])
+    elif command == 'durable_get_pending_inputs':
+        data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'clear_queue':
+        assert request['includeContent'] and pending
+        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        pending = []
+    else:
+        raise AssertionError(command)
+    print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Steering: FIRST-QUEUED")
+                    && frame.contains("Follow-up: [1 image] SECOND-QUEUED")
+                    && frame.contains("Ctrl+Q to edit all queued messages")
+            })
+        });
+        master.write_all(b"LATER-DRAFT").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
+        });
+        master.write_all(b"\x11").unwrap();
+        output_until(&mut master, |text| {
+            assert!(
+                !text.contains("\x1b[3J"),
+                "{mode} cleared scrollback on dequeue"
+            );
+            completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                let Some((_, remaining)) = frame.split_once("FIRST-QUEUED") else {
+                    return false;
+                };
+                let Some((_, remaining)) = remaining.split_once("SECOND-QUEUED") else {
+                    return false;
+                };
+                remaining.contains("LATER-DRAFT")
+                    && !frame.contains("Steering:")
+                    && !frame.contains("edit all queued messages")
+            })
+        });
+    }
+}
+
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1527,6 +1612,89 @@ for line in sys.stdin:
             complete
         });
     }
+}
+
+fn durable_compaction_command_and_cancel_preserve_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(&companion, r##"#!/usr/bin/env python3
+import json, os, sys, time
+operation = '00000000-0000-0000-0000-000000000042'
+for line in sys.stdin:
+    r = json.loads(line)
+    with open(os.environ['TEST_REQUEST_LOG'], 'a') as f:
+        f.write(json.dumps(r) + '\n')
+    t = r['type']
+    if t == 'get_state':
+        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':False,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+    elif t == 'get_messages':
+        data = {'messages':[]}
+    elif t == 'durable_compact_with_retry':
+        data = {'operationId':operation}
+    elif t == 'durable_cancel_compaction':
+        data = {'cancelled':True}
+    else:
+        data = None
+    response = {'type':'response','command':t,'success':True,'id':r.get('id'),'data':data}
+    print(json.dumps(response), flush=True)
+    if t == 'durable_compact_with_retry':
+        now = int(time.time() * 1000)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+    if t == 'durable_cancel_compaction':
+        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.path().join("requests");
+    let mut command = Command::new(binary);
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("TEST_REQUEST_LOG", &log)
+        .args(["--durable", "--tui"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"/compact instructions\r").unwrap();
+    output_until(&mut master, |text| text.contains("再試行待ち"));
+    master.write_all(b"unsent draft").unwrap();
+    output_until(&mut master, |text| text.contains("unsent draft"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Compaction cancelled") && text.contains("unsent draft")
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    let requests: Vec<serde_json::Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compact = requests
+        .iter()
+        .find(|r| r["type"] == "durable_compact_with_retry")
+        .unwrap();
+    assert_eq!(compact["customInstructions"], "instructions");
+    let cancel = requests
+        .iter()
+        .find(|r| r["type"] == "durable_cancel_compaction")
+        .unwrap();
+    assert_eq!(
+        cancel["operationId"],
+        "00000000-0000-0000-0000-000000000042"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r["type"] == "abort" || r["type"] == "clear_queue")
+    );
 }
 
 fn durable_empty_snapshot_keeps_overtaking_events() {
@@ -8582,6 +8750,95 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     });
 }
 
+fn llama_idle_model_selection_refreshes_thinking_after_sleep() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/router/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (route, body) in [
+            (
+                "/router/models",
+                r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
+            ),
+            (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"plain"}"#,
+            ),
+            (
+                "/router/models",
+                r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
+            ),
+            (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"enable_thinking"}"#,
+            ),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    result => panic!("expected {route}: {result:?}"),
+                }
+            };
+            prepare_gate(&socket);
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), format!("GET {route} HTTP/1.1"));
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let session_path = root.path().join("session.jsonl");
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("LLAMA_BASE_URL", endpoint)
+            .env("LLAMA_API_KEY", "fixture")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-extensions",
+                "--no-mcp",
+                "--provider",
+                "llama.cpp",
+                "--model",
+                "chat",
+                "--tui-mode",
+                "fullscreen",
+                "--session",
+            ])
+            .arg(&session_path),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/model llama.cpp/chat:high\r").unwrap();
+    output_until(&mut master, |text| text.contains("Model: chat"));
+    let session = pi_rs::Session::open(&session_path).unwrap();
+    assert_eq!(
+        session.model_selection(),
+        Some(("chat".into(), Some("medium".into())))
+    );
+    server.join().unwrap();
+}
+
 fn thinking_model_discovery_can_be_cancelled_while_server_is_slow() {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8761,7 +9018,19 @@ fn save_default_model_persists_provider_and_extends_scope() {
     master.write_all(b"/model\r").unwrap();
     output_until(&mut master, |text| text.contains("Select model"));
     master.write_all(b"ollama/second").unwrap();
-    output_until(&mut master, |text| text.contains("ollama/second"));
+    // The query alone is visible even when the scoped list has no matching row.
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            frame.contains("ollama/second") && frame.contains("No matches")
+        })
+    });
+    master.write_all(b"\t").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("ollama/second") && text.contains("› second [ollama]")
+        })
+    });
     master.write_all(b"\x13").unwrap();
     output_until(&mut master, |text| {
         text.contains("Default model: ollama/second")
@@ -11618,9 +11887,11 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
+        durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_empty_snapshot_keeps_overtaking_events,
+        durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
@@ -11708,6 +11979,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         project_per_model_thinking_preserves_live_edits_and_disk_precedence,
         clearing_per_model_thinking_uses_unqualified_model_fallback,
         delayed_per_model_thinking_callback_preserves_next_selection,
+        llama_idle_model_selection_refreshes_thinking_after_sleep,
         thinking_model_discovery_can_be_cancelled_while_server_is_slow,
         save_default_model_persists_provider_and_extends_scope,
         exit_during_shell_restores_terminal_and_drains_late_key_release,
