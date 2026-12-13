@@ -920,6 +920,7 @@ pub struct DeferredCompactionAuthority {
     conversation: Uuid,
     model: String,
     adapter_id: String,
+    receipt_version_at_issue: u64,
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -938,6 +939,9 @@ const MAX_DEFERRED_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEFERRED_FITTED_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_FITTED_BATCH_BYTES: usize = 16 * 1024 * 1024;
+// Reserve withdrawn submission IDs without keeping their input payload.
+#[cfg(feature = "experimental-compaction-deferred")]
+const WITHDRAWN_DEFERRED_RECEIPT: &[u8] = br#"{"withdrawn":true}"#;
 
 #[cfg(feature = "experimental-compaction-deferred")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -954,6 +958,29 @@ struct DeferredCompactionIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fitted_bytes: Option<usize>,
     ids: Vec<Uuid>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredCompactionIndex {
+    fn matches_foreground(
+        &self,
+        state: &Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+    ) -> bool {
+        self.version == 1
+            && self.conversation == state.id
+            && self.operation == operation
+            && self.model == authority.model
+            && self.provider_adapter.as_deref() == Some(authority.adapter_id.as_str())
+            && self.foreground_bound
+            && self.host_route == FOREGROUND_COMPACTION_ROUTE
+            && !self.ids.is_empty()
+            && self.ids.len() <= MAX_DEFERRED_COMPACTION_INPUTS
+            && self.ids.iter().all(|id| !id.is_nil())
+            && self.ids.iter().copied().collect::<HashSet<_>>().len() == self.ids.len()
+            && self.fitted_bytes.unwrap_or(0) <= MAX_DEFERRED_FITTED_BATCH_BYTES
+    }
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -17842,6 +17869,7 @@ impl Harness {
             conversation: id,
             model: state.config.model,
             adapter_id: adapter.id().to_owned(),
+            receipt_version_at_issue: self.owner.store().put_version()?,
         })
     }
 
@@ -18079,6 +18107,9 @@ impl Harness {
                 .store()
                 .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
             {
+                if existing.value.as_slice() == WITHDRAWN_DEFERRED_RECEIPT {
+                    return Err(Error::Invalid("deferred input was withdrawn".into()));
+                }
                 let previous: StoredDeferredCompactionInput =
                     serde_json::from_slice(&existing.value)?;
                 if previous != record || !index.ids.contains(&input.id) {
@@ -18202,6 +18233,108 @@ impl Harness {
         }
     }
 
+    /// Prepare a selective withdrawal while this operation can still admit inputs.
+    /// The caller fences the conversation version in the same commit as this batch.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn prepare_deferred_compaction_withdrawal(
+        &self,
+        state: &Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+    ) -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error> {
+        if !self.owns_compaction_authority(authority)
+            || state.id != authority.conversation
+            || state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        if submissions.is_empty()
+            || state.abort_requested
+            || state.deferred_input_compaction() != Some(operation)
+        {
+            return Ok((Vec::new(), None));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            let index_key = deferred_index_key(state.id, operation);
+            let Some(entry) = snapshot.get_bounded(&index_key, 16 * 1024)? else {
+                return Ok((Vec::new(), None));
+            };
+            let mut index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+            if !index.matches_foreground(state, authority, operation) {
+                return Err(Error::Invalid(
+                    "invalid foreground compaction inventory".into(),
+                ));
+            }
+
+            let mut withdrawn = Vec::new();
+            let mut checks = Vec::new();
+            let mut mutations = Vec::new();
+            let mut fitted_bytes = index.fitted_bytes.unwrap_or(0);
+            for &id in index.ids.iter().filter(|id| submissions.contains(*id)) {
+                let key = deferred_compaction_key(id);
+                let receipt = snapshot
+                    .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
+                // A reopened foreground host can recover the operation's earlier
+                // inputs. Only receipts added during this host's grant can be dequeued.
+                if receipt.version <= authority.receipt_version_at_issue {
+                    continue;
+                }
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
+                let input = record.receipt();
+                if input.id != id
+                    || input.conversation != state.id
+                    || input.operation != operation
+                    || input.model != index.model
+                    || input.provider_adapter != index.provider_adapter
+                    || input.host_route != index.host_route
+                {
+                    return Err(Error::Invalid("deferred receipt mismatch".into()));
+                }
+                if record.is_fitted() {
+                    fitted_bytes =
+                        fitted_bytes
+                            .checked_sub(receipt.value.len())
+                            .ok_or_else(|| {
+                                Error::Invalid("deferred fitted input index mismatch".into())
+                            })?;
+                }
+                withdrawn.push(id);
+                checks.push(Check {
+                    key: key.clone(),
+                    expected: Expected::Version(receipt.version),
+                });
+                mutations.push(Mutation::Put {
+                    key,
+                    value: WITHDRAWN_DEFERRED_RECEIPT.to_vec(),
+                });
+            }
+            if withdrawn.is_empty() {
+                return Ok((withdrawn, None));
+            }
+            index.ids.retain(|id| !withdrawn.contains(id));
+            checks.push(Check {
+                key: index_key.clone(),
+                expected: Expected::Version(entry.version),
+            });
+            mutations.push(if index.ids.is_empty() {
+                Mutation::Delete { key: index_key }
+            } else {
+                index.fitted_bytes = (fitted_bytes != 0).then_some(fitted_bytes);
+                Mutation::Put {
+                    key: index_key,
+                    value: serde_json::to_vec(&index)?,
+                }
+            });
+            Ok((
+                withdrawn,
+                Some(crate::task_store::OwnedBatch { checks, mutations }),
+            ))
+        })
+    }
+
     // The exact seal, the optional selected queue and Applied are committed
     // in one transaction. Without a live foreground grant the receipts remain detached.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -18212,7 +18345,118 @@ impl Harness {
         version: u64,
     ) -> Result<Option<crate::task_store::OwnedBatch>, Error> {
         let index_key = deferred_index_key(state.id, operation);
-        let Some(entry) = self.owner.store().get_bounded(&index_key, 16 * 1024)? else {
+        // A withdrawal can replace receipt payloads and remove the index.
+        // Read them together, then fence those versions at placement.
+        let pending = self
+            .owner
+            .store()
+            .with_read_snapshot(|snapshot| -> Result<_, Error> {
+                let Some(entry) = snapshot.get_bounded(&index_key, 16 * 1024)? else {
+                    return Ok(None);
+                };
+                if !state
+                    .manual_compactions
+                    .iter()
+                    .any(|op| op.id == operation && op.status.has_deferred_fence())
+                {
+                    return Err(Error::Invalid(
+                        "legacy deferred compaction needs reconciliation".into(),
+                    ));
+                }
+                let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+                if index.version != 1
+                    || index.conversation != state.id
+                    || index.operation != operation
+                    || index.ids.is_empty()
+                    || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+                    || index.ids.iter().any(Uuid::is_nil)
+                    || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+                    || index.model != state.config.model
+                    || index.provider_adapter != state.provider_adapter
+                    || index.host_route.is_empty()
+                    || index.host_route.len() > 1024
+                    || (index.foreground_bound && index.host_route != FOREGROUND_COMPACTION_ROUTE)
+                {
+                    return Err(Error::Invalid("invalid deferred compaction seal".into()));
+                }
+                let activate = index.foreground_bound
+                    && state.active.is_none()
+                    && state.selective_run.is_none()
+                    && state.compaction_return_turns.is_none()
+                    && state.pending_independent_summary.is_none()
+                    && state.pending_resets.is_empty()
+                    && !state
+                        .application_writes
+                        .iter()
+                        .any(|write| !write.placed && !write.withdrawn)
+                    && self.has_compaction_input_authority(state)?;
+                let mut selected = Vec::new();
+                let mut fitted_bytes = 0_usize;
+                let mut checks = vec![Check {
+                    key: index_key.clone(),
+                    expected: Expected::Version(entry.version),
+                }];
+                let mut receipt_versions = Vec::with_capacity(index.ids.len());
+                for id in &index.ids {
+                    if state.submissions.iter().any(|s| s.id == *id)
+                        || state.application_writes.iter().any(|w| w.id == *id)
+                    {
+                        return Err(Error::Invalid(
+                            "deferred ID conflicts with existing work".into(),
+                        ));
+                    }
+                    let key = deferred_compaction_key(*id);
+                    let receipt = snapshot
+                        .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+                        .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
+                    let record: StoredDeferredCompactionInput =
+                        serde_json::from_slice(&receipt.value)?;
+                    let input = record.receipt();
+                    if !record.valid_payload(index.foreground_bound)
+                        || (!record.is_fitted() && receipt.value.len() > MAX_DEFERRED_TEXT_BYTES)
+                        || input.id != *id
+                        || input.conversation != state.id
+                        || input.operation != operation
+                        || input.model != index.model
+                        || input.provider_adapter != index.provider_adapter
+                        || input.host_route != index.host_route
+                    {
+                        return Err(Error::Invalid("deferred receipt mismatch".into()));
+                    }
+                    checks.push(Check {
+                        key,
+                        expected: Expected::Version(receipt.version),
+                    });
+                    receipt_versions.push((*id, receipt.version));
+                    if record.is_fitted() {
+                        fitted_bytes = fitted_bytes.saturating_add(receipt.value.len());
+                        if fitted_bytes > MAX_DEFERRED_FITTED_BATCH_BYTES {
+                            return Err(Error::Invalid(
+                                "deferred fitted input batch is too large".into(),
+                            ));
+                        }
+                    }
+                    if activate {
+                        selected.push(record);
+                    }
+                }
+                if fitted_bytes != index.fitted_bytes.unwrap_or(0) {
+                    return Err(Error::Invalid(
+                        "deferred fitted input index mismatch".into(),
+                    ));
+                }
+                Ok(Some((
+                    index,
+                    entry.version,
+                    activate,
+                    selected,
+                    receipt_versions,
+                    checks,
+                )))
+            })?;
+        let Some((index, index_version, activate, selected, receipt_versions, mut checks)) =
+            pending
+        else {
             return Ok(Some(crate::task_store::OwnedBatch {
                 checks: vec![Check {
                     key: index_key,
@@ -18221,98 +18465,6 @@ impl Harness {
                 mutations: vec![],
             }));
         };
-        if !state
-            .manual_compactions
-            .iter()
-            .any(|op| op.id == operation && op.status.has_deferred_fence())
-        {
-            return Err(Error::Invalid(
-                "legacy deferred compaction needs reconciliation".into(),
-            ));
-        }
-        let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
-        if index.version != 1
-            || index.conversation != state.id
-            || index.operation != operation
-            || index.ids.is_empty()
-            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
-            || index.ids.iter().any(Uuid::is_nil)
-            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
-            || index.model != state.config.model
-            || index.provider_adapter != state.provider_adapter
-            || index.host_route.is_empty()
-            || index.host_route.len() > 1024
-            || (index.foreground_bound && index.host_route != FOREGROUND_COMPACTION_ROUTE)
-        {
-            return Err(Error::Invalid("invalid deferred compaction seal".into()));
-        }
-        let activate = index.foreground_bound
-            && state.active.is_none()
-            && state.selective_run.is_none()
-            && state.compaction_return_turns.is_none()
-            && state.pending_independent_summary.is_none()
-            && state.pending_resets.is_empty()
-            && !state
-                .application_writes
-                .iter()
-                .any(|write| !write.placed && !write.withdrawn)
-            && self.has_compaction_input_authority(state)?;
-        let mut selected = Vec::new();
-        let mut fitted_bytes = 0_usize;
-        let mut checks = vec![Check {
-            key: index_key,
-            expected: Expected::Version(entry.version),
-        }];
-        let mut receipt_versions = Vec::with_capacity(index.ids.len());
-        for id in &index.ids {
-            if state.submissions.iter().any(|s| s.id == *id)
-                || state.application_writes.iter().any(|w| w.id == *id)
-            {
-                return Err(Error::Invalid(
-                    "deferred ID conflicts with existing work".into(),
-                ));
-            }
-            let key = deferred_compaction_key(*id);
-            let receipt = self
-                .owner
-                .store()
-                .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
-                .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
-            let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
-            let input = record.receipt();
-            if !record.valid_payload(index.foreground_bound)
-                || (!record.is_fitted() && receipt.value.len() > MAX_DEFERRED_TEXT_BYTES)
-                || input.id != *id
-                || input.conversation != state.id
-                || input.operation != operation
-                || input.model != index.model
-                || input.provider_adapter != index.provider_adapter
-                || input.host_route != index.host_route
-            {
-                return Err(Error::Invalid("deferred receipt mismatch".into()));
-            }
-            checks.push(Check {
-                key,
-                expected: Expected::Version(receipt.version),
-            });
-            receipt_versions.push((*id, receipt.version));
-            if record.is_fitted() {
-                fitted_bytes = fitted_bytes.saturating_add(receipt.value.len());
-                if fitted_bytes > MAX_DEFERRED_FITTED_BATCH_BYTES {
-                    return Err(Error::Invalid(
-                        "deferred fitted input batch is too large".into(),
-                    ));
-                }
-            }
-            if activate {
-                selected.push(record);
-            }
-        }
-        if fitted_bytes != index.fitted_bytes.unwrap_or(0) {
-            return Err(Error::Invalid(
-                "deferred fitted input index mismatch".into(),
-            ));
-        }
         let activation_block = if activate {
             self.activate_deferred_compaction_batch(state, operation, index.ids, selected)?
         } else {
@@ -18328,7 +18480,7 @@ impl Harness {
             activation_block,
             activated_at_settlement: Some(activate && activation_block.is_none()),
             prior_state_version: version,
-            index_version: entry.version,
+            index_version,
             receipt_versions,
         };
         let key = deferred_seal_key(state.id, operation);
@@ -18556,19 +18708,7 @@ impl Harness {
             return Ok(None);
         };
         let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
-        if index.version != 1
-            || index.conversation != state.id
-            || index.operation != operation
-            || index.model != authority.model
-            || index.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
-            || !index.foreground_bound
-            || index.host_route != FOREGROUND_COMPACTION_ROUTE
-            || index.ids.is_empty()
-            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
-            || index.ids.iter().any(Uuid::is_nil)
-            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
-            || index.fitted_bytes.unwrap_or(0) > MAX_DEFERRED_FITTED_BATCH_BYTES
-        {
+        if !index.matches_foreground(state, authority, operation) {
             return Err(Error::Invalid(
                 "invalid foreground compaction inventory".into(),
             ));
@@ -18947,6 +19087,9 @@ impl Harness {
             else {
                 return Ok(None);
             };
+            if entry.value.as_slice() == WITHDRAWN_DEFERRED_RECEIPT {
+                return Ok(None);
+            }
             let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
             let input = record.receipt();
             if input.id != id {
@@ -19655,14 +19798,31 @@ impl Harness {
     /// Withdraw all queued inputs in one commit and return them in admission order.
     /// Inputs that have already entered a run remain part of that run.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
+        self.clear_input_queue_with(id, true, |_, _| Ok((Vec::new(), None)))
+            .map(|(ordinary, _)| ordinary)
+    }
+
+    fn clear_input_queue_with(
+        &mut self,
+        id: Uuid,
+        include_activated_deferred: bool,
+        prepare_deferred: impl Fn(
+            &Self,
+            &Conversation,
+        )
+            -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
         self.load(id)?;
         let gate = self.owner.conversation_controls().get(id).callback_start;
         let _start_lease = gate.try_enter().ok_or(Error::TaskPublicationBusy)?;
         loop {
             let (mut state, version) = self.load(id)?;
+            let (deferred_ids, deferred_batch) = prepare_deferred(self, &state)?;
             let mut withdrawn = Vec::new();
             for input in &mut state.submissions {
-                if input.status == Status::Queued {
+                if input.status == Status::Queued
+                    && (include_activated_deferred || !input.kind.is_deferred_compaction_input())
+                {
                     let mode = state
                         .input_modes
                         .get(&input.id)
@@ -19679,17 +19839,24 @@ impl Harness {
                     };
                 }
             }
-            if withdrawn.is_empty() {
-                return Ok(withdrawn);
+            if withdrawn.is_empty() && deferred_batch.is_none() {
+                return Ok((withdrawn, deferred_ids));
             }
             #[cfg(feature = "experimental-compaction-deferred")]
             clear_exhausted_selective_run(&mut state);
             let merge = self.merge_admissions;
             self.merge_admissions = false;
-            let result = self.save(&state, Expected::Version(version));
+            let result = self.save_composed_locked(
+                &state,
+                Expected::Version(version),
+                None,
+                &[],
+                &[],
+                deferred_batch.as_ref(),
+            );
             self.merge_admissions = merge;
             match result {
-                Ok(()) => return Ok(withdrawn),
+                Ok(()) => return Ok((withdrawn, deferred_ids)),
                 Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
                 Err(error) => return Err(error),
             }
@@ -29163,6 +29330,26 @@ impl Scheduler {
     /// Withdraw all queued inputs, keeping the currently running input.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness.clear_input_queue(id)
+    }
+
+    /// Clear ordinary queued inputs and selectively withdraw pending compaction
+    /// receipts from this foreground grant in the same commit.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_pending_compaction(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        self.harness
+            .clear_input_queue_with(authority.conversation, false, |harness, state| {
+                harness.prepare_deferred_compaction_withdrawal(
+                    state,
+                    authority,
+                    operation,
+                    submissions,
+                )
+            })
     }
 
     pub fn blocked(&self, id: Uuid) -> Result<Option<(Uuid, String)>, Error> {

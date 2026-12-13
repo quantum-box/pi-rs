@@ -153,7 +153,13 @@ struct DeferredDraft {
     order: u64,
     size: usize,
     acknowledged: bool,
+    follow_up: bool,
     message: pi_rs::QueuedMessage,
+}
+
+struct DeferredDequeue {
+    operation: Uuid,
+    submissions: HashSet<Uuid>,
 }
 
 const DRAFT_SEPARATOR: &str = "\n\n";
@@ -302,6 +308,7 @@ struct Conversation {
     recovered_submissions: HashSet<Uuid>,
     deferred_compaction_operation: Option<Uuid>,
     deferred_drafts: Vec<DeferredDraft>,
+    deferred_dequeues: BTreeMap<Uuid, DeferredDequeue>,
     next_deferred_order: u64,
     deferred_restorations: DeferredRestorations,
     deferred_status_queries: BTreeMap<Uuid, DeferredStatusQuery>,
@@ -510,6 +517,11 @@ impl Conversation {
                     return;
                 }
                 let pending = id.and_then(|id| self.submissions.remove(&id));
+                let dequeue = if event["command"] == "clear_queue" {
+                    id.and_then(|id| self.deferred_dequeues.remove(&id))
+                } else {
+                    None
+                };
                 if event["success"] != true {
                     if event["command"] == "durable_compact_with_retry" {
                         self.compaction_request = None;
@@ -646,11 +658,11 @@ impl Conversation {
                             .as_str()
                             .and_then(|id| Uuid::parse_str(id).ok());
                         self.set_compaction_status(view);
-                        if self.deferred_compaction_capability
-                            && event["data"]["deferredInputAdmission"] == true
-                        {
-                            self.deferred_compaction_operation = self.compaction_operation;
-                        }
+                        self.deferred_compaction_operation = self.compaction_operation.filter(|id| {
+                            !id.is_nil() && event["data"]["deferredInputAdmission"] == true
+                        });
+                        self.deferred_compaction_capability |=
+                            self.deferred_compaction_operation.is_some();
                         if self.compaction_operation.is_none() {
                             view.append("Nothing to compact.");
                         }
@@ -658,7 +670,14 @@ impl Conversation {
                     Some("durable_cancel_compaction") if event["data"]["cancelled"] == false => {
                         view.append("That compaction is no longer active.");
                     }
-                    Some("clear_queue" | "abort") => restore_queue(view, &event["data"]),
+                    Some("clear_queue" | "abort") => {
+                        let data = &event["data"];
+                        let deferred = dequeue.map_or_else(Vec::new, |request| {
+                            self.take_dequeued_drafts(request, &data["deferredCompaction"])
+                        });
+                        restore_queue(view, data, deferred);
+                        self.restore_deferred_drafts(view, Vec::new());
+                    }
                     _ => {}
                 }
             }
@@ -860,6 +879,50 @@ impl Conversation {
             return send(json!({"type":"abort"}));
         }
         send(json!({"type":"abort","restoreQueue":true}))
+    }
+
+    fn dequeue(&mut self, send: impl FnOnce(Value) -> Result<()>) -> Result<()> {
+        let mut request = json!({"type":"clear_queue","includeContent":true});
+        if let Some(operation) = self.deferred_compaction_operation {
+            let id = Uuid::new_v4();
+            let submissions: Vec<_> = self
+                .deferred_drafts
+                .iter()
+                .filter(|draft| draft.operation == operation)
+                .map(|draft| draft.submission)
+                .collect();
+            request["id"] = json!(id);
+            request["deferredCompaction"] =
+                json!({"operationId":operation,"submissionIds":submissions});
+            send(request)?;
+            self.deferred_dequeues.insert(
+                id,
+                DeferredDequeue {
+                    operation,
+                    submissions: submissions.into_iter().collect(),
+                },
+            );
+            Ok(())
+        } else {
+            send(request)
+        }
+    }
+
+    fn take_dequeued_drafts(
+        &mut self,
+        request: DeferredDequeue,
+        data: &Value,
+    ) -> Vec<DeferredDraft> {
+        let Some(ids) = deferred_submission_ids(data).filter(|ids| {
+            data["operationId"] == json!(request.operation) && ids.is_subset(&request.submissions)
+        }) else {
+            return Vec::new();
+        };
+        self.deferred_drafts
+            .extract_if(.., |draft| {
+                draft.operation == request.operation && ids.contains(&draft.submission)
+            })
+            .collect()
     }
 
     fn deferred_acknowledgement(&mut self, view: &mut View, response: &Value) {
@@ -1338,12 +1401,7 @@ impl Conversation {
         {
             return true;
         }
-        let ids = status["submissionIds"].as_array().and_then(|ids| {
-            ids.iter()
-                .map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
-                .collect::<Option<HashSet<_>>>()
-                .filter(|unique| unique.len() == ids.len())
-        });
+        let ids = deferred_submission_ids(status);
         let disposition = status["disposition"].as_str();
         let Some(ids) = ids.filter(|_| {
             status["operationId"] == json!(operation)
@@ -1441,6 +1499,7 @@ impl Conversation {
                 order: self.next_deferred_order,
                 size: encoded.len(),
                 acknowledged: false,
+                follow_up,
                 message: input,
             });
             self.next_deferred_order += 1;
@@ -1449,6 +1508,14 @@ impl Conversation {
         }
         Ok(())
     }
+}
+
+fn deferred_submission_ids(data: &Value) -> Option<HashSet<Uuid>> {
+    let ids = data["submissionIds"].as_array()?;
+    ids.iter()
+        .map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
+        .collect::<Option<HashSet<_>>>()
+        .filter(|unique| unique.len() == ids.len())
 }
 
 fn append_session_reference(view: &mut View) {
@@ -1554,34 +1621,58 @@ fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a V
         .collect()
 }
 
-fn restore_queue(view: &mut View, data: &Value) {
+fn restore_queue(view: &mut View, data: &Value, deferred: Vec<DeferredDraft>) {
     let mut draft = view.draft_message("");
     draft.images.clear();
-    let text = if let Some(inputs) = data["inputs"].as_array() {
+    let mut parts = if let Some(inputs) = data["inputs"].as_array() {
         let inputs = legacy_queue_order(data, inputs).unwrap_or_else(|| {
             let mut inputs: Vec<_> = inputs.iter().collect();
             inputs.sort_by_key(|input| input["inputMode"] == "followUp");
             inputs
         });
-        draft.images = inputs
-            .iter()
-            .flat_map(|input| message_images(input))
-            .collect();
-        inputs.into_iter().map(message_text).collect::<Vec<_>>()
-    } else {
-        [&data["steering"], &data["followUp"]]
+        inputs
             .into_iter()
-            .filter_map(Value::as_array)
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
+            .map(|input| {
+                (
+                    input["inputMode"] == "followUp",
+                    message_text(input),
+                    message_images(input),
+                )
+            })
+            .collect::<Vec<_>>()
+    } else {
+        [("steering", false), ("followUp", true)]
+            .into_iter()
+            .flat_map(|(key, follow_up)| {
+                data[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(move |text| (follow_up, text.to_owned(), Vec::new()))
+            })
             .collect()
     };
-    draft.input.content = text
-        .into_iter()
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    if !deferred.is_empty() {
+        // Scoped replies tag ordinary inputs. Within each mode, they precede
+        // the locally held originals from the compaction queue.
+        parts.extend(deferred.into_iter().map(|draft| {
+            (
+                draft.follow_up,
+                draft.message.input.content,
+                draft.message.images,
+            )
+        }));
+        parts.sort_by_key(|(follow_up, _, _)| *follow_up);
+    }
+    let mut text = Vec::new();
+    for (_, content, images) in parts {
+        draft.images.extend(images);
+        if !content.trim().is_empty() {
+            text.push(content);
+        }
+    }
+    draft.input.content = text.join(DRAFT_SEPARATOR);
     restore_draft(view, draft);
 }
 
@@ -1868,7 +1959,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
-                            worker.send(json!({"type":"clear_queue","includeContent":true}))?
+                            conversation.dequeue(|request| worker.send(request))?;
                         }
                         "app.interrupt" if conversation.busy() => {
                             conversation.interrupt(&mut view, |request| worker.send(request))?;
@@ -2252,6 +2343,7 @@ mod tests {
                 order: 0,
                 size: 100,
                 acknowledged: false,
+                follow_up: false,
                 message,
             }],
             ..Default::default()
@@ -2308,6 +2400,7 @@ mod tests {
             order,
             size: 100,
             acknowledged: false,
+            follow_up: false,
             message: View::default().draft_message(text),
         }
     }
@@ -2824,6 +2917,94 @@ mod tests {
     }
 
     #[test]
+    fn dequeue_restores_only_confirmed_originals_in_queue_order() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "command":"get_state", "success":true,
+            "data":{"isStreaming":true, "durableCompaction":{"version":1}}
+        }));
+        assert!(!c.deferred_compaction_capability);
+        c.event(&mut view, &mut args, json!({"type":"agent_end"}));
+        view.editor.replace("/compact".into());
+        let mut compact = Value::Null;
+        c.submit_compaction(&mut view, &args, |bytes| {
+            compact = serde_json::from_slice(bytes).unwrap();
+            Ok(())
+        }).unwrap();
+        let operation = Uuid::new_v4();
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "command":"durable_compact_with_retry", "id":compact["id"],
+            "success":true, "data":{"operationId":operation, "deferredInputAdmission":true}
+        }));
+
+        let mut submit = |c: &mut Conversation, view: &mut View, text, follow_up, image| {
+            view.editor.replace(text);
+            view.draft_images.push(pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: image,
+            });
+            let mut request = Value::Null;
+            c.submit(view, follow_up, |bytes| {
+                request = serde_json::from_slice(bytes).unwrap();
+                Ok(())
+            }).unwrap();
+            assert_eq!(request["type"], "durable_defer_compaction_input");
+            assert_eq!(request["operationId"], json!(operation));
+            assert_eq!(request["streamingBehavior"], if follow_up { "followUp" } else { "steer" });
+            c.event(view, &mut args, json!({
+                "type":"response", "command":"durable_defer_compaction_input", "id":request["id"],
+                "success":true, "data":{"submissionId":request["submissionId"], "disposition":"deferred"}
+            }));
+            request["submissionId"].clone()
+        };
+        let follow = submit(&mut c, &mut view, "deferred follow-up".into(), true, "Zg==".into());
+        let steer = submit(&mut c, &mut view, "deferred steering".into(), false, "cw==".into());
+        let kept = submit(&mut c, &mut view, "kept deferred".into(), true, "aw==".into());
+        view.editor.replace("unfinished draft".into());
+        let mut clear = Value::Null;
+        c.dequeue(|request| {
+            clear = request;
+            Ok(())
+        }).unwrap();
+        assert_eq!(clear["type"], "clear_queue");
+        assert_eq!(clear["includeContent"], true);
+        assert_eq!(clear["deferredCompaction"], json!({
+            "operationId":operation, "submissionIds":[follow, steer, kept]
+        }));
+        assert_eq!(view.editor.text, "unfinished draft");
+
+        let reply = json!({
+            "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
+            "data":{
+                "inputs":[
+                    {"inputMode":"followUp", "content":[{"type":"text","text":"ordinary follow-up"}]},
+                    {"inputMode":"steer", "content":[{"type":"text","text":"ordinary steering"}]}
+                ],
+                "deferredCompaction":{"operationId":operation, "submissionIds":[follow, steer]}
+            }
+        });
+        c.event(&mut view, &mut args, reply);
+        assert_eq!(c.deferred_drafts.len(), 1);
+        assert_eq!(json!(c.deferred_drafts[0].submission), kept);
+        let restored = "ordinary steering\n\ndeferred steering\n\nordinary follow-up\n\ndeferred follow-up\n\nunfinished draft";
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(
+            view.draft_images.iter().map(|image| image.data.as_str()).collect::<Vec<_>>(),
+            ["cw==", "Zg=="]
+        );
+
+        c.event(&mut view, &mut args, json!({
+            "type":"durable_compaction_end", "operationId":operation, "status":"Applied",
+            "deferredInputs":{"operationId":operation, "submissionIds":[kept], "disposition":"activated"}
+        }));
+        assert!(c.deferred_drafts.is_empty());
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images.len(), 2);
+    }
+
+    #[test]
     fn graph_interrupt_restores_the_queue_in_the_abort_request() {
         let mut view = View::default();
         view.editor.replace("unsent".into());
@@ -2921,7 +3102,7 @@ mod tests {
                 input("same","NA=="), input("same","NQ==")
             ]
         });
-        restore_queue(&mut view, &data);
+        restore_queue(&mut view, &data, Vec::new());
         assert_eq!(view.editor.text, "first\n\nsame\n\nlater\n\nsame\n\ndraft");
         let images = |v: &View| {
             v.draft_images
@@ -2934,7 +3115,7 @@ mod tests {
         // An incomplete match must not discard any original payload.
         data["steering"][2] = json!("unknown");
         let mut view = View::default();
-        restore_queue(&mut view, &data);
+        restore_queue(&mut view, &data, Vec::new());
         assert_eq!(view.editor.text, "later\n\nfirst\n\nsame\n\nsame");
         assert_eq!(images(&view), ["MQ==", "Mg==", "Mw==", "NA==", "NQ=="]);
     }
@@ -3847,6 +4028,7 @@ mod tests {
                 {"inputMode":"steer", "content":[image("aW1hZ2U=")]},
                 {"inputMode":"steer", "content":[{"type":"text","text":"steer"}, image("c3RlZXI=")]}
             ]}),
+            Vec::new(),
         );
         assert_eq!(view.editor.text, "steer\n\nfollow-up\n\ndraft");
         let images: Vec<_> = view

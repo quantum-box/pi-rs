@@ -769,9 +769,7 @@ async fn respond(
                 None => Err("operationId must be a UUID".into()),
             }
         },
-        "clear_queue" => scheduler.clear_input_queue(id)
-            .map(|withdrawn| Some(queue_response(withdrawn, seen, request["includeContent"] == true)))
-            .map_err(|error| error.to_string()),
+        "clear_queue" => clear_queue(scheduler, id, inputs, seen, &request).map(Some),
         "set_steering_mode" | "set_follow_up_mode" => {
             set_queue_mode(scheduler, id, command, &request)
         }
@@ -893,6 +891,41 @@ async fn respond(
         }
     }
     Ok(admitted)
+}
+
+fn clear_queue(
+    scheduler: &mut Scheduler,
+    id: Uuid,
+    _inputs: &RpcInputContext,
+    seen: &mut HashSet<Uuid>,
+    request: &Value,
+) -> Result<Value, String> {
+    let include_content = request["includeContent"] == true;
+    #[cfg(feature = "experimental-compaction-deferred")]
+    if let Some(scope) = request.get("deferredCompaction") {
+        let authority = _inputs.deferred.authority()?;
+        let parse = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .filter(|id| !id.is_nil())
+        };
+        let operation = parse(&scope["operationId"]).ok_or("operationId must be a non-nil UUID")?;
+        let ids = scope["submissionIds"]
+            .as_array()
+            .and_then(|ids| ids.iter().map(parse).collect::<Option<HashSet<_>>>())
+            .ok_or("submissionIds must be an array of non-nil UUIDs")?;
+        let (ordinary, deferred) = scheduler
+            .clear_input_queue_with_pending_compaction(authority, operation, &ids)
+            .map_err(|error| error.to_string())?;
+        let mut response = queue_response(ordinary, seen, include_content);
+        response["deferredCompaction"] = json!({"operationId":operation, "submissionIds":deferred});
+        return Ok(response);
+    }
+    scheduler
+        .clear_input_queue(id)
+        .map(|withdrawn| queue_response(withdrawn, seen, include_content))
+        .map_err(|error| error.to_string())
 }
 
 fn queue_response(
@@ -2043,6 +2076,158 @@ mod compaction_publication_tests {
         let expected: Vec<_> = next_operation.into_iter().map(expected_end).collect();
         assert_eq!(ends, expected);
         assert!(compaction.is_none());
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn clear_queue_withdraws_only_selected_pending_receipts_from_the_foreground_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(ModelStub {
+            pause_deferred: true,
+            ..Default::default()
+        });
+        let mut scheduler = Scheduler::open_paused_with_provider_adapter(
+            dir.path().join("db"),
+            Options {
+                model: model.clone(),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+            model.clone(),
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let mut seen = HashSet::new();
+        for prompt in ["first turn", "second turn"] {
+            seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+            scheduler.wait(id).await.unwrap();
+        }
+        scheduler.select_provider_adapter(id, true).unwrap();
+        let ordinary = scheduler
+            .stage_input(id, "ordinary queue".into(), InputMode::Steer)
+            .unwrap();
+        let prior = scheduler
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        let operation = scheduler
+            .request_foreground_manual_compaction(&prior, 0, None, true)
+            .unwrap()
+            .unwrap();
+
+        // No await until withdrawal has committed, so the scheduled worker
+        // cannot seal the operation on this current-thread test runtime.
+        let earlier = Uuid::new_v4();
+        scheduler
+            .stage_foreground_compaction_input(
+                &prior,
+                operation,
+                earlier,
+                DEFERRED_PROMPT.into(),
+                InputMode::FollowUp,
+            )
+            .unwrap();
+        let authority = scheduler
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        scheduler
+            .arm_foreground_compaction_inputs(authority.clone())
+            .unwrap();
+        let removed = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        for (submission, text) in [(removed, "withdraw me"), (kept, "keep me")] {
+            scheduler
+                .stage_foreground_compaction_input(
+                    &authority,
+                    operation,
+                    submission,
+                    text.into(),
+                    InputMode::FollowUp,
+                )
+                .unwrap();
+        }
+        let inputs = RpcInputContext {
+            has_image_adapter: true,
+            deferred: DeferredInputs::Ready(authority),
+        };
+        let request = json!({
+            "type":"clear_queue", "includeContent":true,
+            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, removed, Uuid::new_v4()]}
+        });
+        let data = clear_queue(&mut scheduler, id, &inputs, &mut seen, &request).unwrap();
+        assert_eq!(data["steering"], json!(["ordinary queue"]));
+        assert_eq!(data["inputs"][0]["inputMode"], "steer");
+        assert_eq!(
+            data["deferredCompaction"]["submissionIds"],
+            json!([removed])
+        );
+        assert!(seen.contains(&ordinary));
+        let repeated = clear_queue(&mut scheduler, id, &inputs, &mut seen, &request).unwrap();
+        assert_eq!(repeated["inputs"], json!([]));
+        assert_eq!(repeated["deferredCompaction"]["submissionIds"], json!([]));
+
+        let authority = inputs.deferred.authority().unwrap();
+        assert_eq!(
+            scheduler
+                .foreground_compaction_batch_status(authority, operation)
+                .unwrap()
+                .submission_ids,
+            [earlier, kept]
+        );
+        assert!(matches!(
+            scheduler.stage_foreground_compaction_input(
+                authority,
+                operation,
+                removed,
+                "withdraw me".into(),
+                InputMode::FollowUp,
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), model.deferred_started.notified())
+            .await
+            .unwrap();
+        // A late dequeue must leave the running input and the now-activated
+        // follow-up in the selected run, even if their IDs were requested.
+        let late = json!({
+            "type":"clear_queue", "includeContent":true,
+            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, kept]}
+        });
+        let reply = clear_queue(&mut scheduler, id, &inputs, &mut seen, &late).unwrap();
+        assert_eq!(reply["inputs"], json!([]));
+        assert_eq!(reply["deferredCompaction"]["submissionIds"], json!([]));
+        let state = scheduler.conversation(id).unwrap();
+        assert_eq!(state.running_submission().unwrap().id, earlier);
+        assert!(
+            state
+                .submissions
+                .iter()
+                .any(|input| { input.id == kept && input.status == Status::Queued })
+        );
+        model.finish_deferred.notify_one();
+        scheduler.wait(id).await.unwrap();
+        let state = scheduler.conversation(id).unwrap();
+        assert!(state.submissions.iter().all(|input| input.id != removed));
+        assert!(state.submissions.iter().any(|input| {
+            input.id == ordinary && matches!(input.status, Status::Unanswered { .. })
+        }));
+        assert_eq!(
+            scheduler
+                .foreground_compaction_batch_status(authority, operation)
+                .unwrap()
+                .submission_ids,
+            [earlier, kept]
+        );
+        assert!(state.submissions.iter().any(|input| input.id == earlier));
+        assert!(state.submissions.iter().any(|input| input.id == kept));
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
