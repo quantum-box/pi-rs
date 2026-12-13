@@ -7128,7 +7128,10 @@ def autocomplete(request):
 }
 
 fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
-    for mode in ["regular", "fullscreen"] {
+    for (mode, same_command) in ["regular", "fullscreen"]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+    {
         let root = tempfile::tempdir().unwrap();
         let (mut master, _process) = start_ui_extension(
             root.path(),
@@ -7145,19 +7148,29 @@ if event['type'] == 'session_start':
             r#"
 def autocomplete(request):
     call = request['call']
-    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/qu':
+    if call['method'] == 'getSuggestions' and call['draft']['text'] in ('/qu', '/qui'):
         assert not call['force']
         return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
     if call['method'] == 'afterDelegate':
         if call['delegatedCall']['force']:
-            assert call['result'] == {'type':'suggestions', 'prefix':'/qu', 'items':[
+            prefix = call['call']['draft']['text']
+            assert call['result'] == {'type':'suggestions', 'prefix':prefix, 'items':[
                 {'value':'/quit', 'label':'Catalog quit path'},
             ]}
+            if prefix == '/qui':
+                return {'type':'delegate', 'call':call['call'], 'state':call['result']}
             return {
                 'type':'delegate',
                 'call':dict(call['call'], draft={'text':'/he', 'cursor':3}),
                 'state':call['result'],
             }
+        if call['call']['draft']['text'] == '/qui':
+            command = call['result']['items'][0]
+            assert command['value'] == 'quit'
+            saved = call['state']
+            saved['items'][0]['label'] = 'Retained quit path'
+            saved['items'].append(command)
+            return saved
         assert call['result'] == {'type':'suggestions', 'prefix':'/he', 'items':[
             {'value':'help', 'label':'Catalog help command'},
         ]}
@@ -7168,7 +7181,12 @@ def autocomplete(request):
 "#,
         );
         wait_for_fixture_frame(&mut master, root.path(), mode, "Retained path ready");
-        master.write_all(b"\x1b[200~/q\x1b[201~u").unwrap();
+        let draft: &[u8] = if same_command {
+            b"\x1b[200~/qu\x1b[201~i"
+        } else {
+            b"\x1b[200~/q\x1b[201~u"
+        };
+        master.write_all(draft).unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Retained quit path");
         master.write_all(b"\rX").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");

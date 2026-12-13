@@ -8110,8 +8110,10 @@ the leading slash and keep supported arguments. Enter also runs known
 slash-led commands returned by a callback in this context. A literal value
 returned from a forced lookup stays in the editor after confirmation, even
 when the callback saves it and makes another lookup. If a later normal
-reply returns the same value, its command can run on confirmation. Tab
-inserts the selected completion, and Escape keeps the original draft.
+reply returns the same value, its command can run on confirmation. A
+callback may also restore the leading slash of a command. If it returns
+both a saved absolute path and a bare command such as `/quit` and `quit`,
+confirming the path only edits the draft. Tab inserts the selected completion, and Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a

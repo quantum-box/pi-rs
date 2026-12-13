@@ -277,6 +277,18 @@ pub struct AutocompleteProvenance<P> {
     pub forced_slash_values: BTreeSet<String>,
 }
 
+fn restores_leading_slash(reply: &AutocompleteReply, item: &UiAutocompleteItem) -> bool {
+    let AutocompleteReply::Suggestions { items, .. } = reply else {
+        return false;
+    };
+    !items.iter().any(|row| row.value == item.value)
+        && items.iter().any(|row| {
+            row.value.strip_prefix('/') == Some(item.value.as_str())
+                && row.label == item.label
+                && row.description == item.description
+        })
+}
+
 struct Chain<'a, F> {
     registry: &'a Registry,
     original: &'a AutocompleteCall,
@@ -392,8 +404,9 @@ where
                             }) = &downstream
                             {
                                 for item in items {
-                                    // The slash catalog hands a command to wrappers as a
-                                    // bare name. A wrapper can restore its leading slash.
+                                    // A bare command and a saved absolute path can coexist.
+                                    // Only treat a row as normalized if the wrapper replaced
+                                    // the bare row with the same item prefixed by a slash.
                                     if !provenance.forced_slash_values.is_empty()
                                         && prefix.starts_with('/')
                                         && !item.value.starts_with('/')
@@ -401,6 +414,7 @@ where
                                             &forwarded,
                                             AutocompleteCall::GetSuggestions { force: false, .. }
                                         )
+                                        && restores_leading_slash(&next, item)
                                     {
                                         provenance
                                             .forced_slash_values
