@@ -1,6 +1,6 @@
 //! Read-only Git package notices for native interactive startup.
 use super::{
-    Cli, Installed, config, declarations, git_reference, index, key, normalize, source_field,
+    Cli, Installed, config, declarations_with_extensions, git_reference, index, key, normalize, source_field,
     source_identity,
 };
 use futures_util::{StreamExt, stream};
@@ -102,14 +102,15 @@ fn candidates(
     {
         return Vec::new();
     }
-    let (Ok(installed), Ok(declarations)) = (index(), declarations(args)) else {
+    // A transient -e can shadow a configured revision of the same repo.
+    // Exclude temporary packages before de-duplicating configured entries.
+    let (Ok(installed), Ok(declarations)) = (index(), declarations_with_extensions(args, &[])) else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
     declarations
         .into_iter()
         .take_while(|_| !cancel.is_cancelled() && std::time::Instant::now() < deadline)
-        .filter(|declaration| !declaration.transient)
         .filter_map(|entry| {
             let source = match entry.inherited {
                 Some(value) => normalize(source_field(&value)?, &agent).ok()?,

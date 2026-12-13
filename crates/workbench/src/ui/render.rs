@@ -642,17 +642,17 @@ impl Entry {
                 let mut title = Span::themed("Package Updates Available", theme, "warning");
                 title.bold = true;
                 let mut lines = vec![Line::default(), border.clone()];
-                let mut body = wrap(&[title], inner);
-                body.extend(wrap(
+                let mut body = wrap_words(&[title], inner);
+                body.extend(wrap_words(
                     &[
                         Span::themed("Package updates are available. Run ", theme, "muted"),
                         Span::themed("pi update --extensions", theme, "accent"),
                     ],
                     inner,
                 ));
-                body.extend(wrap(&[Span::themed("Packages:", theme, "muted")], inner));
+                body.extend(wrap_words(&[Span::themed("Packages:", theme, "muted")], inner));
                 for name in packages {
-                    body.extend(wrap(&[Span::themed(format!("- {name}"), theme, "text")], inner));
+                    body.extend(wrap_words(&[Span::themed(format!("- {name}"), theme, "text")], inner));
                 }
                 if pad != 0 {
                     for line in &mut body {
@@ -8539,6 +8539,11 @@ mod tests {
             assert_eq!(lines[4].spans[1].color, theme.color("muted"));
             assert_eq!(lines[5].spans[1].text, "- example.invalid/team/repo");
             assert_eq!(lines[5].spans[1].color, theme.color("text"));
+            let narrow = entry.render(&theme, 50, false, true, TranscriptOptions::default());
+            assert!(narrow.iter().flat_map(|line| &line.spans).any(|span|
+                span.text.contains("--extensions") && span.color == theme.color("accent")
+            ));
+            assert!(narrow.iter().all(|line| text_width(&display_text(&line.spans)) <= 50));
         }
     }
 

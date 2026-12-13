@@ -922,6 +922,10 @@ fn configured_packages(args: &Cli) -> Result<Vec<(Declaration, bool)>> {
 }
 
 fn declarations(args: &Cli) -> Result<Vec<Declaration>> {
+    declarations_with_extensions(args, &args.extensions)
+}
+
+fn declarations_with_extensions(args: &Cli, extensions: &[String]) -> Result<Vec<Declaration>> {
     let mut result = BTreeMap::new();
     let mut global = BTreeMap::new();
     let mut order = BTreeMap::new();
@@ -986,8 +990,7 @@ fn declarations(args: &Cli) -> Result<Vec<Declaration>> {
             }
         }
     }
-    for (position, entry) in args
-        .extensions
+    for (position, entry) in extensions
         .iter()
         .enumerate()
         .filter(|(_, entry)| is_package_source(entry, &args.workspace))
@@ -1902,6 +1905,31 @@ fn scaffold(path: &Path, dev_path: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_update_notice_keeps_configured_source_shadowed_by_transient_pin() {
+        use clap::Parser;
+        let source = "git:https://example.invalid/team/repo.git";
+        let mut args = Cli::parse_from(["pi"]);
+        args.trusted = false;
+        args.extensions.push(format!("{source}#v1"));
+        args.settings = serde_json::from_value(json!({
+            "value": {},
+            "resource_layers": [[config::agent_dir(), {"packages": [source]}]],
+            "diagnostics": [],
+            "live_auto_retry": null,
+            "live_auto_compaction": null
+        })).unwrap();
+
+        let launch = declarations(&args).unwrap();
+        assert_eq!(launch.len(), 1);
+        assert!(launch[0].transient);
+        assert_eq!(launch[0].source, args.extensions[0]);
+        let updates = declarations_with_extensions(&args, &[]).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].source, source);
+        assert!(!updates[0].transient);
+    }
 
     #[test]
     fn worker_package_discovery_keeps_recovered_scope_after_disk_repair() {
