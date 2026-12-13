@@ -1763,6 +1763,7 @@ struct View {
     durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
+    durable_queue: durable::InputQueue,
 }
 fn append_indexed(
     items: &mut std::collections::BTreeMap<u64, String>,
@@ -5453,6 +5454,15 @@ render_call_id: None,
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             above.truncate(widget_space - below.len());
+            if !modal && !searching {
+                self.durable_queue.append(
+                    &mut above,
+                    theme,
+                    self.durable_queue.dequeue_binding(self, args, keys),
+                    width,
+                    widget_space - below.len(),
+                );
+            }
             (above, below)
         };
         let output = self.transcript_options(args, false);
@@ -5945,6 +5955,7 @@ render_call_id: None,
 
     fn regular_overlay(
         &self,
+        args: &Cli,
         theme: &Theme,
         width: usize,
         dialog_height: usize,
@@ -5962,6 +5973,15 @@ render_call_id: None,
         let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
         let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
         widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        if self.picker.is_none() {
+            self.durable_queue.append(
+                &mut widgets,
+                theme,
+                self.durable_queue.dequeue_binding(self, args, keys),
+                width,
+                dialog_height.saturating_sub(1),
+            );
+        }
         let keep = dialog_height - widgets.len();
         let (rows, cursor) = if let Some(picker) = &self.picker {
             let picker_height = if minimum_rows > 0 {
@@ -6105,7 +6125,7 @@ render_call_id: None,
             widgets,
             rows: overlay,
             cursor: modal_cursor,
-        } = self.regular_overlay(theme, width, dialog_height, height, keys);
+        } = self.regular_overlay(args, theme, width, dialog_height, height, keys);
         let keep = dialog_height - widgets.len();
         let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
@@ -19165,7 +19185,9 @@ exit {exit}
     #[test]
     fn regular_resume_picker_reserves_rows_before_widgets() {
         use super::*;
+        use clap::Parser;
 
+        let args = Cli::parse_from(["pi"]);
         let theme = Theme::system();
         let keys = Keys::default();
         let directory = tempfile::tempdir().unwrap();
@@ -19218,7 +19240,7 @@ exit {exit}
                 widgets,
                 mut rows,
                 cursor,
-            } = view.regular_overlay(&theme, 16, height, 7, &keys);
+            } = view.regular_overlay(&args, &theme, 16, height, 7, &keys);
             assert_eq!(widgets.len(), height - 2);
             assert_eq!(rows.len(), 2);
             assert_eq!(cursor, Some((0, 3)));
@@ -19250,7 +19272,7 @@ exit {exit}
             widgets,
             rows,
             cursor,
-        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
         assert_eq!(widgets.len(), 1);
         assert!(cursor.is_none());
         assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
@@ -19272,7 +19294,7 @@ exit {exit}
             widgets,
             rows,
             cursor,
-        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
         assert_eq!(widgets.len(), 1);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].spans[0].text, "Rename session");
