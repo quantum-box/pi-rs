@@ -223,6 +223,11 @@ enum Request {
     ClearQueue {
         id: Option<serde_json::Value>,
     },
+    #[serde(skip)]
+    IdleClearQueue {
+        id: Option<serde_json::Value>,
+        ready: oneshot::Receiver<oneshot::Sender<()>>,
+    },
     SetSessionName {
         name: String,
         id: Option<serde_json::Value>,
@@ -1493,8 +1498,8 @@ async fn run_worker(
                         });
                         match apply_idle_inputs(&args, &snapshot, &active, inputs, &mut resume_inputs) {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) => (Request::queued_prompt(), false),
-                            Ok((false, None)) => continue,
+                            Ok((true, None)) if requests.is_empty() => (Request::queued_prompt(), false),
+                            Ok((_, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
@@ -1508,10 +1513,10 @@ async fn run_worker(
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
                     }
-                }, if queued.is_empty() && (!resume_inputs.is_empty() || !post_run_inputs.is_empty()) => {
+                }, if requests.is_empty() && queued.is_empty() && (!resume_inputs.is_empty() || !post_run_inputs.is_empty()) => {
                     // A clear can arrive after select evaluates the guard.
-                    // Apply pending inputs before choosing a continuation.
-                    if !queued.is_empty() {
+                    // Apply pending work before choosing a continuation.
+                    if !requests.is_empty() || !queued.is_empty() {
                         continue;
                     }
                     // A clear or an intervening turn can consume the inputs
@@ -1674,6 +1679,20 @@ async fn run_worker(
                 }
             }
             output(json!({"type":"selection_notified","id":id}));
+            continue;
+        }
+        if let Request::IdleClearQueue { id, ready } = request {
+            let result = clear_idle_queue(
+                &args,
+                &snapshot,
+                &active,
+                &mut queued,
+                &mut resume_inputs,
+                &mut pending_discovery_trigger,
+                ready,
+            )
+            .await;
+            control_response("clear_queue", id, result);
             continue;
         }
         if let Request::Configure {
@@ -2749,6 +2768,46 @@ async fn finish_with_usage(
     }
 }
 
+async fn clear_idle_queue(
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    active: &Mutex<ControlState>,
+    queued: &mut mpsc::Receiver<AgentInput>,
+    resume_inputs: &mut HashSet<Uuid>,
+    pending_trigger: &mut Option<Uuid>,
+    mut ready: oneshot::Receiver<oneshot::Sender<()>>,
+) -> Result<serde_json::Value> {
+    let mut apply = |first: Option<AgentInput>, queued: &mut mpsc::Receiver<AgentInput>| {
+        let capacity = queued.max_capacity();
+        let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
+        apply_idle_inputs(
+            args,
+            snapshot,
+            active,
+            first.into_iter().chain(pending),
+            resume_inputs,
+        )
+        .map(|(_, trigger)| *pending_trigger = trigger)
+    };
+    // Earlier input hooks can still need the idle journal owner while the
+    // processor is preparing their enqueues. Drain those inputs while waiting
+    // and keep the processor paused until the clear has been applied.
+    let applied = loop {
+        tokio::select! {
+            result = &mut ready => break result.map_err(|_| queue::channel_closed())?,
+            Some(input) = queued.recv() => apply(Some(input), queued)?,
+        }
+    };
+    if !queued.is_empty() {
+        apply(None, queued)?;
+    }
+    let (reply, mut receiver) = oneshot::channel();
+    apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply })?;
+    let result = receiver.try_recv().map_err(|_| queue::channel_closed())?;
+    let _ = applied.send(());
+    result.map(queue::clear_payload)
+}
+
 fn apply_idle_inputs(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
@@ -3246,6 +3305,7 @@ fn read_requests(
         resources_ready: resources_ready.clone(),
         command_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         rpc_commands,
+        mode_coordinator: Default::default(),
         registry,
         lifecycle_timeout,
         rpc_selection_hooks,
@@ -3255,8 +3315,7 @@ fn read_requests(
     let render_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let tool_render_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let markdown_slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let (queue_requests, queue) = mpsc::channel(32);
-    let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
+    let (queue_requests, queue) = queue::Dispatcher::start(&processor, &runtime);
     // Discovery can wait on the router. Keep selection in FIFO order without
     // stopping the input reader from receiving interrupts or queued messages.
     let (live_selections, mut selections) = mpsc::channel::<(Uuid, LiveModelRequest)>(32);
@@ -3766,11 +3825,17 @@ fn read_requests(
                             .filter(|origin| origin.operation == *prompt_operation)
                             .cloned();
                     }
-                    if prepare_in_background {
-                        let active_input = processor.admit_interactive_command(&request);
-                        if let Err(error) = queue_requests.try_send((request, active_input)) {
-                            queue::reject(error.into_inner().0);
+                    if let Request::ClearQueue { id } = &request {
+                        let state = active.lock().expect("worker control");
+                        if state.token.is_none() && state.queued == 0 {
+                            // Reserve its place relative to Configure at stdin receipt.
+                            queue_requests.submit_idle_clear(&commands, id.clone());
+                            continue;
                         }
+                    }
+                    if prepare_in_background || queue_requests.has_pending() {
+                        let active_input = processor.admit_interactive_command(&request);
+                        queue_requests.submit(request, active_input);
                     } else {
                         runtime.block_on(processor.handle(request, None));
                     }
@@ -3868,9 +3933,7 @@ fn read_requests(
         drop(autocomplete);
         processor.rpc_commands.stop_callbacks();
         selection_task.abort();
-        if let Some(queue) = queue {
-            queue.abort();
-        }
+        queue.abort();
         stopping.store(true, Ordering::SeqCst);
         stop_notify.notify_one();
         cancel_active(&active);

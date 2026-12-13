@@ -70,23 +70,81 @@ pub(super) struct Processor {
     pub resources_ready: tokio::sync::watch::Receiver<bool>,
     pub command_slots: Arc<tokio::sync::Semaphore>,
     pub(super) rpc_commands: Arc<RpcCommands>,
+    pub(super) mode_coordinator: ModeCoordinator,
     pub registry: Registry,
     pub lifecycle_timeout: Duration,
     pub(super) rpc_selection_hooks: Option<RpcSelectionHooks>,
     pub trace: bool,
 }
 
+#[derive(Default)]
+pub(super) struct ModeCoordinator(Mutex<Option<mode_coordinator::Coordinator>>);
+
+enum Work {
+    Request(Request, Option<PendingActiveInput>),
+    IdleClear(oneshot::Sender<oneshot::Sender<()>>),
+}
+
+pub(super) struct Dispatcher {
+    requests: mpsc::Sender<(Work, Arc<()>)>,
+    pending: Arc<()>,
+}
+
+impl Dispatcher {
+    pub fn start(
+        processor: &Arc<Processor>,
+        runtime: &tokio::runtime::Handle,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (requests, queue) = mpsc::channel(32);
+        let task = runtime.spawn(processor.clone().run(queue));
+        (
+            Self {
+                requests,
+                pending: Arc::new(()),
+            },
+            task,
+        )
+    }
+
+    pub fn has_pending(&self) -> bool {
+        // The reader can use the direct path once the processor finishes
+        // the last control submitted to it.
+        Arc::strong_count(&self.pending) > 1
+    }
+
+    pub fn submit(&self, request: Request, active_input: Option<PendingActiveInput>) {
+        if let Err(error) = self
+            .requests
+            .try_send((Work::Request(request, active_input), self.pending.clone()))
+            && let (Work::Request(request, _), _) = error.into_inner()
+        {
+            reject(request);
+        }
+    }
+
+    pub fn submit_idle_clear(&self, commands: &mpsc::Sender<Request>, id: Option<Value>) {
+        // Reserve both slots so a rejected clear leaves neither FIFO waiting.
+        let (Ok(command), Ok(work)) = (commands.try_reserve(), self.requests.try_reserve()) else {
+            reject(Request::ClearQueue { id });
+            return;
+        };
+        let (ready, wait) = oneshot::channel();
+        command.send(Request::IdleClearQueue { id, ready: wait });
+        work.send((Work::IdleClear(ready), self.pending.clone()));
+    }
+}
+
 impl Processor {
-    pub async fn run(
-        self: Arc<Self>,
-        mut requests: mpsc::Receiver<(Request, Option<PendingActiveInput>)>,
-    ) {
-        let mut coordinator = None;
-        while let Some((request, active_input)) = requests.recv().await {
-            if let Request::SetQueueMode { kind, mode, id } = request {
-                self.set_mode(kind, mode, id, &mut coordinator);
-            } else {
-                self.handle(request, active_input).await;
+    async fn run(self: Arc<Self>, mut requests: mpsc::Receiver<(Work, Arc<()>)>) {
+        while let Some((work, _pending)) = requests.recv().await {
+            match work {
+                Work::Request(request, active_input) => self.handle(request, active_input).await,
+                Work::IdleClear(ready) => {
+                    let (applied, wait) = oneshot::channel();
+                    if ready.send(applied).is_ok() {
+                        let _ = wait.await;
+                    }
+                }
             }
         }
     }
@@ -141,17 +199,7 @@ impl Processor {
             Request::ClearQueue { id } => self.clear(id),
             Request::SetSessionName { name, id } => self.rename(name, id),
             Request::SetSessionLabel { target, label, id } => self.set_label(target, label, id),
-            Request::SetQueueMode { kind, mode, id } => {
-                // The direct path runs on the dedicated stdin reader thread.
-                // Its coordinator dies with that thread and is never reused by
-                // another worker or runtime.
-                thread_local! {
-                    static MODE: std::cell::RefCell<Option<mode_coordinator::Coordinator>> = const { std::cell::RefCell::new(None) };
-                }
-                MODE.with(|coordinator| {
-                    self.set_mode(kind, mode, id, &mut coordinator.borrow_mut())
-                });
-            }
+            Request::SetQueueMode { kind, mode, id } => self.set_mode(kind, mode, id),
             _ => unreachable!("only queue requests are routed to this task"),
         }
     }
@@ -585,8 +633,6 @@ impl Processor {
     }
 
     fn clear(&self, id: Option<Value>) {
-        // A settled operation can still have unacknowledged enqueues in inputs.
-        // Use the same FIFO for enqueues and clears across that boundary.
         let (reply, receiver) = oneshot::channel();
         let delivery = {
             // Keep clear ordered with active command batch admission.
@@ -688,17 +734,16 @@ impl Processor {
         });
     }
 
-    fn set_mode(
-        &self,
-        kind: InputKind,
-        mode: QueueMode,
-        id: Option<Value>,
-        slot: &mut Option<mode_coordinator::Coordinator>,
-    ) {
+    fn set_mode(&self, kind: InputKind, mode: QueueMode, id: Option<Value>) {
         if id
             .as_ref()
             .is_some_and(|id| id.get("_rpc_mode_token").is_some())
         {
+            let mut slot = self
+                .mode_coordinator
+                .0
+                .lock()
+                .expect("RPC mode coordinator");
             if slot
                 .as_ref()
                 .is_some_and(|coordinator| !coordinator.matches(&self.inputs))
@@ -743,7 +788,7 @@ impl Processor {
     }
 }
 
-fn clear_payload(messages: Vec<QueuedMessage>) -> Value {
+pub(super) fn clear_payload(messages: Vec<QueuedMessage>) -> Value {
     let steering: Vec<_> = messages
         .iter()
         .filter(|message| message.input.kind == InputKind::Steer)
@@ -757,7 +802,7 @@ fn clear_payload(messages: Vec<QueuedMessage>) -> Value {
     json!({"steering":steering,"followUp":follow_up,"messages":messages})
 }
 
-pub(super) fn reject(request: Request) {
+fn reject(request: Request) {
     match request {
         Request::QueueInput { command, id, .. } => {
             control_response(&command, id, Err(queue_full()))
@@ -819,7 +864,7 @@ fn settled() -> Error {
     Error::Session(MODEL_RUN_SETTLED.into())
 }
 
-fn channel_closed() -> Error {
+pub(super) fn channel_closed() -> Error {
     Error::Config("queue control channel closed".into())
 }
 
@@ -894,12 +939,48 @@ mod tests {
             resources_ready: tokio::sync::watch::channel(true).1,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             rpc_commands: Arc::default(),
+            mode_coordinator: ModeCoordinator::default(),
             registry,
             lifecycle_timeout: Duration::from_secs(5),
             rpc_selection_hooks: None,
             trace: false,
         });
         (processor, receive)
+    }
+
+    #[test]
+    fn idle_clear_and_configure_use_one_request_fifo() {
+        for clear_first in [true, false] {
+            let (commands, mut requests) = mpsc::channel(2);
+            let (jobs, _pending) = mpsc::channel(1);
+            let work = Dispatcher {
+                requests: jobs,
+                pending: Arc::new(()),
+            };
+            let configure = Request::Configure {
+                model: "fixture-model".into(),
+                thinking: None,
+                reported_thinking: false,
+                reported_reasoning: None,
+                session: "second.jsonl".into(),
+            };
+            if clear_first {
+                work.submit_idle_clear(&commands, None);
+                assert!(commands.try_send(configure).is_ok());
+            } else {
+                assert!(commands.try_send(configure).is_ok());
+                work.submit_idle_clear(&commands, None);
+            }
+            let first = requests.try_recv().unwrap();
+            let second = requests.try_recv().unwrap();
+            let (clear, configure) = if clear_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert!(matches!(clear, Request::IdleClearQueue { .. }));
+            assert!(matches!(configure, Request::Configure { .. }));
+        }
     }
 
     #[tokio::test]
@@ -939,37 +1020,80 @@ mod tests {
 
         processor.active.lock().unwrap().token = None;
         preflight.handled.store(true, Ordering::Release);
-        processor.clear(None);
-        let enqueue = queued.try_recv().unwrap();
+
+        let (commands, mut requests) = mpsc::channel(1);
+        let (work, dispatch) = Dispatcher::start(&processor, &tokio::runtime::Handle::current());
+        work.submit_idle_clear(&commands, None);
         let fresh = message("after clear");
         let fresh_id = fresh.input.id;
-        processor.queue_rpc(fresh, "follow_up".into(), None, None);
-
-        let clear = queued
-            .try_recv()
-            .expect("idle clear must follow the earlier enqueue");
-        assert!(matches!(clear, AgentInput::ClearQueue { .. }));
-        let fresh = queued.try_recv().unwrap();
+        work.submit(
+            Request::QueueInput {
+                message: fresh,
+                command: "follow_up".into(),
+                id: None,
+                prompt_operation: None,
+                preflight: None,
+            },
+            None,
+        );
+        work.submit(
+            Request::Followup {
+                content: "start after clear".into(),
+                images: vec![],
+            },
+            None,
+        );
+        let Request::IdleClearQueue { ready, .. } = requests.try_recv().unwrap() else {
+            panic!("idle clear must use the request FIFO");
+        };
         let mut resume_inputs = std::collections::HashSet::new();
+        let mut pending_trigger = None;
+        let result = super::super::clear_idle_queue(
+            &args,
+            &processor.snapshot,
+            &processor.active,
+            &mut queued,
+            &mut resume_inputs,
+            &mut pending_trigger,
+            ready,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["followUp"], json!(["concurrent prompt"]));
+
+        drop(work);
+        dispatch.await.unwrap();
+        let fresh = queued.try_recv().unwrap();
+        let start = queued.try_recv().unwrap();
+        let AgentInput::Message(start_message) = &start else {
+            panic!("interactive follow-up should request an automatic start");
+        };
+        let start_id = start_message.input.id;
         assert_eq!(
             super::super::apply_idle_inputs(
                 &args,
                 &processor.snapshot,
                 &processor.active,
-                [enqueue, clear, fresh],
+                [fresh, start],
                 &mut resume_inputs,
             )
             .unwrap(),
-            (false, None)
+            (true, None)
         );
-        assert_eq!(resume_inputs, [concurrent_id].into_iter().collect());
+        assert_eq!(
+            resume_inputs,
+            [concurrent_id, start_id].into_iter().collect()
+        );
         let session = Session::snapshot(&args.session).unwrap();
         assert!(session.records().iter().any(|record| {
             matches!(&record.event, pi_rs::Event::InputQueueCleared { ids } if ids == &[concurrent_id])
         }));
-        let queued = session.queued_inputs();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].input.id, fresh_id);
+        let queued: Vec<_> = session
+            .queued_inputs()
+            .into_iter()
+            .map(|message| message.input.id)
+            .collect();
+        assert_eq!(queued, [fresh_id, start_id]);
     }
 
     #[tokio::test]

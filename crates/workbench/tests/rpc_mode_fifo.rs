@@ -94,6 +94,131 @@ impl Rpc {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn idle_clear_queue_and_configure_follow_submission_order() {
+    use pi_rs::{AgentInput, InputKind, QueuedInput, Session};
+    use std::os::unix::fs::PermissionsExt;
+
+    for clear_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let initial = root.join("initial.jsonl");
+        let target = root.join("target.jsonl");
+        for (path, content) in [(&initial, "initial"), (&target, "target")] {
+            let mut session = Session::open(path).unwrap();
+            session.set_working_directory(root).unwrap();
+            AgentInput::from(QueuedInput {
+                id: uuid::Uuid::new_v4(),
+                kind: InputKind::FollowUp,
+                content: content.into(),
+            })
+            .apply(&mut session, &mut |_| {})
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","apiKey":"fixture","models":[{"id":"fixture-model"}]}}}"#,
+        )
+        .unwrap();
+        let extension = root.join("gated-session.py");
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"gated-session","dependencies":[],"commands":[],"tools":[],
+              "lifecycle_hook":True,"session_lifecycle_hook":True,"input_hook":True}
+elif request["type"] == "input":
+    result = {"action":"continue"}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "session_start":
+    Path("start-entered").touch()
+    deadline = time.monotonic() + 20
+    while not Path("start-release").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert Path("start-release").exists(), "session start gate timed out"
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut rpc = Rpc::start_inner(
+            root,
+            false,
+            &[
+                "--offline",
+                "--no-skills",
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                initial.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+                "serve",
+            ],
+        );
+        wait_for_callback_file(
+            root,
+            "session start",
+            "start-entered",
+            Duration::from_secs(20),
+        );
+        let clear = json!({"type":"clear_queue","id":"clear"});
+        let configure = json!({"type":"configure","model":"fixture-model","session":target});
+        if clear_first {
+            rpc.send(clear);
+            rpc.send(configure);
+        } else {
+            rpc.send(configure);
+            rpc.send(clear);
+        }
+        // The reader acknowledges this while the session start hook still
+        // holds the journal loop, after both controls have been submitted.
+        rpc.send(json!({"type":"get_commands","id":"read"}));
+        assert_eq!(rpc.response("read")["success"], true);
+        std::fs::write(root.join("start-release"), "").unwrap();
+
+        let response = rpc.response("clear");
+        assert_eq!(response["success"], true, "{response}");
+        let (cleared, preserved, expected) = if clear_first {
+            (&initial, &target, "initial")
+        } else {
+            (&target, &initial, "target")
+        };
+        assert_eq!(response["data"]["followUp"], json!([expected]));
+        assert!(
+            Session::snapshot(cleared)
+                .unwrap()
+                .queued_inputs()
+                .is_empty()
+        );
+        assert_eq!(
+            Session::snapshot(preserved).unwrap().queued_inputs()[0]
+                .input
+                .content,
+            if clear_first { "target" } else { "initial" }
+        );
+
+        rpc.send(json!({"type":"clear_queue","id":"current"}));
+        let response = rpc.response("current");
+        let remaining = if clear_first {
+            json!(["target"])
+        } else {
+            json!([])
+        };
+        assert_eq!(response["data"]["followUp"], remaining);
+        rpc.send(json!({"type":"shutdown"}));
+        assert!(rpc.child.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn switching_to_session_without_mode_records_preserves_configured_state() {
     let dir = tempfile::tempdir().unwrap();
