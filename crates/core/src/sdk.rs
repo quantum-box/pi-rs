@@ -9204,7 +9204,10 @@ mod tests {
             journal.checkout(1).unwrap();
             journal.select_cycled_model(&selected, true).unwrap();
             let return_to = journal.head();
-            journal.begin_tree_trigger_handoff(id).unwrap().unwrap();
+            journal
+                .begin_tree_trigger_handoff(id, |_| Ok(()))
+                .unwrap()
+                .unwrap();
             let session_id = journal.session_id();
             drop(journal);
 
@@ -14170,7 +14173,7 @@ mod tests {
         let branch_b = journal.head();
         assert!(
             journal
-                .begin_tree_trigger_handoff(run_id)
+                .begin_tree_trigger_handoff(run_id, |_| Ok(()))
                 .unwrap()
                 .is_some()
         );
@@ -14256,7 +14259,7 @@ mod tests {
             let branch_b = journal.head();
             assert!(
                 journal
-                    .begin_tree_trigger_handoff(run_id)
+                    .begin_tree_trigger_handoff(run_id, |_| Ok(()))
                     .unwrap()
                     .is_some()
             );
@@ -19242,7 +19245,11 @@ mod tests {
                         control.abort();
                     }
                 });
-                result.unwrap();
+                if state == crate::RunState::Cancelled {
+                    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+                } else {
+                    result.unwrap();
+                }
             })
             .await
             .unwrap();
@@ -19260,7 +19267,13 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(settlements.try_recv().unwrap().run_id, resumed);
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: resumed,
+                    aborted: false,
+                }
+            );
             assert_eq!(
                 settlements.try_recv().unwrap(),
                 RunSettlement {
@@ -19295,6 +19308,228 @@ mod tests {
             assert_eq!(session.model_name(), "model-B");
             assert_eq!(session.prompt("selected branch").await.unwrap(), "model-B");
         }
+    }
+
+    #[tokio::test]
+    async fn undelivered_settled_hook_trigger_resumes_on_its_temporary_branch() {
+        struct BlockChildPreflight(tokio::sync::Notify);
+
+        #[async_trait::async_trait]
+        impl Extension for BlockChildPreflight {
+            fn id(&self) -> &str {
+                "block-child-preflight"
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                true
+            }
+
+            async fn before_agent_start(
+                &self,
+                event: &crate::BeforeAgentStartEvent,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::BeforeAgentStartResult> {
+                if matches!(&event.trigger, crate::AgentStartTrigger::Custom { message }
+                    if message.custom_type == "trigger")
+                {
+                    self.0.notify_one();
+                    std::future::pending().await
+                } else {
+                    Ok(Default::default())
+                }
+            }
+        }
+
+        let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+        let unrelated = Uuid::new_v4();
+        let (parent, selected) = seed_settled_handoff(&mut journal, Some(unrelated));
+        // Leave an ordinary cancelled, undelivered trigger on a sibling fork.
+        let unrelated_queue = journal
+            .records()
+            .iter()
+            .find(|record| {
+                matches!(&record.event, crate::Event::CustomMessageQueued { input }
+                if input.id == unrelated)
+            })
+            .unwrap()
+            .id;
+        journal.checkout(unrelated_queue).unwrap();
+        journal.set_run_id(Some(unrelated));
+        for state in [crate::RunState::Running, crate::RunState::Cancelled] {
+            journal
+                .append(crate::Event::Run {
+                    state,
+                    initial: None,
+                })
+                .unwrap();
+        }
+        journal.set_run_id(None);
+        let sibling = journal.head();
+        journal.checkout(selected).unwrap();
+
+        let origin = Arc::new(NamedBranchModel("model-A"));
+        let selected_model = Arc::new(NamedBranchModel("model-B"));
+        let blocker = Arc::new(BlockChildPreflight(tokio::sync::Notify::new()));
+        let mut session = SessionBuilder::new(selected_model.clone(), "model-B")
+            .branch_model("model-A", origin.clone())
+            .unwrap()
+            .extension(blocker.clone())
+            .unwrap()
+            .extension(Arc::new(TriggerFromLifecycle {
+                settled: true,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }))
+            .unwrap()
+            .build(journal)
+            .unwrap();
+        let control = session.controls();
+        let mut settlements = session.subscribe_run_settlement();
+        let (result, ()) = platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(session.start(), async {
+                blocker.0.notified().await;
+                control.abort();
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(
+            settlements.try_recv().unwrap(),
+            RunSettlement {
+                run_id: parent,
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+
+        let (restored, child, cancelled) = {
+            let journal = session.journal().unwrap();
+            assert_eq!(journal.head(), selected);
+            assert!(journal.pending_tree_trigger_handoff().is_none());
+            let child = journal
+                .records()
+                .iter()
+                .find_map(|record| match &record.event {
+                    crate::Event::CustomMessageQueued { input }
+                        if record.run_id == Some(parent) =>
+                    {
+                        Some(input.id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let cancelled = journal
+                .records()
+                .iter()
+                .find(|record| {
+                    record.run_id == Some(child)
+                        && matches!(
+                            record.event,
+                            crate::Event::Run {
+                                state: crate::RunState::Cancelled,
+                                ..
+                            }
+                        )
+                })
+                .unwrap()
+                .id;
+            assert!(!journal.records().iter().any(|record| {
+                matches!(record.event, crate::Event::CustomMessageDelivered { id, .. } if id == child)
+            }));
+            for (head, pending) in [(selected, None), (sibling, Some(unrelated))] {
+                assert_eq!(
+                    journal
+                        .fork_session_after_handoff(head)
+                        .unwrap()
+                        .pending_custom_trigger(),
+                    pending
+                );
+            }
+            (
+                Session::from_records(journal.records().to_vec()).unwrap(),
+                child,
+                cancelled,
+            )
+        };
+        session.close().await.unwrap();
+        assert_eq!(restored.pending_custom_trigger(), Some(child));
+        assert_eq!(restored.tree_trigger_handoff_target(child), Some(cancelled));
+        assert_eq!(restored.tree_trigger_handoff_target(unrelated), None);
+
+        let mut restarted = SessionBuilder::new(selected_model, "model-B")
+            .branch_model("model-A", origin)
+            .unwrap()
+            .build(restored)
+            .unwrap();
+        let selected_input = restarted
+            .controls()
+            .follow_up("selected input")
+            .await
+            .unwrap();
+        let mut settlements = restarted.subscribe_run_settlement();
+        restarted.start().await.unwrap();
+        restarted.start().await.unwrap();
+        assert_eq!(
+            settlements.try_recv().unwrap(),
+            RunSettlement {
+                run_id: child,
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            settlements.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        assert_eq!(restarted.model_name(), "model-B");
+
+        let journal = restarted.journal().unwrap();
+        assert!(journal.pending_tree_trigger_handoff().is_none());
+        assert_eq!(journal.pending_custom_trigger(), None);
+        let queued = journal.queued_inputs();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].input.id, selected_input);
+        assert_eq!(queued[0].input.content, "selected input");
+        let returned = journal.branch();
+        assert!(returned.iter().any(|record| record.id == selected));
+        assert!(returned.iter().all(|record| record.run_id != Some(child)));
+
+        let resumed = &journal.records()[cancelled as usize..];
+        assert!(
+            resumed
+                .iter()
+                .all(|record| record.run_id != Some(unrelated))
+        );
+        let deliveries: Vec<_> = resumed
+            .iter()
+            .filter_map(|record| match record.event {
+                crate::Event::CustomMessageDelivered { id, .. } => Some((id, record.run_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deliveries, [(child, Some(child))]);
+        let requests: Vec<_> = resumed
+            .iter()
+            .filter_map(|record| match &record.event {
+                crate::Event::ModelRequested { model, .. } => {
+                    Some((record.id, record.run_id, model.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let [(request, Some(run_id), "model-A")] = requests.as_slice() else {
+            panic!("expected one request on the temporary branch: {requests:?}");
+        };
+        assert_eq!(*run_id, child);
+        let branch = journal.path(*request);
+        assert!(branch.iter().any(|record| record.id == cancelled));
+        assert!(
+            !branch
+                .iter()
+                .any(|record| record.id == sibling || record.id == selected)
+        );
     }
 
     #[tokio::test]

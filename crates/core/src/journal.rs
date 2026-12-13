@@ -2644,7 +2644,11 @@ impl Session {
 
     /// Find a callback-triggered run that has not started or was interrupted.
     pub fn pending_custom_trigger(&self) -> Option<Uuid> {
-        self.pending_custom_triggers(true, None).next()
+        self.pending_custom_triggers(true, None).next().or_else(|| {
+            self.pending_local_trigger_handoffs(None)
+                .next()
+                .map(|(run_id, _)| run_id)
+        })
     }
 
     pub(crate) fn is_pending_custom_trigger(&self, run_id: Uuid) -> bool {
@@ -2706,34 +2710,119 @@ impl Session {
             .map(|record| record.id)
     }
 
+    // A settled-hook trigger has a branch-local queue entry. Its own handoff
+    // marker and checkout identify the attempt that startup can resume.
+    fn pending_local_trigger_handoffs(
+        &self,
+        only_id: Option<Uuid>,
+    ) -> impl Iterator<Item = (Uuid, u64)> + '_ {
+        self.records.windows(2).filter_map(move |records| {
+            let [marker, checkout] = records else {
+                return None;
+            };
+            let Event::TreeTriggerHandoff { run_id, .. } = marker.event else {
+                return None;
+            };
+            let Event::Checkout { target } = checkout.event else {
+                return None;
+            };
+            if only_id.is_some_and(|id| id != run_id) {
+                return None;
+            }
+
+            let mut head = None;
+            let mut state = None;
+            for record in self.records[checkout.id as usize..]
+                .iter()
+                .take_while(|record| !matches!(record.event, Event::Checkout { .. }))
+                .filter(|record| record.run_id == Some(run_id))
+            {
+                head = Some(record.id);
+                if let Event::Run { state: recorded, .. } = record.event {
+                    state = Some(recorded);
+                }
+            }
+            let head = head?;
+            let state = state?;
+            if matches!(state, RunState::Completed | RunState::Failed)
+                || self.tree_trigger_run_head(run_id) != Some(head)
+            {
+                return None;
+            }
+            let branch = self.path(head);
+            if !branch.iter().any(|record| record.id == target)
+                || !branch.iter().any(|record| {
+                    record.id <= target
+                        && matches!(&record.event, Event::CustomMessageQueued { input }
+                            if input.id == run_id
+                                && input.delivery == crate::CustomMessageDelivery::TriggerTurn)
+                })
+                || branch.iter().any(|record| {
+                    matches!(&record.event, Event::InputQueueCleared { ids } if ids.contains(&run_id))
+                })
+            {
+                return None;
+            }
+            if state == RunState::Cancelled
+                && branch.iter().any(|record| {
+                    matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == run_id)
+                })
+            {
+                return None;
+            }
+            Some((run_id, head))
+        })
+    }
+
     /// Branches with recorded work that startup may resume in a tree handoff.
     pub(crate) fn pending_tree_trigger_heads(&self) -> impl Iterator<Item = u64> + '_ {
         self.pending_custom_triggers(false, None)
             .filter_map(|id| self.tree_trigger_run_head(id))
+            .chain(
+                self.pending_local_trigger_handoffs(None)
+                    .map(|(_, head)| head),
+            )
     }
 
     /// The journal position a pending tree trigger would temporarily check out.
     #[doc(hidden)]
     pub fn tree_trigger_handoff_target(&self, run_id: Uuid) -> Option<u64> {
+        self.tree_trigger_handoff_plan(run_id)
+            .map(|(target, _)| target)
+    }
+
+    fn tree_trigger_handoff_plan(&self, run_id: Uuid) -> Option<(u64, bool)> {
+        if self.pending_custom_trigger() != Some(run_id) {
+            return None;
+        }
+        if let Some((_, target)) = self.pending_local_trigger_handoffs(Some(run_id)).next() {
+            return (target != self.head).then_some((target, true));
+        }
         let is_tree_trigger = self.records.iter().any(|record| matches!(&record.event,
             Event::TreeMessageQueued { input } if input.id == run_id && input.delivery == crate::CustomMessageDelivery::TriggerTurn));
-        if !is_tree_trigger || self.pending_custom_trigger() != Some(run_id) {
+        if !is_tree_trigger {
             return None;
         }
         self.tree_trigger_run_head(run_id)
             .filter(|target| *target != self.head)
+            .map(|target| (target, false))
     }
 
-    /// Restore the branch that owns an interrupted session-wide tree trigger.
+    /// Restore the branch that owns an interrupted trigger.
     /// The current branch must be settled; the destination may contain the
     /// pending operation that recovery is about to reconcile.
     pub(crate) fn begin_tree_trigger_handoff(
         &mut self,
         run_id: Uuid,
+        before_local_recovery: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Option<(u64, Vec<Record>)>> {
-        let Some(target) = self.tree_trigger_handoff_target(run_id) else {
+        let Some((target, local_recovery)) = self.tree_trigger_handoff_plan(run_id) else {
             return Ok(None);
         };
+        if local_recovery {
+            ensure_settled(self.operations())?;
+            before_local_recovery(self)?;
+        }
         self.begin_tree_trigger_handoff_to(run_id, target)
     }
 
@@ -6862,7 +6951,7 @@ mod session_metadata_tests {
             .unwrap();
         let head = session.head();
         assert!(
-            matches!(session.begin_tree_trigger_handoff(trigger), Err(Error::Reconciliation(id)) if id == operation_id)
+            matches!(session.begin_tree_trigger_handoff(trigger, |_| Ok(())), Err(Error::Reconciliation(id)) if id == operation_id)
         );
         assert_eq!(session.head(), head);
         assert_eq!(session.pending_custom_trigger(), Some(trigger));
@@ -6903,7 +6992,7 @@ mod session_metadata_tests {
             .unwrap();
         let before = session.head();
         let (return_to, _) = session
-            .begin_tree_trigger_handoff(trigger)
+            .begin_tree_trigger_handoff(trigger, |_| Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(return_to, before);
@@ -6951,7 +7040,10 @@ mod session_metadata_tests {
             .append_user_with_images("B".into(), vec![], None)
             .unwrap();
         let branch_b = session.head();
-        session.begin_tree_trigger_handoff(run_id).unwrap().unwrap();
+        session
+            .begin_tree_trigger_handoff(run_id, |_| Ok(()))
+            .unwrap()
+            .unwrap();
         let temporary_head = session.head();
         let count = session.records().len();
         drop(session);
@@ -6998,7 +7090,10 @@ mod session_metadata_tests {
             .append_user_with_images("B".into(), vec![], None)
             .unwrap();
         let original_head = session.head();
-        session.begin_tree_trigger_handoff(run_id).unwrap().unwrap();
+        session
+            .begin_tree_trigger_handoff(run_id, |_| Ok(()))
+            .unwrap()
+            .unwrap();
         drop(session);
         let original = std::fs::read(&path).unwrap();
         assert!(Session::open_for_share(&path).is_err());

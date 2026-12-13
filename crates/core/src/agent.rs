@@ -987,7 +987,10 @@ impl Agent<'_> {
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
         let handoff = if input.is_none() {
-            match session.begin_tree_trigger_handoff(run_id) {
+            match session.begin_tree_trigger_handoff(run_id, |session| {
+                // Buffered input was submitted on the selected branch.
+                queue_inputs(session, followups, observer)
+            }) {
                 Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id });
@@ -1125,8 +1128,8 @@ impl Agent<'_> {
             && ensure_settled(session.operations()).is_ok()
             && !(result.is_err() && resumable_compaction_run(session).is_some())
         {
-            // Only triggers committed by a settled hook during this drain can
-            // follow a temporary branch across its restoration.
+            // In-process hook triggers use the last head of the temporary
+            // branch. Journaled retries resolve their own handoff target.
             let scoped = handoff_triggers.pop_front();
             let Some(trigger_id) = scoped.or_else(|| session.pending_custom_trigger()) else {
                 break;
@@ -1136,7 +1139,9 @@ impl Agent<'_> {
             let handoff = if scoped.is_some() {
                 session.begin_tree_trigger_handoff_to(trigger_id, handoff_head)
             } else {
-                session.begin_tree_trigger_handoff(trigger_id)
+                session.begin_tree_trigger_handoff(trigger_id, |session| {
+                    queue_inputs(session, followups, observer)
+                })
             };
             let handoff = match handoff {
                 Ok(Some((return_to, records))) => {
