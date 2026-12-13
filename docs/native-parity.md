@@ -1133,7 +1133,10 @@ Rust hosts can await the same activity through `AgentSession::wait_for_idle()`
 or a cloned `SessionControl::wait_for_idle()`. The latter can run in a second
 IPC command while the prompt owns the session. A call made while idle returns
 immediately. A waiter already waiting on a run or tree transition resumes
-after its settlement callbacks. Manual compaction clears its busy status
+after its settlement callbacks. A waiter registered during tree navigation
+also waits for a turn started by the `session_tree` handler to settle.
+[Pi tree navigation](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/agent-session.ts#L4377-L4396)
+Manual compaction clears its busy status
 before publishing the terminal event, then releases existing waiters after
 publication and before any failure callback finishes. Several waiters can observe the same settlement, including
 when the operation is cancelled or its future is dropped.

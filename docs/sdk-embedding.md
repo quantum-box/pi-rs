@@ -921,8 +921,9 @@ directly against a journal has its own activity.
 Use `SessionControl::wait_for_idle().await` when a host command needs to await
 settlement. The SDK shares the completion signal among concurrent waiters. A
 call that observes idle returns immediately, including during the settled hook.
-A call that observes a busy run waits through its settled callbacks. Dropping
-a waiter leaves the operation running. Cancelling or dropping the operation
+A call that observes a busy run waits through its settled callbacks. A waiter
+that starts during tree navigation also waits for a turn requested by the
+`session_tree` hook. Dropping a waiter leaves the operation running. Cancelling or dropping the operation
 releases its waiters. Closing the session reports a closed-session error to
 pending waiters. A callback that tries to await its own busy operation receives
 an error. This also applies to SDK-spawned callbacks and callbacks running in
