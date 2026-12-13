@@ -12974,10 +12974,12 @@ mod tree_tests {
                         reply: None,
                     })
                     .unwrap();
-                assert_eq!(
-                    resumable_compaction_run(&reopened),
-                    Some((run_id, Some("fixture".into()), false))
-                );
+                let (resumed_run, model, completed) = resumable_compaction_run(&reopened).unwrap();
+                assert_eq!(resumed_run, run_id);
+                let model = model.unwrap();
+                assert_eq!(model.name, "fixture");
+                assert_eq!(model.provider, None);
+                assert!(!completed);
             }
         }
     }
