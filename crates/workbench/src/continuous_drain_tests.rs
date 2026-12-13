@@ -23,7 +23,10 @@ fn continuous_drain_writer_fixture() {
             }
         }
     });
-    let mut source = std::fs::File::create(format!("source-{name}")).unwrap();
+    // Keep diagnostics out of the timed output loop. A slow filesystem
+    // write here would make the fixture itself stop producing pipe data.
+    let mut source = Vec::new();
+    let stop = std::path::Path::new("stop");
     loop {
         let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
         assert_eq!(
@@ -34,13 +37,16 @@ fn continuous_drain_writer_fixture() {
         let frame = format!("{name} {} {} {}\n", time.tv_sec, time.tv_nsec, unsafe {
             libc::getppid()
         });
-        source.write_all(frame.as_bytes()).unwrap();
-        match sender.try_send(frame) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-            // Continue recording briefly after the backend closes its pipe.
-            // This reveals a real scheduling gap that crossed completion.
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+        source.extend_from_slice(frame.as_bytes());
+        if stop.is_file() {
+            let pending = format!("source-{name}.pending");
+            std::fs::write(&pending, &source).unwrap();
+            std::fs::rename(pending, format!("source-{name}")).unwrap();
+            return;
         }
+        // Keep recording after the backend closes the pipe so a scheduling
+        // gap across completion is visible in the source-side diagnostics.
+        let _ = sender.try_send(frame);
         // Keep delayed receiver checks within the pipe's capacity while
         // still writing frequently enough to keep the idle timer alive.
         std::thread::sleep(Duration::from_millis(15));
@@ -411,6 +417,15 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     // straddled backend completion. These later records are never counted as
     // output drained by the backend.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(root.path().join("stop"), "").unwrap();
+    let sources = ["x", "y", "z"].map(|name| root.path().join(format!("source-{name}")));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while sources.iter().any(|path| !path.is_file()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture writers did not finish recording output");
     let cleanup_result = cleanup.clean();
     drop(cleanup);
 
@@ -436,8 +451,8 @@ async fn continuous_descendant_output_cannot_starve_post_exit_drain_deadline() {
     let mut after_exit = Vec::new();
     let mut all_source_times = Vec::new();
     let mut source_by_writer = [Vec::new(), Vec::new(), Vec::new()];
-    for (writer_index, name) in ["x", "y", "z"].into_iter().enumerate() {
-        let source = std::fs::read_to_string(root.path().join(format!("source-{name}"))).unwrap();
+    for (writer_index, (name, path)) in ["x", "y", "z"].into_iter().zip(sources).enumerate() {
+        let source = std::fs::read_to_string(path).unwrap();
         for line in source.lines() {
             let mut fields = line.split_whitespace();
             assert_eq!(fields.next(), Some(name));
