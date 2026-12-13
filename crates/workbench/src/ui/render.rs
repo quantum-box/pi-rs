@@ -25,10 +25,7 @@ use crate::backend::TranscriptMarkdownKind;
 use super::{
     cell_width::{grapheme_width, text_width},
     color::ColorMode,
-    markdown_spaces::{
-        PARAGRAPH_GAP_REPARSE_BYTES, include_line_indent, paragraph_gap_blank_rows,
-        strip_html_comments,
-    },
+    markdown_spaces::{include_line_indent, paragraph_gap_blank_rows, strip_html_comments},
     theme::Theme,
 };
 
@@ -3305,15 +3302,9 @@ fn markdown_plain_at_depth(
     let mut table_cell_start = None;
     let mut links = Vec::new();
     let mut previous_paragraph_end = None;
-    let mut remaining_gap_reparse_bytes = PARAGRAPH_GAP_REPARSE_BYTES;
-    let mut paragraph_spacing = |end, start, next_is_list| {
-        paragraph_gap_blank_rows(
-            parsed,
-            end..start,
-            &definition_ranges,
-            next_is_list,
-            &mut remaining_gap_reparse_bytes,
-        )
+    let mut paragraph_gap_comments = Vec::new();
+    let paragraph_spacing = |end, start, comments: &[Range<usize>], next_is_list| {
+        paragraph_gap_blank_rows(parsed, end..start, &definition_ranges, comments, next_is_list)
     };
     let mut last_heading_separator = None;
     let mut last_code_separator = None;
@@ -3374,6 +3365,9 @@ fn markdown_plain_at_depth(
             let html = strip_html_comments(&html);
             let html = html.trim();
             if html.is_empty() {
+                if lists.is_empty() && previous_paragraph_end.is_some() {
+                    paragraph_gap_comments.push(include_line_indent(parsed, range.start)..range.end);
+                }
                 continue;
             }
             Some(html.to_owned())
@@ -3450,13 +3444,16 @@ fn markdown_plain_at_depth(
             ) | Event::Rule
         );
         let paragraph_gap_rows = if lists.is_empty() && starts_block {
-            previous_paragraph_end.take().and_then(|end| {
+            let rows = previous_paragraph_end.take().and_then(|end| {
                 paragraph_spacing(
                     end,
                     include_line_indent(parsed, range.start),
+                    &paragraph_gap_comments,
                     matches!(&event, Event::Start(Tag::List(_))),
                 )
-            })
+            });
+            paragraph_gap_comments.clear();
+            rows
         } else {
             None
         };
@@ -4262,7 +4259,7 @@ fn markdown_plain_at_depth(
     }
     // Display math is rendered outside the Markdown event stream.
     if let (Some(end), Some(start)) = (previous_paragraph_end, following_math_start)
-        && let Some(rows) = paragraph_spacing(end, start, false)
+        && let Some(rows) = paragraph_spacing(end, start, &paragraph_gap_comments, false)
     {
         lines.resize_with(lines.len() + rows, Line::default);
     }
@@ -4570,6 +4567,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn assistant_large_comment_gap_keeps_blank_rows_before_heading_and_paragraph() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let comment = "x".repeat(65_536);
+        for block in ["## Next", "Next"] {
+            let source = format!(
+                "[Guide][r]\n\n[r]: https://example.invalid/\n\n<!-- {comment} -->\n\n{block}"
+            );
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, options);
+            let normal = render();
+            let fallback = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+            assert_eq!(
+                fallback
+                    .iter()
+                    .map(|row| display_text(&row.spans))
+                    .collect::<Vec<_>>(),
+                ["Guide", "", "", "Next", ""],
+                "{block}"
+            );
+            assert_eq!(
+                fallback[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/")
+            );
+            assert_eq!(
+                fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                normal.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_large_comment_gaps_keep_blank_rows_across_math_segments() {
+        let comment = "x".repeat(36 * 1024);
+        let source = format!(
+            "First\n\n[a]: /first\n\n<!-- {comment} -->\n\n$$x^2$$\n\n\
+             Second\n\n[b]: /second\n\n<!-- {comment} -->\n\n## Next"
+        );
+        let theme = Theme::system();
+        let entry = Entry::Assistant(source.into());
+        let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+        let normal = render();
+        let fallback = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            render()
+        };
+        assert_eq!(
+            fallback
+                .iter()
+                .map(|row| display_text(&row.spans))
+                .collect::<Vec<_>>(),
+            ["First", "", "", "x²", "", "Second", "", "", "Next", ""]
+        );
+        assert_eq!(
+            fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+            normal.iter().map(|row| &row.spans).collect::<Vec<_>>()
+        );
     }
 
     #[test]

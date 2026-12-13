@@ -2268,8 +2268,10 @@ changes a line above the viewport, regular mode rebuilds the transcript.
 Matching rows are retained when the turn completes. The bounded Markdown
 fallback preserves blank runs from a top-level paragraph to the next visible
 block, including gaps with repeated or unused reference definitions and
-comment-only blocks. An indented comment immediately following paragraph
-text retains its line break in both paths.
+comment-only blocks. The fallback uses the comment ranges from the render
+parser, so long comments and gaps around display math preserve their spacing
+without reparsing the gaps. An indented comment immediately following
+paragraph text retains its line break in both paths.
 Crossing the render deadline alone does not shrink that part of the transcript.
 A complete image can move to scrollback with following live text. A partially
 visible image uses the active crop until all of its reserved rows leave the
