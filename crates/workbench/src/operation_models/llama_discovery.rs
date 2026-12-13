@@ -126,6 +126,7 @@ struct Model {
 #[derive(Deserialize)]
 struct Status {
     value: String,
+    progress: Option<Value>,
     #[serde(default)]
     failed: bool,
     exit_code: Option<i32>,
@@ -650,7 +651,13 @@ impl<'a> RouterModels<'a> {
                         match model.status.value.as_str() {
                             "downloading" => {
                                 saw_downloading = true;
-                                if let Some(value) = &model.progress {
+                                if let Some(value) = model
+                                    .status
+                                    .progress
+                                    .as_ref()
+                                    .filter(|value| value.is_object())
+                                    .or(model.progress.as_ref())
+                                {
                                     download_progress(value, progress);
                                 }
                             }
@@ -1520,14 +1527,23 @@ mod tests {
             drop(watch.0);
             download_reply(start.0, "200 OK", &json!({"success":true})).await;
 
+            let mut active = json!({"id":id,"source":"cache","status":{"value":"downloading"}});
+            let files = json!({"weights-1":{"done":10,"total":30},"weights-2":{"done":26,"total":70}});
+            if id.contains(':') {
+                // Retain compatibility with routers that report progress on the model row.
+                active["progress"] = files;
+            } else {
+                active["status"]["progress"] = files;
+                if resume {
+                    // The status snapshot is authoritative if an older value is also present.
+                    active["progress"] = json!({"stale":{"done":5,"total":100}});
+                }
+            }
             for snapshot in [
                 initial,
                 json!({"data":[sibling.clone(), {
                     "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}
-                }, {
-                    "id":id,"source":"cache","status":{"value":"downloading"},
-                    "progress":{"weights-1":{"done":10,"total":30},"weights-2":{"done":26,"total":70}}
-                }]}),
+                }, active]}),
                 json!({"data":[sibling, {
                     "id":"org/selected:Q4_K_M","source":"cache","status":{"value":"unloaded"}
                 }]}),
