@@ -33,10 +33,12 @@ pub(crate) struct Plan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     system_prompt_sections: PromptSectionEdits,
     pub(crate) messages: Vec<(Uuid, CustomMessage)>,
-    // New plans use their own journal position as the next-turn queue cutoff.
     #[serde(default)]
     pub(crate) captures_next_turn: bool,
-    // Keep the image record separate so prompt bytes do not count against the plan.
+    // Image plans commit the hook results before preparing the separate image record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prepares_image_prompt: bool,
+    // Older plans point back to the image record. New plans resolve it on the branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) image_prompt_record: Option<u64>,
 }
@@ -64,14 +66,14 @@ pub(crate) fn append_image_run(
         )?;
         observer(Notification::Committed(record));
     } else {
-        // Legacy stores can preserve the same payload as a separate preflight record.
-        observer(Notification::Committed(session.append(event)?));
+        // The original input is itself resumable if the Running write never happens.
         observer(Notification::Committed(session.append(
             Event::SourceEntry {
                 format: ORIGINAL_IMAGE_PROMPT_FORMAT.into(),
                 entry: prompt,
             },
         )?));
+        observer(Notification::Committed(session.append(event)?));
     }
     Ok(())
 }
@@ -200,10 +202,31 @@ pub(crate) fn prompt_section_edits(
     Ok((!edits.is_empty()).then_some((source, edits)))
 }
 
+fn image_prompt_after(branch: &[&Record], run_id: Uuid, plan_id: u64) -> Option<u64> {
+    branch
+        .iter()
+        .find(|record| {
+            record.id > plan_id
+                && record.run_id == Some(run_id)
+                && matches!(&record.event, Event::SourceEntry { format, .. } if format == IMAGE_PROMPT_FORMAT)
+        })
+        .map(|record| record.id)
+}
+
 pub(crate) fn plan(session: &Session, run_id: Uuid) -> Result<Option<(u64, Plan)>> {
-    recorded_plan(&session.branch(), run_id)
-        .map(|(id, entry)| Ok((id, serde_json::from_value(entry.clone())?)))
-        .transpose()
+    let branch = session.branch();
+    let Some((id, entry)) = recorded_plan(&branch, run_id) else {
+        return Ok(None);
+    };
+    let mut plan: Plan = serde_json::from_value(entry.clone())?;
+    let cutoff = if plan.prepares_image_prompt {
+        plan.image_prompt_record = image_prompt_after(&branch, run_id, id);
+        // The image record follows the inputs drained during image preparation.
+        plan.image_prompt_record.unwrap_or(id)
+    } else {
+        id
+    };
+    Ok(Some((cutoff, plan)))
 }
 
 pub(crate) fn prepared_image_prompt(session: &Session, run_id: Uuid, source: u64) -> Result<Event> {
@@ -228,10 +251,12 @@ pub(crate) fn prepared_image_prompt(session: &Session, run_id: Uuid, source: u64
 
 pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
     let branch = session.branch();
-    let run = branch
-        .iter()
-        .rev()
-        .find(|record| matches!(record.event, Event::Run { .. }))?;
+    // A legacy store can stop after admitting the original input, before Running.
+    let run = branch.iter().rev().find(|record| match &record.event {
+        Event::Run { .. } => true,
+        Event::SourceEntry { format, .. } => format == ORIGINAL_IMAGE_PROMPT_FORMAT,
+        _ => false,
+    })?;
     let run_id = run.run_id?;
     if !matches!(
         run.event,
@@ -240,7 +265,7 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
                 | RunState::WaitingForOperation
                 | RunState::WaitingForReconciliation,
             ..
-        }
+        } | Event::SourceEntry { .. }
     ) {
         return None;
     }
@@ -358,15 +383,24 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
         .any(|extension| extension.handles_before_agent_start());
     let branch = session.branch();
     let compaction_start = compaction_start(&branch, run_id);
-    if recorded_plan(&branch, run_id).is_some()
-        || (compaction_start.is_none()
+    let resume_image_preparation = if let Some((id, entry)) = recorded_plan(&branch, run_id) {
+        if entry["preparesImagePrompt"].as_bool() != Some(true)
+            || image_prompt_after(&branch, run_id, id).is_some()
+        {
+            return Ok(());
+        }
+        true
+    } else {
+        if compaction_start.is_none()
             && branch.iter().any(|record| {
                 record.run_id == Some(run_id)
                     && matches!(record.event, Event::ModelRequested { .. })
-            }))
-    {
-        return Ok(());
-    }
+            })
+        {
+            return Ok(());
+        }
+        false
+    };
     let image_prompt =
         if let Some((_, entry)) = recorded_original_image_prompt(session, &branch, run_id) {
             let Event::UserWithImages {
@@ -390,6 +424,11 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
         } else {
             None
         };
+    if resume_image_preparation {
+        let prompt = image_prompt
+            .ok_or_else(|| Error::Session("missing original preflight image prompt".into()))?;
+        return prepare_image_prompt(session, run_id, prompt, inputs, cancel, observer).await;
+    }
     let trigger = image_prompt.as_ref().map(|prompt| AgentStartTrigger::User {
         prompt: prompt.text.clone(),
         images: prompt.images.clone(),
@@ -524,34 +563,43 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
             Err(error) => report(extension.id(), &error, observer),
         }
     }
-    let prepared = match image_prompt {
-        Some(prompt) => {
-            let prompt =
-                crate::agent::prepare_starting_images(session, prompt, cancel, observer).await?;
-            Some(Session::user_input_event(
-                prompt.text,
-                prompt.images,
-                Some(run_id),
-            )?)
-        }
-        None => None,
-    };
+    if image_prompt.is_none() {
+        crate::agent::queue_inputs(session, inputs, observer)?;
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    plan.system_prompt_sections = edits.into_iter().collect();
+    plan.prepares_image_prompt = image_prompt.is_some();
+    let record = session.append(Event::SourceEntry {
+        format: PLAN_FORMAT.into(),
+        entry: serde_json::to_value(plan)?,
+    })?;
+    observer(Notification::Committed(record));
+    if let Some(prompt) = image_prompt {
+        prepare_image_prompt(session, run_id, prompt, inputs, cancel, observer).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_image_prompt<T: Into<AgentInput>>(
+    session: &mut Session,
+    run_id: Uuid,
+    prompt: ImagePrompt,
+    inputs: &mut mpsc::Receiver<T>,
+    cancel: &CancellationToken,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    let prompt = crate::agent::prepare_starting_images(session, prompt, cancel, observer).await?;
+    let event = Session::user_input_event(prompt.text, prompt.images, Some(run_id))?;
     crate::agent::queue_inputs(session, inputs, observer)?;
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    if let Some(event) = prepared {
-        let record = session.append(Event::SourceEntry {
-            format: IMAGE_PROMPT_FORMAT.into(),
-            entry: serde_json::to_value(event)?,
-        })?;
-        plan.image_prompt_record = Some(record.id);
-        observer(Notification::Committed(record));
-    }
-    plan.system_prompt_sections = edits.into_iter().collect();
+    // Keep image bytes outside the plan so each record has its own size budget.
     let record = session.append(Event::SourceEntry {
-        format: PLAN_FORMAT.into(),
-        entry: serde_json::to_value(plan)?,
+        format: IMAGE_PROMPT_FORMAT.into(),
+        entry: serde_json::to_value(event)?,
     })?;
     observer(Notification::Committed(record));
     Ok(())
@@ -2754,8 +2802,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn before_agent_start_preserves_images_in_stores_without_record_metadata() {
+    #[tokio::test]
+    async fn before_agent_start_resumes_legacy_images_before_running_marker() {
         struct Legacy(Vec<Record>);
         impl crate::SessionStore for Legacy {
             fn load(&mut self) -> Result<Vec<Record>> {
@@ -2767,6 +2815,13 @@ mod tests {
             }
         }
         let mut journal = Session::with_store(Legacy(Vec::new())).unwrap();
+        journal.set_run_id(Some(Uuid::new_v4()));
+        journal
+            .append(Event::Run {
+                state: RunState::Completed,
+                initial: None,
+            })
+            .unwrap();
         let run_id = Uuid::new_v4();
         journal.set_run_id(Some(run_id));
         let images = vec![crate::ImageContent {
@@ -2774,15 +2829,67 @@ mod tests {
             mime_type: "image/png".into(),
         }];
         append_image_run(&mut journal, "legacy".into(), images.clone(), &mut |_| {}).unwrap();
-        let reopened = Session::with_store(Legacy(journal.records().to_vec())).unwrap();
-        assert_eq!(pending_run(&reopened), Some(run_id));
-        let (_, entry) =
-            recorded_original_image_prompt(&reopened, &reopened.branch(), run_id).unwrap();
+        let (last, before_running) = journal.records().split_last().unwrap();
         assert!(matches!(
-            serde_json::from_value::<Event>(entry.clone()).unwrap(),
-            Event::UserWithImages { content, images: saved, .. }
-                if content == "legacy" && saved == images
+            last.event,
+            Event::Run {
+                state: RunState::Running,
+                ..
+            }
         ));
+        assert_eq!(last.run_id, Some(run_id));
+        let mut reopened = Session::with_store(Legacy(before_running.to_vec())).unwrap();
+        assert_eq!(pending_run(&reopened), Some(run_id));
+        assert!(reopened.current_messages().is_empty());
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let model = Capture(requests.clone());
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(Hook {
+                id: "legacy-image-hook",
+                observations: observations.clone(),
+            }))
+            .unwrap();
+        let agent = Agent {
+            registry: &registry,
+            model: &model,
+            model_name: "fixture",
+            system_prompt: "host prompt",
+            limits: crate::Limits::default(),
+        };
+        let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+        agent
+            .run_correlated(
+                &mut reopened,
+                run_id,
+                None,
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            observations.lock().unwrap().as_slice(),
+            [(_, BeforeAgentStartEvent { trigger: AgentStartTrigger::User { prompt, images: original }, .. })]
+                if prompt == "legacy" && original == &images
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .iter()
+                .filter(
+                    |message| matches!(message, Message::UserWithImages { content, images: saved }
+                    if content == "legacy" && saved == &images)
+                )
+                .count(),
+            1
+        );
+        assert_eq!(pending_run(&reopened), None);
     }
 
     #[tokio::test]
@@ -2935,6 +3042,289 @@ mod tests {
             })
             .collect();
         assert_eq!(committed, input);
+    }
+
+    #[tokio::test]
+    async fn before_agent_start_reuses_image_plan_across_both_writes() {
+        for image_saved in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("session.jsonl");
+            let run_id = Uuid::new_v4();
+            let original = crate::ImageContent {
+                data: "AA==".into(),
+                mime_type: "image/png".into(),
+            };
+            let prepared = crate::ImageContent {
+                data: "AQ==".into(),
+                ..original.clone()
+            };
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let model = Arc::new(Capture(requests.clone()));
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let hook = Arc::new(Hook {
+                id: "saved-image-hook",
+                observations: observations.clone(),
+            });
+            let mut registry = Registry::default();
+            registry.register(hook.clone()).unwrap();
+            let agent = Agent {
+                registry: &registry,
+                model: model.as_ref(),
+                model_name: "fixture",
+                system_prompt: "host prompt",
+                limits: crate::Limits::default(),
+            };
+            let mut journal = Session::open(&path).unwrap();
+            journal.set_run_id(Some(run_id));
+            append_image_run(
+                &mut journal,
+                "image question".into(),
+                vec![original.clone()],
+                &mut |_| {},
+            )
+            .unwrap();
+            let (sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+            let cancel = CancellationToken::new();
+            let mut observe = |_: Notification<'_>| {};
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let notify = entered.clone();
+            let mut preflight = Box::pin(crate::with_user_image_preparer(
+                move |text, mut images, _| {
+                    let notify = notify.clone();
+                    let sender = sender.clone();
+                    async move {
+                        if !image_saved {
+                            notify.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        let (reply, _) = tokio::sync::oneshot::channel();
+                        let queued = AgentInput::EnqueueCustom {
+                            message: crate::QueuedCustomMessage {
+                                id: Uuid::new_v4(),
+                                message: message("queued during image preparation"),
+                                delivery: CustomMessageDelivery::NextTurn,
+                            },
+                            reply,
+                        };
+                        assert!(sender.try_send(queued).is_ok());
+                        images[0].data = "AQ==".into();
+                        Ok((format!("{text} (prepared)"), images))
+                    }
+                },
+                prepare(
+                    &agent,
+                    &mut journal,
+                    run_id,
+                    None,
+                    &mut inputs,
+                    &cancel,
+                    &mut observe,
+                ),
+            ));
+            if image_saved {
+                preflight.as_mut().await.unwrap();
+            } else {
+                tokio::select! {
+                    _ = entered.notified() => {}
+                    result = &mut preflight => panic!("image preparation did not pause: {result:?}"),
+                }
+            }
+            drop(preflight);
+            let (_, saved_plan) = plan(&journal, run_id).unwrap().unwrap();
+            assert_eq!(saved_plan.image_prompt_record.is_some(), image_saved);
+            let saved_message_id = saved_plan.messages[0].0;
+            drop(journal);
+            assert_eq!(observations.lock().unwrap().len(), 1);
+
+            let mut sdk = SessionBuilder::new(model, "fixture")
+                .extension(hook)
+                .unwrap()
+                .open(&path)
+                .unwrap();
+            assert_eq!(
+                sdk.journal().unwrap().pending_before_agent_start_run(),
+                Some(run_id)
+            );
+            crate::with_user_image_preparer(
+                move |text, mut images, delivery| {
+                    let original = original.clone();
+                    async move {
+                        assert!(!image_saved, "resume must reuse the saved image");
+                        assert!(matches!(delivery, crate::UserImagePreparation::Initial(_)));
+                        assert_eq!(images.as_slice(), std::slice::from_ref(&original));
+                        images[0].data = "AQ==".into();
+                        Ok((format!("{text} (prepared)"), images))
+                    }
+                },
+                sdk.resume(),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(observations.lock().unwrap().len(), 1);
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                matches!(&requests[0][0], Message::System { content } if content == "saved-image-hook")
+            );
+            assert_eq!(
+                requests[0]
+                    .iter()
+                    .filter(
+                        |message| matches!(message, Message::UserWithImages { content, images }
+                        if content == "image question (prepared)"
+                            && images.as_slice() == std::slice::from_ref(&prepared))
+                    )
+                    .count(),
+                1
+            );
+            assert_eq!(
+                user_texts(&requests[0]),
+                if image_saved {
+                    vec!["queued during image preparation", "saved-image-hook"]
+                } else {
+                    vec!["saved-image-hook"]
+                },
+            );
+            let journal = sdk.journal().unwrap();
+            assert_eq!(journal.pending_before_agent_start_run(), None);
+            assert_eq!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| matches!(
+                        &record.event,
+                        Event::CustomMessageDelivered { id, .. } if *id == saved_message_id
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| matches!(
+                        &record.event,
+                        Event::UserWithImages { content, images, input_id: Some(id) }
+                            if *id == run_id && content == "image question (prepared)"
+                                && images.as_slice() == std::slice::from_ref(&prepared)
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn before_agent_start_keeps_prepared_image_when_agent_start_is_cancelled() {
+        struct PausedAgentStart(tokio::sync::Notify);
+
+        #[async_trait::async_trait]
+        impl Extension for PausedAgentStart {
+            fn id(&self) -> &str {
+                "paused-agent-start"
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                if matches!(event, crate::LifecycleEvent::AgentStart { .. }) {
+                    self.0.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let run_id = Uuid::new_v4();
+        let original = crate::ImageContent {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        let prepared = crate::ImageContent {
+            data: "AQ==".into(),
+            ..original.clone()
+        };
+        let hook = Arc::new(PausedAgentStart(tokio::sync::Notify::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let model = Capture(requests.clone());
+        let mut registry = Registry::default();
+        registry.register(hook.clone()).unwrap();
+        let agent = Agent {
+            registry: &registry,
+            model: &model,
+            model_name: "fixture",
+            system_prompt: "host prompt",
+            limits: crate::Limits::default(),
+        };
+        let mut journal = Session::open(&path).unwrap();
+        let (_sender, mut followups) = mpsc::channel::<AgentInput>(1);
+        let cancel = CancellationToken::new();
+        let mut started = |_| panic!("drive started despite cancellation in agent_start");
+        let mut observe = |_: crate::AgentEvent<'_>| {};
+        let mut run = Box::pin(crate::with_user_image_preparer(
+            |text, mut images, delivery| async move {
+                assert!(matches!(delivery, crate::UserImagePreparation::Initial(_)));
+                images[0].data = "AQ==".into();
+                Ok((format!("{text} (prepared)"), images))
+            },
+            agent.run_correlated_with_start_and_images(
+                &mut journal,
+                run_id,
+                Some("image question".into()),
+                vec![original],
+                &mut followups,
+                &cancel,
+                &mut started,
+                &mut observe,
+            ),
+        ));
+        tokio::select! {
+            _ = hook.0.notified() => {}
+            result = &mut run => panic!("agent_start did not pause: {result:?}"),
+        }
+        cancel.cancel();
+        assert!(matches!(run.await, Err(Error::Cancelled)));
+        drop(journal);
+
+        assert!(requests.lock().unwrap().is_empty());
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.pending_before_agent_start_run(), None);
+        let input: Vec<_> = reopened
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::UserWithImages {
+                    content,
+                    images,
+                    input_id: Some(id),
+                } if *id == run_id => Some((content.as_str(), images.as_slice())),
+                Event::User {
+                    content,
+                    input_id: Some(id),
+                } if *id == run_id => Some((content.as_str(), &[][..])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            input,
+            [("image question (prepared)", std::slice::from_ref(&prepared))]
+        );
+        assert!(matches!(
+            reopened.records().last().unwrap().event,
+            Event::Run {
+                state: RunState::Cancelled,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ use super::Cli;
 pub(super) struct Stream {
     compact_message_updates: bool,
     rpc_agent_active: bool,
-    rpc_initial_image: Option<Value>,
+    rpc_initial_input: Option<Value>,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -45,6 +45,10 @@ pub(super) struct Stream {
     retryable_failure: bool,
     retry_attempt: RetryAttempt,
     retry_end: Option<Value>,
+}
+
+fn is_run_input(record: &Value) -> bool {
+    record["run_id"].is_string() && record["event"]["input_id"] == record["run_id"]
 }
 
 #[derive(Default, PartialEq)]
@@ -86,28 +90,36 @@ impl Stream {
     }
 
     pub fn start_rpc_agent(&mut self, args: &Cli) -> Vec<Value> {
-        let image = self.rpc_initial_image.take();
+        let input = self.rpc_initial_input.take();
         self.reset();
         self.rpc_agent_active = true;
-        image.map_or_else(Vec::new, |event| self.observe(&event, args))
+        input.map_or_else(Vec::new, |event| self.observe(&event, args))
     }
 
     pub fn set_request_thinking(&mut self, thinking: Option<String>) {
         self.request_thinking = thinking;
     }
 
-    pub fn defer_rpc_initial_image(&mut self, event: &Value) -> bool {
-        // The worker journals image prompts before preparing the run. Keep
-        // their message events after agent_start, while forwarding the journal
-        // record immediately.
+    pub fn defer_rpc_initial_input(&mut self, event: &Value) -> bool {
+        // The worker can commit an image prompt before reporting agent_started.
+        // A cancelled run can commit it as text if preparation omitted every image.
+        // Keep the message events ordered while forwarding the journal record immediately.
+        let record = &event["record"];
         if !self.rpc_agent_active
             && event["type"] == "record"
-            && event["record"]["event"]["type"] == "user_with_images"
+            && (record["event"]["type"] == "user_with_images"
+                || (record["event"]["type"] == "user" && is_run_input(record)))
         {
-            self.rpc_initial_image = Some(event.clone());
+            self.rpc_initial_input = Some(event.clone());
             return true;
         }
         false
+    }
+
+    pub fn has_committed_rpc_initial_input(&self) -> bool {
+        self.rpc_initial_input
+            .as_ref()
+            .is_some_and(|event| is_run_input(&event["record"]))
     }
 
     pub fn aborted(&self) -> bool {
@@ -1323,7 +1335,8 @@ mod streaming_tool_tests {
         };
         let mut stream = Stream::default();
         let event = json!({"type":"record","record":record});
-        assert!(stream.defer_rpc_initial_image(&event));
+        assert!(stream.defer_rpc_initial_input(&event));
+        assert!(!stream.has_committed_rpc_initial_input());
         assert!(stream.messages.is_empty());
         let events = stream.start_rpc_agent(&Cli::parse_from(["pi"]));
         let start = events
@@ -1332,7 +1345,7 @@ mod streaming_tool_tests {
             .unwrap();
         assert_eq!(start["message"]["content"][1]["data"], "aW1hZ2U=");
         assert_eq!(stream.messages.len(), 1);
-        assert!(!stream.defer_rpc_initial_image(&event));
+        assert!(!stream.defer_rpc_initial_input(&event));
         stream.reset();
         assert!(stream.start_rpc_agent(&Cli::parse_from(["pi"])).is_empty());
     }

@@ -754,6 +754,27 @@ impl Agent<'_> {
         }
     }
 
+    async fn commit_starting_image_prompt(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        source: Option<u64>,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        if let Some(source) = source
+            && !session.branch().iter().any(|record| matches!(
+                record.event,
+                Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                    if id == run_id
+            ))
+        {
+            let event = crate::before_agent_start::prepared_image_prompt(session, run_id, source)?;
+            let event = self.edit_input_event(session, event, observer).await;
+            commit(session, event, observer)?;
+        }
+        Ok(())
+    }
+
     async fn commit_turn_custom_message(
         &self,
         session: &mut Session,
@@ -1010,10 +1031,8 @@ impl Agent<'_> {
                 "pending compaction recovery must be resumed before starting another run".into(),
             ));
         }
-        if session
-            .pending_before_agent_start_run()
-            .is_some_and(|pending| pending != run_id)
-        {
+        let pending_preflight = session.pending_before_agent_start_run();
+        if pending_preflight.is_some_and(|pending| pending != run_id) {
             return Err(Error::Session(
                 "pending run preflight must be resumed before starting another run".into(),
             ));
@@ -1064,6 +1083,7 @@ impl Agent<'_> {
                     Event::Run { .. } => record.run_id,
                     _ => None,
                 }) != Some(run_id)
+                    && pending_preflight != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
                 if let Some((return_to, _)) = handoff {
@@ -1440,6 +1460,18 @@ impl Agent<'_> {
                 }
                 Err(error) => Err(error),
             };
+            if matches!(result, Err(Error::Cancelled)) && !in_process_continuation {
+                // AgentStart can be cancelled before drive publishes the prepared input.
+                let preserve_prompt = async {
+                    let source = crate::before_agent_start::plan(session, run_id)?
+                        .and_then(|(_, plan)| plan.image_prompt_record);
+                    self.commit_starting_image_prompt(session, run_id, source, observer)
+                        .await
+                };
+                if let Err(error) = preserve_prompt.await {
+                    result = Err(error);
+                }
+            }
             if retry_attempt > 0 {
                 observer(Notification::Retry(crate::RetryEvent::End {
                     success: result.is_ok(),
@@ -2160,28 +2192,20 @@ impl Agent<'_> {
                     )?;
                 }
             }
-            let starting_user = if let Some((id, content)) = input {
-                Some(Event::User {
-                    content,
-                    input_id: Some(id),
-                })
-            } else if let Some(source) = plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record)
-                && !session.branch().iter().any(|record| matches!(
-                    record.event,
-                    Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
-                        if id == run_id
-                ))
-            {
-                Some(crate::before_agent_start::prepared_image_prompt(session, run_id, source)?)
-            } else {
-                None
-            };
-            if let Some(event) = starting_user {
+            if let Some((id, content)) = input {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
+                let event = Event::User {
+                    content,
+                    input_id: Some(id),
+                };
                 let event = self.edit_input_event(session, event, observer).await;
                 commit(session, event, observer)?;
+            } else {
+                let source = plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record);
+                self.commit_starting_image_prompt(session, run_id, source, observer)
+                    .await?;
             }
             // Only messages queued before this run's initial user entry belong to it.
             // This also covers image prompts and avoids consuming newly queued next-turn
@@ -2212,10 +2236,10 @@ impl Agent<'_> {
                 }
             }
         }
-        if let Some((plan_id, plan)) = plan {
+        if let Some((queue_cutoff, plan)) = plan {
             if captures_next_turn {
                 for (queued_at, input) in session.queued_custom_messages() {
-                    if queued_at < plan_id
+                    if queued_at < queue_cutoff
                         && input.delivery == crate::CustomMessageDelivery::NextTurn
                     {
                         self.commit_turn_custom_message(session, input, cancel, observer)

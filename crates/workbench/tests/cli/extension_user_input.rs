@@ -138,3 +138,265 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         .collect::<Vec<_>>();
     assert_eq!(submitted, ["same input", "queued by extension"]);
 }
+
+#[tokio::test]
+async fn rpc_extension_image_input_notifies_once_when_started_or_cancelled() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("session.jsonl");
+    let extension = root.path().join("images.py");
+    let gate = root.path().join("agent-start");
+    let waiting = gate.with_extension("waiting");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+kind = request['type']
+result = None
+if kind == 'describe':
+    result = {'id':'image-input','dependencies':[],'tools':[],
+              'commands':['ask'],'command_effects':True,'lifecycle_hook':True}
+elif kind == 'command_effects':
+    label = request['arguments']
+    png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC'
+    data = 'iVBORw0KGgo=' if label.endswith('omit') else png
+    content = [{'type':'text','text':label}, {'type':'image','mimeType':'image/png','data':data}]
+    result = {'actions':[{'type':'send_user_message','message':{'content':content}}]}
+elif kind == 'lifecycle' and request['event']['type'] == 'agent_start':
+    gate = pathlib.Path(os.environ['PI_TEST_EXTENSION_IMAGE_GATE'])
+    if gate.exists():
+        gate.with_suffix('.waiting').touch()
+        deadline = time.monotonic() + 30
+        while gate.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('agent_start fixture was not cancelled')
+            time.sleep(0.01)
+elif kind in ('before_request','context'):
+    result = request['request']
+print(json.dumps({'version':1,'response':{'Ok':result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"fixture",
+            "models":[{"id":"vision","input":["text","image"],
+                       "inputLimits":{"images":{"resize":{"maxWidth":16}}}}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"images":{"autoResize":true}}).to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut requests = 0;
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+            let mut length = 0;
+            for line in (&mut reader).lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            requests += 1;
+            (requests == 2).then_some(())
+        });
+    });
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("PI_TEST_EXTENSION_IMAGE_GATE", &gate)
+        .env_remove("PI_RS_MODEL_TOKEN")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .arg("--session")
+        .arg(&journal)
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-tools",
+            "--trace",
+            "--provider",
+            "fixture",
+            "--model",
+            "vision",
+            "--mode",
+            "rpc",
+            "--extension",
+        ])
+        .arg(&extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut group = CliFixtureGroup::new(&child);
+    let mut input = child.stdin.take().unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+
+    for (label, aborted, omitted) in [
+        ("cancel-keep", true, false),
+        ("normal-keep", false, false),
+        ("cancel-omit", true, true),
+        ("normal-omit", false, true),
+    ] {
+        if aborted {
+            std::fs::write(&gate, "").unwrap();
+        }
+        let prompt = json!({"type":"prompt","id":label,"message":format!("/ask {label}")});
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(25), async {
+            input
+                .write_all(format!("{prompt}\n").as_bytes())
+                .await
+                .unwrap();
+            if aborted {
+                while !waiting.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                input
+                    .write_all(b"{\"type\":\"abort\",\"id\":\"abort\"}\n")
+                    .await
+                    .unwrap();
+            }
+            loop {
+                let line = output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("RPC stdout closed");
+                let event: Value = serde_json::from_str(&line).unwrap();
+                let done = if aborted {
+                    event["id"] == "abort"
+                } else {
+                    event["type"] == "agent_settled"
+                };
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label} timed out: {events:?}"));
+        if aborted {
+            std::fs::remove_file(&gate).unwrap();
+            std::fs::remove_file(&waiting).unwrap();
+            let response = events.last().unwrap();
+            assert_eq!(response["command"], "abort", "{events:?}");
+            assert_eq!(response["success"], true, "{events:?}");
+        }
+
+        let mapped: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event["type"].as_str(),
+                    Some(
+                        "agent_start"
+                            | "turn_start"
+                            | "message_start"
+                            | "message_end"
+                            | "turn_end"
+                            | "agent_end"
+                            | "agent_settled"
+                    )
+                )
+            })
+            .collect();
+        let types: Vec<_> = mapped
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        let mut expected = vec!["agent_start", "turn_start", "message_start", "message_end"];
+        if !aborted {
+            expected.extend(["message_start", "message_end", "turn_end"]);
+        }
+        expected.extend(["agent_end", "agent_settled"]);
+        assert_eq!(types, expected, "{label}: {events:?}");
+
+        let message = &mapped[2]["message"];
+        assert_eq!(message["role"], "user");
+        assert_eq!(&mapped[3]["message"], message);
+        let end = mapped[mapped.len() - 2];
+        assert_eq!(end["success"], !aborted);
+        assert_eq!(&end["messages"][0], message);
+        assert_eq!(
+            end["messages"].as_array().unwrap().len(),
+            if aborted { 1 } else { 2 }
+        );
+        assert_eq!(mapped.last().unwrap()["aborted"], aborted);
+
+        let records: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.pointer("/record/event"))
+            .collect();
+        let inputs: Vec<_> = records
+            .iter()
+            .filter(|record| matches!(record["type"].as_str(), Some("user" | "user_with_images")))
+            .collect();
+        assert_eq!(inputs.len(), 1, "{label}: {events:?}");
+        let content = &message["content"];
+        assert_eq!(content[0]["text"], inputs[0]["content"]);
+        if omitted {
+            assert_eq!(inputs[0]["type"], "user");
+            assert!(
+                content[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{label}\n\n[Image omitted: "))
+            );
+            assert_eq!(content.as_array().unwrap().len(), 1);
+        } else {
+            assert_eq!(inputs[0]["type"], "user_with_images");
+            assert_eq!(content.as_array().unwrap().len(), 2);
+            assert_eq!(content[0]["text"], label);
+            assert_eq!(content[1]["type"], "image");
+            assert_eq!(content[1]["mimeType"], "image/png");
+            assert_eq!(content[1]["data"], inputs[0]["images"][0]["data"]);
+        }
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["type"] == "model_requested")
+                .count(),
+            usize::from(!aborted),
+            "{label}: {events:?}"
+        );
+    }
+
+    input.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+    drop(input);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    group.disarm();
+    server.join().unwrap();
+}

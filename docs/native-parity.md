@@ -3796,7 +3796,10 @@ Edit tool panels retain unified hunk information, show original and updated line
 numbers, and highlight changed words for one-line replacements. Added, removed
 and context lines use their dedicated theme colors. Tabs expand to three spaces,
 and word comparison follows Pi's `diffWords` token grouping and whitespace
-deduplication, including the first changed fragment's indentation treatment.
+deduplication. After tab expansion, the common leading whitespace is kept
+on both rows before the word comparison. This keeps the indentation visible
+and free of inverse styling when a word is inserted at the start of a line,
+matching [Pi at `9fc4b72cf`](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/modes/interactive/components/diff.ts#L25-L40).
 Numbered diff gutters use JavaScript's whitespace and line-terminator rules,
 including its treatment of BOM and U+0085.
 Completed edits show the full bounded numbered diff in the call panel,
@@ -6729,14 +6732,18 @@ user message. For image-bearing input, Workbench saves the text and original
 images with the run marker in the native journal so an interrupted preflight
 can resume. The copy is retained in native JSONL and stays outside the
 transcript. Stores without record metadata write a separate recovery record
-before the first hook. Workbench passes those images to `before_agent_start`, then
-prepares them once using the image resize profile of the model selected at the
-start of image preparation. A later switch during `agent_start` can change
-the model used for the first request while the request and transcript keep
-the prepared images. Workbench omits each image
-that fails preparation and appends the reason to the user text. The terminal
-draws committed user text and images using the same content for live display
-and replay.
+before the run marker. That record is enough to resume the same pending run.
+Workbench passes the original images to `before_agent_start` and saves the
+hook results before preparing images using the selected model's resize profile.
+The saved hook results and prepared input are reused on resume. A later switch
+during `agent_start` can change the model used for the first request while the
+request and transcript keep the prepared images. Cancelling during `agent_start`
+still records the prepared input in the transcript. RPC emits `agent_start`
+and `turn_start` before that input's message notifications, then sends
+`agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
+each image that fails preparation and appends the reason to the user text.
+The terminal draws committed user text and images using the same content for
+live display and replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
@@ -7463,8 +7470,8 @@ final model's confirmed template settings. Unknown models on the same router
 receive no auto-detected thinking kwargs. Native discovery caps the template
 probe batch at two seconds and still publishes available
 model metadata when a probe fails or exceeds the time limit. Read-only
-refreshes retain the last known
-capability in memory for the same router, resolved credential, and model, with
+refreshes retain the last known capability in memory for the same router,
+resolved credential, and model, with
 the matching shared snapshot as a fallback. If the model list request fails,
 the matching in-memory catalog remains available. A newer matching shared
 snapshot takes precedence. A successful plain-template probe clears thinking
@@ -7477,7 +7484,68 @@ refreshing the selected router and reports the effective level back to the TUI.
 Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
-Interactive router management remains separate.
+
+#### Interactive router management
+
+`/llama` appears in command completion as `Manage llama.cpp router models`.
+It opens a searchable picker for the router configured through
+`LLAMA_BASE_URL` or the saved llama.cpp entry in `auth.json`. The picker uses
+the configured prefix and bound bearer credential when present. Loaded and
+sleeping models appear first, followed by other states in source rank and ID
+order. The list includes unloaded and failed entries with the same preset,
+models-directory and Hugging Face cache labels as chat discovery.
+
+Selecting an unloaded row offers to load it. Selecting a loaded or sleeping
+row offers to unload it. Confirmation sends a single `POST /models/load` or
+`POST /models/unload` with the selected model ID. The router may evict models
+under its configured capacity or memory limits when loading the selected
+model. Workbench sends unload requests only for the explicitly confirmed model.
+
+A load completes when the catalog reports `loaded`, or when the selected
+model is absent from the catalog and its latest router status event reports
+`loaded`. An unload completes when the model is absent or `unloaded`.
+`--model-timeout-secs` bounds the change request and status polling together.
+The picker reports a timeout and refreshes the catalog. The router can still
+finish an accepted operation. Router failure status and exit codes appear in
+the picker. **Refresh status** and **Retry** fetch a fresh catalog. Escape
+before confirmation returns to the catalog. During a request it stops
+waiting locally. The native picker keeps its refresh, retry, and stop
+controls independent of the selected chat model.
+
+**Download GGUF by repository** accepts `owner/repo` or
+`owner/repo:quant`. **Search Hugging Face** submits a public GGUF search
+and opens the selected repository in the same editable input. A separate
+confirmation starts the router download with `POST /models` and the exact
+model ID. The picker follows selected-model SSE events and polls catalog status.
+Catalog polls update the displayed progress when the router provides it.
+Workbench records the catalog before starting the download and reloads it on
+completion. If a bare repository ID disappears, a single newly completed
+cache row for that repository can confirm completion. This includes a
+previously incomplete quantization that finished after the download resumed.
+An unchanged partial file or a sibling already downloading before the request
+cannot confirm it. For an explicit quantization, the repository must match
+exactly and the tag can differ in letter case.
+Only a single matching cache entry that became complete after the request
+can confirm a missing ID. Requests and SSE events use the original model ID.
+Escape opens a stop confirmation for the current download. Workbench checks
+the exact model ID in a fresh catalog and sends `POST /models/unload` only
+while that row is `downloading`.
+The router retains partial files when it pauses a download. Workbench
+recognizes the stopped SSE result or the `incomplete` row after a confirmed
+stop. An `incomplete` row on its own is reported as incomplete.
+
+The router uses its own Hub access to fetch files. The optional `HF_TOKEN`
+environment value authenticates search on `https://huggingface.co` and stays
+separate from router credentials. Native search runs on submit. Live search
+as you type, Hub token file discovery, repository details, quantization
+recommendations and sizes, and gated-repository prompts remain upstream-only.
+Enter a known quantization in the repository field.
+
+Like Pi, the explicit command can contact the router in offline mode. Public
+Hub searches require online mode. Plain HTTP loopback requests connect directly.
+HTTPS requests use the configured proxy settings. Redirects are disabled.
+
+[llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and
