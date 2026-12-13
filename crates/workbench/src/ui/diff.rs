@@ -181,12 +181,20 @@ fn render_rows(
                 .get(index + 2)
                 .is_none_or(|row| row.kind != Kind::Added);
         let changes = paired
-            .then(|| word_diff::diff(&row.text, &rows[index + 1].text, deadline))
+            .then(|| word_diff::diff_lines(&row.text, &rows[index + 1].text, deadline))
             .flatten();
-        if let Some(changes) = changes {
+        if let Some((indent, changes)) = changes {
             let added = &rows[index + 1];
-            let mut removed_spans = vec![Span::themed(row.prefix(digits), theme, row.color())];
-            let mut added_spans = vec![Span::themed(added.prefix(digits), theme, added.color())];
+            let mut removed_spans = vec![Span::themed(
+                format!("{}{indent}", row.prefix(digits)),
+                theme,
+                row.color(),
+            )];
+            let mut added_spans = vec![Span::themed(
+                format!("{}{indent}", added.prefix(digits)),
+                theme,
+                added.color(),
+            )];
             let (mut first_removed, mut first_added) = (true, true);
             for change in changes {
                 if change.tag != Tag::Insert {
@@ -305,6 +313,70 @@ mod tests {
         assert_eq!(highlighted(&lines[0]), "abc def");
         assert_eq!(highlighted(&lines[1]), "xyz ghi");
     }
+    #[test]
+    fn numbered_diff_preserves_indent_without_inverting_it() {
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for (old, new, expected_old, expected_new, removed, added) in [
+                (
+                    "    foo",
+                    "    bar foo",
+                    "    foo",
+                    "    bar foo",
+                    "",
+                    "bar ",
+                ),
+                ("  foo", "    bar foo", "  foo", "    bar foo", "", "bar "),
+                ("\tfoo", "   bar foo", "   foo", "   bar foo", "", "bar "),
+                (
+                    "  old suffix",
+                    "   new suffix",
+                    "  old suffix",
+                    "   new suffix",
+                    "old",
+                    "new",
+                ),
+            ] {
+                let rows = render_numbered(&format!("- 12 {old}\n+ 13 {new}"), &theme, 80);
+                assert_eq!(rows.len(), 2);
+                for (row, expected, changed, role) in [
+                    (
+                        &rows[0],
+                        format!("- 12 {expected_old}"),
+                        removed,
+                        "toolDiffRemoved",
+                    ),
+                    (
+                        &rows[1],
+                        format!("+ 13 {expected_new}"),
+                        added,
+                        "toolDiffAdded",
+                    ),
+                ] {
+                    assert_eq!(
+                        row.spans
+                            .iter()
+                            .map(|span| span.text.as_str())
+                            .collect::<String>(),
+                        expected,
+                    );
+                    assert_eq!(
+                        row.spans
+                            .iter()
+                            .filter(|span| span.inverse)
+                            .map(|span| span.text.as_str())
+                            .collect::<String>(),
+                        changed,
+                    );
+                    assert!(row.spans.iter().all(|span| span.color == theme.color(role)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn numbered_edits_keep_explicit_padding_and_word_highlighting() {
         let theme = Theme::system();

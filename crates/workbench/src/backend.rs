@@ -150,6 +150,11 @@ enum Request {
         command: String,
         arguments: String,
     },
+    ActiveInputCommand {
+        content: String,
+        fallback: Option<pi_rs::QueuedMessage>,
+        id: Option<serde_json::Value>,
+    },
     Compact {
         summary: Option<String>,
         keep_turns: usize,
@@ -308,6 +313,7 @@ struct ReaderControls {
     resources_ready: tokio::sync::watch::Receiver<bool>,
     share_ready: tokio::sync::watch::Receiver<bool>,
     registry: pi_rs::Registry,
+    render_registry: Arc<Mutex<pi_rs::Registry>>,
     lifecycle_timeout: std::time::Duration,
     rpc_selection_hooks: Option<RpcSelectionHooks>,
     rpc_phase: Option<Arc<super::process::RpcPhase>>,
@@ -330,6 +336,7 @@ type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
 
 struct LiveModelRun {
     id: Uuid,
+    session_id: Uuid,
     args: Cli,
     control: pi_rs::LiveModelControl,
     rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
@@ -341,9 +348,10 @@ struct LiveModelRun {
 }
 
 impl LiveModelRun {
-    fn new(args: &Cli, rpc: bool) -> Self {
+    fn new(args: &Cli, rpc: bool, session_id: Uuid) -> Self {
         Self {
             id: Uuid::new_v4(),
+            session_id,
             args: args.clone(),
             control: pi_rs::LiveModelControl::default(),
             rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
@@ -356,6 +364,8 @@ impl LiveModelRun {
 struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
+    operation_generation: u64,
+    agent_input_scope: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
     pending_rpc_cancels: std::collections::HashSet<u64>,
@@ -367,6 +377,16 @@ struct ControlState {
 }
 
 impl ControlState {
+    fn set_agent_input_active(&mut self, active: bool) {
+        if active {
+            if self.agent_input_scope.is_none() {
+                self.agent_input_scope = self.token.as_ref().map(CancellationToken::child_token);
+            }
+        } else if let Some(scope) = self.agent_input_scope.take() {
+            scope.cancel();
+        }
+    }
+
     fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
         if self.rpc_operation == Some(operation) {
             if let Some(cancel) = &self.token {
@@ -398,6 +418,13 @@ struct SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    fn session_id(&self) -> Uuid {
+        match self.records[0].event {
+            pi_rs::Event::Created { session_id } => session_id,
+            _ => unreachable!("sessions always start with a creation record"),
+        }
+    }
+
     fn new(records: Vec<pi_rs::Record>, emit_entries: bool) -> Self {
         let mut entries = emit_entries.then(super::rpc_entries::Cursor::default);
         let mut replay = pi_rs::pi_import::StreamVerifier::new();
@@ -425,6 +452,37 @@ impl SessionSnapshot {
             validation_attempts: 0,
             share_base: None,
             share_pending: false,
+        }
+    }
+
+    fn transcript_render_record(
+        &self,
+        record_id: u64,
+        messages: &pi_rs::CustomMessageRenderers,
+        entries: &pi_rs::CustomEntryRenderers,
+    ) -> Option<TranscriptRenderRecord> {
+        let index = self
+            .records
+            .binary_search_by_key(&record_id, |record| record.id)
+            .ok()?;
+        let record = &self.records[index];
+        match &record.event {
+            pi_rs::Event::CustomMessage { message }
+            | pi_rs::Event::CustomMessageDelivered { message, .. }
+                if message.display && messages.contains(&message.custom_type) =>
+            {
+                Some(TranscriptRenderRecord::Message {
+                    message: message.clone(),
+                    timestamp: record.timestamp.clone(),
+                })
+            }
+            pi_rs::Event::CustomEntry { entry } if entries.contains(&entry.custom_type) => {
+                Some(TranscriptRenderRecord::Entry(pi_rs::CustomEntryRecord {
+                    id: record_id,
+                    entry: entry.clone(),
+                }))
+            }
+            _ => None,
         }
     }
 
@@ -870,6 +928,78 @@ impl SessionSnapshot {
     }
 }
 
+/// A headless entry stream creates its projection on the first usage commit.
+pub(super) struct JsonUsageEntries {
+    enabled: bool,
+    projection: Option<JsonUsageProjection>,
+}
+
+struct JsonUsageProjection {
+    cursor: super::rpc_entries::Cursor,
+    records: Vec<pi_rs::Record>,
+    metadata: std::collections::BTreeMap<u64, serde_json::Value>,
+}
+
+impl JsonUsageEntries {
+    pub(super) fn new(args: &Cli) -> Self {
+        Self { enabled: args.mode == Some(super::OutputMode::Json), projection: None }
+    }
+
+    pub(super) fn observe(&mut self, args: &Cli, event: &pi_rs::Notification<'_>) {
+        let pi_rs::Notification::Committed(record) = event else { return; };
+        if !self.enabled || (self.projection.is_none() && !matches!(record.event, pi_rs::Event::UsageRecorded { .. })) {
+            return;
+        }
+
+        let next_index = self.projection.as_ref().map_or(
+            record.id.saturating_sub(1) as usize,
+            |projection| projection.cursor.processed(),
+        );
+        if record.id as usize <= next_index {
+            return;
+        }
+        if self.projection.is_none() || record.id as usize > next_index + 1 {
+            // An implicit compatibility marker can advance the journal without
+            // an observer event. Reconcile only at first use or when one is missing.
+            let result = Session::snapshot(&args.session).and_then(|session| {
+                let mut cursor = super::rpc_entries::Cursor::default();
+                cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
+                let prefix = session.records().get(..next_index)
+                    .ok_or_else(|| Error::Session("session changed while projecting usage".into()))?;
+                cursor.advance(prefix, Some(MetadataSource::Session(&session)));
+                Ok(JsonUsageProjection {
+                    cursor,
+                    records: session.records().to_vec(),
+                    metadata: session.records().iter()
+                        .filter_map(|record| session.record_metadata(record.id).cloned().map(|metadata| (record.id, metadata)))
+                        .collect(),
+                })
+            });
+            match result {
+                Ok(projection) => self.projection = Some(projection),
+                Err(error) => {
+                    output(json!({"type":"session_projection_error","error":error.to_string()}));
+                    return;
+                }
+            }
+        } else if let Some(projection) = &mut self.projection {
+            projection.records.push((*record).clone());
+            if let Some(metadata) = pi_rs::record_event_metadata(record.id) {
+                projection.metadata.insert(record.id, metadata);
+            }
+        }
+
+        let projection = self.projection.as_mut().expect("usage projection");
+        for index in next_index..projection.records.len() {
+            for entry in projection.cursor.appended(&projection.records, index, None, &projection.metadata) {
+                if entry["type"] == "usage" {
+                    output(json!({"type":"entry_appended","entry":entry}));
+                }
+            }
+        }
+    }
+}
+
 fn emit_refreshed_entries(entries: Vec<serde_json::Value>) {
     for entry in entries {
         output(json!({"type":"entry_appended","entry":entry}));
@@ -1130,11 +1260,14 @@ async fn run_worker(
     )?));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
+    let render_registry = Arc::new(Mutex::new(runtime.registry.clone()));
     let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
         && runtime.registry.has_model_selection_hooks())
-    .then(|| RpcSelectionHooks::start(runtime.registry.clone(), args.tool_timeout(), args.trace));
+    .then(|| RpcSelectionHooks::start(
+        runtime.registry.clone(), inputs.clone(), args.tool_timeout(), args.trace,
+    ));
     let rpc_selection_hooks = rpc_selection.as_ref().map(|(hooks, _)| hooks);
     read_requests(
         commands,
@@ -1152,6 +1285,7 @@ async fn run_worker(
             resources_ready: ready_receiver,
             share_ready: share_receiver,
             registry: runtime.registry.clone(),
+            render_registry: render_registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
             rpc_selection_hooks: rpc_selection_hooks.cloned(),
             rpc_phase: rpc_phase.clone(),
@@ -1185,6 +1319,7 @@ async fn run_worker(
     notify_session_lifecycle(
         &args,
         &runtime,
+        &snapshot,
         LifecycleEvent::SessionStart {
             reason: startup_reason,
             previous_session_file,
@@ -1197,8 +1332,13 @@ async fn run_worker(
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
         session = args.open_session()?;
     }
+    let needs_recovery_refresh =
+        snapshot.lock().expect("session snapshot").records.len() != session.records().len();
+    if needs_recovery_refresh {
+        refresh_snapshot(&snapshot, &session);
+    }
     let discovered = runtime
-        .discover_resources(
+        .discover_resources_observed(
             &args,
             &mut session,
             if matches!(startup_reason, SessionStartReason::Reload) {
@@ -1206,8 +1346,10 @@ async fn run_worker(
             } else {
                 pi_rs::ResourceDiscoveryReason::Startup
             },
+            &mut |event| observe_snapshot(event, args.trace, &snapshot),
         )
         .await?;
+    *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
     let refreshed = {
         let mut snapshot = snapshot.lock().expect("session snapshot");
         let entries = snapshot.refresh(&session);
@@ -1270,32 +1412,12 @@ async fn run_worker(
                 request = requests.recv() => match request { Some(request) => (request, true), None => break },
                 input = queued.recv() => match input {
                     Some(input) => {
-                        cache.clear(&args.session, "conversation context changed");
-                        let mut replies = Vec::new();
-                        let result = args.open_session().and_then(|mut session| {
-                            if session.host_binding().is_some() { return Err(Error::Session("managed session queue controls require its host".into())); }
-                            refresh_snapshot(&snapshot, &session);
-                            let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, &snapshot);
-                            let capacity = queued.max_capacity();
-                            let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                            let mut starts_run = false;
-                            for input in std::iter::once(input).chain(pending) {
-                                match input {
-                                    AgentInput::Enqueue { message, reply } => {
-                                        let result = AgentInput::from(message).apply(&mut session, &mut observer);
-                                        replies.push((reply, result));
-                                    }
-                                    input => {
-                                        starts_run |= matches!(input, AgentInput::Message(_));
-                                        input.apply(&mut session, &mut observer)?;
-                                    }
-                                }
-                            }
-                            Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
+                        let capacity = queued.max_capacity();
+                        let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
+                        let inputs = std::iter::once(input).chain(pending).inspect(|input| {
+                            cache.observe_idle_input(&args.session, input);
                         });
-                        for (reply, result) in replies {
-                            let _ = reply.send(result);
-                        }
+                        let result = apply_idle_inputs(&args, &snapshot, inputs);
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
                             Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
@@ -1399,6 +1521,7 @@ async fn run_worker(
                 notify_session_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionInfoChanged { name },
                 )
                 .await;
@@ -1415,14 +1538,28 @@ async fn run_worker(
                     LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. }
                 )
             {
-                let states = session.extension_states();
                 if let Some(hooks) = rpc_selection_hooks {
                     let thinking = matches!(event, LifecycleEvent::ThinkingLevelSelect { .. });
-                    let result = match hooks.enqueue(event, states) {
+                    let result = match hooks.enqueue(event, session.extension_states(), session.session_id()) {
                         Ok(_) if thinking => Ok(()),
-                        Ok(completion) => tokio::select! {
-                            result = completion => result.unwrap_or(Err(Error::Cancelled)),
-                            _ = wait_for_stopping(&stopping) => Err(Error::Cancelled),
+                        Ok(mut completion) => loop {
+                            // A model selection can wait for an earlier thinking callback.
+                            // Keep the idle journal owner draining requests until both settle.
+                            tokio::select! {
+                                result = &mut completion => break result.unwrap_or(Err(Error::Cancelled)),
+                                _ = wait_for_stopping(&stopping) => break Err(Error::Cancelled),
+                                Some(input) = queued.recv() => {
+                                    let capacity = queued.max_capacity();
+                                    let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
+                                    match apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending)) {
+                                        Ok((starts_run, trigger)) => {
+                                            continue_queue |= starts_run;
+                                            pending_discovery_trigger = trigger;
+                                        }
+                                        Err(error) => output(json!({"type":"error","message":error.to_string()})),
+                                    }
+                                }
+                            }
                         },
                         Err(error) => Err(error),
                     };
@@ -1433,21 +1570,8 @@ async fn run_worker(
                     output(notification);
                     continue;
                 }
-                let mut observer =
-                    |notification: pi_rs::Notification<'_>| observe(notification, args.trace);
                 tokio::select! {
-                    _ = async {
-                        if args.terminal_managed_worker {
-                            pi_rs::notify_extension_lifecycle_filtered_with_ui(
-                                &runtime.registry, event, &states, args.tool_timeout(),
-                                &mut observer, |_| true,
-                            ).await;
-                        } else {
-                            pi_rs::notify_extension_lifecycle(
-                                &runtime.registry, event, &states, args.tool_timeout(), &mut observer,
-                            ).await;
-                        }
-                    } => (),
+                    _ = notify_session_lifecycle(&args, &runtime, &snapshot, event) => (),
                     _ = wait_for_stopping(&stopping) => (),
                 }
             }
@@ -1474,6 +1598,7 @@ async fn run_worker(
                 notify_session_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionShutdown {
                         reason: SessionShutdownReason::Resume,
                         target_session_file: Some(session.clone()),
@@ -1502,10 +1627,12 @@ async fn run_worker(
             model_reports_thinking = reported_thinking;
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
+                runtime.registry.clear_dynamic_tools();
                 ui.refresh_themes(&base_theme_paths);
                 notify_session_lifecycle(
                     &args,
                     &runtime,
+                    &snapshot,
                     LifecycleEvent::SessionStart {
                         reason: SessionStartReason::Resume,
                         previous_session_file: Some(previous_session),
@@ -1517,12 +1644,14 @@ async fn run_worker(
                     session = args.open_session()?;
                 }
                 let discovered = runtime
-                    .discover_resources(
+                    .discover_resources_observed(
                         &args,
                         &mut session,
                         pi_rs::ResourceDiscoveryReason::Startup,
+                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
                     )
                     .await?;
+                *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
                 refresh_snapshot(&snapshot, &session);
                 pending_discovery_trigger = pending_worker_run(&session);
                 drop(session);
@@ -1597,9 +1726,12 @@ async fn run_worker(
         let mut agent_preflight = false;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
+        let session_id = snapshot.lock().expect("session snapshot").session_id();
         let (live_model, rpc_operation) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
+            state.operation_generation = state.operation_generation.wrapping_add(1);
+            state.set_agent_input_active(false);
             let reserved = request.rpc_operation();
             state.rpc_operation = rpc_phase.as_ref().map(|phase| {
                 if let Some(operation) = reserved {
@@ -1629,7 +1761,7 @@ async fn run_worker(
             }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
-            .then(|| LiveModelRun::new(&args, rpc_agent));
+            .then(|| LiveModelRun::new(&args, rpc_agent, session_id));
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -1654,6 +1786,10 @@ async fn run_worker(
             &args,
             matches!(&request, Request::Prompt { .. }),
             cache.clone(),
+        );
+        let extension_input_enabled = matches!(
+            &request,
+            Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
         );
         let operation = async {
             if !rpc_agent
@@ -1704,6 +1840,7 @@ async fn run_worker(
                 snapshot.lock().expect("session snapshot").share_base =
                     Some(Arc::new(runtime.share_base()));
             }
+            *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -1776,46 +1913,48 @@ async fn run_worker(
                     {
                         return Ok(());
                     }
-                    let command = if let Some(input) = content.as_deref() {
-                        if rpc {
-                            match agent.try_extension_command_rpc(session, input, &mut observer) {
-                                Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
-                                    let name = input
-                                        .split_once(char::is_whitespace)
-                                        .map_or(input, |(name, _)| name)
-                                        .strip_prefix('/')
-                                        .unwrap_or(input);
-                                    output(
-                                        json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}),
-                                    );
+                    use pi_rs::ExtensionCommandSubmission as Submission;
+                    let mut extension_input = false;
+                    if let Some(input) = content.as_deref() {
+                        match agent.try_extension_command_with_submission(session, input, rpc, &mut observer) {
+                            Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
+                                let name = input.split_whitespace().next().unwrap_or(input).trim_start_matches('/');
+                                output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}));
+                                return Ok(());
+                            }
+                            Err(pi_rs::CommandDispatchError::Other(error)) => return Err(error),
+                            Ok(Some(submission)) => {
+                                let starts_run = match submission {
+                                    Submission::Handled => false,
+                                    Submission::TriggerCustomMessage => {
+                                        content = None;
+                                        images.clear();
+                                        true
+                                    }
+                                    Submission::UserMessage(input) => {
+                                        if let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? {
+                                            content = Some(input.text);
+                                            images = input.images;
+                                            extension_input = true;
+                                            true
+                                        } else {
+                                            pending_discovery_trigger = session.pending_custom_trigger();
+                                            false
+                                        }
+                                    }
+                                };
+                                if let Some(id) = prompt_response.take() {
+                                    control_response("prompt", id, Ok(json!({"disposition":"handled"})));
+                                }
+                                if !starts_run {
                                     return Ok(());
                                 }
-                                Err(pi_rs::CommandDispatchError::Other(error)) => {
-                                    return Err(error);
-                                }
-                                Ok(result) => result,
                             }
-                        } else {
-                            agent.try_extension_command_with_trigger(
-                                session,
-                                input,
-                                &mut observer,
-                            )?
+                            Ok(None) => {}
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(trigger) = command {
-                        if !trigger {
-                            return Ok(());
-                        }
-                        if let Some(id) = prompt_response.take() {
-                            control_response("prompt", id, Ok(json!({"disposition":"handled"})));
-                        }
-                        content = None;
-                        images.clear();
                     }
-                    if runtime.registry.has_input_hooks()
+                    if !extension_input
+                        && runtime.registry.has_input_hooks()
                         && (content.is_some() || !images.is_empty())
                     {
                         let event = pi_rs::InputEvent {
@@ -1828,13 +1967,13 @@ async fn run_worker(
                             },
                             streaming_behavior: None,
                         };
-                        let states = session.extension_states();
                         let prepared = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = runtime.registry.prepare_input(event, &states) => result?,
+                            result = runtime.registry.prepare_input_in_session(event, session, &mut observer) => result?,
                         };
                         let Some(prepared) = prepared else {
+                            pending_discovery_trigger = session.pending_custom_trigger();
                             return Ok(());
                         };
                         content = Some(prepared.text);
@@ -1842,6 +1981,7 @@ async fn run_worker(
                     }
                     let mut content = content
                         .map(|input| {
+                            if extension_input { return Ok(input); }
                             let expanded = runtime.resources.expand(&input);
                             if require_command && expanded.is_none() {
                                 return Err(Error::Config("Unknown command. Use /help.".into()));
@@ -1915,13 +2055,11 @@ async fn run_worker(
                     command,
                     arguments,
                 } => {
-                    if agent.extension_command_with_trigger(
-                        session,
-                        &extension_id,
-                        &command,
-                        &arguments,
-                        &mut observer,
-                    )? {
+                    use pi_rs::ExtensionCommandSubmission as Submission;
+                    let submission = agent.extension_command_with_submission(
+                        session, &extension_id, &command, &arguments, &mut observer,
+                    )?;
+                    if !matches!(submission, Submission::Handled) {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
@@ -1930,11 +2068,27 @@ async fn run_worker(
                                 runtime.refresh_mcp(&args).await
                             } => result?,
                         }
+                        *render_registry.lock().expect("tool renderer registry") =
+                            runtime.registry.clone();
                         let agent = runtime.agent(&args, session);
+                        let run_id = Uuid::new_v4();
+                        let mut text = None;
+                        if let Submission::UserMessage(input) = submission {
+                            let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? else {
+                                pending_discovery_trigger = session.pending_custom_trigger();
+                                return Ok(());
+                            };
+                            if input.images.is_empty() {
+                                text = Some(input.text);
+                            } else {
+                                agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
+                                observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
+                            }
+                        }
                         let answer = Box::pin(agent.run_correlated_with_events(
                             session,
-                            Uuid::new_v4(),
-                            None,
+                            run_id,
+                            text,
                             &mut queued,
                             &cancel,
                             &mut |event| match event {
@@ -2113,8 +2267,13 @@ async fn run_worker(
             Ok::<(), Error>(())
         };
         let operation_phase = rpc_phase.clone();
+        let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
+                operation_control
+                    .lock()
+                    .expect("worker control")
+                    .set_agent_input_active(extension_input_enabled && active);
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
                     phase.set_phase(operation, if active { 1 } else { 2 });
                 }
@@ -2149,6 +2308,7 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.set_agent_input_active(false);
             state.rpc_operation = None;
             if compact_response.is_none()
                 && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
@@ -2251,7 +2411,7 @@ async fn run_worker(
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
         {
-            notify_session_lifecycle(&args, &runtime, LifecycleEvent::SessionInfoChanged { name })
+            notify_session_lifecycle(&args, &runtime, &snapshot, LifecycleEvent::SessionInfoChanged { name })
                 .await;
         }
     }
@@ -2263,7 +2423,21 @@ async fn run_worker(
     }
     if let Some((hooks, task)) = rpc_selection {
         let forced = active.lock().expect("worker control").force_shutdown;
-        hooks.finish(task, forced, &selection_interrupt).await;
+        let finish = hooks.finish(task, forced, &selection_interrupt);
+        tokio::pin!(finish);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut finish => break,
+                Some(input) = queued.recv() => {
+                    if matches!(input, AgentInput::AppendUsage { .. })
+                        && let Err(error) = apply_idle_inputs(&args, &snapshot, std::iter::once(input))
+                    {
+                        output(json!({"type":"error","message":error.to_string()}));
+                    }
+                }
+            }
+        }
     }
     let (reason, target_session_file) = active
         .lock()
@@ -2274,6 +2448,7 @@ async fn run_worker(
     notify_session_lifecycle(
         &args,
         &runtime,
+        &snapshot,
         LifecycleEvent::SessionShutdown {
             reason,
             target_session_file,
@@ -2299,6 +2474,44 @@ async fn prepare_worker_mcp(
     }
 }
 
+fn apply_idle_inputs(
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    inputs: impl IntoIterator<Item = AgentInput>,
+) -> Result<(bool, Option<Uuid>)> {
+    let mut replies = Vec::new();
+    let result = args.open_session().and_then(|mut session| {
+        if session.host_binding().is_some() {
+            return Err(Error::Session("managed session queue controls require its host".into()));
+        }
+        refresh_snapshot(snapshot, &session);
+        let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
+        let mut starts_run = false;
+        for input in inputs {
+            match input {
+                AgentInput::EnqueueAndContinue { message, reply } => {
+                    let result = AgentInput::from(message).apply(&mut session, &mut observer);
+                    starts_run |= result.is_ok();
+                    replies.push((reply, result));
+                }
+                AgentInput::Enqueue { message, reply } => {
+                    let result = AgentInput::from(message).apply(&mut session, &mut observer);
+                    replies.push((reply, result));
+                }
+                input => {
+                    starts_run |= matches!(input, AgentInput::Message(_));
+                    input.apply(&mut session, &mut observer)?;
+                }
+            }
+        }
+        Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
+    });
+    for (reply, result) in replies {
+        let _ = reply.send(result);
+    }
+    result
+}
+
 fn pending_worker_run(session: &Session) -> Option<Uuid> {
     if session.host_binding().is_some() {
         return None;
@@ -2309,10 +2522,23 @@ fn pending_worker_run(session: &Session) -> Option<Uuid> {
         .or_else(|| session.pending_custom_trigger())
 }
 
-async fn notify_session_lifecycle(args: &Cli, runtime: &runtime::Runtime, event: LifecycleEvent) {
-    if !runtime.registry.has_session_lifecycle_hooks() {
+async fn notify_session_lifecycle(
+    args: &Cli,
+    runtime: &runtime::Runtime,
+    snapshot: &Mutex<SessionSnapshot>,
+    event: LifecycleEvent,
+) {
+    let selection = matches!(event, LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. });
+    let has_hooks = if selection {
+        runtime.registry.has_model_selection_hooks()
+    } else {
+        runtime.registry.has_session_lifecycle_hooks()
+    };
+    if !has_hooks {
         return;
     }
+    let with_ui = args.terminal_managed_worker
+        && !matches!(event, LifecycleEvent::SessionShutdown { .. });
     let session = match Session::snapshot(&args.session) {
         Ok(session) => session,
         Err(error) => {
@@ -2320,7 +2546,31 @@ async fn notify_session_lifecycle(args: &Cli, runtime: &runtime::Runtime, event:
             return;
         }
     };
-    runtime.session_lifecycle(args, &session, event).await;
+    if session.host_binding().is_some() {
+        return;
+    }
+    let session_id = session.session_id();
+    pi_rs::notify_extension_lifecycle_with_usage(
+        &runtime.registry,
+        event,
+        &session.extension_states(),
+        args.tool_timeout(),
+        &mut |event| observe(event, args.trace),
+        with_ui,
+        |usage, _| std::future::ready((|| {
+            let mut journal = args.open_session().map_err(|error| error.to_string())?;
+            if journal.session_id() != session_id || journal.host_binding().is_some() {
+                return Err("session changed during the lifecycle callback".into());
+            }
+            if snapshot.lock().expect("session snapshot").records.len() != journal.records().len() {
+                refresh_snapshot(snapshot, &journal);
+            }
+            let record = journal.append_usage(usage).map_err(|error| error.to_string())?.clone();
+            drop(journal);
+            observe_snapshot(pi_rs::Notification::Committed(&record), args.trace, snapshot);
+            Ok(())
+        })()),
+    ).await;
 }
 
 fn cancel_active(active: &Mutex<ControlState>) {
@@ -2497,7 +2747,10 @@ async fn render_tool_response(
 }
 
 enum TranscriptRenderRecord {
-    Message(pi_rs::CustomMessage),
+    Message {
+        message: pi_rs::CustomMessage,
+        timestamp: Option<String>,
+    },
     Entry(pi_rs::CustomEntryRecord),
 }
 
@@ -2510,7 +2763,15 @@ impl TranscriptRenderRecord {
     ) -> Option<pi_rs::RenderedExtensionContent> {
         let deadline = std::time::Duration::from_secs(1);
         match self {
-            Self::Message(message) => messages.render(&message, options, deadline).await,
+            Self::Message { message, timestamp } => {
+                let context = pi_rs::CustomMessageRenderContext {
+                    options,
+                    timestamp: timestamp.as_deref(),
+                };
+                messages
+                    .render_with_context(&message, &context, deadline)
+                    .await
+            }
             Self::Entry(entry) => {
                 let entry_options = pi_rs::CustomEntryRenderOptions {
                     expanded: options.expanded,
@@ -2679,6 +2940,7 @@ fn read_requests(
         resources_ready,
         share_ready,
         registry,
+        render_registry,
         lifecycle_timeout,
         rpc_selection_hooks,
         rpc_phase,
@@ -2691,11 +2953,12 @@ fn read_requests(
     let runtime = tokio::runtime::Handle::current();
     let message_renderers = registry.custom_message_renderers();
     let entry_renderers = registry.custom_entry_renderers();
-    let tool_renderers = registry.tool_renderers();
     let tool_cwd = shell.cwd.clone();
     let markdown_transformers = registry.markdown_transformers();
     let prepare_in_background =
-        registry.has_input_hooks() || registry.has_resource_discovery_hooks();
+        registry.has_input_hooks()
+            || registry.has_resource_discovery_hooks()
+            || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
         commands: commands.clone(),
         inputs,
@@ -2786,7 +3049,10 @@ fn read_requests(
                             .expect("session snapshot")
                             .tool_render_records(records);
                         let cwd = tool_cwd.clone();
-                        let renderers = tool_renderers.clone();
+                        let renderers = render_registry
+                            .lock()
+                            .expect("tool renderer registry")
+                            .tool_renderers();
                         runtime.spawn(async move {
                             let missing = records.started.is_some() && source[1].is_none()
                                 || records.result.is_some() && source[2].is_none();
@@ -2826,7 +3092,10 @@ fn read_requests(
                         options.apply(&mut context);
                         runtime.spawn(render_tool_response(
                             id,
-                            tool_renderers.clone(),
+                            render_registry
+                                .lock()
+                                .expect("tool renderer registry")
+                                .tool_renderers(),
                             Some(context),
                             slot,
                         ));
@@ -2845,31 +3114,10 @@ fn read_requests(
                         );
                         continue;
                     }
-                    let record = {
-                        let snapshot = snapshot.lock().expect("session snapshot");
-                        snapshot
-                            .records
-                            .binary_search_by_key(&record_id, |record| record.id)
-                            .ok()
-                            .and_then(|index| match &snapshot.records[index].event {
-                                pi_rs::Event::CustomMessage { message }
-                                | pi_rs::Event::CustomMessageDelivered { message, .. }
-                                    if message.display
-                                        && message_renderers.contains(&message.custom_type) =>
-                                {
-                                    Some(TranscriptRenderRecord::Message(message.clone()))
-                                }
-                                pi_rs::Event::CustomEntry { entry }
-                                    if entry_renderers.contains(&entry.custom_type) =>
-                                {
-                                    Some(TranscriptRenderRecord::Entry(pi_rs::CustomEntryRecord {
-                                        id: record_id,
-                                        entry: entry.clone(),
-                                    }))
-                                }
-                                _ => None,
-                            })
-                    };
+                    let record = snapshot
+                        .lock()
+                        .expect("session snapshot")
+                        .transcript_render_record(record_id, &message_renderers, &entry_renderers);
                     match (record, render_slots.clone().try_acquire_owned()) {
                         (Some(record), Ok(slot)) => {
                             let messages = message_renderers.clone();
@@ -3180,6 +3428,7 @@ fn read_requests(
                 request @ (Request::Steer { .. }
                 | Request::Followup { .. }
                 | Request::QueueInput { .. }
+                | Request::ActiveInputCommand { .. }
                 | Request::ClearQueue { .. }
                 | Request::SetSessionName { .. }
                 | Request::SetSessionLabel { .. }
@@ -3403,6 +3652,7 @@ async fn select_live_model(
             serde_json::Value::Null
         };
         let adopted = adopted.clone();
+        let session_id = live.session_id;
         let hooks = hooks.cloned();
         live.control.submit_thinking(selection, move |result| {
             control_response(
@@ -3418,6 +3668,7 @@ async fn select_live_model(
                                 previous_level,
                             },
                             states,
+                            session_id,
                         )?);
                     }
                     Ok(response)
@@ -3453,6 +3704,7 @@ const RPC_SELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 struct RpcSelectionNotification {
     event: LifecycleEvent,
     states: pi_rs::ExtensionStates,
+    session_id: Uuid,
     done: oneshot::Sender<Result<()>>,
 }
 
@@ -3462,6 +3714,7 @@ struct RpcSelectionHooks(mpsc::UnboundedSender<Option<RpcSelectionNotification>>
 impl RpcSelectionHooks {
     fn start(
         registry: pi_rs::Registry,
+        inputs: mpsc::Sender<AgentInput>,
         timeout: std::time::Duration,
         trace: bool,
     ) -> (Self, tokio::task::JoinHandle<()>) {
@@ -3470,17 +3723,23 @@ impl RpcSelectionHooks {
             while let Some(Some(RpcSelectionNotification {
                 event,
                 states,
+                session_id,
                 done,
             })) = receiver.recv().await
             {
                 let model = matches!(event, LifecycleEvent::ModelSelect { .. });
                 let mut observer = |event: pi_rs::Notification<'_>| observe(event, trace);
-                let notify = pi_rs::notify_extension_lifecycle_with_outcome(
+                let inputs = &inputs;
+                let notify = pi_rs::notify_extension_lifecycle_with_usage(
                     &registry,
                     event,
                     &states,
                     timeout,
                     &mut observer,
+                    false,
+                    |usage, scope| async move {
+                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                    },
                 );
                 let result = if model {
                     if !matches!(
@@ -3507,12 +3766,14 @@ impl RpcSelectionHooks {
         &self,
         event: LifecycleEvent,
         states: pi_rs::ExtensionStates,
+        session_id: Uuid,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let (done, completion) = oneshot::channel();
         self.0
             .send(Some(RpcSelectionNotification {
                 event,
                 states,
+                session_id,
                 done,
             }))
             .map_err(|_| Error::Cancelled)?;
@@ -3626,6 +3887,120 @@ fn initialize_queue_modes_from_settings(
 mod share_context_tests {
     use super::*;
     use pi_rs::{Event, MemoryStore, Message, ModelRequest, Notification, Registry, Session};
+
+    #[tokio::test]
+    async fn custom_message_renderer_uses_displayed_record_timestamp_live_and_on_reopen() {
+        struct TimestampRenderer;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Extension for TimestampRenderer {
+            fn id(&self) -> &str {
+                "timestamp-renderer"
+            }
+
+            fn custom_message_renderer_types(&self) -> Vec<&str> {
+                vec!["notice"]
+            }
+
+            async fn render_custom_message_with_context(
+                &self,
+                _message: &pi_rs::CustomMessage,
+                context: &pi_rs::CustomMessageRenderContext<'_>,
+            ) -> pi_rs::ExtensionResult<Option<pi_rs::RenderedCustomMessage>> {
+                Ok(Some(pi_rs::RenderedCustomMessage {
+                    lines: vec![vec![pi_rs::UiComponentSpan {
+                        text: context.timestamp.unwrap_or("no timestamp").into(),
+                        ..Default::default()
+                    }]],
+                    padding: context.options.output_pad,
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(TimestampRenderer)).unwrap();
+        let messages = registry.custom_message_renderers();
+        let entries = registry.custom_entry_renderers();
+        let options = pi_rs::CustomMessageRenderOptions {
+            output_pad: 2,
+            ..Default::default()
+        };
+        let session = Session::with_store(MemoryStore::default()).unwrap();
+        let mut live = SessionSnapshot::from_session(&session, false);
+        let version = session.records()[0].version;
+        let message = pi_rs::CustomMessage {
+            custom_type: "notice".into(),
+            content: pi_rs::ContextContent::Text("same content".into()),
+            display: true,
+            details: None,
+        };
+        let delivery_id = Uuid::new_v4();
+        let immediate = "2026-11-21T00:00:01Z";
+        let delivered = "2026-11-21T00:00:03Z";
+        for (id, timestamp, event) in [
+            (
+                2,
+                Some(immediate),
+                Event::CustomMessage {
+                    message: message.clone(),
+                },
+            ),
+            (
+                3,
+                Some("2026-11-21T00:00:02Z"),
+                Event::CustomMessageQueued {
+                    input: pi_rs::QueuedCustomMessage {
+                        id: delivery_id,
+                        delivery: pi_rs::CustomMessageDelivery::AfterTurn,
+                        message: message.clone(),
+                    },
+                },
+            ),
+            (
+                4,
+                Some(delivered),
+                Event::CustomMessageDelivered {
+                    id: delivery_id,
+                    message: message.clone(),
+                },
+            ),
+            (5, None, Event::CustomMessage { message }),
+        ] {
+            let _ = live.record(&pi_rs::Record {
+                id,
+                timestamp: timestamp.map(str::to_owned),
+                run_id: None,
+                version,
+                parent: Some(id - 1),
+                event,
+            });
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        Session::from_records(live.records.clone())
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        let reopened = SessionSnapshot::from_session(&Session::snapshot(path).unwrap(), false);
+
+        for snapshot in [&live, &reopened] {
+            assert!(
+                snapshot
+                    .transcript_render_record(3, &messages, &entries)
+                    .is_none()
+            );
+            for (id, expected) in [(2, immediate), (4, delivered), (5, "no timestamp")] {
+                let record = snapshot
+                    .transcript_render_record(id, &messages, &entries)
+                    .unwrap();
+                let rendered = record.render(&messages, &entries, &options).await.unwrap();
+                assert_eq!(rendered.lines[0][0].text, expected);
+                assert_eq!(rendered.padding, 2);
+            }
+        }
+    }
 
     #[test]
     fn tool_renderer_uses_committed_call_details_and_checks_operation_identity() {
@@ -4789,6 +5164,23 @@ mod share_context_tests {
 #[cfg(test)]
 mod message_host_tests {
     use super::*;
+
+    #[test]
+    fn active_extension_input_scope_expires_when_the_agent_settles() {
+        let operation = CancellationToken::new();
+        let mut state = ControlState {
+            token: Some(operation.clone()),
+            ..ControlState::default()
+        };
+        state.set_agent_input_active(true);
+        let input = state.agent_input_scope.clone().unwrap();
+        state.set_agent_input_active(true);
+        assert!(!input.is_cancelled());
+        state.set_agent_input_active(false);
+        assert!(input.is_cancelled());
+        assert!(!operation.is_cancelled());
+        assert!(state.agent_input_scope.is_none());
+    }
 
     struct BashHook;
     #[async_trait::async_trait]
