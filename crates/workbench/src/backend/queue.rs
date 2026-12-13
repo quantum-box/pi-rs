@@ -81,7 +81,7 @@ pub(super) struct Processor {
 pub(super) struct ModeCoordinator(Mutex<Option<mode_coordinator::Coordinator>>);
 
 enum Work {
-    Request(Request, Option<PendingActiveInput>),
+    Request(Box<(Request, Option<PendingActiveInput>)>),
     IdleClear(oneshot::Sender<oneshot::Sender<()>>),
 }
 
@@ -113,11 +113,11 @@ impl Dispatcher {
     }
 
     pub fn submit(&self, request: Request, active_input: Option<PendingActiveInput>) {
-        if let Err(error) = self
-            .requests
-            .try_send((Work::Request(request, active_input), self.pending.clone()))
-            && let (Work::Request(request, _), _) = error.into_inner()
+        let work = Work::Request(Box::new((request, active_input)));
+        if let Err(error) = self.requests.try_send((work, self.pending.clone()))
+            && let (Work::Request(input), _) = error.into_inner()
         {
+            let (request, _) = *input;
             reject(request);
         }
     }
@@ -138,7 +138,10 @@ impl Processor {
     async fn run(self: Arc<Self>, mut requests: mpsc::Receiver<(Work, Arc<()>)>) {
         while let Some((work, _pending)) = requests.recv().await {
             match work {
-                Work::Request(request, active_input) => self.handle(request, active_input).await,
+                Work::Request(input) => {
+                    let (request, active_input) = *input;
+                    self.handle(request, active_input).await;
+                }
                 Work::IdleClear(ready) => {
                     let (applied, wait) = oneshot::channel();
                     if ready.send(applied).is_ok() {
@@ -1052,9 +1055,11 @@ mod tests {
             &args,
             &processor.snapshot,
             &processor.active,
-            &mut queued,
-            &mut resume_inputs,
-            &mut pending_trigger,
+            super::super::IdleQueue {
+                queued: &mut queued,
+                resume_inputs: &mut resume_inputs,
+                pending_trigger: &mut pending_trigger,
+            },
             ready,
             &CancellationToken::new(),
         )
@@ -1156,9 +1161,11 @@ mod tests {
                 &args,
                 &processor.snapshot,
                 &processor.active,
-                &mut queued,
-                &mut resume_inputs,
-                &mut pending_trigger,
+                super::super::IdleQueue {
+                    queued: &mut queued,
+                    resume_inputs: &mut resume_inputs,
+                    pending_trigger: &mut pending_trigger,
+                },
                 ready,
                 &stop,
             );
@@ -1222,9 +1229,11 @@ mod tests {
                     &args,
                     &processor.snapshot,
                     &processor.active,
-                    &mut queued,
-                    &mut resume_inputs,
-                    &mut pending_trigger,
+                    super::super::IdleQueue {
+                        queued: &mut queued,
+                        resume_inputs: &mut resume_inputs,
+                        pending_trigger: &mut pending_trigger,
+                    },
                     ready,
                     &stop,
                 );

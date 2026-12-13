@@ -1686,9 +1686,11 @@ async fn run_worker(
                 &args,
                 &snapshot,
                 &active,
-                &mut queued,
-                &mut resume_inputs,
-                &mut pending_discovery_trigger,
+                IdleQueue {
+                    queued: &mut queued,
+                    resume_inputs: &mut resume_inputs,
+                    pending_trigger: &mut pending_discovery_trigger,
+                },
                 ready,
                 &stop,
             )
@@ -2769,13 +2771,17 @@ async fn finish_with_usage(
     }
 }
 
+struct IdleQueue<'a> {
+    queued: &'a mut mpsc::Receiver<AgentInput>,
+    resume_inputs: &'a mut HashSet<Uuid>,
+    pending_trigger: &'a mut Option<Uuid>,
+}
+
 async fn clear_idle_queue(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
     active: &Mutex<ControlState>,
-    queued: &mut mpsc::Receiver<AgentInput>,
-    resume_inputs: &mut HashSet<Uuid>,
-    pending_trigger: &mut Option<Uuid>,
+    IdleQueue { queued, resume_inputs, pending_trigger }: IdleQueue<'_>,
     mut ready: oneshot::Receiver<oneshot::Sender<()>>,
     stop: &CancellationToken,
 ) -> Result<serde_json::Value> {
