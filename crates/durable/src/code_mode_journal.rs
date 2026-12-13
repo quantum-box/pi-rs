@@ -1,0 +1,450 @@
+//! Persist what the Code Mode VM observed before releasing the next result.
+use crate::{async_task_tool::AsyncTaskCall, document::TaskDocument};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::HashSet, num::NonZeroU32};
+
+pub(crate) const KEY: &str = "delivery";
+const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn definition() -> TaskDocument<CodeModeJournal> {
+    TaskDocument {
+        kind: "codemode.journal".into(),
+        version: NonZeroU32::MIN,
+        initial: CodeModeJournal::default(),
+    }
+}
+
+/// Journal state restored by the VM adapter before launching or replaying calls.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodeModeJournal {
+    revision: u64,
+    first_issued: Option<u32>,
+    entries: Vec<CodeModeJournalEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodeModeJournalEntry {
+    pub delivery: CodeModeDelivery,
+    /// The number of calls the VM confirmed after processing this delivery.
+    pub issued_after: Option<u32>,
+}
+
+/// The result to replay in this journal position. The original timestamp
+/// remains part of the replay even if the wall clock later moves backwards.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodeModeDelivery {
+    pub call_id: u32,
+    pub at_millis: i64,
+    pub result: CodeModeDeliveryResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CodeModeDeliveryResult {
+    /// Keep the owned child handle and reread its authenticated outcome.
+    Tool(AsyncTaskCall),
+    /// Globals lack child tasks, so retain their exact call and result.
+    Global {
+        name: String,
+        arguments: Vec<Value>,
+        outcome: Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeModeAcknowledgement {
+    /// Number of deliveries already processed, zero for the initial run.
+    pub sequence: usize,
+    pub issued: u32,
+}
+
+/// An atomic update against a previously loaded journal revision.
+#[derive(Debug, Default)]
+pub struct CodeModeJournalBatch {
+    pub expected_revision: u64,
+    pub acknowledgements: Vec<CodeModeAcknowledgement>,
+    pub deliveries: Vec<CodeModeDelivery>,
+}
+
+impl CodeModeJournal {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn first_issued(&self) -> Option<u32> {
+        self.first_issued
+    }
+
+    pub fn entries(&self) -> &[CodeModeJournalEntry] {
+        &self.entries
+    }
+
+    /// Calls may only be launched after the VM acknowledged issuing them.
+    pub fn authorized_through(&self) -> u32 {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.issued_after)
+            .max()
+            .unwrap_or_else(|| self.first_issued.unwrap_or_default())
+    }
+
+    pub(crate) fn updated(&self, batch: &CodeModeJournalBatch) -> Result<Self, String> {
+        if batch.expected_revision != self.revision {
+            return Err("Code Mode journal revision changed".into());
+        }
+        let mut next = self.clone();
+        for &CodeModeAcknowledgement { sequence, issued } in &batch.acknowledgements {
+            let count = if sequence == 0 {
+                &mut next.first_issued
+            } else {
+                &mut next
+                    .entries
+                    .get_mut(sequence - 1)
+                    .ok_or("Code Mode acknowledged an undelivered result")?
+                    .issued_after
+            };
+            match count {
+                Some(previous) if *previous != issued => {
+                    return Err("Code Mode replay diverged in issued call count".into());
+                }
+                _ => *count = Some(issued),
+            }
+        }
+
+        let mut issued = next.first_issued.unwrap_or_default();
+        let mut observed_call = 0;
+        for entry in &next.entries {
+            observed_call = observed_call.max(entry.delivery.call_id);
+            if let Some(count) = entry.issued_after {
+                if count < issued || count < observed_call {
+                    return Err("Code Mode issued call count regressed".into());
+                }
+                issued = count;
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut children = HashSet::new();
+        for delivery in next
+            .entries
+            .iter()
+            .map(|entry| &entry.delivery)
+            .chain(&batch.deliveries)
+        {
+            if delivery.call_id == 0
+                || delivery.call_id > issued
+                || delivery.at_millis < 0
+                || !seen.insert(delivery.call_id)
+            {
+                return Err("invalid or duplicate Code Mode delivery".into());
+            }
+            match &delivery.result {
+                CodeModeDeliveryResult::Tool(call) if !children.insert(call.task_id()) => {
+                    return Err("Code Mode delivery reused a child".into());
+                }
+                CodeModeDeliveryResult::Global { name, .. } if name.trim().is_empty() => {
+                    return Err("Code Mode global has no name".into());
+                }
+                _ => {}
+            }
+        }
+        next.entries
+            .extend(
+                batch
+                    .deliveries
+                    .iter()
+                    .cloned()
+                    .map(|delivery| CodeModeJournalEntry {
+                        delivery,
+                        issued_after: None,
+                    }),
+            );
+        if next != *self {
+            next.revision = self
+                .revision
+                .checked_add(1)
+                .ok_or("Code Mode journal revision exhausted")?;
+            if serde_json::to_vec(&next)
+                .map_err(|error| error.to_string())?
+                .len()
+                > MAX_DOCUMENT_BYTES
+            {
+                return Err("Code Mode journal exceeds 1 MiB".into());
+            }
+        }
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        async_task_tool::{
+            AsyncTaskResult, DurableAsyncTool, DurableTaskHost, DurableToolResume, DurableToolStep,
+            DurableWait, ReplaySafeAuthorization, StandaloneNoHooksHost, UnhookedAuthorization,
+            checkpointable_leaf,
+        },
+        document::Documents,
+        task::TaskState,
+        task_scheduler::{Registry, Scheduler, TickReservation},
+    };
+    use pi_rs_core::{Outcome, Tool, ToolContext, ToolSpec};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn global(call_id: u32) -> CodeModeDelivery {
+        CodeModeDelivery {
+            call_id,
+            at_millis: 500,
+            result: CodeModeDeliveryResult::Global {
+                name: "load".into(),
+                arguments: vec![json!(null)],
+                outcome: json!({"ok":true,"value":call_id}),
+            },
+        }
+    }
+
+    struct JournalLeaf;
+
+    #[async_trait::async_trait]
+    impl Tool for JournalLeaf {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "journal_leaf".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("child result".into())
+        }
+    }
+
+    struct JournalTool;
+
+    #[async_trait::async_trait]
+    impl Tool for JournalTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "journal_fixture".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the checkpointable entry point owns the journal")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for JournalTool {
+        async fn execute_durable(
+            &self,
+            _: Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            let saved = host.code_mode_journal().await?;
+            if let Some(checkpoint) = resume.checkpoint {
+                let call: AsyncTaskCall = serde_json::from_value(checkpoint).unwrap();
+                assert_eq!(resume.ended, [call.task_id()]);
+                assert_eq!(saved.revision(), 2);
+                let delivery = CodeModeDelivery {
+                    call_id: 3,
+                    at_millis: 530,
+                    result: CodeModeDeliveryResult::Tool(call.clone()),
+                };
+                let committed = host
+                    .commit_code_mode_journal(CodeModeJournalBatch {
+                        expected_revision: 2,
+                        deliveries: vec![delivery.clone()],
+                        ..Default::default()
+                    })
+                    .await?;
+                assert_eq!(committed.revision(), 3);
+                assert_eq!(committed.entries()[2].delivery, delivery);
+                assert_eq!(
+                    host.child_result(&call).await?,
+                    Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
+                        "child result".into()
+                    )))
+                );
+                return Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                    "recovered".into(),
+                )));
+            }
+            if saved.revision() == 0 {
+                assert!(
+                    host.commit_code_mode_journal(CodeModeJournalBatch {
+                        deliveries: vec![global(1)],
+                        ..Default::default()
+                    })
+                    .await
+                    .is_err()
+                );
+                let committed = host
+                    .commit_code_mode_journal(CodeModeJournalBatch {
+                        expected_revision: 0,
+                        acknowledgements: vec![CodeModeAcknowledgement {
+                            sequence: 0,
+                            issued: 2,
+                        }],
+                        deliveries: vec![global(2), global(1)],
+                    })
+                    .await?;
+                assert_eq!(committed.revision(), 1);
+                assert_eq!(committed.authorized_through(), 2);
+                return Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                    "before recovery".into(),
+                )));
+            }
+
+            assert_eq!(saved.first_issued(), Some(2));
+            assert_eq!(
+                saved
+                    .entries()
+                    .iter()
+                    .map(|entry| &entry.delivery)
+                    .collect::<Vec<_>>(),
+                [&global(2), &global(1)]
+            );
+            for batch in [
+                CodeModeJournalBatch {
+                    expected_revision: 0,
+                    acknowledgements: vec![CodeModeAcknowledgement {
+                        sequence: 2,
+                        issued: 3,
+                    }],
+                    deliveries: vec![],
+                },
+                CodeModeJournalBatch {
+                    expected_revision: 1,
+                    acknowledgements: vec![CodeModeAcknowledgement {
+                        sequence: 0,
+                        issued: 3,
+                    }],
+                    deliveries: vec![],
+                },
+                CodeModeJournalBatch {
+                    expected_revision: 1,
+                    acknowledgements: vec![CodeModeAcknowledgement {
+                        sequence: 2,
+                        issued: 3,
+                    }],
+                    deliveries: vec![global(2)],
+                },
+            ] {
+                assert!(host.commit_code_mode_journal(batch).await.is_err());
+                assert_eq!(host.code_mode_journal().await?, saved);
+            }
+
+            let committed = host
+                .commit_code_mode_journal(CodeModeJournalBatch {
+                    expected_revision: 1,
+                    acknowledgements: vec![CodeModeAcknowledgement {
+                        sequence: 2,
+                        issued: 3,
+                    }],
+                    deliveries: vec![],
+                })
+                .await?;
+            assert_eq!(committed.revision(), 2);
+            assert_eq!(committed.entries()[1].issued_after, Some(3));
+            let call = host
+                .start_child_now("call-3", "journal_leaf", json!({}))
+                .await?;
+            let premature = CodeModeJournalBatch {
+                expected_revision: 2,
+                deliveries: vec![CodeModeDelivery {
+                    call_id: 3,
+                    at_millis: 530,
+                    result: CodeModeDeliveryResult::Tool(call.clone()),
+                }],
+                ..Default::default()
+            };
+            assert!(host.commit_code_mode_journal(premature).await.is_err());
+            assert_eq!(host.code_mode_journal().await?, committed);
+            Ok(DurableToolStep::Park {
+                checkpoint: serde_json::to_value(&call).unwrap(),
+                wait: DurableWait::Any(vec![call]),
+            })
+        }
+    }
+
+    #[test]
+    fn delivery_journal_survives_reopen_before_handler_settlement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.sqlite");
+        let mut host = StandaloneNoHooksHost::open(
+            &path,
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let leaf = host
+            .register_replay_safe_durable_tool(
+                checkpointable_leaf(Arc::new(JournalLeaf)),
+                "journal-leaf-v1",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let parent = host
+            .register_replay_safe_durable_tool(
+                Arc::new(JournalTool),
+                "journal-fixture-v1",
+                1,
+                vec![leaf],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let task = host.start_replay_safe_root(&parent, json!({}), 4).unwrap();
+        let mut scheduler = host.into_scheduler_for_test();
+        let TickReservation::Invocation(invocation) = scheduler.reserve_tick(0).unwrap() else {
+            panic!("expected the first invocation");
+        };
+        let finished = invocation.execute().unwrap();
+        assert_eq!(
+            scheduler.get(task).unwrap().unwrap().state(),
+            &TaskState::Running
+        );
+        let address = definition().address(task, KEY);
+        let owner = scheduler.owner();
+        let document = Documents::new(owner.store())
+            .get(&address)
+            .unwrap()
+            .unwrap();
+        let saved = CodeModeJournal::deserialize(Value::Object(document.value)).unwrap();
+        assert_eq!(saved.revision(), 1);
+        assert_eq!(saved.first_issued(), Some(2));
+        assert_eq!(saved.entries().len(), 2);
+
+        let registry = scheduler.registry_snapshot();
+        drop(finished);
+        drop(owner);
+        drop(scheduler);
+        let mut scheduler = Scheduler::open(&path, registry).unwrap();
+        for _ in 0..8 {
+            if !scheduler.tick(0).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            scheduler.get(task).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("recovered".into())).unwrap()
+            ),
+        );
+        assert!(
+            Documents::new(scheduler.owner().store())
+                .get(&address)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
