@@ -1573,7 +1573,7 @@ impl<'agent> Agent<'agent> {
                     };
                     let ui_events = crate::ui_prompt::RunEvents::default();
                     let result = ui_events
-                        .scope(self.drive(
+                        .scope(Box::pin(self.drive(
                             session,
                             run_id,
                             DriveStart {
