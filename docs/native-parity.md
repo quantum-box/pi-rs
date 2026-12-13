@@ -2265,9 +2265,12 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. A complete image can
-move to scrollback with following live text. A partially visible image uses
-the active crop until all of its reserved rows leave the visible body.
+Matching rows are retained when the turn completes. The bounded Markdown
+fallback preserves spacing around recognized reference definitions between
+top-level paragraphs, so crossing the render deadline alone does not shrink
+that part of the transcript. A complete image can move to scrollback with
+following live text. A partially visible image uses the active crop until all
+of its reserved rows leave the visible body.
 iTerm2 history output uses screen-sized bands for images taller than the
 terminal. This path was checked with synthetic placement commands and crops.
 Resizing during a live turn rebuilds the transcript and composites any

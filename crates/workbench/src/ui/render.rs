@@ -3462,13 +3462,22 @@ fn markdown_plain_at_depth(
         }
         match event {
             Event::Start(Tag::Paragraph) if lists.is_empty() => {
+                let start = super::markdown_spaces::include_line_indent(text, range.start);
                 if let Some(end) = previous_paragraph_end.take()
                     && end <= range.start
-                    && text[end..range.start].trim().is_empty()
                 {
-                    lines.push(Line::default());
+                    let blank_rows = if text[end..range.start].trim().is_empty() {
+                        1
+                    } else {
+                        super::markdown_spaces::reference_gap_blank_rows(
+                            parsed,
+                            end..start,
+                            &definition_ranges,
+                        )
+                        .unwrap_or(0)
+                    };
+                    lines.resize_with(lines.len() + blank_rows, Line::default);
                 }
-                let start = super::markdown_spaces::include_line_indent(text, range.start);
                 if start != range.start {
                     spans.push(Span::themed(&text[start..range.start], theme, "text"));
                 }
@@ -4338,6 +4347,50 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_reference_spacing_survives_expired_frame_budget() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let entry = Entry::Assistant(
+            "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n\nafter\n\nfinal".into(),
+        );
+        let live = entry.render_streaming(
+            &theme,
+            96,
+            true,
+            options,
+            &mut StreamingMarkdownCache::default(),
+        );
+        let settled = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            entry.render(&theme, 96, false, true, options)
+        };
+        let text = live
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            text,
+            ["head", "", "before", "", "", "after", "", "final", ""]
+        );
+        assert_eq!(
+            live[0].spans[0].hyperlink.as_deref(),
+            Some("https://example.invalid/")
+        );
+        assert_eq!(
+            settled.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+            live.iter().map(|line| &line.spans).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn markdown_preserves_indentation_around_html_comments() {

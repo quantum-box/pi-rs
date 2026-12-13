@@ -29,14 +29,13 @@ struct GapToken {
 /// ranges are invalid or the gap contains unclassified source.
 fn classify_gap(
     source: &str,
-    definitions: &[Range<usize>],
+    definitions: impl IntoIterator<Item = Range<usize>>,
     mut previous: bool,
 ) -> Option<Vec<GapToken>> {
     let mut output = Vec::new();
     let mut cursor = 0;
     for definition in definitions
-        .iter()
-        .cloned()
+        .into_iter()
         .chain(std::iter::once(source.len()..source.len()))
     {
         if definition.start < cursor
@@ -75,6 +74,38 @@ fn classify_gap(
         cursor = definition.end;
     }
     Some(output)
+}
+
+// Recover spacing between top-level paragraphs from the definitions already
+// collected by the fallback renderer, without retrying the block inventory.
+pub(super) fn reference_gap_blank_rows(
+    source: &str,
+    gap: Range<usize>,
+    definitions: &[Range<usize>],
+) -> Option<usize> {
+    let source_gap = source.get(gap.clone())?;
+    let first = definitions.partition_point(|definition| definition.start < gap.start);
+    let mut definitions = definitions[first..]
+        .iter()
+        .take_while(|definition| definition.end <= gap.end)
+        .map(|definition| {
+            let start = definition.start - gap.start;
+            let len = source[definition.clone()].trim_end_matches('\n').len();
+            start..start + len
+        })
+        .peekable();
+    definitions.peek()?;
+    let tokens = classify_gap(source_gap, definitions, true)?;
+    let spaces = tokens
+        .iter()
+        .filter(|token| token.kind == GapKind::Space)
+        .count();
+    // The block renderer also adds a paragraph margin before a definition
+    // when there is no explicit space token there.
+    let margin = tokens
+        .first()
+        .is_some_and(|token| token.kind == GapKind::Definition);
+    Some(spaces + usize::from(margin))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,7 +458,7 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
             }
             from = finish;
         }
-        for token in classify_gap(gap, &definitions, !result.is_empty())? {
+        for token in classify_gap(gap, definitions, !result.is_empty())? {
             // Marked consumes duplicate definitions without emitting a def
             // token; whitespace on either side remains independently visible.
             if token.kind == GapKind::Definition && duplicate_definitions.contains(&token.range) {
@@ -517,7 +548,7 @@ mod tests {
                     }
                     index += 1;
                 }
-                let actual: Vec<_> = classify_gap(&gap, &definitions, first > 0)
+                let actual: Vec<_> = classify_gap(&gap, definitions, first > 0)
                     .unwrap()
                     .into_iter()
                     .map(|token| token.kind)
