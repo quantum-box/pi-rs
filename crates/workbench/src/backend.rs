@@ -408,13 +408,12 @@ pub(super) async fn resize_extension_images(
     text: &mut String,
     images: &mut Vec<pi_rs::ImageContent>,
     profile: Option<ImageResizeProfile>,
-    cancel: &CancellationToken,
 ) -> Result<()> {
     if let Some(profile) = profile
         && !images.is_empty()
     {
         let originals = std::mem::take(images);
-        let prepare = tokio::task::spawn_blocking(move || {
+        let (prepared, hints) = tokio::task::spawn_blocking(move || {
             let mut prepared = Vec::with_capacity(originals.len());
             let mut hints = Vec::new();
             for image in originals {
@@ -424,13 +423,9 @@ pub(super) async fn resize_extension_images(
                 }
             }
             (prepared, hints)
-        });
-        let (prepared, hints) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            result = prepare => result
-                .map_err(|error| Error::Config(format!("image preparation failed: {error}")))?,
-        };
+        })
+        .await
+        .map_err(|error| Error::Config(format!("image preparation failed: {error}")))?;
         *images = prepared;
         if !hints.is_empty() {
             text.push_str("\n\n");
@@ -2307,7 +2302,6 @@ async fn run_worker(
             Ok::<(), Error>(())
         });
         let image_control = active.clone();
-        let image_cancel = cancel.clone();
         let profiles = args.model_profiles.clone();
         let auto_resize = args.settings.resize_model_images();
         let operation = pi_rs::with_user_image_preparer(
@@ -2329,9 +2323,8 @@ async fn run_worker(
                         }
                     }
                 };
-                let cancel = image_cancel.clone();
                 async move {
-                    resize_extension_images(&mut text, &mut images, profile, &cancel).await?;
+                    resize_extension_images(&mut text, &mut images, profile).await?;
                     Ok((text, images))
                 }
             },

@@ -378,7 +378,7 @@ where
 pub(crate) async fn prepare_starting_images(
     session: &mut Session,
     prompt: crate::before_agent_start::ImagePrompt,
-    cancel: &CancellationToken,
+    cancel: Option<&CancellationToken>,
     observer: &mut Observer<'_>,
 ) -> Result<crate::before_agent_start::ImagePrompt> {
     let Ok(prepare) = USER_IMAGE_PREPARER.try_with(Arc::clone) else {
@@ -398,11 +398,20 @@ pub(crate) async fn prepare_starting_images(
     } else {
         None
     };
-    let (text, images) = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(Error::Cancelled),
-        result = prepare(prompt.text, prompt.images, UserImagePreparation::Initial(selection)) => result?,
-    };
+    let prepare = prepare(
+        prompt.text,
+        prompt.images,
+        UserImagePreparation::Initial(selection),
+    );
+    let (text, images) = if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = prepare => result,
+        }
+    } else {
+        prepare.await
+    }?;
     Ok(crate::before_agent_start::ImagePrompt { text, images })
 }
 
@@ -770,14 +779,16 @@ impl Agent<'_> {
             ))
         {
             let event = match source {
-                ImagePromptSource::Original(prompt) => {
+                ImagePromptSource::Interrupted(prompt) => {
+                    // Finalize the admitted input without starting message hooks after abort.
+                    let prompt = prepare_starting_images(session, prompt, None, observer).await?;
                     Session::user_input_event(prompt.text, prompt.images, Some(run_id))?
                 }
                 ImagePromptSource::Prepared(source) => {
-                    prepared_image_prompt(session, run_id, source)?
+                    let event = prepared_image_prompt(session, run_id, source)?;
+                    self.edit_input_event(session, event, observer).await
                 }
             };
-            let event = self.edit_input_event(session, event, observer).await;
             commit(session, event, observer)?;
         }
         Ok(())
