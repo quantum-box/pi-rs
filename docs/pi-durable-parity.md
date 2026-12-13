@@ -529,8 +529,8 @@ also releases the worker while children are queued, so they can acquire an
 ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
 replays the saved deliveries. Each result advances its
 logical clock before settling the corresponding promise. Finishing the script
-cancels unfinished owned children. Hosts with foreground conversation or native
-model-operation capabilities continue through their ordinary invocation path.
+cancels unfinished direct task children. Ordinary hosts still use the live
+invocation path.
 A macOS standalone-host exercise killed the process after the first result was
 journalled, reopened the same SQLite store, and verified the result order and
 clock in QuickJS. The production conversation entry point still needs
@@ -580,6 +580,17 @@ script. A restarted parent restores its calls and uses the recorded receipts.
 Foreground scripts started through the earlier live-call host retain that
 execution path on resume. Readers of databases with an active combined wait
 or recorded foreground delivery need a version that supports those records.
+
+A Rust host can register the internal `pi_model_operation` as a durable
+child. In that configuration the Code Mode model APIs admit their calls through
+the same durable journal as other children. Discovery, resolution, classification
+and image generation keep their existing JavaScript interfaces. The internal
+tool stays out of `tools`, `ALL_TOOLS` and tool discovery. Model results use the
+registered child's replay policy and result limits. The VM restores model
+usage and generated-image accounting from the result it delivers. Existing
+live model scripts keep their original invocation path on resume. Upstream
+also translates classification and image generation into internal tool calls.
+[Upstream Code Mode adapter](https://github.com/earendil-works/pi/blob/a682bff640b56368ad0d6bde37e89824b39595f4/packages/durable/src/codemode/codemode.ts#L1280-L1286)
 
 ### Parallel parked nested calls: compatibility boundary
 

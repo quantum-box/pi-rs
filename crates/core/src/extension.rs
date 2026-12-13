@@ -555,6 +555,10 @@ pub enum ToolExecution {
     ExternalJob,
 }
 
+/// Internal model tool invoked by the Code Mode model API.
+#[doc(hidden)]
+pub const CODE_MODE_MODEL_OPERATION: &str = "pi_model_operation";
+
 /// Initial inputs to a Code Mode VM. A replay host returns the snapshot it
 /// committed for the first invocation of this operation.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -654,6 +658,12 @@ pub trait ToolHost: Send + Sync {
     /// Whether this host accepts the journalled Code Mode VM protocol.
     #[doc(hidden)]
     fn supports_code_mode_rounds(&self) -> bool {
+        false
+    }
+
+    /// Whether the configured model operation is an authorized durable child.
+    #[doc(hidden)]
+    fn supports_code_mode_model_operations(&self) -> bool {
         false
     }
 
