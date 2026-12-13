@@ -418,11 +418,11 @@ restores the branch model before checking the interrupted request's identity;
 queued trigger turns do not overtake an unresolved compaction recovery.
 Queued steering and other deferred context are held until interrupted
 compaction is resolved; an unresolved request leaves them queued.
-SDK recovery defers session-start callbacks until recovery succeeds; when
-extensions are registered it settles known and unconfirmed recovery usage using
-the restored model, then requires reconciliation before invoking them. An
-interrupted hard-overflow summary request is settled as unconfirmed before that
-reconciliation; it is never automatically resent.
+SDK recovery defers session-start callbacks until recovery succeeds. It
+settles known and unconfirmed recovery usage before requiring reconciliation
+for an interrupted extension callback or an incompatible extension
+configuration. An interrupted hard-overflow summary request is settled as
+unconfirmed before reconciliation and is never automatically resent.
 Public startup and prompt paths also reject an unresolved recovery before
 callbacks or queued triggers run. For an ambiguous silent-overflow summary,
 resume retains the answer, settles any started summary request as unconfirmed
@@ -2446,13 +2446,19 @@ The router receives the request reason, model-visible messages, the selected
 thinking level, the previous physical reply, retry information, and its JSON
 state on the current branch. When SDK resume finds a pending provider retry, the
 router receives the recorded failed target and failure classification.
+On resume, the SDK counts validated scheduled failures toward the model-request
+limit. For those failures, unconfirmed usage leaves the same output budget as
+an uninterrupted retry.
 A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and
 skip router state. A summary supplied by an extension requires no routing.
-When reopening interrupted compaction with extensions, the SDK settles
-recorded usage on the physical client before reporting that the existing
-extension reconciliation policy applies.
+SDK resume can reuse a stored overflow summary under its original virtual
+model selection and settle that request on the recorded physical client. With
+router extensions registered, reuse requires the recorded router extension
+configuration and a journal that was interrupted before post-summary
+compaction hooks started. Other registered extension configurations remain
+subject to reconciliation.
 
 A virtual declaration contains display metadata and a Rust router. The route
 names an exact physical model from the host's `ModelCatalog`; a host can

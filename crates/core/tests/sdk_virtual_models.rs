@@ -18,6 +18,7 @@ const VIRTUAL_ID: &str = "auto";
 #[derive(Clone, Copy)]
 enum Response {
     Say(&'static str),
+    SayWithInputUsage(&'static str, u64),
     Write { id: &'static str, succeeds: bool },
     Retry,
     RetryWithPartial,
@@ -30,6 +31,7 @@ struct Provider {
     responses: Mutex<VecDeque<Response>>,
     seen: Arc<Mutex<Vec<String>>>,
     overflow_settlements: Mutex<Vec<uuid::Uuid>>,
+    summary_settlements: Mutex<Vec<uuid::Uuid>>,
     fail_first_overflow_settlement: std::sync::atomic::AtomicBool,
 }
 
@@ -41,6 +43,10 @@ impl Model for Provider {
         _: &pi_rs_core::UsageReport,
         metadata: &pi_rs_core::ModelMetadata,
     ) -> Result<()> {
+        if self.id == "summary" {
+            assert_eq!(metadata.resolved_model.as_deref(), Some("summary"));
+            self.summary_settlements.lock().unwrap().push(id);
+        }
         if metadata.finish_reason.as_deref() == Some("pi-rs:context-overflow") {
             self.overflow_settlements.lock().unwrap().push(id);
             if self
@@ -62,7 +68,7 @@ impl Model for Provider {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected {} request", self.id));
-        let (text, calls) = match response {
+        let (text, calls, input_tokens) = match response {
             Response::Retry => return Err(Error::RetryableModel("overloaded".into())),
             Response::RetryWithPartial => {
                 return Ok(Box::pin(futures_util::stream::iter([
@@ -88,7 +94,8 @@ impl Model for Provider {
                     }),
                 ])));
             }
-            Response::Say(text) => (text, vec![]),
+            Response::Say(text) => (text, vec![], 30),
+            Response::SayWithInputUsage(text, input_tokens) => (text, vec![], input_tokens),
             Response::Write { id, succeeds } => (
                 "",
                 vec![ToolCall {
@@ -96,6 +103,7 @@ impl Model for Provider {
                     name: "write".into(),
                     arguments: json!({"succeeds": succeeds}).to_string(),
                 }],
+                30,
             ),
         };
         Ok(Box::pin(futures_util::stream::iter([
@@ -103,7 +111,7 @@ impl Model for Provider {
             Ok(ModelEvent::Complete {
                 calls,
                 usage: Some(Usage {
-                    input_tokens: 30,
+                    input_tokens,
                     output_tokens: 5,
                 }),
             }),
@@ -268,6 +276,7 @@ impl Harness {
                 responses: Mutex::default(),
                 seen: seen.clone(),
                 overflow_settlements: Mutex::default(),
+                summary_settlements: Mutex::default(),
                 fail_first_overflow_settlement: Default::default(),
             })
         };
@@ -651,7 +660,12 @@ async fn reopen_routes_a_scheduled_retry_to_the_fallback() {
     {
         let h = Harness::new();
         let dir = tempfile::tempdir().unwrap();
-        let mut session = h.builder().in_memory().unwrap();
+        let limits = pi_rs_core::Limits {
+            output_tokens_per_request: 64,
+            output_tokens_per_run: 64,
+            ..Default::default()
+        };
+        let mut session = h.builder().limits(limits.clone()).in_memory().unwrap();
         Harness::select(&mut session).await;
         let controls = session.controls();
         controls
@@ -702,8 +716,14 @@ async fn reopen_routes_a_scheduled_retry_to_the_fallback() {
             .lock()
             .unwrap()
             .push_back(Response::Say("fallback"));
-        let mut reopened = h.builder().open(&path).unwrap();
+        let mut reopened = h.builder().limits(limits.clone()).open(&path).unwrap();
         assert_eq!(reopened.resume().await.unwrap(), "fallback");
+        assert!(reopened.journal().unwrap().records().iter().any(|record| {
+            record.run_id == run_id
+                && matches!(&record.event, Event::ModelRequested {
+                    model, max_output_tokens: 64, ..
+                } if model == "fast")
+        }));
         assert!(reopened.journal().unwrap().records().iter().any(|record| {
             record.run_id == run_id
                 && matches!(
@@ -736,12 +756,96 @@ async fn reopen_routes_a_scheduled_retry_to_the_fallback() {
             .lock()
             .unwrap()
             .push_back(Response::Say("fresh"));
-        let mut reopened = h.builder().open(&path).unwrap();
+        let mut reopened = h.builder().limits(limits).open(&path).unwrap();
         assert_eq!(reopened.resume().await.unwrap(), "fresh");
         let routes = h.router.seen.lock().unwrap();
         assert_eq!(routes[2].reason, ModelRouteReason::User);
         assert_eq!(routes[2].failed, None);
     }
+}
+
+#[tokio::test]
+async fn reopen_restores_output_budget_only_for_validated_scheduled_attempts() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = pi_rs_core::Limits {
+        model_requests: 3,
+        output_tokens_per_request: 64,
+        output_tokens_per_run: 64,
+        ..Default::default()
+    };
+    let mut session = h.builder().limits(limits.clone()).in_memory().unwrap();
+    Harness::select(&mut session).await;
+    let controls = session.controls();
+    controls
+        .set_retry_settings(RetrySettings {
+            enabled: true,
+            max_retries: 2,
+            base_delay_ms: 1,
+            max_agent_delay_ms: 60_000,
+        })
+        .unwrap();
+    h.plan.responses.lock().unwrap().push_back(Response::Retry);
+    h.fast
+        .responses
+        .lock()
+        .unwrap()
+        .extend([Response::Retry, Response::Say("fallback")]);
+    assert!(matches!(
+        session
+            .prompt_with_observer("fallback after failure", &mut |event| {
+                if matches!(
+                    event,
+                    pi_rs_core::Notification::Retry(pi_rs_core::RetryEvent::Start {
+                        attempt: 2,
+                        ..
+                    })
+                ) {
+                    controls.abort_retry().unwrap();
+                }
+            })
+            .await,
+        Err(Error::Cancelled)
+    ));
+    let records = session.journal().unwrap().records().to_vec();
+    let markers: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:retry-scheduled")
+            .then_some(index)
+        })
+        .collect();
+    let &[first, last] = markers.as_slice() else {
+        panic!("expected two scheduled retries");
+    };
+    let interrupted = records[..=last].to_vec();
+
+    // Keep the final retry resumable, but make the earlier failure's
+    // reservation invalid so its unconfirmed usage still spends the allowance.
+    let mut unverified = interrupted.clone();
+    let Event::SourceEntry { entry, .. } = &mut unverified[first].event else {
+        unreachable!();
+    };
+    entry["requestId"] = json!(uuid::Uuid::nil());
+    let path = dir.path().join("unverified.jsonl");
+    pi_rs_core::Session::from_records(unverified)
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+    let mut reopened = h.builder().limits(limits.clone()).open(&path).unwrap();
+    assert!(matches!(reopened.resume().await, Err(Error::Budget)));
+    assert_eq!(h.router.seen.lock().unwrap().len(), 2);
+
+    let path = dir.path().join("interrupted.jsonl");
+    pi_rs_core::Session::from_records(interrupted)
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+    let mut reopened = h.builder().limits(limits).open(&path).unwrap();
+    assert_eq!(reopened.resume().await.unwrap(), "fallback");
+    assert_eq!(*h.seen.lock().unwrap(), ["plan", "fast", "fast"]);
 }
 
 #[tokio::test]
@@ -782,6 +886,136 @@ async fn retries_a_provider_overflow_after_direct_compaction() {
     assert_eq!(seen[3].previous.as_deref(), Some("plan"));
     assert_eq!(seen[3].failed.as_ref().unwrap().0, "plan");
     assert_eq!(seen[3].state, Some(json!("planning")));
+}
+
+#[tokio::test]
+async fn reopen_reuses_a_saved_routed_overflow_summary_before_compaction_hooks() {
+    for silent in [false, true] {
+        let h = Harness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = h.builder().in_memory().unwrap();
+        Harness::select(&mut session).await;
+        session
+            .controls()
+            .set_compaction_tokens(pi_rs_core::CompactionTokens {
+                keep_recent_tokens: Some(1),
+                reserve_tokens: None,
+            })
+            .unwrap();
+        h.plan
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("first"));
+        h.summary
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("previous context"));
+        if silent {
+            h.plan
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Response::SayWithInputUsage("answer", 60_000));
+        } else {
+            h.plan
+                .responses
+                .lock()
+                .unwrap()
+                .extend([Response::Overflow, Response::Say("answer")]);
+        }
+        session.prompt("old context ".repeat(100)).await.unwrap();
+        assert_eq!(session.prompt("continue").await.unwrap(), "answer");
+        let records = session.journal().unwrap().records().to_vec();
+        let (requested, summary_id) = records
+            .iter()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested {
+                    model,
+                    request_id: Some(id),
+                    ..
+                } if model == "summary" => Some((record, *id)),
+                _ => None,
+            })
+            .unwrap();
+        let finished = records
+            .iter()
+            .position(|record| {
+                matches!(&record.event, Event::ModelFinished {
+                    request_id, partial, failure: None, reply: None, ..
+                } if *request_id == summary_id && partial == "previous context")
+            })
+            .expect("the physical summary body must be saved");
+        let hooks = records
+            .iter()
+            .position(|record| {
+                matches!(&record.event, Event::SourceEntry { format, .. }
+                    if format == "pi-rs:overflow-compaction-hooks-started-v1")
+            })
+            .unwrap();
+        assert!(finished < hooks);
+
+        // Reopen the exact prefixes before and after the first callback could run.
+        let reopen = |end, name| {
+            let path = dir.path().join(name);
+            pi_rs_core::Session::from_records(records[..=end].to_vec())
+                .unwrap()
+                .export_jsonl(&path)
+                .unwrap();
+            h.builder().open(&path).unwrap()
+        };
+        let previous_routes = h.router.seen.lock().unwrap().len();
+        let mut blocked = reopen(hooks, "hooks-started.jsonl");
+        assert!(
+            matches!(blocked.resume().await, Err(Error::Session(message))
+                if message.contains("requires reconciliation"))
+        );
+        assert_eq!(
+            *h.summary.summary_settlements.lock().unwrap(),
+            [summary_id, summary_id],
+        );
+
+        let previous_calls = h.seen.lock().unwrap().len();
+        if !silent {
+            h.plan
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Response::Say("answer"));
+        }
+        let mut reopened = reopen(finished, "summary-saved.jsonl");
+        assert_eq!(reopened.resume().await.unwrap(), "answer");
+        assert_eq!(
+            *h.summary.summary_settlements.lock().unwrap(),
+            [summary_id, summary_id, summary_id],
+        );
+        let seen = h.seen.lock().unwrap();
+        let expected: &[&str] = if silent { &[] } else { &["plan"] };
+        assert_eq!(&seen[previous_calls..], expected);
+        assert!(
+            h.router.seen.lock().unwrap()[previous_routes..]
+                .iter()
+                .all(|route| route.reason != ModelRouteReason::Direct)
+        );
+
+        let journal = reopened.journal().unwrap();
+        assert!(journal.records().iter().any(|record| {
+            record.run_id == requested.run_id
+                && matches!(&record.event, Event::Compacted { summary, usage: Some(_), .. }
+                    if summary.starts_with("previous context"))
+        }));
+        assert!(journal.records().iter().any(|record| {
+            record.run_id == requested.run_id
+                && matches!(
+                    record.event,
+                    Event::Run {
+                        state: pi_rs_core::RunState::Completed,
+                        ..
+                    }
+                )
+        }));
+    }
 }
 
 #[tokio::test]

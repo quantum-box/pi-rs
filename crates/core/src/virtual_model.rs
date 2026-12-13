@@ -158,6 +158,10 @@ impl VirtualModels {
             .map(|(_, model)| model)
     }
 
+    pub(crate) fn has_owner(&self, id: &str) -> bool {
+        self.entries.values().any(|(owner, _)| owner == id)
+    }
+
     pub(crate) fn for_client(&self, client: &dyn Model) -> Option<&VirtualModel> {
         self.entries.values().find_map(|(_, model)| {
             std::ptr::addr_eq(client, model.as_ref() as &dyn Model).then_some(model.as_ref())

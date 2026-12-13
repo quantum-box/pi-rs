@@ -6312,13 +6312,15 @@ impl AgentSession {
                 system_prompt: &self.system_prompt,
                 limits: self.limits.clone(),
             };
-            agent
-                .settle_recovery_before_hooks(&journal, *run_id)
-                .await?;
-            return Err(Error::Session(
-                "pending compaction recovery requires reconciliation after extensions changed"
-                    .into(),
-            ));
+            if !agent.can_recover_overflow_summary(&journal, *run_id) {
+                agent
+                    .settle_recovery_before_hooks(&journal, *run_id)
+                    .await?;
+                return Err(Error::Session(
+                    "pending compaction recovery requires reconciliation after extensions changed"
+                        .into(),
+                ));
+            }
         }
         let run_id = recovery.map(|(run_id, _, _)| run_id).or(resumable_run);
         if run_id.is_none() {
