@@ -1,3 +1,4 @@
+pub(super) mod cell_width;
 pub mod color;
 pub mod dialog;
 pub mod diff;

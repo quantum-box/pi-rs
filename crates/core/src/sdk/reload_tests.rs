@@ -539,6 +539,87 @@ async fn sdk_reload_finishes_old_shutdown_after_abort_or_drop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sdk_reload_swaps_host_state_at_acceptance_and_keeps_it_after_abort_or_drop() {
+    for drop_reload in [false, true] {
+        let log = LifecycleLog::default();
+        let pause = Arc::new(Pause::default());
+        let mut session = SessionBuilder::new(Arc::new(ReloadModel("primary")), "model")
+            .registry(registry(vec![Arc::new(ReloadExtension {
+                id: "old",
+                label: "old",
+                tool: None,
+                log: log.clone(),
+                pause_shutdown: Some(pause.clone()),
+                pause_start: None,
+            })]))
+            .system_prompt("old prompt")
+            .in_memory()
+            .unwrap();
+        session.start().await.unwrap();
+        let controls = session.controls();
+        let update = RegistryUpdate {
+            registry: registry(vec![extension(
+                &log,
+                "new",
+                "new",
+                Some(ReloadTool("job", "new tool")),
+            )]),
+            system_prompt: Some("new prompt".into()),
+        };
+        // Hosts on a single-threaded executor can supply non-Send state.
+        let mut current = std::rc::Rc::new("old resources");
+        let mut replacement = std::rc::Rc::new("new resources");
+
+        let busy = session.session.clone().lock_owned().await;
+        let error = session
+            .reload_with_host_state(&update, &mut current, &mut replacement)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("session journal is in use"));
+        assert_eq!((*current, *replacement), ("old resources", "new resources"));
+        assert_eq!(session.configured_system_prompt(), "old prompt");
+        assert_eq!(*log.lock().unwrap(), ["old:start:Startup"]);
+        drop(busy);
+
+        let mut reload =
+            Box::pin(session.reload_with_host_state(&update, &mut current, &mut replacement));
+        tokio::select! {
+            _ = pause.entered.notified() => {}
+            result = &mut reload => panic!("reload finished before shutdown paused: {result:?}"),
+        }
+        if drop_reload {
+            drop(reload);
+            // The old shutdown still holds admission when the swap is visible.
+            assert!(controls.input_order.try_acquire().is_err());
+        } else {
+            controls.abort();
+            pause.release.notify_one();
+            assert!(matches!(reload.await, Err(Error::Cancelled)));
+        }
+        assert_eq!((*current, *replacement), ("new resources", "old resources"));
+        assert_eq!(session.configured_system_prompt(), "new prompt");
+
+        pause.release.notify_one();
+        assert_eq!(
+            session.prompt("after reload").await.unwrap(),
+            "primary:new prompt:new tool"
+        );
+        session.close().await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "old:start:Startup",
+                "old:end:Reload",
+                "old:dispose",
+                "new:start:Reload",
+                "new:end:Quit",
+                "new:dispose",
+            ]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn sdk_reload_abort_while_waiting_for_startup_admission() {
     let log = LifecycleLog::default();
     let pause = Arc::new(Pause::default());
@@ -586,11 +667,316 @@ async fn sdk_reload_abort_while_waiting_for_startup_admission() {
     drop(reload);
     drop(permit);
 
+    assert!(matches!(
+        session
+            .discover_extension_resources(&resource_event(crate::ResourceDiscoveryReason::Reload))
+            .await,
+        Err(Error::Session(message)) if message.contains("finish session startup")
+    ));
     session.start().await.unwrap();
     session.close().await.unwrap();
     assert_eq!(
         &log.lock().unwrap()[3..],
         ["new:start:Reload", "new:end:Quit", "new:dispose"]
+    );
+}
+
+fn resource_event(reason: crate::ResourceDiscoveryReason) -> crate::ResourceDiscoveryEvent {
+    crate::ResourceDiscoveryEvent {
+        cwd: PathBuf::from("relative/workspace"),
+        reason,
+    }
+}
+
+struct DiscoveryExtension {
+    source: &'static str,
+    log: LifecycleLog,
+}
+
+#[async_trait::async_trait]
+impl Extension for DiscoveryExtension {
+    fn id(&self) -> &str {
+        "discovery"
+    }
+
+    fn command_source(&self) -> Option<&Path> {
+        Some(Path::new(self.source))
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_session_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_resource_discovery(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &LifecycleEvent,
+        _: Option<&crate::ExtensionState>,
+    ) -> crate::ExtensionResult<()> {
+        if let LifecycleEvent::SessionStart { reason, .. } = event {
+            self.log.lock().unwrap().push(format!("start:{reason:?}"));
+        }
+        Ok(())
+    }
+
+    async fn discover_resources_with_host(
+        &self,
+        event: &crate::ResourceDiscoveryEvent,
+        state: Option<&crate::ExtensionState>,
+        host: Arc<dyn crate::ToolHost>,
+    ) -> crate::ExtensionResult<crate::DiscoveredResources> {
+        assert_eq!(event.cwd.as_os_str(), "relative/workspace");
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("discover:{:?}", event.reason));
+        let prior = host.custom_entries(Some("discovery")).await?;
+        host.append_entry(crate::CustomEntry {
+            custom_type: "discovery".into(),
+            data: Some(serde_json::json!({
+                "prior": prior.len(),
+                "state": state.map(|state| &state.data),
+            })),
+        })
+        .await?;
+        Ok(crate::DiscoveredResources {
+            prompt_paths: vec![PathBuf::from("prompts/missing.md")],
+            ..Default::default()
+        })
+    }
+}
+
+struct FailingDiscovery;
+
+#[async_trait::async_trait]
+impl Extension for FailingDiscovery {
+    fn id(&self) -> &str {
+        "failing-discovery"
+    }
+
+    fn handles_resource_discovery(&self) -> bool {
+        true
+    }
+
+    async fn discover_resources(
+        &self,
+        _: &crate::ResourceDiscoveryEvent,
+        _: Option<&crate::ExtensionState>,
+    ) -> crate::ExtensionResult<crate::DiscoveredResources> {
+        Err("fixture discovery error".into())
+    }
+}
+
+#[tokio::test]
+async fn sdk_resource_discovery_uses_started_registry_metadata_and_journal() {
+    use crate::ResourceDiscoveryReason::{Reload, Startup};
+
+    let log = LifecycleLog::default();
+    let extension = |source| {
+        Arc::new(DiscoveryExtension {
+            source,
+            log: log.clone(),
+        })
+    };
+    let mut session = SessionBuilder::new(Arc::new(ReloadModel("fixture")), "model")
+        .registry(registry(vec![
+            Arc::new(FailingDiscovery),
+            extension("extensions/old"),
+        ]))
+        .in_memory()
+        .unwrap();
+    session
+        .journal()
+        .unwrap()
+        .append(crate::Event::ExtensionStates {
+            states: [(
+                "discovery".into(),
+                crate::ExtensionState {
+                    version: 1,
+                    data: serde_json::json!("saved"),
+                },
+            )]
+            .into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        session.discover_extension_resources(&resource_event(Startup)).await,
+        Err(Error::Session(message)) if message.contains("finish session startup")
+    ));
+    assert!(log.lock().unwrap().is_empty());
+    session.start().await.unwrap();
+    let mut events = session.subscribe();
+    for (index, (reason, source)) in [(Startup, "extensions/old"), (Reload, "extensions/new")]
+        .into_iter()
+        .enumerate()
+    {
+        if reason == Reload {
+            session
+                .reload(&RegistryUpdate {
+                    registry: registry(vec![extension(source)]),
+                    system_prompt: None,
+                })
+                .await
+                .unwrap();
+        }
+        let resources = session
+            .discover_extension_resources(&resource_event(reason))
+            .await
+            .unwrap();
+        let [resource] = resources.as_slice() else {
+            panic!("unexpected discovery result: {resources:?}");
+        };
+        assert_eq!(resource.extension_id, "discovery");
+        assert_eq!(resource.source.as_ref().unwrap().as_os_str(), source);
+        assert_eq!(
+            resource.resources.prompt_paths,
+            [PathBuf::from("prompts/missing.md")]
+        );
+        if reason == Startup {
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                SessionEvent::ExtensionLifecycleError { extension, event: "resources_discover", message }
+                    if extension == "failing-discovery" && message == "fixture discovery error"
+            ));
+        }
+        let SessionEvent::Record(record) = events.try_recv().unwrap() else {
+            panic!("expected committed discovery entry");
+        };
+        assert!(matches!(&record.event, crate::Event::CustomEntry { entry }
+            if entry.data == Some(serde_json::json!({"prior": index, "state": "saved"}))));
+        assert!(events.try_recv().is_err());
+        assert_eq!(session.journal().unwrap().head(), record.id);
+    }
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "start:Startup",
+            "discover:Startup",
+            "start:Reload",
+            "discover:Reload"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sdk_resource_discovery_requires_idle_admission_and_an_open_session() {
+    let mut session = SessionBuilder::new(Arc::new(ReloadModel("fixture")), "model")
+        .in_memory()
+        .unwrap();
+    session.start().await.unwrap();
+    let event = resource_event(crate::ResourceDiscoveryReason::Startup);
+    let control = session.controls();
+    let permit = control.input_order.try_acquire().unwrap();
+    assert!(matches!(session.discover_extension_resources(&event).await,
+        Err(Error::Session(message)) if message.contains("input control is in use")));
+    drop(permit);
+    let callback = control.reload_callbacks.read().await;
+    assert!(matches!(session.discover_extension_resources(&event).await,
+        Err(Error::Session(message)) if message.contains("extension callback is in use")));
+    drop(callback);
+    let journal = session.session.clone();
+    let busy = journal.lock().await;
+    assert!(matches!(session.discover_extension_resources(&event).await,
+        Err(Error::Session(message)) if message.contains("journal is in use")));
+    drop(busy);
+    assert!(
+        session
+            .discover_extension_resources(&event)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    control.request_shutdown();
+    assert!(matches!(
+        session.discover_extension_resources(&event).await,
+        Err(Error::Cancelled)
+    ));
+    session.close().await.unwrap();
+    assert!(matches!(session.discover_extension_resources(&event).await,
+        Err(Error::Config(message)) if message == "session is closed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sdk_resource_discovery_abort_expires_scoped_callbacks_and_keeps_commits() {
+    #[derive(Default)]
+    struct PausedDiscovery {
+        control: Mutex<Option<SessionControl>>,
+        retained: Mutex<Option<(SessionControl, Arc<dyn crate::ToolHost>)>>,
+        pause: Pause,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for PausedDiscovery {
+        fn id(&self) -> &str {
+            "paused-discovery"
+        }
+
+        fn handles_resource_discovery(&self) -> bool {
+            true
+        }
+
+        async fn discover_resources_with_host(
+            &self,
+            _: &crate::ResourceDiscoveryEvent,
+            _: Option<&crate::ExtensionState>,
+            host: Arc<dyn crate::ToolHost>,
+        ) -> crate::ExtensionResult<crate::DiscoveredResources> {
+            if !self.pause.attempted.load(Ordering::Relaxed) {
+                let scoped = self
+                    .control
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .scoped()
+                    .unwrap();
+                scoped.set_session_name("during discovery").await.unwrap();
+                *self.retained.lock().unwrap() = Some((scoped, host));
+                self.pause.once().await;
+            }
+            Ok(Default::default())
+        }
+    }
+
+    let extension = Arc::new(PausedDiscovery::default());
+    let mut session = SessionBuilder::new(Arc::new(ReloadModel("fixture")), "model")
+        .extension(extension.clone())
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    session.start().await.unwrap();
+    let control = session.controls();
+    *extension.control.lock().unwrap() = Some(control.clone());
+    let event = resource_event(crate::ResourceDiscoveryReason::Startup);
+    let mut discovery = Box::pin(session.discover_extension_resources(&event));
+    tokio::select! {
+        _ = extension.pause.entered.notified() => {}
+        result = &mut discovery => panic!("discovery finished before pausing: {result:?}"),
+    }
+    control.abort();
+    assert!(matches!(discovery.await, Err(Error::Cancelled)));
+    let (scoped, host) = extension.retained.lock().unwrap().take().unwrap();
+    assert!(scoped.set_session_name("expired").await.is_err());
+    assert!(host.custom_entries(None).await.is_err());
+    assert_eq!(
+        session.session_name().unwrap().as_deref(),
+        Some("during discovery")
+    );
+    assert_eq!(
+        session
+            .discover_extension_resources(&event)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }
 

@@ -152,6 +152,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         "exposure": "direct",
     }}}))
     saved = config.read_bytes()
+    (home/"settings.json").write_text(json.dumps({"radiusIntroShown": True}))
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 125, 0, 0))
     endpoint = f"http://127.0.0.1:{chat.server_port}/v1/chat/completions"
