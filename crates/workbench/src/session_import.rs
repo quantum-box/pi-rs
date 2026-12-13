@@ -3666,6 +3666,10 @@ mod tests {
             Event::ModelFinished { metadata, usage: pi_rs::UsageReport::Measured { usage }, .. }
                 if usage.input_tokens == 10 && metadata.cost_usd.is_none())));
         assert_eq!(reopened.statistics().cost, Some(0.5));
+        let summary = super::super::sessions::summary(&path, &reopened);
+        assert_eq!(summary.cost, 0.5);
+        let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"/","cost":0.5,"tokens":11}]));
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: $0.500"));
         drop(reopened);
 
@@ -3677,6 +3681,25 @@ mod tests {
         let reopened = Session::open(&path).unwrap();
         assert!(reopened.validated_pi_conversion_counts().is_err());
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: Unknown"));
+    }
+
+    #[test]
+    fn imported_codemode_breakdown_uses_pi_token_components() {
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"question"}}),
+            json!({"type":"message","id":"a","parentId":"u","message":{"role":"assistant",
+                   "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"t","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"done",
+                "usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,"cost":{"total":-0.125}}
+            }}),
+        ]).unwrap();
+        let summary = super::super::sessions::summary(std::path::Path::new("fixture.jsonl"), &session);
+        assert_eq!(summary.total_tokens, 5);
+        assert_eq!(summary.cost, 0.0);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":5,"cost":0.0}]));
     }
 
     #[test]

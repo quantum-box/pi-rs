@@ -16,6 +16,11 @@ pub(super) struct Tracker {
     pub miss_count: u64,
 }
 
+pub(super) enum Notice<'a> {
+    Warm { cost: Option<f64>, note: Option<&'a str> },
+    Miss(String),
+}
+
 struct Previous {
     identity: Option<ResolvedModelIdentity>,
     finished_at: Option<i64>,
@@ -109,19 +114,34 @@ impl Tracker {
         self.selected_provider = Some(provider.to_owned());
     }
 
-    pub fn observe(&mut self, record: &Record, profiles: &Profiles) -> Option<String> {
+    pub fn observe<'a>(&mut self, record: &'a Record, profiles: &Profiles) -> Option<Notice<'a>> {
         match &record.event {
             Event::SourceEntry { format, entry }
                 if format == "pi" && entry["type"] == "usage" && entry["kind"] == "cache_warm" =>
             {
                 return self.imported_warm(entry, record.timestamp_millis());
             }
+            Event::UsageRecorded { record: usage } if usage.kind == "cache_warm" => {
+                return Some(self.warmed(
+                    Previous {
+                        identity: Some(ResolvedModelIdentity {
+                            provider: usage.provider.clone(),
+                            model: usage.model.clone(),
+                        }),
+                        finished_at: record.timestamp_millis(),
+                        prompt_tokens: usage.usage.input_with_cache(),
+                        reported_cache: true,
+                    },
+                    usage.usage.cost.reported_total(),
+                    usage.note.as_deref(),
+                ));
+            }
             Event::CacheWarm {
                 metadata,
                 usage,
                 note,
             } => {
-                return self.warmed(
+                return Some(self.warmed(
                     Previous {
                         identity: metadata.resolved_model.clone(),
                         finished_at: record.timestamp_millis(),
@@ -133,7 +153,7 @@ impl Tracker {
                         .as_ref()
                         .and_then(serde_json::Number::as_f64),
                     note.as_deref(),
-                );
+                ));
             }
             Event::ModelSelected { provider, .. } => self.selected_provider = provider.clone(),
             Event::BranchModelSelected { provider, .. } => {
@@ -187,7 +207,7 @@ impl Tracker {
             } => {
                 let (pending_id, current) = self.pending.take()?;
                 if pending_id == *id {
-                    return self.completed(current);
+                    return self.completed(current).map(Notice::Miss);
                 }
             }
             _ => {}
@@ -254,17 +274,17 @@ impl Tracker {
         notice
     }
 
-    fn imported_warm(
+    fn imported_warm<'a>(
         &mut self,
-        entry: &serde_json::Value,
+        entry: &'a serde_json::Value,
         finished_at: Option<i64>,
-    ) -> Option<String> {
+    ) -> Option<Notice<'a>> {
         let usage = &entry["usage"];
         let tokens = |key: &str| usage[key].as_u64().unwrap_or_default();
         let prompt_tokens = tokens("input")
             .saturating_add(tokens("cacheRead"))
             .saturating_add(tokens("cacheWrite"));
-        self.warmed(
+        Some(self.warmed(
             Previous {
                 identity: entry["provider"].as_str().zip(entry["model"].as_str()).map(
                     |(provider, model)| ResolvedModelIdentity {
@@ -278,32 +298,39 @@ impl Tracker {
             },
             usage["cost"]["total"].as_f64(),
             entry["note"].as_str(),
-        )
+        ))
     }
 
-    fn warmed(
+    fn warmed<'a>(
         &mut self,
         previous: Previous,
         cost: Option<f64>,
-        note: Option<&str>,
-    ) -> Option<String> {
+        note: Option<&'a str>,
+    ) -> Notice<'a> {
         if previous.prompt_tokens > 0 {
             self.previous = Some(previous);
         }
-        let note = note
-            .filter(|text| !text.is_empty())
-            .map_or_else(String::new, |note| format!(" ({note})"));
-        Some(match cost.filter(|cost| cost.is_finite() && *cost >= 0.0) {
-            Some(cost) => {
-                let mut cost = format!("{cost:.6}");
-                let minimum = cost.find('.').expect("decimal cost") + 4;
-                while cost.len() > minimum && cost.ends_with('0') {
-                    cost.pop();
-                }
-                format!("Cache warmed{note}: ${cost}")
+        Notice::Warm {
+            cost: cost.filter(|cost| cost.is_finite() && *cost >= 0.0),
+            note: note.filter(|note| !note.is_empty()),
+        }
+    }
+}
+
+pub(super) fn format_warm_notice(cost: Option<f64>, note: Option<&str>) -> String {
+    let note = note
+        .filter(|text| !text.is_empty())
+        .map_or_else(String::new, |note| format!(" ({note})"));
+    match cost.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+        Some(cost) => {
+            let mut cost = format!("{cost:.6}");
+            let minimum = cost.find('.').expect("decimal cost") + 4;
+            while cost.len() > minimum && cost.ends_with('0') {
+                cost.pop();
             }
-            None => format!("Cache warmed{note}"),
-        })
+            format!("Cache warmed{note}: ${cost}")
+        }
+        None => format!("Cache warmed{note}"),
     }
 }
 

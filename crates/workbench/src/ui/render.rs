@@ -450,6 +450,10 @@ pub enum Entry {
         kind: crate::config::NoticeKind,
         text: String,
     },
+    CacheWarm {
+        cost: Option<f64>,
+        note: Option<String>,
+    },
     Changelog(crate::changelog::Notice),
     PackageUpdates(Vec<String>),
     Status(String),
@@ -662,6 +666,17 @@ impl Entry {
                 lines.extend(body);
                 lines.push(border);
                 return lines;
+            }
+            Self::CacheWarm { cost, note } => {
+                if !options
+                    .notices
+                    .shows(crate::config::NoticeKind::CacheWarming)
+                {
+                    return Vec::new();
+                }
+                let text = crate::cache_stats::format_warm_notice(*cost, note.as_deref());
+                let text = crate::interactive::plain_notice_text(&text);
+                return wrap(&[Span::themed(&text, theme, "muted")], width);
             }
             Self::Changelog(notice) => {
                 let border = Line::themed(&"─".repeat(inner), theme, "border");
@@ -7443,10 +7458,11 @@ mod tests {
     #[test]
     fn completed_numbered_edits_keep_the_pi_panel_layout_when_tools_collapse() {
         let theme = Theme::system();
-        let output = (1..=14)
+        let mut output = (1..=14)
             .map(|number| format!("+{number:>2} content-{number}"))
             .collect::<Vec<_>>()
             .join("\n");
+        output.push_str("\n-15     foo\n+15     bar foo");
         let entry = Entry::Tool {
             id: "edit-14".into(),
             call_id: None,
@@ -7490,11 +7506,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(text[..4], ["", " edit sample.txt", "", " + 1 content-1"]);
-        assert_eq!(text[16..], [" +14 content-14", "", ""]);
+        assert_eq!(
+            text[16..],
+            [
+                " +14 content-14",
+                " -15     foo",
+                " +15     bar foo",
+                "",
+                ""
+            ]
+        );
         assert!(collapsed[1].spans[1].bold);
         assert_eq!(collapsed[1].spans[2].color, theme.color("accent"));
-        assert_eq!(collapsed[17].background, Some(theme.color("toolSuccessBg")));
-        assert!(collapsed[18].background.is_none());
+        assert!(collapsed[17].spans.iter().all(|span| !span.inverse));
+        assert!(
+            collapsed[18]
+                .spans
+                .iter()
+                .any(|span| span.inverse && span.text == "bar ")
+        );
+        assert_eq!(collapsed[19].background, Some(theme.color("toolSuccessBg")));
+        assert!(collapsed[20].background.is_none());
     }
 
     #[test]
