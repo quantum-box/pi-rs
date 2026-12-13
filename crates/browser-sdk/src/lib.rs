@@ -544,6 +544,15 @@ impl BrowserSession {
         serde_json::to_string(&messages).map_err(|_| js_error("message serialization failed"))
     }
 
+    /// Export the selected committed branch as Pi session JSONL.
+    pub fn export_branch_jsonl(&self) -> Result<String, JsValue> {
+        let slot = self.inner.session.borrow();
+        let session = slot
+            .as_ref()
+            .ok_or_else(|| js_error("session busy or closed"))?;
+        session.export_branch_jsonl().map_err(js_core_error)
+    }
+
     /// Serialize the committed session tree, including inactive branches.
     pub fn tree(&self) -> Result<String, JsValue> {
         let slot = self.inner.session.borrow();

@@ -301,6 +301,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     }));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
+    assert_eq!(rpc_frames[0]["data"]["durableAbortRestore"], 1);
     assert_eq!(rpc_frames[1]["id"], "history");
     assert_eq!(
         rpc_frames[1]["data"]["messages"].as_array().unwrap().len(),
@@ -746,6 +747,11 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(staged[5]["data"]["isStreaming"], false);
     assert_eq!(staged[5]["data"]["pendingMessageCount"], 2);
 
+    let plain_abort = rpc_batch(&[json!({"type":"abort","id":"plain-abort"})]);
+    assert_eq!(plain_abort.len(), 1);
+    assert_eq!(plain_abort[0]["id"], "plain-abort");
+    assert_eq!(plain_abort[0]["success"], true);
+    assert!(plain_abort[0].get("data").is_none());
     let reopened = rpc_batch(&[json!({"type":"get_state"})]);
     assert_eq!(reopened.len(), 1, "reopen must not emit model events");
     assert_eq!(reopened[0]["data"]["pendingMessageCount"], 2);

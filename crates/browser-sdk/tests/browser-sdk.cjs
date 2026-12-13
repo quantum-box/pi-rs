@@ -115,6 +115,20 @@ const report = async result => {
   await fetch('/outcome', { method: 'POST', body: result });
 };
 const reject = async (p, part) => { let err; try { await p; } catch(e) { err = e; } assert(err && String(err).includes(part), String(err)); };
+const expectExportError = (session, part) => {
+  let error;
+  try { session.export_branch_jsonl(); } catch (e) { error = e; }
+  assert(error && String(error).includes(part), String(error));
+};
+const piBranch = session => {
+  const text = session.export_branch_jsonl();
+  assert(text.endsWith('\\n'), 'Pi JSONL has no terminating newline');
+  const [header, ...entries] = text.trimEnd().split('\\n').map(line => JSON.parse(line));
+  assert(header.type === 'session' && header.version === 3 && typeof header.id === 'string', 'Pi JSONL header');
+  assert(Number.isFinite(Date.parse(header.timestamp)), 'Pi JSONL header timestamp');
+  assert(entries.every((entry, i) => entry.parentId === (i ? entries[i - 1].id : null)), 'Pi JSONL parent chain');
+  return {text, header, entries};
+};
 const promptImages = ${JSON.stringify(promptImages)};
 const imagesWithPiType = promptImages.map(image => ({ type: 'image', ...image }));
 const assertImageMessages = session => {
@@ -168,7 +182,7 @@ try {
     assert(restoredTree.entries.some(e => e.event.type === 'assistant' && e.event.content === 'revised branch answer'), 'inactive branch restored after page reload');
     const restoredMessages = JSON.parse(branch.messages());
     assert(restoredMessages.some(m => m.content === 'original branch answer') && !restoredMessages.some(m => m.content === 'tree revised'), 'selected context restored after page reload');
-    await branch.close(); branch.free();
+    await branch.close(); expectExportError(branch, 'closed'); branch.free();
     const images = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
     assertImageMessages(images);
     assert(await images.prompt('image history') === 'answer two', 'text prompt after restored images');
@@ -248,8 +262,15 @@ try {
   const toolSession = await BrowserSession.open_demo('tool', base + '/gateway', 'browser-qwen', 'secret', 5000);
   assert(await toolSession.prompt('test tool') === 'result 5', 'tool execution result');
   assert(JSON.parse(toolSession.messages()).some(m => m.role === 'tool' && m.content === '5'), 'tool result saved');
+  const toolMessages = piBranch(toolSession).entries.filter(e => e.type === 'message').map(e => e.message);
+  const toolCall = toolMessages.find(m => m.role === 'assistant' && m.stopReason === 'toolUse').content.find(block => block.type === 'toolCall');
+  assert(toolCall.name === 'add_numbers' && toolCall.arguments.a === 2, 'Pi tool call encoding');
+  const toolResult = toolMessages.find(m => m.role === 'toolResult');
+  assert(toolResult.toolCallId === toolCall.id && toolResult.content[0].text === '5', 'Pi tool result encoding');
   await toolSession.close(); toolSession.free();
   const branch = await BrowserSession.open('tree', base + '/gateway', 'test-model', 'secret', 1500);
+  const empty = piBranch(branch);
+  assert(empty.entries.length === 0 && empty.header.cwd === '.', 'empty export has only a header');
   await branch.prompt('tree first');
   assert(await branch.prompt('tree original') === 'original branch answer', 'original branch response');
   const beforeNavigation = branch.tree();
@@ -268,7 +289,8 @@ try {
   const rewound = JSON.parse(branch.messages());
   assert(rewound.some(m => m.content === 'tree first') && !rewound.some(m => m.content === 'tree original'), 'selected user was excluded from active context');
   assert(await branch.prompt('tree revised') === 'revised branch answer', 'revised branch response');
-  const forked = JSON.parse(branch.tree());
+  const forkedTree = branch.tree();
+  const forked = JSON.parse(forkedTree);
   const entriesById = new Map(forked.entries.map(e => [e.id, e]));
   let revisedChild = forked.entries.find(e => e.event.type === 'user' && e.event.content === 'tree revised');
   while (revisedChild && revisedChild.parentId !== originalUser.parentId) {
@@ -276,9 +298,18 @@ try {
   }
   assert(revisedChild && revisedChild.id !== originalUser.id, 'new prompt created a sibling branch');
   assert(forked.entries.some(e => e.id === originalAnswer.id), 'tree retained the inactive branch');
+  const beforeExport = localStorage.getItem('pi-rs:session:tree');
+  const revisedExport = piBranch(branch);
+  assert(revisedExport.header.id === empty.header.id, 'export changed session identity');
+  assert(revisedExport.text.includes('tree first') && revisedExport.text.includes('revised branch answer'), 'selected branch export lost messages');
+  assert(!revisedExport.text.includes('tree original') && !revisedExport.text.includes('original branch answer'), 'export leaked sibling messages');
+  assert(localStorage.getItem('pi-rs:session:tree') === beforeExport && branch.tree() === forkedTree, 'export mutated the journal');
   assert(await branch.navigate_tree(originalAnswer.id) === undefined, 'assistant navigation returned no editor text');
   const returned = JSON.parse(branch.tree());
   assert(returned.headId === originalAnswer.id && returned.entries.length === forked.entries.length, 'navigation restored the original branch without adding a tree node');
+  const originalExport = piBranch(branch);
+  assert(originalExport.text.includes('original branch answer') && !originalExport.text.includes('tree revised'), 'export did not follow branch navigation');
+  assert(originalExport.entries[0].id === revisedExport.entries[0].id, 'shared ancestor changed ID');
   const samePosition = branch.tree();
   assert(await branch.navigate_tree(originalAnswer.id) === undefined && branch.tree() === samePosition, 'active assistant navigation was a no-op');
   const revisedAnswer = returned.entries.find(e => e.event.type === 'assistant' && e.event.content === 'revised branch answer');
@@ -297,6 +328,7 @@ try {
   await cancelledGate.entered;
   try {
     await reject(branch.close(), 'busy');
+    expectExportError(branch, 'busy');
     branch.cancel();
   } finally { cancelledGate.release(); }
   await reject(cancelledInFlight, 'cancel');
@@ -353,7 +385,7 @@ try {
   await earlier.close(); earlier.free();
   assert(branch.tree() === samePosition, 'fork operations changed the source journal');
   sessionStorage.setItem('tree-head', returned.headId);
-  await branch.close(); branch.free();
+  await branch.close(); expectExportError(branch, 'closed'); branch.free();
   const imageSession = await BrowserSession.open('images', base + '/gateway', 'test-model', 'secret', 1500);
   const originalJournal = localStorage.getItem('pi-rs:session:images');
   await reject(imageSession.prompt_with_images('invalid shape', { images: promptImages }), 'invalid image attachments');
