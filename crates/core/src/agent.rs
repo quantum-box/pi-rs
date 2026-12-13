@@ -485,6 +485,11 @@ pub struct TreeNavigationOptions<'a> {
     pub label: Option<&'a str>,
 }
 
+pub(crate) struct TreeNavigationCancellation<'a> {
+    pub(crate) run: &'a CancellationToken,
+    pub(crate) branch_summary: Option<crate::sdk::BranchSummaryAbort<'a>>,
+}
+
 pub(crate) struct TreeModelResolution {
     pub provider: String,
     pub model: String,
@@ -5909,8 +5914,18 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
-        self.navigate_tree_with_resolution(session, selected, options, cancel, observer, None)
-            .await
+        self.navigate_tree_with_resolution(
+            session,
+            selected,
+            options,
+            TreeNavigationCancellation {
+                run: cancel,
+                branch_summary: None,
+            },
+            observer,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn navigate_tree_with_resolution(
@@ -5918,7 +5933,7 @@ impl Agent<'_> {
         session: &mut Session,
         selected: u64,
         options: TreeNavigationOptions<'_>,
-        cancel: &CancellationToken,
+        cancellation: TreeNavigationCancellation<'_>,
         observer: &mut Observer<'_>,
         resolution: Option<TreeModelResolution>,
     ) -> Result<()> {
@@ -5927,7 +5942,7 @@ impl Agent<'_> {
             session,
             selected,
             options,
-            cancel,
+            cancellation,
             &mut adapter,
             resolution,
         )
@@ -5939,10 +5954,14 @@ impl Agent<'_> {
         session: &mut Session,
         selected: u64,
         options: TreeNavigationOptions<'_>,
-        cancel: &CancellationToken,
+        cancellation: TreeNavigationCancellation<'_>,
         observer: &mut Observer<'_>,
         resolution: Option<TreeModelResolution>,
     ) -> Result<()> {
+        let TreeNavigationCancellation {
+            run: cancel,
+            branch_summary,
+        } = cancellation;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -6088,6 +6107,9 @@ impl Agent<'_> {
         } else {
             None
         };
+        // Close the targeted cancellation window before checking its token.
+        // A cancel that acquired the same slot first is observed before commit.
+        drop(branch_summary);
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -6351,10 +6373,14 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<Reply> {
         let control = session.retry_control();
+        let mut retry_events = crate::sdk::BranchSummaryRetryPublication::default();
         let mut retries = 0_u32;
         let outcome = loop {
             if cancel.is_cancelled() {
                 break Err(Error::Cancelled);
+            }
+            if retries > 0 {
+                retry_events.attempt_started();
             }
             let prepared = self
                 .prepare_attempt::<AgentInput>(
@@ -6394,11 +6420,19 @@ impl Agent<'_> {
                 delay_ms,
                 error_message: message.clone(),
             }));
+            retry_events.scheduled(session, retries, settings.max_retries, delay_ms, message);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Err(Error::Cancelled),
                 _ = waiting.cancel.cancelled() => break Err(Error::Cancelled),
                 _ = platform_time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+            // Close backoff admission before checking for a retry cancellation
+            // that raced the timer. Accepted cancellation must win the handoff.
+            let retry_cancel = waiting.cancel.clone();
+            drop(waiting);
+            if retry_cancel.is_cancelled() {
+                break Err(Error::Cancelled);
             }
         };
         if retries > 0 {
