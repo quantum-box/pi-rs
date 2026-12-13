@@ -6748,6 +6748,18 @@ impl Agent<'_> {
         if matches!(result, Ok(None)) {
             return Ok(SummaryOutcome::Skipped);
         }
+        // An observer can abort after ModelFinished is recorded but before
+        // usage is settled. Only replace a recoverable summary error once
+        // settlement succeeded. Checkpoint and budget failures still win.
+        if cancellation.is_cancelled()
+            && !parent.is_cancelled()
+            && matches!(progress.failure, SummaryFailure::Optional)
+            && result
+                .as_ref()
+                .is_err_and(|error| !matches!(error, Error::Budget))
+        {
+            result = Err(Error::Cancelled);
+        }
         // Only optional summary failures may fall back to the prompt. A
         // checkpoint, settlement, or allowance failure must stop the run.
         let mut targeted_abort = !matches!(progress.failure, SummaryFailure::Checkpoint)
@@ -11998,6 +12010,95 @@ mod tree_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn aborting_a_rejected_silent_summary_returns_the_answer_after_settlement() {
+        struct RejectedSummary {
+            turn: SilentOverflowModel,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for RejectedSummary {
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                if self.turn.0.load(Ordering::SeqCst) == 0 {
+                    return self.turn.stream(request).await;
+                }
+                Err(Error::Model("summary rejected".into()))
+            }
+        }
+
+        let model = RejectedSummary {
+            turn: SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None),
+        };
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(1000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(0),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aborted-summary.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        seed_compaction_history(&mut session);
+        let status = session.compaction_status.clone();
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let mut aborted = Vec::new();
+        let mut failed_request = None;
+        let answer = agent
+            .run_with_events(
+                &mut session,
+                Some("new".into()),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| match event {
+                    AgentEvent::Notification(Notification::Committed(record)) => {
+                        if let Event::ModelFinished {
+                            request_id,
+                            failure: Some(_),
+                            ..
+                        } = &record.event
+                        {
+                            failed_request = Some(*request_id);
+                            status.abort_compaction();
+                        }
+                    }
+                    AgentEvent::AutoCompaction {
+                        reason: crate::CompactionTrigger::Overflow,
+                        update:
+                            AutoCompactionUpdate::Failed {
+                                aborted: flag,
+                                error_message,
+                            },
+                    } => aborted.push((*flag, error_message.clone())),
+                    _ => {}
+                },
+            )
+            .await;
+        let failed_request = failed_request.expect("observed the rejected summary");
+        assert_eq!(answer.unwrap(), "answer");
+        assert_eq!(aborted, [(true, None)]);
+        assert!(!status.is_compacting());
+        drop(session);
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.last_assistant_text().as_deref(), Some("answer"));
+        assert!(resumable_compaction_run(&reopened).is_none());
+        assert!(reopened.records().iter().any(|record| matches!(
+            &record.event,
+            Event::SourceEntry { format, entry }
+                if format == "pi-rs:silent-overflow-skipped-v1"
+                    && entry["summaryRequestId"] == serde_json::json!(failed_request)
+        )));
     }
 
     #[tokio::test]
