@@ -94,7 +94,7 @@
                 // mcpdocs namespace. Otherwise honor the selected parent.
                 const joined = split !== -1 && matches.length === 1 &&
                     comparable(key.slice(0, split)) !== comparable(matches[0].name.split("__", 1)[0]);
-                if (joined && prefix !== undefined) {
+                if (!flat && joined && prefix !== undefined && !key.includes("___")) {
                     // A matching namespace still takes precedence over a
                     // sibling's collapsed spelling, including mixed paths.
                     const group = namespace(prefix + key);
