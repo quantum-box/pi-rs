@@ -4611,6 +4611,10 @@ mod tests {
                     "e-cho",
                     "mcp__docs__list_users",
                     "mcp__docs__deep__count",
+                    "mcp__docs_v2__search",
+                    "mcp__docsv2__search",
+                    "mcp__name__list_users",
+                    "mcp__length__list_users",
                 ]
                 .into_iter()
                 .map(|name| ToolSpec {
@@ -4640,8 +4644,19 @@ mod tests {
                     Object.keys(docs).sort().join(",") !== "deep__count,list_users" || !Object.isFrozen(docs)) {
                     throw new Error("wrong namespace members");
                 }
+                for (const [member, expected] of [
+                    [tools.mcp.docs_v2.search, tools.mcp__docs_v2__search],
+                    [tools.mcp.docsv2.search, tools.mcp__docsv2__search],
+                    [tools.MCP.docs_v2.search, tools.mcp__docs_v2__search],
+                    [tools.mcp.name.list_users, tools.mcp__name__list_users],
+                    [tools.mcp.length.list_users, tools.mcp__length__list_users],
+                ]) {
+                    if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
+                }
                 for (const [read, hint] of [
                     [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.DocsV2.search, "Ambiguous namespace"],
+                    [() => tools.MCP__DOCSV2.search, "Ambiguous namespace"],
                     [() => docs(), "is a namespace"],
                     [() => docs.Unknown, 'await api("mcp__docs__Unknown")'],
                 ]) {

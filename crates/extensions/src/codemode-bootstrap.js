@@ -72,19 +72,20 @@
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || key in object || key in Object.prototype ||
+                if (typeof key !== "string" || Object.hasOwn(object, key) || key in Object.prototype ||
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
-                if (matches.length === 1 && (prefix !== "" || aliases.get(matches[0].name) !== null)) {
+                if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     return object[matches[0].name];
                 }
                 if (prefix !== undefined) {
                     const group = namespace(prefix + key);
                     if (group) return group;
                 }
+                if (key in object) return Reflect.get(object, key, receiver);
                 const suggestions = matches.length ? matches : candidates.filter(item =>
                     wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
                 let message = label + "." + key + " does not exist.";
@@ -99,25 +100,39 @@
         });
     };
     const identifiers = [...aliases.keys()];
+    const paths = identifiers.map(name => name.split("__"));
     const groups = new Map();
-    const namespace = prefix => {
+    const namespace = requested => {
+        if (groups.has(requested)) return groups.get(requested);
+        // Resolve one segment at a time. Never mix the tools of servers
+        // whose names differ only in punctuation or letter case.
+        let candidates = paths;
+        const parts = requested.split("__");
+        for (const [i, part] of parts.entries()) {
+            const nested = candidates.filter(path => path.length > i + 1);
+            candidates = nested.filter(path => path[i] === part);
+            if (candidates.length) continue;
+            const wanted = comparable(part);
+            candidates = nested.filter(path => comparable(path[i]) === wanted);
+            if (!candidates.length) return undefined;
+            if (candidates.some(path => path[i] !== candidates[0][i])) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+        const prefix = candidates[0].slice(0, parts.length).join("__");
         if (groups.has(prefix)) return groups.get(prefix);
-        const parts = prefix.split("__").map(comparable);
-        const keys = [];
         const label = "tools." + prefix;
+        const keys = candidates.map(path => path.slice(parts.length).join("__"));
         const group = () => {
             throw new TypeError(label + " is a namespace, not a tool: call one of its tools, " +
                 label + "." + keys[0] + "(args). await api(" + JSON.stringify(prefix) + ") shows them.");
         };
-        for (const name of identifiers) {
-            const segments = name.split("__");
-            if (segments.length <= parts.length || !parts.every((part, i) => part === comparable(segments[i]))) continue;
-            const key = segments.slice(parts.length).join("__");
-            if (keys.includes(key)) continue;
-            keys.push(key);
-            Object.defineProperty(group, key, { value: tools[name], enumerable: true });
+        // Function metadata must not shadow nested namespaces.
+        delete group.name;
+        delete group.length;
+        for (const key of keys) {
+            Object.defineProperty(group, key, { value: tools[prefix + "__" + key], enumerable: true });
         }
-        if (!keys.length) return undefined;
         const view = members(group, keys, label, prefix + "__");
         groups.set(prefix, view);
         return view;
