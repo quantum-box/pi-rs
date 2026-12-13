@@ -1260,6 +1260,9 @@ impl Agent<'_> {
                             && matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == trigger_id)
                     });
                 if !continue_handoff {
+                    if matches!(&trigger_result, Err(Error::Cancelled)) {
+                        result = trigger_result;
+                    }
                     break;
                 }
             }
@@ -1646,9 +1649,11 @@ impl Agent<'_> {
         // Read the run token before entering the idle hook. Backoff uses its own
         // token, while a recovered boundary carries the saved abort in its result.
         let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
-        if lifecycle && terminal {
+        if terminal {
             session.run_status.settle();
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+        }
+        if lifecycle && terminal {
             let before_hooks = session.records().len();
             crate::lifecycle::notify_idle_with_host(
                 self.registry,
@@ -1816,6 +1821,7 @@ impl Agent<'_> {
                     callback_turn_phase("turn_end", *turn_index),
                 ),
                 _ => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -1887,15 +1893,7 @@ impl Agent<'_> {
                         _ = &mut notify => break,
                     }
                 };
-                match queue_custom_message(session, message, observer) {
-                    Ok(()) => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error.to_string()));
-                        return Err(error);
-                    }
-                }
+                message.acknowledge(session, observer, false, reply)?;
             }
         }
         drop(agent_start_incoming);
@@ -4232,6 +4230,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -4252,10 +4251,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match queue_custom_message(session, message, observer) {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                            }
+                            message.acknowledge(session, observer, false, reply)?;
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                         control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -4338,6 +4334,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -4357,10 +4354,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match queue_custom_message(session, message, observer) {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                            }
+                            message.acknowledge(session, observer, false, reply)?;
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                         control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -5557,6 +5551,7 @@ impl Agent<'_> {
             };
             let (sender, mut incoming) = mpsc::channel(32);
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender: sender.clone(),
                 idle: false,
@@ -5629,10 +5624,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((input, response)) = incoming.recv() => {
-                            match queue_custom_message(session, input, observer) {
-                                Ok(()) => { let _ = response.send(Ok(())); },
-                                Err(error) => { let _ = response.send(Err(error.to_string())); return Err(error); }
-                            }
+                            input.acknowledge(session, observer, false, response)?;
                         }
                         result = &mut future => break result?,
                     }
@@ -5798,6 +5790,28 @@ impl Agent<'_> {
             _ = cancel.cancelled() => Err(Error::Cancelled),
             prepared = self.registry.prepare_input(event, &states) => prepared,
         }?;
+        Self::validate_extension_user_input(prepared)
+    }
+
+    /// Run extension-origin input through hooks that can append session records.
+    pub async fn prepare_extension_user_input_in_session(
+        &self,
+        session: &mut Session,
+        event: crate::InputEvent,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Option<crate::InputEvent>> {
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            prepared = self.registry.prepare_input_in_session(event, session, observer) => prepared,
+        }?;
+        Self::validate_extension_user_input(prepared)
+    }
+
+    fn validate_extension_user_input(
+        prepared: Option<crate::InputEvent>,
+    ) -> Result<Option<crate::InputEvent>> {
         if let Some(input) = &prepared {
             Session::user_input_event(input.text.clone(), input.images.clone(), None)?;
         }
@@ -6029,6 +6043,7 @@ impl Agent<'_> {
         let mut user_message = None;
         for action in &result.actions {
             match action {
+                Action::Usage { .. } => {}
                 Action::Entry { entry } => crate::journal::validate_custom_entry(entry)?,
                 Action::Message { message } | Action::TriggerMessage { message } => {
                     crate::journal::validate_custom_message(message)?;
@@ -6066,23 +6081,26 @@ impl Agent<'_> {
             )
             .into());
         }
+        let mut events =
+            Vec::with_capacity(result.actions.len() + usize::from(result.state.is_some()));
         if let Some(state) = result.state {
-            commit(
-                session,
-                Event::ExtensionStates {
-                    states: [(extension_id.to_string(), state)].into(),
-                },
-                observer,
-            )?;
+            events.push(Event::ExtensionStates {
+                states: [(extension_id.to_string(), state)].into(),
+            });
         }
         for action in result.actions {
             let event = match action {
+                Action::Usage { record } => Event::UsageRecorded { record },
                 Action::Entry { entry } => Event::CustomEntry { entry },
                 Action::Message { message } | Action::TriggerMessage { message } => {
                     Event::CustomMessage { message }
                 }
                 Action::SendUserMessage { .. } => continue,
             };
+            events.push(event);
+        }
+        session.preflight_usage_command(&events)?;
+        for event in events {
             commit(session, event, observer)?;
         }
         Ok(match user_message {
@@ -6428,6 +6446,7 @@ impl Agent<'_> {
             {
                 let (sender, mut incoming) = mpsc::channel(32);
                 let host = Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: true,
@@ -6448,15 +6467,12 @@ impl Agent<'_> {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
                             Some((input, reply)) = incoming.recv() => {
-                                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                                    commit(session, Event::TreeMessageQueued { input }, observer)
-                                } else {
-                                    session.append_custom_message(input.message)
-                                        .map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                                };
-                                match result {
-                                    Ok(()) => { let _ = reply.send(Ok(())); }
-                                    Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
+                                match input {
+                                    CallbackWrite::Message(input) if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) => {
+                                        let result = commit(session, Event::TreeMessageQueued { input }, observer);
+                                        crate::extension::acknowledge_write(result, reply, false)?;
+                                    }
+                                    input => input.acknowledge(session, observer, true, reply)?,
                                 }
                             }
                             result = &mut future => break result,
@@ -7224,6 +7240,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -7559,6 +7576,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -7632,6 +7650,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -8166,6 +8185,7 @@ fn completed_overflow_summary(
                         | Event::InputQueueCleared { .. }
                         | Event::QueueModeSelected { .. }
                         | Event::CustomMessageQueued { .. }
+                        | Event::UsageRecorded { .. }
                 )
             })
         {
@@ -8807,18 +8827,81 @@ fn tool_parent_call_id(session: &Session, operation_id: Uuid) -> Option<String> 
             (invocation.operation_id == parent).then_some(invocation.call.id)
         })
 }
-type CallbackMessageSender = mpsc::Sender<(
-    crate::QueuedCustomMessage,
-    oneshot::Sender<std::result::Result<(), String>>,
-)>;
+pub(crate) enum CallbackWrite {
+    Message(crate::QueuedCustomMessage),
+    Usage {
+        record: Box<crate::UsageRecord>,
+        scope: Option<CancellationToken>,
+    },
+}
+
+pub(crate) type CallbackWriteRequest = (CallbackWrite, oneshot::Sender<crate::ExtensionResult<()>>);
+type CallbackMessageSender = mpsc::Sender<CallbackWriteRequest>;
+
+impl CallbackWrite {
+    fn usage(record: crate::UsageRecord, scope: Option<CancellationToken>) -> Self {
+        Self::Usage {
+            record: Box::new(record),
+            scope,
+        }
+    }
+
+    pub(crate) fn acknowledge(
+        self,
+        session: &mut Session,
+        observer: &mut Observer<'_>,
+        idle: bool,
+        reply: oneshot::Sender<crate::ExtensionResult<()>>,
+    ) -> Result<()> {
+        let usage = matches!(self, Self::Usage { .. });
+        if usage && reply.is_closed() {
+            return Ok(());
+        }
+        let result = self.persist(session, observer, idle);
+        crate::extension::acknowledge_write(
+            result,
+            reply,
+            usage && session.ensure_writable().is_ok(),
+        )
+    }
+
+    pub(crate) fn persist(
+        self,
+        session: &mut Session,
+        observer: &mut Observer<'_>,
+        idle: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Usage { record, scope } => {
+                if scope.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return Err(Error::Cancelled);
+                }
+                session
+                    .append_usage(*record)
+                    .map(|record| observer(Notification::Committed(record)))
+            }
+            Self::Message(input)
+                if idle
+                    && !matches!(
+                        input.delivery,
+                        crate::CustomMessageDelivery::NextTurn
+                            | crate::CustomMessageDelivery::TriggerTurn
+                    ) =>
+            {
+                let before = session.records().len();
+                session.append_custom_message(input.message)?;
+                notify_commits_since(session, before, observer);
+                Ok(())
+            }
+            Self::Message(input) => queue_custom_message(session, input, observer),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
     session: &mut Session,
-    mut incoming: mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    mut incoming: mpsc::Receiver<CallbackWriteRequest>,
     future: impl std::future::Future<Output = crate::ExtensionResult<T>>,
     idle: bool,
     cancel: &CancellationToken,
@@ -8834,12 +8917,7 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             Some((input, reply)) = incoming.recv() => {
-                let result = if !idle || matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                };
-                match result { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                input.acknowledge(session, observer, idle, reply)?;
             }
             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                 control.commit_pending(session, observer);
@@ -8966,6 +9044,7 @@ impl ToolHost for CallbackRootHost {
         Some(Arc::new(ScopedCallbackHost {
             classifier: self.classifier.clone(),
             lane: CallbackMessageLane::Shared(self.sender.clone()),
+            usage_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -9003,6 +9082,7 @@ impl AgentStartHost {
                     budget,
                 },
             },
+            usage_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -9024,11 +9104,12 @@ impl AgentStartScope {
 }
 
 struct AgentStartMessage {
-    message: crate::QueuedCustomMessage,
+    message: CallbackWrite,
     reply: oneshot::Sender<crate::ExtensionResult<()>>,
     scope: AgentStartScope,
 }
 
+#[derive(Clone)]
 enum CallbackMessageLane {
     Shared(CallbackMessageSender),
     AgentStart {
@@ -9037,7 +9118,9 @@ enum CallbackMessageLane {
     },
 }
 
+#[derive(Clone)]
 struct ScopedCallbackHost {
+    usage_scope: Option<CancellationToken>,
     classifier: Option<Arc<dyn crate::Classifier>>,
     lane: CallbackMessageLane,
     run_id: Uuid,
@@ -9057,11 +9140,15 @@ impl ScopedCallbackHost {
         } else {
             delivery
         };
-        let message = crate::QueuedCustomMessage {
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
             id,
             delivery,
             message,
-        };
+        }))
+        .await
+    }
+
+    async fn write(&self, message: CallbackWrite) -> crate::ExtensionResult<()> {
         let (reply, response) = oneshot::channel();
         match &self.lane {
             CallbackMessageLane::Shared(sender) => sender
@@ -9116,6 +9203,35 @@ impl ToolHost for ScopedCallbackHost {
         }
     }
 
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            ..self.clone()
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        if self
+            .usage_scope
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return false;
+        }
+        match &self.lane {
+            CallbackMessageLane::Shared(sender) => !sender.is_closed(),
+            CallbackMessageLane::AgentStart { sender, scope } => {
+                !sender.is_closed() && scope.is_active()
+            }
+        }
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("callback has finished".into());
+        }
+        self.write(CallbackWrite::usage(record, self.usage_scope.clone()))
+            .await
+    }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
@@ -9162,13 +9278,12 @@ impl ToolHost for ScopedCallbackHost {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LifecycleMessageHost {
+    pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) idle: bool,
-    pub(crate) sender: mpsc::Sender<(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    pub(crate) sender: CallbackMessageSender,
 }
 #[async_trait::async_trait]
 impl ToolHost for LifecycleMessageHost {
@@ -9180,8 +9295,30 @@ impl ToolHost for LifecycleMessageHost {
         tokio::select! {
             biased;
             _ = self.sender.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
-            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, self.usage_scope.as_ref()) => result,
         }
+    }
+
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            ..self.clone()
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        !self.sender.is_closed()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("callback has finished".into());
+        }
+        self.write(CallbackWrite::usage(record, self.usage_scope.clone()))
+            .await
     }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
@@ -9203,16 +9340,20 @@ impl ToolHost for LifecycleMessageHost {
         } else {
             delivery
         };
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
+            id: Uuid::new_v4(),
+            delivery,
+            message,
+        }))
+        .await
+    }
+}
+
+impl LifecycleMessageHost {
+    async fn write(&self, input: CallbackWrite) -> crate::ExtensionResult<()> {
         let (reply, result) = oneshot::channel();
         self.sender
-            .send((
-                crate::QueuedCustomMessage {
-                    id: Uuid::new_v4(),
-                    delivery,
-                    message,
-                },
-                reply,
-            ))
+            .send((input, reply))
             .await
             .map_err(|_| "lifecycle hook has finished".to_owned())?;
         result
@@ -9355,13 +9496,31 @@ fn notify_tool_update(observer: &mut Observer<'_>, id: Uuid, event: &crate::Life
 }
 
 enum TurnProgress {
-    Custom(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    ),
+    Write(CallbackWriteRequest),
     Event(Uuid, Box<crate::LifecycleEvent>),
     Flush(oneshot::Sender<()>),
 }
+impl NestedHost {
+    async fn write(&self, input: CallbackWrite) -> crate::ExtensionResult<()> {
+        let Some(progress) = &self.progress else {
+            return Err("tool session writes are unavailable".into());
+        };
+        let (reply, response) = oneshot::channel();
+        match &progress.sender {
+            ProgressSink::Turn(sender) => tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Err("tool session write cancelled".into()),
+                result = sender.send(TurnProgress::Write((input, reply))) => result.map_err(|_| "tool has finished".to_owned())?,
+            },
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "tool session write response lost".to_owned())?,
+            _ = self.cancellation.cancelled() => Err("tool session write cancelled".into()),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for NestedHost {
     async fn classify(
@@ -9452,27 +9611,22 @@ impl ToolHost for NestedHost {
         } else {
             delivery
         };
-        let Some(progress) = &self.progress else {
-            return Err("custom message delivery is unavailable".into());
-        };
-        let (reply, result) = oneshot::channel();
-        let input = crate::QueuedCustomMessage {
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
             id: Uuid::new_v4(),
             delivery,
             message,
-        };
-        match &progress.sender {
-            ProgressSink::Turn(sender) => tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return Err("custom message cancelled".into()),
-                result = sender.send(TurnProgress::Custom(input, reply)) => result.map_err(|_| "tool has finished".to_owned())?,
-            },
-        }
-        tokio::select! {
-            biased;
-            result = result => result.map_err(|_| "custom message response lost".to_owned())?,
-            _ = self.cancellation.cancelled() => Err("custom message cancelled".into()),
-        }
+        }))
+        .await
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.progress.is_some() && !self.cancellation.is_cancelled()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.write(CallbackWrite::usage(
+            record,
+            Some(self.cancellation.clone()),
+        ))
+        .await
     }
     fn supports_user_messages(&self) -> bool {
         !self.user_messages.is_closed() && !self.cancellation.is_cancelled()
@@ -10025,8 +10179,16 @@ mod metadata_scope_tests {
 }
 
 fn commit(session: &mut Session, event: Event, observer: &mut Observer<'_>) -> Result<()> {
-    observer(Notification::Committed(session.append(event)?));
+    let before = session.records().len();
+    session.append(event)?;
+    notify_commits_since(session, before, observer);
     Ok(())
+}
+
+fn notify_commits_since(session: &Session, before: usize, observer: &mut Observer<'_>) {
+    for record in &session.records()[before..] {
+        observer(Notification::Committed(record));
+    }
 }
 
 fn commit_compaction_record(
@@ -10180,6 +10342,48 @@ fn reply_to_control<T>(result: Result<T>, reply: oneshot::Sender<Result<T>>) -> 
     }
 }
 impl AgentInput {
+    /// Ask the owner of the session to commit usage before acknowledging a callback.
+    #[doc(hidden)]
+    pub async fn request_usage(
+        inputs: &tokio::sync::mpsc::Sender<Self>,
+        record: crate::UsageRecord,
+        session_id: Option<Uuid>,
+        run: &CancellationToken,
+        callback: Option<&CancellationToken>,
+    ) -> crate::ExtensionResult<()> {
+        let ended = async {
+            tokio::select! {
+                _ = run.cancelled() => {}
+                _ = async {
+                    if let Some(callback) = callback {
+                        callback.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        };
+        tokio::pin!(ended);
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let input = Self::AppendUsage {
+            record: Box::new(record),
+            session_id,
+            run: run.clone(),
+            callback: callback.cloned(),
+            reply,
+        };
+        tokio::select! {
+            biased;
+            _ = &mut ended => return Err("extension callback has ended".into()),
+            sent = inputs.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
+            _ = &mut ended => Err("extension callback has ended".into()),
+        }
+    }
+
     /// Apply one message or queue control from an embedding application's event loop.
     pub fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
         if let AgentInput::EnqueueCustom { message, reply } = self {
@@ -10225,6 +10429,36 @@ pub(crate) fn queue_input(
         AgentInput::Enqueue { message, reply }
         | AgentInput::EnqueueAndContinue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
+        }
+        AgentInput::AppendUsage {
+            record,
+            session_id,
+            run,
+            callback,
+            reply,
+        } => {
+            if reply.is_closed() {
+                return Ok(());
+            }
+            if session_id.is_some_and(|id| id != session.session_id())
+                || run.is_cancelled()
+                || callback
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                let _ = reply.send(Err(Error::Cancelled));
+                return Ok(());
+            }
+            let result = CallbackWrite::Usage {
+                record,
+                scope: None,
+            }
+            .persist(session, observer, false);
+            if result.is_err() && session.ensure_writable().is_ok() {
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            return reply_to_control(result, reply);
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
             if message.delivery == crate::CustomMessageDelivery::TriggerTurn {
@@ -11266,6 +11500,78 @@ mod tree_tests {
                     usage: None,
                 }),
             ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_of_a_chained_trigger_is_reported_to_the_caller() {
+        struct FailFirst {
+            fail: bool,
+            inner: TurnModel,
+        }
+        #[async_trait::async_trait]
+        impl Model for FailFirst {
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                if self.fail {
+                    self.inner.0.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::Model("fixture failure".into()))
+                } else {
+                    self.inner.stream(request).await
+                }
+            }
+        }
+
+        for fail in [false, true] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let first = Uuid::new_v4();
+            let second = Uuid::new_v4();
+            for id in [first, second] {
+                session
+                    .append(Event::CustomMessageQueued {
+                        input: crate::QueuedCustomMessage {
+                            id,
+                            delivery: crate::CustomMessageDelivery::TriggerTurn,
+                            message: crate::CustomMessage {
+                                custom_type: "fixture".into(),
+                                content: crate::ContextContent::Text("triggered".into()),
+                                display: false,
+                                details: None,
+                            },
+                        },
+                    })
+                    .unwrap();
+            }
+            let model = FailFirst {
+                fail,
+                inner: TurnModel(Default::default()),
+            };
+            let registry = Registry::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let (_sender, mut input) = mpsc::channel::<String>(1);
+            let cancel = CancellationToken::new();
+            let result = agent
+                .run_correlated(
+                    &mut session,
+                    first,
+                    None,
+                    &mut input,
+                    &cancel,
+                    &mut |event| {
+                        if matches!(event, Notification::RunStarted { run_id } if run_id == second)
+                        {
+                            cancel.cancel();
+                        }
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            assert_eq!(model.inner.0.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -13693,7 +13999,7 @@ mod tree_tests {
 
     #[test]
     fn saved_summary_is_not_reused_after_context_or_model_change() {
-        for changed_model in [false, true] {
+        for (changed_model, retried) in [(false, false), (true, false), (false, true)] {
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
             let run_id = Uuid::new_v4();
             let summary_id = Uuid::new_v4();
@@ -13710,26 +14016,42 @@ mod tree_tests {
                     entry: serde_json::json!({"requestId":Uuid::new_v4()}),
                 })
                 .unwrap();
-            session
-                .append(Event::SourceEntry {
-                    format: "pi-rs:overflow-retention-v1".into(),
-                    entry: serde_json::json!({"boundary":null,"keepTurns":1,"splitTurn":false}),
-                })
-                .unwrap();
-            session
-                .append(Event::ModelRequested {
-                    model: if changed_model { "other" } else { "fixture" }.into(),
-                    messages: 1,
-                    tools: 0,
-                    max_output_tokens: 16,
-                    request_id: Some(summary_id),
-                    context_head: None,
-                    context_sha256: None,
-                    context_transformed: None,
-                    context_configuration_sha256: None,
-                    tool_decision: None,
-                })
-                .unwrap();
+            let plan = Event::SourceEntry {
+                format: "pi-rs:overflow-retention-v1".into(),
+                entry: serde_json::json!({"boundary":null,"keepTurns":1,"splitTurn":false}),
+            };
+            let request = |id| Event::ModelRequested {
+                model: if changed_model { "other" } else { "fixture" }.into(),
+                messages: 1,
+                tools: 0,
+                max_output_tokens: 16,
+                request_id: Some(id),
+                context_head: None,
+                context_sha256: None,
+                context_transformed: None,
+                context_configuration_sha256: None,
+                tool_decision: None,
+            };
+            if retried {
+                let retry_id = Uuid::new_v4();
+                session.append(plan.clone()).unwrap();
+                session.append(request(retry_id)).unwrap();
+                session
+                    .append(Event::ModelFinished {
+                        request_id: retry_id,
+                        metadata: Default::default(),
+                        usage: UsageReport::Unconfirmed,
+                        failure: Some(ModelFailure::Retryable),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+                session
+                    .append_usage(command_usage(Some("reported during backoff".into())))
+                    .unwrap();
+            }
+            session.append(plan).unwrap();
+            session.append(request(summary_id)).unwrap();
             session
                 .append(Event::ModelFinished {
                     request_id: summary_id,
@@ -15412,6 +15734,200 @@ mod tree_tests {
         );
     }
 
+    fn command_usage(note: Option<String>) -> crate::UsageRecord {
+        let mut record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
+            "kind":"subagent", "provider":"fixture", "model":"child",
+            "usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        record.note = note;
+        record
+    }
+
+    #[test]
+    fn idle_callback_reports_compatibility_marker_before_message_and_usage() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session.append(Event::SourceEntry {
+            format: "pi".into(),
+            entry: serde_json::json!({
+                "type":"message","id":"imported","parentId":null,
+                "message":{"role":"custom","customType":"imported","content":"legacy","display":false}
+            }),
+        }).unwrap();
+        let previous = session.records().len();
+        let mut committed = Vec::new();
+        let mut observer = |event: Notification<'_>| {
+            if let Notification::Committed(record) = event {
+                committed.push(record.id);
+            }
+        };
+        CallbackWrite::Message(crate::QueuedCustomMessage {
+            id: Uuid::new_v4(),
+            delivery: crate::CustomMessageDelivery::AfterTurn,
+            message: crate::CustomMessage {
+                custom_type: "native".into(),
+                content: crate::ContextContent::Text("immediate".into()),
+                display: false,
+                details: None,
+            },
+        })
+        .persist(&mut session, &mut observer, true)
+        .unwrap();
+        CallbackWrite::usage(command_usage(None), None)
+            .persist(&mut session, &mut observer, true)
+            .unwrap();
+
+        assert_eq!(
+            committed,
+            [
+                previous as u64 + 1,
+                previous as u64 + 2,
+                previous as u64 + 3
+            ]
+        );
+        assert!(matches!(
+            &session.records()[previous].event,
+            Event::SourceEntry { format, .. } if format == "pi-rs:native-custom-message"
+        ));
+    }
+
+    #[test]
+    fn dropped_usage_acknowledgement_leaves_no_billing_record() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let head = session.head();
+        let (reply, response) = oneshot::channel();
+        drop(response);
+        CallbackWrite::usage(command_usage(None), None)
+            .acknowledge(
+                &mut session,
+                &mut |_| panic!("unexpected commit"),
+                false,
+                reply,
+            )
+            .unwrap();
+        assert_eq!(session.head(), head);
+    }
+
+    #[test]
+    fn oversized_usage_rejection_preserves_the_file_journal_and_command_effects() {
+        struct ReportUsage;
+
+        impl crate::Extension for ReportUsage {
+            fn id(&self) -> &str {
+                "usage-reporter"
+            }
+
+            fn command_names(&self) -> Vec<&str> {
+                vec!["report"]
+            }
+
+            fn command_effects(
+                &self,
+                _: &str,
+                note: &str,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+                Ok(crate::ExtensionCommandEffects {
+                    state: Some(crate::ExtensionState {
+                        version: 1,
+                        data: serde_json::json!({"ready":true}),
+                    }),
+                    actions: vec![
+                        crate::ExtensionCommandAction::Entry {
+                            entry: crate::CustomEntry {
+                                custom_type: "ready".into(),
+                                data: None,
+                            },
+                        },
+                        crate::ExtensionCommandAction::Usage {
+                            record: command_usage(Some(note.into())),
+                        },
+                    ],
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        let mut registry = Registry::default();
+        registry.register(Arc::new(ReportUsage)).unwrap();
+        let agent = Agent {
+            model: &NoModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+
+        // The raw note fits, but each NUL encodes as six bytes in the journal.
+        let oversized = "\0".repeat(3 * 1024 * 1024);
+        let head = session.head();
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            session
+                .append_usage(command_usage(Some(oversized.clone())))
+                .unwrap_err()
+                .to_string()
+                .contains("journal record exceeds size limit")
+        );
+        assert!(
+            agent
+                .extension_command(
+                    &mut session,
+                    "usage-reporter",
+                    "report",
+                    &oversized,
+                    &mut |event| assert!(!matches!(event, Notification::Committed(_))),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("journal record exceeds size limit")
+        );
+        assert_eq!(session.head(), head);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let mut memory = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let memory_head = memory.head();
+        assert!(memory.append_usage(command_usage(Some(oversized))).is_err());
+        assert_eq!(memory.head(), memory_head);
+        memory.append_usage(command_usage(None)).unwrap();
+        memory
+            .export_jsonl(directory.path().join("export.jsonl"))
+            .unwrap();
+
+        session.append_usage(command_usage(None)).unwrap();
+        agent
+            .extension_command(
+                &mut session,
+                "usage-reporter",
+                "report",
+                "small",
+                &mut |_| {},
+            )
+            .unwrap();
+        drop(session);
+        let session = Session::open_existing(&path).unwrap();
+        assert_eq!(session.statistics().tokens.total, 6);
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::CustomEntry { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::ExtensionStates { .. }))
+                .count(),
+            1
+        );
+    }
+
     struct CompactionFailureMessage;
     #[async_trait::async_trait]
     impl crate::Extension for CompactionFailureMessage {
@@ -16851,7 +17367,9 @@ mod queue_tests {
             assert!(futures_util::poll!(&mut send).is_pending());
             let request = incoming.try_recv().unwrap();
             assert!(request.scope.is_active());
-            let result = queue_custom_message(&mut session, request.message, &mut |_| {})
+            let result = request
+                .message
+                .persist(&mut session, &mut |_| {}, false)
                 .map_err(|error| error.to_string());
             assert_eq!(result.is_err(), reject_message);
 
