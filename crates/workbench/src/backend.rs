@@ -258,7 +258,7 @@ enum Request {
     CancelRpc {
         operation: u64,
     },
-    CancelMcpRefresh,
+    StopPromptPreparation,
     Shutdown {
         #[serde(default)]
         force: bool,
@@ -308,7 +308,7 @@ impl ToolRenderOptions {
 struct ReaderControls {
     rpc_commands: Arc<queue::RpcCommands>,
     stop_notify: Arc<tokio::sync::Notify>,
-    shutdown_mcp_refresh: CancellationToken,
+    shutdown_prompt: CancellationToken,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     render_transcript: bool,
     auto_compaction: pi_rs::AutoCompactionControl,
@@ -1284,7 +1284,7 @@ async fn run_worker(
     let (shell_completed, mut shell_results) = mpsc::channel(1);
     let stop_notify = Arc::new(tokio::sync::Notify::new());
     let rpc_commands = Arc::new(queue::RpcCommands::default());
-    let shutdown_mcp_refresh = CancellationToken::new();
+    let shutdown_prompt = CancellationToken::new();
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
@@ -1312,7 +1312,7 @@ async fn run_worker(
         ReaderControls {
             rpc_commands: rpc_commands.clone(),
             stop_notify: stop_notify.clone(),
-            shutdown_mcp_refresh: shutdown_mcp_refresh.clone(),
+            shutdown_prompt: shutdown_prompt.clone(),
             snapshot: snapshot.clone(),
             render_transcript: args.terminal_managed_worker,
             auto_compaction: runtime.auto_compaction.clone(),
@@ -1887,7 +1887,7 @@ async fn run_worker(
                             &args,
                             ui.as_ref(),
                             &cancel,
-                            Some(&shutdown_mcp_refresh),
+                            Some(&shutdown_prompt),
                         ),
                     )
                     .await?;
@@ -2102,7 +2102,9 @@ async fn run_worker(
                     {
                         return Err(Error::Config("empty user input".into()));
                     }
-                    if cancel.is_cancelled() {
+                    // Let an input hook acknowledge a handled prompt, but never
+                    // turn its late continuation into a new run after shutdown.
+                    if cancel.is_cancelled() || (rpc_agent && shutdown_prompt.is_cancelled()) {
                         return Err(Error::Cancelled);
                     }
                     agent_preflight = rpc_agent;
@@ -2590,7 +2592,7 @@ async fn prepare_worker_mcp(
     args: &Cli,
     ui: &dyn pi_rs::ExtensionUi,
     cancel: &CancellationToken,
-    shutdown_mcp_refresh: Option<&CancellationToken>,
+    shutdown_prompt: Option<&CancellationToken>,
 ) -> Result<()> {
     tokio::select! {
         biased;
@@ -2598,7 +2600,7 @@ async fn prepare_worker_mcp(
         result = async {
             runtime.authorize_pending_mcp(args, ui, cancel).await?;
             let refresh = runtime.refresh_mcp(args);
-            if let Some(shutdown) = shutdown_mcp_refresh {
+            if let Some(shutdown) = shutdown_prompt {
                 tokio::select! {
                     biased;
                     // Let a ready refresh (including disabled MCP) finish.
@@ -3081,7 +3083,7 @@ fn read_requests(
     let ReaderControls {
         rpc_commands,
         stop_notify,
-        shutdown_mcp_refresh,
+        shutdown_prompt,
         auto_compaction,
         retry,
         command_catalog,
@@ -3643,7 +3645,7 @@ fn read_requests(
                         rpc_phase.as_ref().map(|phase| phase.snapshot().0),
                     );
                 }
-                Request::CancelMcpRefresh => shutdown_mcp_refresh.cancel(),
+                Request::StopPromptPreparation => shutdown_prompt.cancel(),
                 Request::Shutdown {
                     force,
                     reason,

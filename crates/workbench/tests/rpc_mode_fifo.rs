@@ -2888,11 +2888,22 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[test]
 fn shutdown_allows_prompt_input_hook_to_return_handled() {
+    shutdown_during_prompt_hook("handled");
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_prevents_a_late_input_continuation_from_starting_a_run() {
+    shutdown_during_prompt_hook("continue");
+}
+
+#[cfg(unix)]
+fn shutdown_during_prompt_hook(action: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let _model = loopback_model(root);
+    let model = loopback_model(root);
     let script = root.join("hook.py");
     std::fs::write(
         &script,
@@ -2909,7 +2920,7 @@ elif request["type"] == "input":
         if time.monotonic() >= deadline:
             raise RuntimeError("input hook was not released")
         time.sleep(0.01)
-    result = {"action":"handled"}
+    result = {"action":(root / "action").read_text()}
 else:
     result = None
 print(json.dumps({"version":1,"response":{"Ok":result}}))
@@ -2930,7 +2941,8 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             script.to_str().unwrap(),
         ],
     );
-    rpc.send(json!({"type":"prompt","id":"prompt","message":"handled by the hook"}));
+    std::fs::write(root.join("action"), action).unwrap();
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"pause in input hook"}));
     wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
     // The worker reads abort_retry after the controller handles shutdown.
@@ -2954,8 +2966,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         match event["id"].as_str() {
             Some("prompt") => {
                 assert!(!prompt_seen, "{event}");
-                assert_eq!(event["success"], true, "{event}");
-                assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                if action == "handled" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                } else {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert!(
+                        event["error"].as_str().unwrap().contains("cancel"),
+                        "{event}"
+                    );
+                }
                 prompt_seen = true;
             }
             Some("shutdown") => {
@@ -2967,6 +2987,11 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         }
     }
     assert!(rpc.child.wait().unwrap().success());
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

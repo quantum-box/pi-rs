@@ -925,7 +925,8 @@ and stdin EOF wait for accepted abort responses before stopping the worker.
 An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
 commands up to five seconds to reply. It interrupts an outstanding MCP catalog
 refresh during prompt preparation so queued inputs can reach the journal owner
-during that grace period. On shutdown or stdin EOF the worker cancels
+during that grace period. A pending input hook can still acknowledge a handled
+prompt. A late continuation cannot start a new model run. On shutdown or stdin EOF the worker cancels
 unfinished command callbacks and drains replies for commands already handed to
 the journal owner.
 RPC forwards buffered replies and reports missing replies as errors before

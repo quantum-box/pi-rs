@@ -479,7 +479,7 @@ pub(super) fn run(
                             "cancel"
                         } else {
                             // Unblock the journal owner so an earlier mode can apply.
-                            "cancel_mcp_refresh"
+                            "stop_prompt_preparation"
                         };
                         let _ = active.send(json!({"type":command}));
                     }
@@ -820,7 +820,7 @@ pub(super) fn run(
         if request["type"] == "shutdown" {
             shutdown_waiting = true;
             if let Some(active) = &mut worker {
-                let _ = active.send(json!({"type":"cancel_mcp_refresh"}));
+                let _ = active.send(json!({"type":"stop_prompt_preparation"}));
             }
             pending_shutdown = Some((request, Instant::now() + SHUTDOWN_INPUT_GRACE));
             continue;
