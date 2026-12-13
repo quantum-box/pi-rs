@@ -159,8 +159,11 @@ An executable advertises these declarations in the optional
 selectors, sections and modes stable across flag configurations. Each
 declaration provides
 `id`, `selector` (a `kind` of `exact` or `prefix` with a string `value`),
-and optional `shell`, `call` and `result` fields. `call` and `result` use
-`wrap` or `replace`. The host sends `render_tool_override` with the
+and optional `shell`, `call` and `result` fields. A declaration can set
+`shell: "self"` by itself to remove the panel background and padding. Each
+section keeps its inherited renderer or uses the standard rows. The shell
+choice applies even when authorized edit arguments are unavailable to renderer
+callbacks. `call` and `result` use `wrap` or `replace`. The host sends `render_tool_override` with the
 declaration `id`, the `section`, the current `context`, and `next` rows
 or `null`. The callback returns styled rows or `null` in the v1 response
 envelope. A missing downstream callback leaves the Workbench's ordinary

@@ -385,7 +385,10 @@ pub enum ToolPart {
     Text(String),
     Warning(String),
     TruncationNotice(String),
-    EditPath(String),
+    AuthorizedEdit {
+        path: String,
+        shell: pi_rs::ToolRenderShell,
+    },
     EditPreview {
         text: String,
         is_error: bool,
@@ -956,16 +959,19 @@ impl Entry {
                 } else {
                     "toolPendingBg"
                 };
-                let self_framed = rendered
+                let authorized_edit = parts.iter().find_map(|part| match part {
+                    ToolPart::AuthorizedEdit { path, shell } => Some((path.as_str(), *shell)),
+                    _ => None,
+                });
+                let shell = rendered
                     .as_ref()
-                    .is_some_and(|rendered| rendered.shell == pi_rs::ToolRenderShell::SelfFramed);
+                    .map(|rendered| rendered.shell)
+                    .or_else(|| authorized_edit.map(|(_, shell)| shell));
+                let self_framed = shell == Some(pi_rs::ToolRenderShell::SelfFramed);
                 let inner = if self_framed { width.max(1) } else { inner };
                 let padding = if self_framed { 0 } else { padding };
                 let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok();
-                let edit_path = parts.iter().find_map(|part| match part {
-                    ToolPart::EditPath(path) => Some(path.as_str()),
-                    _ => None,
-                });
+                let edit_path = authorized_edit.map(|(path, _)| path);
                 let detail = edit_path
                     .or_else(|| {
                         arguments
@@ -1063,11 +1069,7 @@ impl Entry {
                     let render_text = |text: &str, lines: &mut Vec<Line>| {
                         if name == "edit" && *failed && preview.is_some() {
                             for line in text.split('\n') {
-                                let mut rows = wrap(&[Span::themed(line, theme, "error")], inner);
-                                for row in &mut rows {
-                                    row.background = Some(theme.color("toolErrorBg"));
-                                }
-                                lines.extend(rows);
+                                lines.extend(wrap(&[Span::themed(line, theme, "error")], inner));
                             }
                         } else if name == "edit" {
                             lines.extend(super::diff::render(text, theme, inner));
@@ -1091,7 +1093,7 @@ impl Entry {
                                 ToolPart::Text(text) => render_text(text, &mut lines),
                                 ToolPart::Warning(_)
                                 | ToolPart::TruncationNotice(_)
-                                | ToolPart::EditPath(_)
+                                | ToolPart::AuthorizedEdit { .. }
                                 | ToolPart::EditPreview { .. } => {}
                                 ToolPart::Image(image) => {
                                     if let Some(rows) = image.lines(width, limit, padding, protocol)

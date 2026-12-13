@@ -11837,6 +11837,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         edit_preview_heading_follows_the_authorized_path,
         edit_preview_custom_renderers_use_authorized_arguments,
         edit_preview_error_is_shown_once_with_a_result_only_renderer,
+        edit_preview_keeps_a_shell_only_override_in_both_modes,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
         edit_preview_stays_out_of_public_json_and_rpc,
         slow_large_edit_reports_omitted_preview_before_mutation,
@@ -11980,6 +11981,10 @@ if request["type"] == "describe":
     elif renderer == "result":
         result["tool_renderer_overrides"] = [{
             "id":"edit-error","selector":{"kind":"exact","value":"edit"},"result":"replace"
+        }]
+    elif renderer == "shell":
+        result["tool_renderer_overrides"] = [{
+            "id":"edit-shell","selector":{"kind":"exact","value":"edit"},"shell":"self"
         }]
 elif request["type"] == "before_request":
     result = request["request"]
@@ -12462,6 +12467,69 @@ fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
             String::new(),
         );
         assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_keeps_a_shell_only_override_in_both_modes() {
+    use serde_json::json;
+
+    const PANEL_BG: &str = "\x1b[48;2;10;20;30m";
+    const USER_BG: &str = "\x1b[48;2;40;50;60m";
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let theme_dir = home.join("themes");
+        std::fs::create_dir_all(&theme_dir).unwrap();
+        let mut theme: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+        theme["name"] = json!("edit-shell-fixture");
+        for role in ["toolPendingBg", "toolSuccessBg", "toolErrorBg"] {
+            theme["colors"][role] = json!("#0a141e");
+        }
+        theme["colors"]["userMessageBg"] = json!("#28323c");
+        std::fs::write(theme_dir.join("edit-shell-fixture.json"), theme.to_string()).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            json!({"theme":"edit-shell-fixture","outputPad":1,"terminal":{"trueColor":true}})
+                .to_string(),
+        )
+        .unwrap();
+        let target = root.path().join("b.txt");
+        std::fs::write(&target, "old\n").unwrap();
+        let extension = edit_preview_extension(root.path());
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"a.txt","oldText":"old","newText":"new"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command
+            .env("PI_RS_TEST_EDIT_RENDERER", "shell")
+            .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+            .env_remove("NO_COLOR")
+            .args(["--tui-mode", mode, "--no-session", "--extension"])
+            .arg(extension);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit the sample\r").unwrap();
+        output_until(&mut master, |text| {
+            let live = completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("edit b.txt")
+                    && plain.contains("+1 new")
+                    && !frame.contains(PANEL_BG)
+            });
+            let settled = completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("edit b.txt")
+                    && plain.contains("Fixture edit committed")
+                    && plain.contains("Edit fixture finished")
+                    && !frame.contains(PANEL_BG)
+            });
+            text.contains(USER_BG) && live && settled
+        });
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new\n");
+        assert!(!root.path().join("a.txt").exists());
         server.join().unwrap();
     }
 }

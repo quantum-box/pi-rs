@@ -4697,7 +4697,7 @@ impl View {
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
             if name == "edit" {
                 for part in std::mem::take(parts) {
-                    if matches!(&part, ToolPart::EditPath(_)) {
+                    if matches!(&part, ToolPart::AuthorizedEdit { .. }) {
                         rendered_parts.push(part);
                         continue;
                     }
@@ -4877,10 +4877,11 @@ render_call_id: None,
                         }
                         // Drop any renderer output produced from the original call.
                         *rendered = None;
-                        parts.retain(|part| !matches!(part, ToolPart::EditPath(_)));
-                        parts.push(ToolPart::EditPath(
-                            value["path"].as_str().unwrap_or_default().to_owned()
-                        ));
+                        parts.retain(|part| !matches!(part, ToolPart::AuthorizedEdit { .. }));
+                        parts.push(ToolPart::AuthorizedEdit {
+                            path: value["path"].as_str().unwrap_or_default().to_owned(),
+                            shell: serde_json::from_value(value["shell"].clone()).unwrap_or_default(),
+                        });
                     }
                     if let Some(text) = value["text"].as_str() {
                         parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
@@ -17538,7 +17539,7 @@ exit {exit}
         }
         view.receive(&json!({
             "type":"internal_edit_preview", "operationId":operation,
-            "authorizedArgs":true, "path":"b.txt", "text":"+1 new", "awaitFrame":true
+            "authorizedArgs":true, "path":"b.txt", "shell":"self", "text":"+1 new", "awaitFrame":true
         }));
         assert!(matches!(&view.lines[0], Entry::Tool { rendered: None, .. }));
         assert!(!view.receive_tool_render(json!({
@@ -17553,7 +17554,16 @@ exit {exit}
             }
         );
         let render = |view: &View| {
-            view.lines[0].render(&Theme::system(), 80, false, true, Default::default())
+            view.lines[0].render(
+                &Theme::system(),
+                80,
+                false,
+                true,
+                TranscriptOptions {
+                    padding: 1,
+                    ..Default::default()
+                },
+            )
         };
         let text = |rows: &[Line]| {
             rows.iter()
@@ -17562,9 +17572,15 @@ exit {exit}
                 .collect::<String>()
         };
         let assert_heading = |view: &View| {
-            let text = text(&render(view));
-            assert!(text.contains("edit b.txt"), "{text}");
-            assert!(!text.contains("a.txt"), "{text}");
+            let rows = render(view);
+            assert!(rows.iter().all(|row| row.background.is_none()));
+            let heading = rows
+                .iter()
+                .map(|row| text(std::slice::from_ref(row)))
+                .find(|row| row.contains("edit b.txt"))
+                .expect("authorized heading");
+            assert!(heading.starts_with("edit b.txt"), "{heading}");
+            assert!(!text(&rows).contains("a.txt"));
         };
         assert_heading(&view);
         assert!(
@@ -17596,6 +17612,7 @@ exit {exit}
         };
         let request = request_render(&mut view);
         let custom = pi_rs::RenderedTool {
+            shell: pi_rs::ToolRenderShell::SelfFramed,
             call: Some(pi_rs::RenderedExtensionRows {
                 lines: vec![vec![pi_rs::UiComponentSpan {
                     text: "custom edit b.txt".into(),
@@ -17607,6 +17624,15 @@ exit {exit}
         };
         assert!(view.receive_tool_render(json!({"id":request,"rendered":custom})));
         assert!(text(&render(&view)).contains("custom edit b.txt"));
+
+        view.invalidate_tool_renderings();
+        let request = request_render(&mut view);
+        let shell_only = pi_rs::RenderedTool {
+            shell: pi_rs::ToolRenderShell::SelfFramed,
+            ..Default::default()
+        };
+        assert!(view.receive_tool_render(json!({"id":request,"rendered":shell_only})));
+        assert_heading(&view);
 
         view.invalidate_tool_renderings();
         let request = request_render(&mut view);
@@ -17706,7 +17732,12 @@ exit {exit}
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        for result_only in [false, true] {
+        for (shell, call_only, result_only) in [
+            (pi_rs::ToolRenderShell::Default, false, false),
+            (pi_rs::ToolRenderShell::Default, true, false),
+            (pi_rs::ToolRenderShell::Default, false, true),
+            (pi_rs::ToolRenderShell::SelfFramed, false, false),
+        ] {
             let mut view = View::default();
             view.receive(
                 &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
@@ -17715,7 +17746,8 @@ exit {exit}
             );
             view.receive(
                 &json!({"type":"internal_edit_preview","operationId":"edit-op",
-                "text":"edit match failed","isError":true}),
+                "text":"edit match failed","isError":true,
+                    "authorizedArgs":true,"path":"example.txt","shell":shell}),
             );
             assert_eq!(
                 visible(&view, false).matches("edit match failed").count(),
@@ -17734,20 +17766,14 @@ exit {exit}
                 panic!("expected edit entry")
             };
             *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
-                call: (!result_only).then(|| rows("custom call")),
+                shell,
+                call: call_only.then(|| rows("custom call")),
                 result: result_only.then(|| rows("custom result: edit match failed")),
-                ..Default::default()
             }));
             for expanded in [false, true] {
                 let text = visible(&view, expanded);
-                assert!(
-                    text.contains(if result_only {
-                        "custom result:"
-                    } else {
-                        "custom call"
-                    }),
-                    "{text}"
-                );
+                assert_eq!(text.contains("custom result:"), result_only, "{text}");
+                assert_eq!(text.contains("custom call"), call_only, "{text}");
                 assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
             }
         }

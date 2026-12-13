@@ -1620,14 +1620,20 @@ impl EditRenderCache {
 pub(super) struct EditPreviewState {
     pending: Mutex<BTreeMap<Uuid, oneshot::Sender<()>>>,
     authorized_arguments: Option<Mutex<EditRenderCache>>,
+    shell: Option<pi_rs::ToolRenderShell>,
 }
 
 impl EditPreviewState {
-    pub(super) fn new(has_edit_renderer: bool) -> Self {
+    pub(super) fn new(shell: Option<pi_rs::ToolRenderShell>, has_edit_callbacks: bool) -> Self {
         Self {
-            authorized_arguments: has_edit_renderer.then(Mutex::default),
+            authorized_arguments: has_edit_callbacks.then(Mutex::default),
+            shell,
             ..Self::default()
         }
+    }
+
+    pub(super) fn shell(&self) -> Option<pi_rs::ToolRenderShell> {
+        self.shell
     }
 
     fn remember_arguments(&self, operation: Uuid, args: &serde_json::Value) {
@@ -1950,7 +1956,7 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
             .wait_for_frame(context.operation_id, &context.cancellation, || {
                 output(json!({
                     "type": "internal_edit_preview", "operationId": context.operation_id,
-                    "authorizedArgs": true, "path": path, "text": text,
+                    "authorizedArgs": true, "path": path, "shell": self.frames.shell(), "text": text,
                     "isError": is_error, "omitted": omitted,
                     "awaitFrame": true,
                 }));
@@ -1978,6 +1984,7 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
             output(json!({
                 "type": "internal_edit_preview", "operationId": context.operation_id,
                 "authorizedArgs": true, "path": args["path"].as_str(),
+                "shell": self.frames.shell(),
             }));
         }
     }
@@ -2540,12 +2547,13 @@ mod session_lifecycle_tests {
     fn edit_preview_arguments_cache_is_optional_and_bounded() {
         let args = json!({"path":"authorized.txt","edits":[{"oldText":"a","newText":"b"}]});
         let operation = Uuid::new_v4();
-        let disabled = EditPreviewState::new(false);
+        let disabled = EditPreviewState::new(Some(pi_rs::ToolRenderShell::SelfFramed), false);
+        assert_eq!(disabled.shell(), Some(pi_rs::ToolRenderShell::SelfFramed));
         disabled.remember_arguments(operation, &args);
         assert!(disabled.authorized_arguments.is_none());
         assert!(disabled.arguments(operation).is_none());
 
-        let enabled = EditPreviewState::new(true);
+        let enabled = EditPreviewState::new(Some(pi_rs::ToolRenderShell::Default), true);
         enabled.remember_arguments(operation, &args);
         let stored = enabled.arguments(operation).unwrap();
         assert_eq!(

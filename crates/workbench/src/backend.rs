@@ -449,6 +449,36 @@ impl SessionSnapshot {
         ]
     }
 
+    fn tool_render_invocation(
+        operation: Uuid,
+        record: &pi_rs::Record,
+    ) -> Option<&pi_rs::Invocation> {
+        match &record.event {
+            pi_rs::Event::Assistant { invocations, .. } => invocations
+                .iter()
+                .find(|call| call.operation_id == operation),
+            pi_rs::Event::ToolPlanned { invocation, .. }
+                if invocation.operation_id == operation =>
+            {
+                Some(invocation)
+            }
+            _ => None,
+        }
+    }
+
+    fn authorized_edit_render_shell(
+        operation: Uuid,
+        invocation: Option<&pi_rs::Record>,
+        shell: Option<pi_rs::ToolRenderShell>,
+    ) -> Option<pi_rs::RenderedTool> {
+        let shell = shell?;
+        let invocation = Self::tool_render_invocation(operation, invocation?)?;
+        (invocation.call.name == "edit").then_some(pi_rs::RenderedTool {
+            shell,
+            ..Default::default()
+        })
+    }
+
     fn tool_render_context(
         operation: Uuid,
         [invocation, started, result]: [Option<Arc<pi_rs::Record>>; 3],
@@ -456,17 +486,7 @@ impl SessionSnapshot {
         cwd: &std::path::Path,
         authorized_edit: Option<serde_json::Value>,
     ) -> Option<pi_rs::ToolRenderContext> {
-        let invocation = match &invocation.as_deref()?.event {
-            pi_rs::Event::Assistant { invocations, .. } => invocations
-                .iter()
-                .find(|call| call.operation_id == operation)?,
-            pi_rs::Event::ToolPlanned { invocation, .. }
-                if invocation.operation_id == operation =>
-            {
-                invocation
-            }
-            _ => return None,
-        };
+        let invocation = Self::tool_render_invocation(operation, invocation.as_deref()?)?;
         let args = authorized_edit
             .filter(|_| invocation.call.name == "edit")
             .unwrap_or_else(|| {
@@ -1123,12 +1143,11 @@ async fn run_worker(
     runtime.registry.set_ui(ui.clone());
     let edit_preview = (args.terminal_managed_worker && args.stdin_control && args.mode.is_none())
         .then(|| {
-            let has_edit_renderer = runtime
-                .registry
-                .tool_renderers()
-                .resolve("edit", &|| None)
+            let renderers = runtime.registry.tool_renderers().resolve("edit", &|| None);
+            let shell = renderers.as_ref().map(|renderers| renderers.shell);
+            let has_edit_callbacks = renderers
                 .is_some_and(|renderers| renderers.call.is_some() || renderers.result.is_some());
-            Arc::new(runtime::EditPreviewState::new(has_edit_renderer))
+            Arc::new(runtime::EditPreviewState::new(shell, has_edit_callbacks))
         });
     if let Some(frames) = &edit_preview {
         runtime
@@ -2816,17 +2835,22 @@ fn read_requests(
                             .tool_render_records(records);
                         let cwd = tool_cwd.clone();
                         let renderers = tool_renderers.clone();
-                        let authorized_edit = edit_preview
-                            .as_ref()
-                            .filter(|_| records.authorized_edit)
-                            .and_then(|preview| preview.arguments(operation));
+                        let preview = edit_preview.as_ref().filter(|_| records.authorized_edit);
+                        let authorized_edit =
+                            preview.and_then(|preview| preview.arguments(operation));
+                        let edit_shell = preview.and_then(|preview| preview.shell());
                         runtime.spawn(async move {
                             let authorized_edit = authorized_edit.as_deref()
                                 .and_then(|args| serde_json::from_slice(args).ok());
                             if records.authorized_edit && authorized_edit.is_none() {
-                                // A known authorized edit must never render with its original arguments.
+                                // The shell needs no arguments. Skip callbacks that would
+                                // otherwise see the original, pre-authorization edit.
+                                let rendered = SessionSnapshot::authorized_edit_render_shell(
+                                    operation, source[0].as_deref(), edit_shell,
+                                );
                                 drop(slot);
-                                output(json!({"type":"tool_rendered","id":id,"available":false,"rendered":null}));
+                                let available = source[0].is_some().then_some(rendered.is_some());
+                                output(json!({"type":"tool_rendered","id":id,"available":available,"rendered":rendered}));
                                 return;
                             }
                             let missing = records.started.is_some() && source[1].is_none()
@@ -3753,6 +3777,25 @@ mod share_context_tests {
         assert_eq!(result.content[0]["text"], "output");
         assert_eq!(result.details.unwrap()["label"], "from journal");
         assert_eq!(result.duration_ms, Some(425));
+
+        let invocation = snapshot.tool_render_records(records);
+        let shell = Some(pi_rs::ToolRenderShell::SelfFramed);
+        let rendered = SessionSnapshot::authorized_edit_render_shell(
+            operation,
+            invocation[0].as_deref(),
+            shell,
+        )
+        .unwrap();
+        assert_eq!(rendered.shell, pi_rs::ToolRenderShell::SelfFramed);
+        assert!(rendered.call.is_none() && rendered.result.is_none());
+        assert!(
+            SessionSnapshot::authorized_edit_render_shell(
+                Uuid::new_v4(),
+                invocation[0].as_deref(),
+                shell,
+            )
+            .is_none()
+        );
 
         let authorized = json!({
             "path":"rewritten",
