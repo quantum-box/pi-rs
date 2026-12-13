@@ -760,6 +760,9 @@ RPC validates images before command dispatch. An idle command that triggers a
 model turn reports `handled` before that turn completes, as in Pi. Commands
 submitted while a turn is active cannot yet execute immediately. A normal model turn returns
 `started` before completion. Wait for `agent_settled` to know the run is idle.
+RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
+wait and clears it when the run settles. Manual compaction reports
+`isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start`. Each `agent_end` carries the messages
