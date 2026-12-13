@@ -57,6 +57,72 @@ candidates for separate host approval. Candidate discovery stays inside the
 approved resource root and staged generation. Installation never runs a candidate,
 writes Pi settings, or reloads a session.
 
+## Configured package installation and reload
+
+Use `plan_configured_packages` when the host wants to read package
+resources using its user and project settings. Pass settings layers that
+the host already read and admitted, its approved local roots, and a
+`ConfiguredPackageApproval` for each exact installation it approves.
+An installation approval binds the original settings source and its scope
+to a native `PackageSource`. The host supplies the resolved full Git commit
+or exact Cargo version when the declaration uses a moving selector.
+
+The planner preserves project precedence and reports excluded declarations.
+A project delta applies to its user base and can mask the same relative file
+or compiled executable across later generations of the same package.
+Both an SSH URL and `git:git@host:team/repo@ref` can select a Git
+package. For the shorthand, pass `git@host:team/repo` as the approval's
+`PackageSource::Git` URL and the resolved commit separately. The package
+identity can group HTTPS, SSH URLs, and home-relative shorthand declarations.
+Absolute shorthand paths keep their own package identity. Installation and
+the cache key keep the approved path spelling. A cache miss for either SSH spelling
+requires the host to supply `GIT_SSH_COMMAND` with the approved Git tool.
+Plan construction reads no files. The next step uses the host's cache and
+tool permissions and asks the host to approve resource reads from each
+installed root, including symlink targets.
+
+```rust,ignore
+let plan = plan_configured_packages(
+    user_settings,
+    approved_project_settings,
+    home.as_deref(),
+    &approved_local_roots,
+    &approved_installations,
+)?;
+let prepared = prepare_configured_packages(
+    &plan,
+    &cache,
+    &tool_permissions,
+    approve_installed_resource_reads,
+).await?;
+let mut replacement = factory.load_with_prepared_package_resource_provenance(
+    &direct_grants,
+    &theme_directories,
+    &approved_extension_grants,
+    &prepared,
+    home.as_deref(),
+)?;
+```
+
+Report `prepared.excluded` to the host before adopting the snapshot. A
+staging error returns no grants. Installations already completed remain
+reusable in the cache. Run the synchronous resource scan off the UI thread.
+The replacement contains a package snapshot and ordered loaded-file records.
+The records identify the winning direct or approved extension grant, or the
+prepared package root that supplied the file. Exact host and extension files
+precede package files, which precede resource directory scans.
+Use `replacement.0.extension_candidates` when selecting the executables the
+host will separately authorize for its registry.
+
+Prepare the registry update from `replacement.0.resources.reload_update`.
+Under the host's session lock, check that the current session identity and
+settings revision match the ones used to prepare the replacement. Pass the
+whole pair as the host state to
+`session.reload_with_host_state(&update, &mut current, &mut replacement)`.
+At acceptance the session swaps the snapshot and its records together.
+Refresh the UI from the installed pair even if lifecycle completion returns
+an error after acceptance.
+
 ## Classifier calls
 
 Install a host-owned `Arc<dyn Classifier>` with `SessionBuilder::classifier`
@@ -220,6 +286,17 @@ returns an error. Construction performs no discovery, provider requests,
 environment configuration, credential fallback, or refresh.
 Use the strict `ModelClientFactory::catalog` method when every route must be bound.
 
+For a granted `models.json` file, use `ModelFileReadGrants::snapshot_availability_with_api_keys`
+with the same route grants and explicit lookup as `snapshot_with_api_keys`.
+Pass an empty key-grant list when using only the factory's host credentials,
+which can include keys supplied by `AuthFileReadGrants`. An exact host binding takes
+precedence over an opted-in file key. The result's `ready` is the ordinary
+`ModelFileSnapshot`, so the catalog retains file metadata, overrides, and
+thinking bindings for ready models. `missing_credentials` contains provider/model IDs
+with no credential after the granted lookup. The status describes local
+configuration. For callers requiring every binding, use the strict
+file load and snapshot methods.
+
 ### Reload saved keys and model routes
 
 Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a live
@@ -319,6 +396,40 @@ The caller chooses whether to store the fork in memory or at a host-approved
 path. Listing choices makes no model calls and leaves the source journal
 untouched.
 
+### Cancelling branch navigation preparation
+
+Keep a clone of `SessionControl` outside the session mutex to expose a
+Tauri cancel command. Call `abort_branch_summary()` to cancel a pending tree
+preparation hook or branch summarization. The cancellation window closes when
+the branch transition starts committing. A cancelled navigation returns
+`Error::Cancelled` and preserves the current branch. Request accounting and
+extension messages already accepted during preparation remain in the journal.
+
+### Observe branch-summary retries
+
+Call `session.subscribe_branch_summary_retry()` before `navigate_tree()` to
+observe retries for a model-generated branch summary. The receiver yields
+`BranchSummaryRetryEvent::Scheduled` with the attempt, maximum attempts, delay
+and error, then `AttemptStarted` when backoff ends and retry preparation
+begins. Each sequence ends with one `Finished`, including failed attempts,
+preparation errors, cancellation and dropped navigation futures. A summary
+that schedules no retry produces an empty stream. The navigation result and
+committed record report the outcome.
+
+Tauri commands can serialize each event directly. The `type` values are
+`summarization_retry_scheduled`, `summarization_retry_attempt_start`, and
+`summarization_retry_finished`. Only the second event includes
+`source: "branchSummary"`. The scheduled event includes the provider's error
+message. Treat it as private when forwarding it to a WebView.
+
+Use `abort_retry()` during backoff to stop before the next request.
+`abort_branch_summary()` also covers tree preparation and a dispatched
+summary. Either cancellation during backoff preserves the selected branch.
+The stream retains up to 32 events, reports lag to slow receivers, and
+closes with the session. Hosts can continue to use `SessionEvent::Retry`
+for the existing generic notifications.
+[Pi branch-summary retry phases](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994)
+
 ## Model cycling
 
 Call `AgentSession::cycle_model` with the current ordered snapshot of models
@@ -371,6 +482,12 @@ new model to settings. See the
 for the reference ordering and scope behavior.
 
 ## Thinking level
+
+Use `AgentSession::thinking_level()` to restore the selected value in a host
+picker. It reads the effective level on the current branch, including after
+checkout, fork, or reopen, and returns `off` when no level is set. The
+call requires a resolved model binding and a ready journal and makes no model
+request. A Tauri command can call it while holding the host's session lock.
 
 `AgentSession::set_thinking_level` and `cycle_thinking_level` use
 `ThinkingLevelCapabilities` for the current registered provider and model.
@@ -642,11 +759,30 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
+## Read the committed input queue
+
+Use `control.queue_snapshot()` from a separate host command while a prompt
+owns the session. The same synchronous call works while idle and inside an
+extension callback. The snapshot includes IDs, text, images and both delivery
+modes in the selected branch's journal order.
+
+Inputs returned by `control.follow_up()` or `control.steer()` can still be
+buffered in the control channel. Wait for their committed queue event when the
+caller needs to see a specific input. A snapshot reads the latest published
+journal state and emits no event. The owned `AgentSession::queue_snapshot()`
+method reads the same state. If a host replaces the entire journal through a
+raw guard, a concurrent read can still see the prior journal's publication
+until the SDK next acquires the restored journal.
+[Pi's queue accessors](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L2657-L2680)
+
 ## Automatic retry controls
 
 Keep a clone of `SessionControl` in a Tauri command or another host task to
-read `retry_settings()` and `is_retrying()` while a prompt owns the session.
-`is_retrying()` describes the backoff wait. Use `SessionEvent::Retry` from
+read `retry_settings()`, `is_retrying()`, and `retry_attempt()` while a prompt
+owns the session. `is_retrying()` describes the backoff wait.
+`retry_attempt()` returns the one-based model-response retry number during
+backoff and the subsequent request. It returns zero outside a response retry.
+Use `SessionEvent::Retry` from
 `AgentSession::subscribe()` to display the attempt number and result.
 
 `set_auto_retry_enabled(enabled)` keeps the current retry count and delay
@@ -822,16 +958,27 @@ supplies its origin. A skill skipped by the loader has no entry. An empty
 template that loads successfully is included. Duplicate-name and validation
 errors still reject the snapshot.
 
-For a profile that also loads packages, use `with_extension_grants` with
-the package-aware factory. Its path provenance describes the inputs to the
-loaders. Loaded-file provenance above applies to direct host and approved
-extension grants.
+For a profile with prepared configured packages, use
+`load_with_prepared_package_resource_provenance` to include loaded package
+files in the same records. The package path-provenance APIs describe inputs
+to the loaders and executable candidates.
 
 Rebuild approvals from the current discovery result on reload. Prepare the
 replacement snapshot off the UI thread. Under the app's session lock, confirm
 the session and settings revision still match before applying the replacement
 prompt and publishing the snapshot with its loaded-file records. A failed
 resource load leaves the previous snapshot usable.
+
+## Selected-branch Pi JSONL export
+
+Use `AgentSession::export_branch_jsonl()` to get a UTF-8 JSONL string for the
+committed selected branch. The Pi v3 header keeps the session ID and recorded
+working directory, with `.` as the fallback for sessions without a directory.
+The export includes entries before compaction and omits sibling branches,
+undelivered inputs and private native extension-state checkpoints. A busy,
+closed or managed session returns an error. The caller handles any display,
+download or filesystem write. `AgentSession::export_jsonl(path)` remains the
+complete native journal backup.
 
 ## Native HTML export
 

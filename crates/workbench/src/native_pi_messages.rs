@@ -18,7 +18,10 @@ use crate::image_profile::{ImageResizeProfile, normalize_content};
 
 const MAX_STREAM: usize = 32 * 1024 * 1024;
 const MAX_BLOCKS: usize = 256;
-const REPLAY_ORIGIN: &str = "pi-rs:pi-messages-origin";
+use pi_rs::pi_session::wire::REPLAY_ORIGIN;
+pub use pi_rs::pi_session::wire::{
+    is_pi_messages_replay, tool_call_value, tool_result_content, usage_value,
+};
 
 pub type ProgressObserver = Arc<dyn Fn(Progress) + Send + Sync>;
 
@@ -692,13 +695,6 @@ fn push_block(blocks: &mut Vec<Block>, index: usize, block: Block) -> Result<()>
     Ok(())
 }
 
-pub fn is_pi_messages_replay(replay: &ProviderReplay) -> bool {
-    replay
-        .blocks
-        .first()
-        .is_some_and(|marker| marker["type"] == REPLAY_ORIGIN)
-}
-
 fn terminal_metadata(
     event: &Value,
     provider: &str,
@@ -738,56 +734,6 @@ fn terminal_metadata(
         ..ModelMetadata::default()
     };
     (usage, metadata)
-}
-
-pub fn tool_call_value(call: &ToolCall) -> Value {
-    let arguments = pi_rs::parse_tool_arguments(&call.arguments);
-    let mut value = json!({"type":"toolCall","id":call.id,"name":call.name,"arguments":arguments.as_ref().cloned().unwrap_or_else(|_| json!({}))});
-    if let Err(error) = arguments {
-        value["argumentsError"] = json!(error);
-    }
-    value
-}
-
-pub fn tool_result_content(text: &str, is_structured: Option<bool>) -> Vec<Value> {
-    let (text, images) = if pi_rs::tool_content_is_structured(text, is_structured) {
-        pi_rs::extract_tool_images(text.to_owned())
-    } else {
-        (text.to_owned(), Vec::new())
-    };
-    let mut content = vec![json!({"type":"text","text":text})];
-    content.extend(
-        images
-            .into_iter()
-            .map(|image| json!({"type":"image","data":image.data,"mimeType":image.mime_type})),
-    );
-    content
-}
-
-pub fn usage_value(usage: Usage, metadata: &ModelMetadata) -> Value {
-    let read = metadata.cached_input_tokens.unwrap_or_default();
-    let write = metadata.cache_creation_input_tokens.unwrap_or_default();
-    let breakdown = metadata.cost_breakdown.clone().unwrap_or_default();
-    let mut value = json!({
-        "input":usage.input_tokens.saturating_sub(read).saturating_sub(write),
-        "output":usage.output_tokens,"cacheRead":read,"cacheWrite":write,
-        "totalTokens":usage.input_tokens.saturating_add(usage.output_tokens),
-        "cost":{
-            "input":breakdown.input,"output":breakdown.output,
-            "cacheRead":breakdown.cache_read,"cacheWrite":breakdown.cache_write,
-            "total":metadata.cost_usd.as_ref().and_then(serde_json::Number::as_f64).unwrap_or_default()
-        },
-    });
-    if let Some(reasoning) = metadata.reasoning_output_tokens {
-        value["reasoning"] = json!(reasoning);
-    }
-    if let Some(long) = metadata.cache_write_1h_tokens {
-        value["cacheWrite1h"] = json!(long);
-    }
-    if let Some(from_provider) = metadata.cost_from_provider {
-        value["cost"]["totalFromProvider"] = json!(from_provider);
-    }
-    value
 }
 
 #[cfg(test)]
