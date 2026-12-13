@@ -907,8 +907,10 @@ impl<'agent> Agent<'agent> {
         session: &Session,
         run_id: Uuid,
         next_request_index: usize,
+        remaining_output: u32,
     ) -> Option<RetentionPlan> {
-        if !session.auto_compaction_control().enabled()
+        if remaining_output == 0
+            || !session.auto_compaction_control().enabled()
             || next_request_index >= self.limits.model_requests
             || overflow_recovery_attempted(session, run_id)
         {
@@ -952,8 +954,12 @@ impl<'agent> Agent<'agent> {
         if allowance > 0
             && usage.output_tokens <= u64::from(allowance)
             && usage.output_tokens < u64::from(output_ceiling)
-            && let Some(retention) =
-                self.length_recovery_retention(session, run_id, prior_requests.saturating_add(1))
+            && let Some(retention) = self.length_recovery_retention(
+                session,
+                run_id,
+                prior_requests.saturating_add(1),
+                budget - usage.output_tokens as u32,
+            )
         {
             retention.prepare_summary(session)?;
         }
@@ -2877,9 +2883,15 @@ impl<'agent> Agent<'agent> {
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
-        while next_request_index < self.limits.model_requests {
+        // A saved length reply without tool calls can finish the turn without
+        // another model request. Keep charging its output against this run.
+        while next_request_index < self.limits.model_requests
+            || pending.as_ref().is_some_and(|(_, metadata, _, reply)| {
+                metadata.finish_reason.as_deref() == Some("length") && reply.invocations.is_empty()
+            })
+        {
             let request_index = next_request_index;
-            next_request_index += 1;
+            next_request_index = next_request_index.saturating_add(1);
             let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -2946,6 +2958,9 @@ impl<'agent> Agent<'agent> {
             if let Some(recovery) = recovery
                 && !recovery.compacted
             {
+                if request_index >= self.limits.model_requests {
+                    return Err(Error::Budget);
+                }
                 if recovery.aborted {
                     return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
                 }
@@ -3733,7 +3748,7 @@ impl<'agent> Agent<'agent> {
                 && output_tokens < u64::from(output_ceiling);
             if recoverable_length
                 && active
-                    .length_recovery_retention(session, run_id, next_request_index)
+                    .length_recovery_retention(session, run_id, next_request_index, budget)
                     .is_some()
             {
                 // ModelFinished preserves the truncated reply for replay. The

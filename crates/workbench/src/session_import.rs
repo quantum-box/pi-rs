@@ -1101,30 +1101,64 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_resume_revalidates_corrupt_import_after_length_stop() {
-        assert_sdk_length_recovery_of_corrupt_import(false, 2).await;
+        assert_sdk_length_recovery_of_corrupt_import(false, false, None).await;
     }
 
     #[tokio::test]
     async fn sdk_resume_retries_failed_length_reply_settlement() {
-        assert_sdk_length_recovery_of_corrupt_import(true, 2).await;
+        assert_sdk_length_recovery_of_corrupt_import(true, false, None).await;
     }
 
     #[tokio::test]
     async fn sdk_resume_preserves_length_reply_without_a_model_retry_slot() {
         for fail_first_settlement in [false, true] {
-            assert_sdk_length_recovery_of_corrupt_import(fail_first_settlement, 1).await;
+            assert_sdk_length_recovery_of_corrupt_import(fail_first_settlement, false, Some((1, 64)))
+                .await;
         }
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_preserves_length_reply_at_the_run_output_limit() {
+        for fail_first_settlement in [false, true] {
+            assert_sdk_length_recovery_of_corrupt_import(fail_first_settlement, false, Some((2, 1)))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_preserves_length_reply_when_prior_tool_turn_used_the_request_limit() {
+        assert_sdk_length_recovery_of_corrupt_import(false, true, Some((1, 64))).await;
     }
 
     async fn assert_sdk_length_recovery_of_corrupt_import(
         fail_first_settlement: bool,
-        resume_model_requests: usize,
+        prior_tool_call: bool,
+        replay_limits: Option<(usize, u32)>,
     ) {
         use std::sync::{Arc, Mutex};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        struct FixtureTool;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Tool for FixtureTool {
+            fn spec(&self) -> pi_rs::ToolSpec {
+                pi_rs::ToolSpec {
+                    name: "length_fixture".into(),
+                    description: "Return a fixture result".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn invoke(&self, _: Value, _: pi_rs::ToolContext) -> pi_rs::Outcome {
+                pi_rs::Outcome::Succeeded("fixture result".into())
+            }
+        }
+
         struct LengthModel {
             fail_first_settlement: bool,
+            prior_tool_call: bool,
+            requests: AtomicUsize,
             settlements: Mutex<Vec<Uuid>>,
         }
 
@@ -1132,6 +1166,23 @@ mod tests {
         impl pi_rs::Model for LengthModel {
             async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
                 assert_eq!(request.max_output_tokens, 16);
+                let request_index = self.requests.fetch_add(1, Ordering::SeqCst);
+                if self.prior_tool_call && request_index == 0 {
+                    return Ok(Box::pin(futures_util::stream::iter([Ok(
+                        pi_rs::ModelEvent::Complete {
+                            calls: vec![pi_rs::ToolCall {
+                                id: "fixture-call".into(),
+                                name: "length_fixture".into(),
+                                arguments: "{}".into(),
+                            }],
+                            usage: Some(pi_rs::Usage {
+                                input_tokens: 4,
+                                output_tokens: 1,
+                            }),
+                        },
+                    )])));
+                }
+                assert_eq!(request_index, usize::from(self.prior_tool_call));
                 Ok(Box::pin(futures_util::stream::iter([
                     Ok(pi_rs::ModelEvent::Text("partial".into())),
                     Ok(pi_rs::ModelEvent::Metadata(pi_rs::ModelMetadata {
@@ -1154,7 +1205,12 @@ mod tests {
                 usage: &pi_rs::UsageReport,
                 metadata: &pi_rs::ModelMetadata,
             ) -> Result<()> {
-                assert_eq!(metadata.finish_reason.as_deref(), Some("length"));
+                let mut settlements = self.settlements.lock().unwrap();
+                let is_prior = self.prior_tool_call && settlements.is_empty();
+                assert_eq!(
+                    metadata.finish_reason.as_deref(),
+                    (!is_prior).then_some("length")
+                );
                 assert_eq!(
                     *usage,
                     pi_rs::UsageReport::Measured {
@@ -1164,21 +1220,33 @@ mod tests {
                         },
                     }
                 );
-                let mut settlements = self.settlements.lock().unwrap();
                 settlements.push(request);
-                if self.fail_first_settlement && settlements.len() == 1 {
+                if self.fail_first_settlement
+                    && settlements.len() == 1 + usize::from(self.prior_tool_call)
+                {
                     return Err(Error::RetryableModel("fixture settlement failed".into()));
                 }
                 Ok(())
             }
         }
 
-        struct RecoveryHooks(Arc<AtomicUsize>);
+        struct RecoveryHooks {
+            settled: Arc<AtomicUsize>,
+            prior_tool_call: bool,
+        }
 
         #[async_trait::async_trait]
         impl pi_rs::Extension for RecoveryHooks {
             fn id(&self) -> &str {
                 "length-recovery-hooks"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn pi_rs::Tool>> {
+                if self.prior_tool_call {
+                    vec![Arc::new(FixtureTool)]
+                } else {
+                    vec![]
+                }
             }
 
             fn handles_lifecycle(&self) -> bool {
@@ -1192,7 +1260,7 @@ mod tests {
                 _: Arc<dyn pi_rs::ToolHost>,
             ) -> pi_rs::ExtensionResult<()> {
                 if matches!(event, pi_rs::LifecycleEvent::AgentSettled { .. }) {
-                    self.0.fetch_add(1, Ordering::SeqCst);
+                    self.settled.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())
             }
@@ -1213,17 +1281,23 @@ mod tests {
 
         let model = Arc::new(LengthModel {
             fail_first_settlement,
+            prior_tool_call,
+            requests: AtomicUsize::new(0),
             settlements: Mutex::new(Vec::new()),
         });
         let settled_hooks = Arc::new(AtomicUsize::new(0));
-        let build = |journal, model_requests| {
+        let build = |journal, model_requests, output_tokens_per_run| {
             pi_rs::SessionBuilder::new(model.clone(), "fixture")
-                .extension(Arc::new(RecoveryHooks(settled_hooks.clone())))
+                .extension(Arc::new(RecoveryHooks {
+                    settled: settled_hooks.clone(),
+                    prior_tool_call,
+                }))
                 .unwrap()
                 .limits(pi_rs::Limits {
                     context_window: Some(100_000),
                     model_requests,
                     output_tokens_per_request: 16,
+                    output_tokens_per_run,
                     compaction_tokens: Some(pi_rs::CompactionTokens {
                         reserve_tokens: Some(0),
                         keep_recent_tokens: None,
@@ -1242,7 +1316,13 @@ mod tests {
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("after-length.jsonl");
-        let mut sdk = build(corrupt_conversion_count(), 2);
+        let expected_requests = 1 + usize::from(prior_tool_call);
+        let initial_limits = (expected_requests + 1, 64);
+        let mut sdk = build(
+            corrupt_conversion_count(),
+            initial_limits.0,
+            initial_limits.1,
+        );
         let mut settlements = sdk.subscribe_run_settlement();
         let initial_error = sdk.prompt("next").await.unwrap_err();
         if fail_first_settlement {
@@ -1254,7 +1334,7 @@ mod tests {
         } else {
             assert_prefix_error(initial_error);
         }
-        let (run_id, request_id, before_resume) = {
+        let (run_id, request_id, before_resume, mut expected_settlements) = {
             let journal = sdk.journal().unwrap();
             let (run_id, request_id) = journal
                 .records()
@@ -1275,10 +1355,21 @@ mod tests {
                 record.run_id == Some(run_id)
                     && matches!(record.event, Event::Run { state: pi_rs::RunState::Failed, .. })
             }));
+            let requests: Vec<_> = journal
+                .records()
+                .iter()
+                .filter(|record| record.run_id == Some(run_id))
+                .filter_map(|record| match &record.event {
+                    Event::ModelRequested { request_id, .. } => *request_id,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(requests.len(), expected_requests);
+            assert_eq!(requests.last(), Some(&request_id));
             journal.export_jsonl(&path).unwrap();
-            (run_id, request_id, journal.records().len())
+            (run_id, request_id, journal.records().len(), requests)
         };
-        assert_eq!(*model.settlements.lock().unwrap(), [request_id]);
+        assert_eq!(*model.settlements.lock().unwrap(), expected_settlements);
         let settlement = settlements.try_recv().unwrap();
         assert_eq!(settlement.run_id, run_id);
         assert!(!settlement.aborted);
@@ -1289,10 +1380,11 @@ mod tests {
         ));
         drop(sdk);
 
-        let mut reopened = build(read(&path).unwrap(), resume_model_requests);
+        let (model_requests, output_tokens_per_run) = replay_limits.unwrap_or(initial_limits);
+        let mut reopened = build(read(&path).unwrap(), model_requests, output_tokens_per_run);
         let mut settlements = reopened.subscribe_run_settlement();
         let resume = reopened.resume().await;
-        if resume_model_requests == 1 {
+        if replay_limits.is_some() {
             assert_eq!(resume.unwrap(), "partial");
         } else {
             assert_prefix_error(resume.unwrap_err());
@@ -1314,10 +1406,10 @@ mod tests {
                 records_after_retry
             );
         }
-        assert_eq!(
-            *model.settlements.lock().unwrap(),
-            vec![request_id; 1 + usize::from(fail_first_settlement)]
-        );
+        if fail_first_settlement {
+            expected_settlements.push(request_id);
+        }
+        assert_eq!(*model.settlements.lock().unwrap(), expected_settlements);
         let journal = reopened.journal().unwrap();
         let records = journal.records();
         assert_eq!(
@@ -1325,8 +1417,24 @@ mod tests {
                 .iter()
                 .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
                 .count(),
-            1
+            expected_requests
         );
+        let tool_results: Vec<_> = records
+            .iter()
+            .filter(|record| record.run_id == Some(run_id))
+            .filter_map(|record| match &record.event {
+                Event::ToolFinished { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        if prior_tool_call {
+            assert_eq!(
+                tool_results,
+                [&pi_rs::Outcome::Succeeded("fixture result".into())]
+            );
+        } else {
+            assert!(tool_results.is_empty());
+        }
         assert!(!records.iter().any(|record| {
             record.run_id == Some(run_id)
                 && (matches!(&record.event,
@@ -1337,12 +1445,16 @@ mod tests {
             .iter()
             .filter(|record| record.run_id == Some(run_id))
             .filter_map(|record| match &record.event {
-                Event::Assistant { content, request_id, .. } => Some((content.as_str(), *request_id)),
+                Event::Assistant {
+                    content,
+                    request_id: id,
+                    ..
+                } if *id == Some(request_id) => Some(content.as_str()),
                 _ => None,
             })
             .collect();
-        if resume_model_requests == 1 {
-            assert_eq!(replies, [("partial", Some(request_id))]);
+        if replay_limits.is_some() {
+            assert_eq!(replies, ["partial"]);
         } else {
             assert!(replies.is_empty());
         }
