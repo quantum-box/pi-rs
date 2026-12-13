@@ -889,7 +889,7 @@ fn refresh_snapshot(snapshot: &Mutex<SessionSnapshot>, session: &Session) {
     emit_refreshed_entries(entries);
 }
 
-fn open_initial_snapshot(args: &Cli, emit_entries: bool) -> Result<SessionSnapshot> {
+fn open_initial_snapshot(args: &Cli, emit_entries: bool) -> Result<(SessionSnapshot, Uuid)> {
     let session = if args.resume_requires_existing() {
         super::program_resume::snapshot_bound_session(args)?
     } else {
@@ -905,7 +905,10 @@ fn open_initial_snapshot(args: &Cli, emit_entries: bool) -> Result<SessionSnapsh
     }
     // Any exclusive lock acquired while creating the journal ends when this
     // function returns, before the worker opens the session for a run.
-    Ok(SessionSnapshot::from_session(&session, emit_entries))
+    Ok((
+        SessionSnapshot::from_session(&session, emit_entries),
+        session.session_id(),
+    ))
 }
 
 fn snapshot_for_share(
@@ -1132,10 +1135,9 @@ async fn run_worker(
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
-    let snapshot = Arc::new(Mutex::new(open_initial_snapshot(
-        &args,
-        args.mode == Some(super::OutputMode::Rpc),
-    )?));
+    let (snapshot, initial_session_id) =
+        open_initial_snapshot(&args, args.mode == Some(super::OutputMode::Rpc))?;
+    let snapshot = Arc::new(Mutex::new(snapshot));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
     let render_registry = Arc::new(Mutex::new(runtime.registry.clone()));
@@ -1200,11 +1202,26 @@ async fn run_worker(
         previous_session_file,
     )
     .await?;
+    let replacement = rpc_phase.is_some() && !matches!(startup_reason, SessionStartReason::Startup);
+    let check_session = |session: &Session| {
+        if replacement && session.session_id() != initial_session_id {
+            return Err(Error::Session(
+                "worker session changed during startup".into(),
+            ));
+        }
+        Ok(())
+    };
     let mut session = Session::snapshot(&args.session)?;
+    check_session(&session)?;
     // Startup entry writes have already released their journal locks.
     // Discovery needs its own writer only if it can save state.
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
-        session = args.open_session()?;
+        session = if replacement && !args.resume_requires_existing() {
+            Session::open_existing(&args.session)?
+        } else {
+            args.open_session()?
+        };
+        check_session(&session)?;
     }
     let discovered = runtime
         .discover_resources(
@@ -1217,6 +1234,11 @@ async fn run_worker(
             },
         )
         .await?;
+    if replacement {
+        // A rename can also replace the journal path while discovery holds its writer.
+        // The parent publishes the buffered startup entries only after readiness.
+        check_session(&Session::snapshot(&args.session)?)?;
+    }
     *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
     let refreshed = {
         let mut snapshot = snapshot.lock().expect("session snapshot");
@@ -4271,9 +4293,10 @@ mod share_context_tests {
         let path = directory.path().join("new-session.jsonl");
         let mut args = <Cli as clap::Parser>::parse_from(["pi"]);
         args.session = path.clone();
-        let snapshot = open_initial_snapshot(&args, true).unwrap();
+        let (snapshot, session_id) = open_initial_snapshot(&args, true).unwrap();
         let worker_session = Session::open(&path).unwrap();
         assert_eq!(snapshot.records[0].id, worker_session.records()[0].id);
+        assert_eq!(session_id, worker_session.session_id());
     }
 
     #[test]

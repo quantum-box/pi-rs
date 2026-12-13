@@ -2405,23 +2405,10 @@ else:
 }
 
 #[cfg(unix)]
-#[test]
-fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
+fn startup_gate_extension(root: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-
-    for fail_start in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source.jsonl");
-        let target = root.path().join("target.jsonl");
-        for path in [&source, &target] {
-            let mut session = pi_rs::Session::open(path).unwrap();
-            session.set_working_directory(root.path()).unwrap();
-            session
-                .append_user_with_images("hello".into(), vec![], None)
-                .unwrap();
-        }
-        let extension = root.path().join("startup-gate.py");
-        std::fs::write(&extension, r#"#!/usr/bin/env python3
+    let extension = root.join("startup-gate.py");
+    std::fs::write(&extension, r#"#!/usr/bin/env python3
 import json, pathlib, sys, time
 root = pathlib.Path(__file__).parent
 
@@ -2436,13 +2423,12 @@ stage = (root / 'hold').read_text() if (root / 'hold').exists() else None
 if '--pi-rs-extension-v2' in sys.argv:
     frame = json.loads(sys.stdin.readline())
     event = frame['request']['event']
-    if stage == 'lifecycle' and event['type'] == 'session_start' and event['reason'] == 'resume':
+    if stage in ('lifecycle', 'swap_in_discovery') and event['type'] == 'session_start' and event['reason'] == 'resume':
         entry = {'customType':'failed-start', 'data':'committed to destination'}
         print(json.dumps({'type':'append_entry','entry':entry}),flush=True)
         assert json.loads(sys.stdin.readline()) == {'Ok':None}
-        wait_for_release()
-        # Fail after the append and before discovery takes its fresh snapshot.
-        (root / 'target.jsonl').rename(root / 'moved.jsonl')
+        if stage == 'lifecycle':
+            wait_for_release()
     print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
 else:
     request = json.load(sys.stdin)
@@ -2453,11 +2439,30 @@ else:
                       session_lifecycle_hook=True, lifecycle_host_calls=True, resource_discovery_hook=True)
     elif kind == 'discover_resources':
         result = dict(skillPaths=[], promptPaths=[], themePaths=[])
-        if stage == kind:
+        if stage in (kind, 'swap_in_discovery'):
             wait_for_release()
     print(json.dumps({'version':1,'response':{'Ok':result}}))
 "#).unwrap();
-        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
+    for case in ["ready", "missing", "swapped", "swapped_in_discovery"] {
+        let fail_start = case != "ready";
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.jsonl");
+        let target = root.path().join("target.jsonl");
+        for path in [&source, &target] {
+            let mut session = pi_rs::Session::open(path).unwrap();
+            session.set_working_directory(root.path()).unwrap();
+            session
+                .append_user_with_images("hello".into(), vec![], None)
+                .unwrap();
+        }
+        let extension = startup_gate_extension(root.path());
         let mut rpc = Rpc::start_inner(
             root.path(),
             false,
@@ -2477,10 +2482,10 @@ else:
                 break event["data"]["entries"].clone();
             }
         };
-        let hook = if fail_start {
-            "lifecycle"
-        } else {
-            "discover_resources"
+        let hook = match case {
+            "ready" => "discover_resources",
+            "swapped_in_discovery" => "swap_in_discovery",
+            _ => "lifecycle",
         };
         std::fs::write(root.path().join("hold"), hook).unwrap();
         rpc.send(json!({"type":"switch_session","sessionPath":target,"id":"replace"}));
@@ -2505,6 +2510,9 @@ else:
             }
         } else {
             rpc.send(json!({"type":"prompt","id":"cancelled","message":"must not run"}));
+            rpc.send(
+                json!({"type":"bash","id":"shell","command":"printf ran > startup-shell-ran"}),
+            );
             rpc.send(json!({"type":"abort","id":"abort"}));
             let mut cancelled = false;
             loop {
@@ -2520,6 +2528,36 @@ else:
                     assert!(cancelled);
                     break;
                 }
+                assert_ne!(event["id"], "shell", "{event}");
+            }
+            rpc.send(json!({"type":"abort_bash","id":"abort-shell"}));
+            let mut shell_cancelled = false;
+            loop {
+                let event = rpc.next();
+                assert_ne!(event["id"], "replace", "{event}");
+                assert_ne!(event["id"], "queued", "{event}");
+                if event["id"] == "shell" {
+                    assert_eq!(event["success"], false, "{event}");
+                    shell_cancelled = true;
+                }
+                if event["id"] == "abort-shell" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert!(shell_cancelled);
+                    break;
+                }
+            }
+        }
+        let moved = root.path().join("moved.jsonl");
+        if fail_start {
+            // The hook has already received the append acknowledgement.
+            std::fs::rename(&target, &moved).unwrap();
+            if case != "missing" {
+                let mut replacement = pi_rs::Session::open(&target).unwrap();
+                replacement.set_working_directory(root.path()).unwrap();
+                assert_ne!(
+                    replacement.session_id(),
+                    pi_rs::Session::snapshot(&moved).unwrap().session_id()
+                );
             }
         }
         std::fs::write(root.path().join("release"), "").unwrap();
@@ -2553,7 +2591,7 @@ else:
             }
         }
         if fail_start {
-            let moved = pi_rs::Session::snapshot(root.path().join("moved.jsonl")).unwrap();
+            let moved = pi_rs::Session::snapshot(&moved).unwrap();
             assert!(moved.branch().iter().any(|record| matches!(
                 &record.event,
                 pi_rs::Event::CustomEntry { entry } if entry.custom_type == "failed-start"
@@ -2585,7 +2623,77 @@ else:
         rpc.send(json!({"type":"shutdown","id":"shutdown"}));
         while rpc.next()["id"] != "shutdown" {}
         assert!(rpc.child.wait().unwrap().success());
+        assert!(!root.path().join("startup-shell-ran").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_failed_switch_preparation_does_not_rename_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jsonl");
+    let missing = root.path().join("missing.jsonl");
+    let mut session = pi_rs::Session::open(&source).unwrap();
+    session.set_working_directory(root.path()).unwrap();
+    session.set_name("source name").unwrap();
+    drop(session);
+    let extension = startup_gate_extension(root.path());
+    std::fs::write(root.path().join("hold"), "discover_resources").unwrap();
+    let mut rpc = Rpc::start_inner(
+        root.path(),
+        false,
+        &[
+            "--offline",
+            "--session",
+            source.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+
+    // Queue both requests behind initial discovery so their order does not
+    // depend on how quickly the missing-file check runs.
+    wait_for_callback_file(
+        root.path(),
+        "discover_resources",
+        "waiting",
+        Duration::from_secs(30),
+    );
+    rpc.send(json!({"type":"switch_session","sessionPath":missing,"id":"switch"}));
+    rpc.send(json!({"type":"set_session_name","name":"destination only","id":"queued-name"}));
+    rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["id"], "switch", "{event}");
+        assert_ne!(event["id"], "queued-name", "{event}");
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    std::fs::write(root.path().join("release"), "").unwrap();
+    let mut switch_failed = false;
+    loop {
+        let event = rpc.next();
+        if event["id"] == "switch" {
+            assert_eq!(event["success"], false, "{event}");
+            assert_eq!(event["error"], "session file not found", "{event}");
+            switch_failed = true;
+        }
+        if event["id"] == "queued-name" {
+            assert!(switch_failed);
+            assert_eq!(event["success"], false, "{event}");
+            assert_eq!(event["error"], "session startup failed", "{event}");
+            break;
+        }
+    }
+    assert_eq!(
+        pi_rs::Session::snapshot(&source).unwrap().name(),
+        Some("source name")
+    );
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
 }
 
 #[cfg(unix)]

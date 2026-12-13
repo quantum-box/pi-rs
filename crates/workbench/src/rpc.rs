@@ -112,7 +112,7 @@ pub(super) fn run(
             return Err(Error::Cancelled);
         }
         // Drain accepted input before committing a completed transition. This
-        // gives abort/shutdown priority over prompts queued while it was pending.
+        // lets cancellation controls overtake commands queued during preparation.
         if transition.is_some() {
             let boundary = accepted.load(Ordering::Acquire);
             while received < boundary {
@@ -136,16 +136,7 @@ pub(super) fn run(
                     response(&request, Ok(None))?;
                     continue 'run;
                 }
-                if deferred.len() >= 256 {
-                    response(
-                        &request,
-                        Err(Error::Config(
-                            "too many commands waiting for session transition".into(),
-                        )),
-                    )?;
-                } else {
-                    deferred.push_back(request);
-                }
+                defer_transition_request(request, &mut deferred)?;
             }
         }
         if let Some((_, receiver)) = &transition {
@@ -173,7 +164,18 @@ pub(super) fn run(
                     }
                     Ok(Some(json!({"cancelled":false})))
                 });
-                respond_after_start(&mut pending_start, previous, request, result)?;
+                if result.is_err() {
+                    let boundary = accepted.load(Ordering::Acquire);
+                    response(&request, result)?;
+                    startup_drain = Some(reject_failed_startup(
+                        boundary,
+                        &mut deferred,
+                        &mut pending_shutdown,
+                        response,
+                    )?);
+                } else {
+                    respond_after_start(&mut pending_start, previous, request, result)?;
+                }
             }
         }
         let mut index = 0;
@@ -470,9 +472,8 @@ pub(super) fn run(
         } else {
             request
         };
-        if pending_start.is_some() && matches!(request["type"].as_str(), Some("abort" | "shutdown"))
-        {
-            cancel_startup_operations(&mut deferred, response)?;
+        if pending_start.is_some() {
+            cancel_startup_operations(&request, &mut deferred, response)?;
         }
         if transition.is_none()
             && (pending_start
@@ -514,16 +515,7 @@ pub(super) fn run(
             continue;
         }
         if transition.is_some() {
-            if deferred.len() >= 256 {
-                response(
-                    &request,
-                    Err(Error::Config(
-                        "too many commands waiting for session transition".into(),
-                    )),
-                )?;
-            } else {
-                deferred.push_back(request);
-            }
+            defer_transition_request(request, &mut deferred)?;
             continue;
         }
         if request["type"] == "get_available_models" {
@@ -980,9 +972,7 @@ impl StartupDrain {
             return Ok(None);
         }
         let shutdown = request["type"] == "shutdown";
-        if request["type"] == "abort" || shutdown {
-            cancel_startup_operations(deferred, &mut respond)?;
-        }
+        cancel_startup_operations(&request, deferred, &mut respond)?;
         if bypasses_deferred(&request) {
             return Ok(Some(request));
         }
@@ -997,6 +987,21 @@ impl StartupDrain {
         }
         Ok(None)
     }
+}
+
+fn defer_transition_request(request: Value, deferred: &mut VecDeque<Value>) -> Result<()> {
+    if request["type"] == "abort_bash" {
+        // Transitions start from idle, so only buffered shells can be cancelled.
+        cancel_startup_operations(&request, deferred, response)?;
+        return response(&request, Ok(None));
+    }
+    defer_request(
+        request,
+        deferred,
+        "too many commands waiting for session transition",
+        response,
+    )?;
+    Ok(())
 }
 
 fn defer_request(
@@ -1033,6 +1038,15 @@ fn fail_startup(
             )),
         )?;
     }
+    reject_failed_startup(boundary, deferred, pending_shutdown, respond)
+}
+
+fn reject_failed_startup(
+    boundary: usize,
+    deferred: &mut VecDeque<Value>,
+    pending_shutdown: &mut Option<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<StartupDrain> {
     for queued in deferred.drain(..) {
         reject_failed_startup_request(queued, pending_shutdown, &mut respond)?;
     }
@@ -1062,12 +1076,21 @@ fn reject_failed_startup_request(
 }
 
 fn cancel_startup_operations(
+    control: &Value,
     deferred: &mut VecDeque<Value>,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<()> {
+    let cancelled: &[&str] = match control["type"].as_str() {
+        Some("abort" | "shutdown") => &["prompt", "compact"],
+        Some("abort_bash") => &["bash"],
+        _ => return Ok(()),
+    };
     for _ in 0..deferred.len() {
         let request = deferred.pop_front().expect("buffered command");
-        if matches!(request["type"].as_str(), Some("prompt" | "compact")) {
+        if request["type"]
+            .as_str()
+            .is_some_and(|name| cancelled.contains(&name))
+        {
             respond(&request, Err(Error::Cancelled))?;
         } else {
             deferred.push_back(request);
