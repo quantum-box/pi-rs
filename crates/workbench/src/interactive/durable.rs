@@ -1429,7 +1429,8 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         false,
     )
     .unwrap_or_else(|_| Theme::system());
-    let (keys, keybindings_warning) = Keys::load_with_warning()?;
+    let (mut keys, keybindings_warning) = Keys::load_with_warning()?;
+    keys.enable_durable_agents_binding();
     if let Some(warning) = keybindings_warning {
         view.append(&format!("Warning: {warning}"));
         conversation.keybindings_warning = Some(warning);
@@ -1560,6 +1561,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         }
                         "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
                         "app.session.tree" => conversation.request_tree(&mut worker)?,
+                        "app.session.agents" => conversation.choose_foreground(&mut view),
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
                             worker.send(json!({"type":"clear_queue","includeContent":true}))?
