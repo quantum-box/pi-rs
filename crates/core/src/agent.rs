@@ -6370,6 +6370,9 @@ impl<'agent> Agent<'agent> {
         };
         let activity = session.compaction_status.begin();
         let from = session.head();
+        // Include a selected model change's conversion in the retained path.
+        // A user selection keeps its existing summary boundary at the user record.
+        let retained = selected.max(target);
         let mut decision = crate::TreeDecision::default();
         if self
             .registry
@@ -6377,7 +6380,7 @@ impl<'agent> Agent<'agent> {
             .iter()
             .any(|extension| extension.handles_tree_navigation())
         {
-            let (branch, common) = session.branch_divergence(selected);
+            let (branch, common) = session.branch_divergence(retained);
             let preparation = crate::TreePreparation {
                 target_id: selected,
                 old_leaf_id: from,
@@ -6487,7 +6490,7 @@ impl<'agent> Agent<'agent> {
                 let summary = self
                     .generate_branch_summary(
                         session,
-                        (selected, from, target),
+                        (retained, from, target),
                         BranchSummaryOptions {
                             instructions,
                             ..summary_options
@@ -6622,7 +6625,7 @@ impl<'agent> Agent<'agent> {
     async fn generate_branch_summary(
         &self,
         session: &mut Session,
-        (selected, from, target): (u64, u64, u64),
+        (retained, from, target): (u64, u64, u64),
         options: BranchSummaryOptions<'_>,
         replace_instructions: bool,
         cancel: &CancellationToken,
@@ -6632,7 +6635,7 @@ impl<'agent> Agent<'agent> {
             instructions,
             reserve_tokens,
         } = options;
-        let abandoned = session.abandoned_branch(selected);
+        let abandoned = session.abandoned_branch(retained);
         if abandoned.messages.is_empty() {
             return Ok(None);
         }

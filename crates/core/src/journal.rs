@@ -2370,7 +2370,7 @@ impl Session {
         provider: &str,
         model: &str,
     ) -> Result<()> {
-        self.validate_checkout(target)?;
+        let target = self.validated_checkout_target(target)?;
         if provider.trim().is_empty() || model.trim().is_empty() {
             return Err(Error::Config(
                 "fallback provider or model name is empty".into(),
@@ -4119,14 +4119,15 @@ impl Session {
         Self::open(destination)
     }
 
-    /// Fork from an existing record. The abandoned branch stays available by ID.
+    /// Check out an existing record. The abandoned branch stays available by ID.
+    /// An imported Pi model change resolves to the end of its verified conversion.
     pub fn checkout(&mut self, target: u64) -> Result<()> {
-        self.validate_checkout(target)?;
+        let target = self.validated_checkout_target(target)?;
         self.append(Event::Checkout { target })?;
         Ok(())
     }
 
-    pub(crate) fn validate_checkout(&self, target: u64) -> Result<()> {
+    pub(crate) fn validated_checkout_target(&self, mut target: u64) -> Result<u64> {
         if target == 0
             || (target == 1 && self.host_binding().is_some())
             || target > self.records.len() as u64
@@ -4138,28 +4139,37 @@ impl Session {
             return Err(Error::Session("invalid checkout target".into()));
         }
         crate::extension_boundary::validate_navigation(self, target)?;
+        if let Event::SourceEntry { format, entry } = &self.records[target as usize - 1].event
+            && format == "pi"
+            && entry["type"] == "model_change"
+        {
+            // The source record precedes the model selection it represents.
+            // Replay provenance so a native child cannot be mistaken for a conversion.
+            let relevant = std::collections::HashSet::from([target]);
+            let conversions = crate::pi_import::validate_conversions(self, &relevant)?;
+            target += conversions.get(&target).copied().unwrap_or_default();
+        }
         for path in [self.branch(), self.path(target)] {
             ensure_settled(operations(&path))?;
         }
-        Ok(())
+        Ok(target)
     }
 
     /// Resolve the actual destination of a tree selection without changing the journal.
     pub(crate) fn tree_navigation_target(&self, selected: u64) -> Result<Option<u64>> {
-        self.validate_checkout(selected)?;
-        if selected == self.head() {
+        let target = self.validated_checkout_target(selected)?;
+        if target == self.head() {
             return Ok(None);
         }
-        let record = &self.records[selected as usize - 1];
-        let target = if matches!(
+        let record = &self.records[target as usize - 1];
+        if matches!(
             record.event,
             Event::User { .. } | Event::UserWithImages { .. }
         ) {
-            record.parent.unwrap_or(1)
-        } else {
-            selected
-        };
-        self.validate_checkout(target)?;
+            return self
+                .validated_checkout_target(record.parent.unwrap_or(1))
+                .map(Some);
+        }
         Ok(Some(target))
     }
 

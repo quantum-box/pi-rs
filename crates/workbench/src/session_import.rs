@@ -711,6 +711,109 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn imported_model_change_source_selects_the_same_model_for_checkout_and_fork() {
+        use pi_rs::{
+            Extension, ForkPosition, Model, ModelRequest, ModelRoute, ModelRouteRequest,
+            ModelStream, SessionBuilder, TreeNavigationOptions, VirtualModel, VirtualModelInfo,
+            VirtualModelRouter,
+        };
+        use std::sync::Arc;
+
+        struct Fixture;
+
+        #[async_trait::async_trait]
+        impl Model for Fixture {
+            async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+                panic!("branch selection must not request a model")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualModelRouter for Fixture {
+            async fn route(&self, _: ModelRouteRequest<'_>) -> Result<ModelRoute> {
+                panic!("branch selection must not route a model request")
+            }
+        }
+
+        impl Extension for Fixture {
+            fn id(&self) -> &str {
+                "fixture-router"
+            }
+
+            fn virtual_models(&self) -> Vec<VirtualModel> {
+                ["a", "b"]
+                    .into_iter()
+                    .map(|id| VirtualModel {
+                        info: VirtualModelInfo {
+                            provider: "fixture-router".into(),
+                            id: id.into(),
+                            name: id.into(),
+                            thinking_levels: vec![],
+                            context_window: None,
+                        },
+                        router: Arc::new(Fixture),
+                    })
+                    .collect()
+            }
+        }
+
+        let imported = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"model_change","id":"p","parentId":null,"provider":"fixture","modelId":"p"}),
+            json!({"type":"model_change","id":"a","parentId":"p","provider":"fixture-router","modelId":"a"}),
+            json!({"type":"model_change","id":"b","parentId":"p","provider":"fixture-router","modelId":"b"}),
+        ])
+        .unwrap();
+        let source_id = |id: &str| {
+            imported
+                .records()
+                .iter()
+                .find(|record| {
+                    matches!(&record.event, Event::SourceEntry { format, entry }
+                        if format == "pi" && entry["id"] == id)
+                })
+                .unwrap()
+                .id
+        };
+        let (a, b) = (source_id("a"), source_id("b"));
+        let legacy = Session::from_records(imported.records().to_vec()).unwrap();
+        for journal in [imported, legacy] {
+            let mut session = SessionBuilder::new(Arc::new(Fixture), "p")
+                .provider("fixture")
+                .unwrap()
+                .extension(Arc::new(Fixture))
+                .unwrap()
+                .build(journal)
+                .unwrap();
+            assert_eq!(session.model_name(), "b");
+
+            let fork = session.fork_at(a).unwrap();
+            assert_eq!(fork.model_name(), "a");
+            assert_eq!(fork.model_provider().unwrap(), Some("fixture-router"));
+            drop(fork);
+
+            let before = session
+                .fork_with_hooks(a, ForkPosition::Before, None)
+                .await
+                .unwrap();
+            assert_eq!(before.model_name(), "p");
+            drop(before);
+
+            session.checkout(a).unwrap();
+            assert_eq!(session.model_name(), "a");
+            assert_eq!(session.model_provider().unwrap(), Some("fixture-router"));
+            assert_eq!(session.journal().unwrap().head(), a + 1);
+
+            session
+                .navigate_tree(b, TreeNavigationOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(session.model_name(), "b");
+            assert_eq!(session.journal().unwrap().head(), b + 1);
+        }
+    }
+
     #[test]
     fn fork_completes_partial_imported_user_and_assistant_conversions() {
         let session = import_pi(vec![

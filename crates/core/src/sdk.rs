@@ -5099,10 +5099,10 @@ impl AgentSession {
     /// Check out a branch after validating that its selected model is registered.
     pub fn checkout(&mut self, record: u64) -> Result<()> {
         self.ensure_open()?;
-        let resolution = {
+        let (record, resolution) = {
             let journal = self.journal()?;
-            journal.validate_checkout(record)?;
-            self.resolve_branch_model(&journal, record)?
+            let target = journal.validated_checkout_target(record)?;
+            (target, self.resolve_branch_model(&journal, target)?)
         };
         let (revoked, selection, record, hooks) = {
             let mut journal = self

@@ -5443,9 +5443,10 @@ Selected-branch forks resolve labels across the source journal, including
 updates and clears made on other branches, and retain the latest label timestamp.
 Imported Pi label entries are removed from the copied path and retained labels
 are recreated; compaction boundaries and retained record metadata are remapped.
-New Pi imports record conversion provenance. Forking rejects ambiguous legacy
-ownership or inconsistent provenance when it cannot safely reconstruct the
-selected history.
+New Pi imports record conversion provenance. A native journal ID for an
+imported Pi model change selects the verified converted position in checkout,
+tree navigation, and at-entry forks. Forking rejects ambiguous legacy ownership
+or inconsistent provenance when it cannot safely reconstruct the selected history.
 Provenance replay also rejects a source that branches before its parent source's
 conversion completes, or declares a conflicting existing Pi parent. Genuine
 orphans and parents removed when forking labels remain supported.
