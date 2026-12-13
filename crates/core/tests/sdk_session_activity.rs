@@ -681,3 +681,68 @@ async fn abort_during_before_agent_start_settles_without_dispatching() {
             .any(|record| { matches!(record.event, Event::ModelRequested { .. }) })
     );
 }
+
+#[tokio::test]
+async fn switching_drains_both_notification_streams_before_reusing_the_session() {
+    use pi_rs_core::{ThinkingLevelBinding, ThinkingLevelCapabilities};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let model = Arc::new(FixtureModel::default());
+    let builder = || {
+        SessionBuilder::new(model.clone(), "fixture")
+            .provider("local")
+            .unwrap()
+    };
+    let mut session = builder().in_memory().unwrap();
+    let levels = ThinkingLevelCapabilities {
+        provider: "local",
+        model: "fixture",
+        levels: &["off", "low", "high"],
+    };
+    let bind = |provider: &str, name: &str, level: &str| {
+        Ok(ThinkingLevelBinding {
+            provider: provider.to_owned(),
+            model: name.to_owned(),
+            level: level.to_owned(),
+            client: model.clone(),
+        })
+    };
+    let mut old_levels = session.subscribe_thinking_level_changes();
+    let mut old_runs = session.subscribe_run_settlement();
+    session
+        .set_thinking_level(levels, "high", bind)
+        .await
+        .unwrap();
+    assert_eq!(session.prompt("first").await.unwrap(), "answer");
+
+    // Do not consume either channel before the replacement. Buffered events
+    // must survive closing the old session without leaking into the new one.
+    session
+        .new_session_with_hooks(builder(), None)
+        .await
+        .unwrap();
+    let mut new_levels = session.subscribe_thinking_level_changes();
+    let mut new_runs = session.subscribe_run_settlement();
+    assert_eq!(new_levels.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(new_runs.try_recv(), Err(TryRecvError::Empty));
+    session
+        .set_thinking_level(levels, "low", bind)
+        .await
+        .unwrap();
+    assert_eq!(session.prompt("second").await.unwrap(), "answer");
+
+    assert_eq!(old_levels.try_recv().unwrap().level, "high");
+    assert_eq!(old_levels.try_recv(), Err(TryRecvError::Closed));
+    let first = old_runs.try_recv().unwrap();
+    assert!(!first.aborted);
+    assert_eq!(old_runs.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(new_levels.try_recv().unwrap().level, "low");
+    let second = new_runs.try_recv().unwrap();
+    assert!(!second.aborted);
+    assert_ne!(first.run_id, second.run_id);
+    assert_eq!(new_levels.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(new_runs.try_recv(), Err(TryRecvError::Empty));
+    session.close().await.unwrap();
+    assert_eq!(new_levels.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(new_runs.try_recv(), Err(TryRecvError::Closed));
+}
