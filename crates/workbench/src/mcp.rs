@@ -1041,10 +1041,7 @@ impl McpExtension {
             .map(|tool| tool.name.to_string())
             .collect();
         let prefix = format!("{}__", connection.tool_namespace());
-        let mut counts = BTreeMap::<String, usize>::new();
-        for definition in &catalog.definitions {
-            *counts.entry(normalize(&definition.name)).or_default() += 1;
-        }
+        let names = mcp_tool_names(&name, &prefix, &catalog.definitions);
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut has_codemode = false;
@@ -1054,14 +1051,8 @@ impl McpExtension {
             if !tool_enabled(&config, &definition.name) {
                 continue;
             }
-            let normalized = normalize(&definition.name);
-            let suffix = if counts[&normalized] > 1 {
-                format!("_{:x}", Sha256::digest(definition.name.as_bytes()))[..9].to_owned()
-            } else {
-                String::new()
-            };
             let spec = ToolSpec {
-                name: format!("{prefix}{normalized}{suffix}"),
+                name: names[definition.name.as_ref()].clone(),
                 description: definition
                     .description
                     .as_deref()
@@ -1127,10 +1118,8 @@ impl McpExtension {
                 if !tool_enabled(&config, policy) {
                     continue;
                 }
-                let mut exposed = format!("{prefix}{name}");
-                while tools.iter().any(|tool| tool.spec().name == exposed) {
-                    exposed.push_str("_resource");
-                }
+                let exposed =
+                    mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
                 if is_deferred(&config, policy) {
                     has_deferred |= tool_exposure(&config, policy) == "deferred";
                     has_codemode |= matches!(
@@ -1169,10 +1158,8 @@ impl McpExtension {
                 if !tool_enabled(&config, name) {
                     continue;
                 }
-                let mut exposed = format!("{prefix}{name}");
-                while tools.iter().any(|tool| tool.spec().name == exposed) {
-                    exposed.push_str("_prompt");
-                }
+                let exposed =
+                    mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
                 if is_deferred(&config, name) {
                     has_deferred |= tool_exposure(&config, name) == "deferred";
                     has_codemode |= matches!(
@@ -2479,6 +2466,103 @@ fn normalize(name: &str) -> String {
         })
         .collect()
 }
+
+const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
+const MCP_TOOL_HASH_LENGTH: usize = 8;
+
+fn mcp_tool_names<'a>(
+    server: &str,
+    prefix: &str,
+    definitions: &'a [rmcp::model::Tool],
+) -> BTreeMap<&'a str, String> {
+    let mut counts = BTreeMap::<String, usize>::new();
+    for definition in definitions {
+        *counts.entry(normalize(&definition.name)).or_default() += 1;
+    }
+    let mut names: BTreeMap<_, _> = definitions
+        .iter()
+        .map(|definition| {
+            let raw: &str = definition.name.as_ref();
+            let normalized = normalize(raw);
+            let mut name = format!("{prefix}{normalized}");
+            if counts[&normalized] > 1 {
+                let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+                name.push('_');
+                name.push_str(&hash[..MCP_TOOL_HASH_LENGTH]);
+            }
+            (raw, name)
+        })
+        .collect();
+    // Reserve existing short names before assigning aliases to long names.
+    let mut used: BTreeSet<_> = names
+        .values()
+        .filter(|name| name.len() <= MAX_MCP_TOOL_NAME_LENGTH)
+        .cloned()
+        .collect();
+    for (&raw, name) in &mut names {
+        if name.len() > MAX_MCP_TOOL_NAME_LENGTH {
+            *name = shortened_mcp_tool_name(server, raw, |candidate| used.contains(candidate));
+            used.insert(name.clone());
+        }
+    }
+    names
+}
+
+fn mcp_auxiliary_tool_name(
+    server: &str,
+    prefix: &str,
+    tool: &str,
+    suffix: &str,
+    tools: &[Arc<dyn Tool>],
+) -> String {
+    let is_taken = |name: &str| tools.iter().any(|tool| tool.spec().name == name);
+    let mut member = tool.to_owned();
+    loop {
+        let name = format!("{prefix}{member}");
+        if name.len() > MAX_MCP_TOOL_NAME_LENGTH {
+            return shortened_mcp_tool_name(server, &member, is_taken);
+        }
+        if !is_taken(&name) {
+            return name;
+        }
+        member.push_str(suffix);
+    }
+}
+
+fn shortened_mcp_tool_name(server: &str, tool: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    // Pi replaces each UTF-16 code unit outside [A-Za-z0-9_] with an underscore.
+    let stem: String = format!("mcp__{server}__{tool}")
+        .encode_utf16()
+        .take(MAX_MCP_TOOL_NAME_LENGTH - MCP_TOOL_HASH_LENGTH - 1)
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .unwrap_or('_')
+        })
+        .collect();
+    let hash = Sha256::new()
+        .chain_update(server)
+        .chain_update(b"\0")
+        .chain_update(tool);
+    let mut attempt = 0_u64;
+    loop {
+        let digest = if attempt == 0 {
+            hash.clone().finalize()
+        } else {
+            hash.clone()
+                .chain_update(b"\0")
+                .chain_update(attempt.to_be_bytes())
+                .finalize()
+        };
+        let digest = format!("{digest:x}");
+        let name = format!("{stem}_{}", &digest[..MCP_TOOL_HASH_LENGTH]);
+        if !is_taken(&name) {
+            return name;
+        }
+        attempt += 1;
+    }
+}
+
 #[doc(hidden)]
 pub const READ_RESOURCE_DESCRIPTION: &str = "Read a resource URI from this MCP server";
 
@@ -2624,6 +2708,8 @@ for line in sys.stdin:
         }
     elif request["method"] == "tools/list":
         reply["result"] = {"tools": json.loads(sys.argv[1])}
+    elif request["method"] == "tools/call":
+        reply["result"] = {"content": [{"type": "text", "text": request["params"]["name"]}]}
     else:
         reply["error"] = {"code": -32601, "message": "Method unavailable"}
     print(json.dumps(reply), flush=True)
@@ -2746,6 +2832,8 @@ for line in sys.stdin:
         };
 
         const PROBE: &str = "mcp__namespace_probe";
+        const LONG_SERVER: &str = "ssssssssssssssssssssssssssssssssssssssssssssssssssssss";
+        const SHORTENED: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5a07568f";
 
         struct RequestProbe;
 
@@ -2802,7 +2890,7 @@ for line in sys.stdin:
                 _: Option<&ExtensionState>,
                 host: Arc<dyn ToolHost>,
             ) -> Outcome {
-                let expected = BTreeMap::from(
+                let mut expected = BTreeMap::from(
                     [
                         ("mcp__docs__lookup__item", "mcp__docs"),
                         ("mcp__docs__v2__lookup__item", "mcp__docs__v2"),
@@ -2812,29 +2900,57 @@ for line in sys.stdin:
                     ]
                     .map(|(name, namespace)| (name.to_owned(), namespace.to_owned())),
                 );
+                expected.insert(SHORTENED.into(), format!("mcp__{LONG_SERVER}"));
                 assert_eq!(host.script_tool_namespaces(), expected);
+                let result = host.call(SHORTENED, json!({})).await;
+                assert!(matches!(
+                    result,
+                    Outcome::Structured { data, .. } if data["content"][0]["text"] == "lookup"
+                ));
                 Outcome::Succeeded("received namespaces".into())
             }
         }
 
         let workspace = tempfile::tempdir().unwrap();
         let command = if cfg!(windows) { "python" } else { "python3" };
-        let definitions = json!([{"name": "lookup__item", "inputSchema": {"type": "object"}}]);
-        let config = serde_json::from_value(json!({
-            "command": command,
-            "args": ["-c", STATIC_TOOL_SERVER, definitions.to_string()]
-        }))
-        .unwrap();
         let mut builder = SessionBuilder::new(Arc::new(RequestProbe), "fixture")
             .extension(Arc::new(NamespaceProbe))
             .unwrap();
         let mut servers = Vec::new();
-        for name in ["docs", "docs__v2", "_lab", "lab_", "docs-search"] {
+        for (name, remote) in [
+            ("docs", "lookup__item"),
+            ("docs__v2", "lookup__item"),
+            ("_lab", "lookup__item"),
+            ("lab_", "lookup__item"),
+            ("docs-search", "lookup__item"),
+            (LONG_SERVER, "lookup"),
+        ] {
+            let definitions = json!([
+                {"name": remote, "inputSchema": {"type": "object"}},
+                {"name": "secret-file", "inputSchema": {"type": "object"}},
+            ]);
+            let config = serde_json::from_value(json!({
+                "command": command,
+                "args": ["-c", STATIC_TOOL_SERVER, definitions.to_string()],
+                "toolExposure": {"secret-file": "hidden", (remote): "deferred"},
+            }))
+            .unwrap();
             let server = Arc::new(
                 McpExtension::connect(name, &config, workspace.path())
                     .await
                     .unwrap(),
             );
+            assert!(
+                server
+                    .remote_tool_names()
+                    .iter()
+                    .map(String::as_str)
+                    .eq([remote, "secret-file"])
+            );
+            assert_eq!(server.deferred_tools().len(), 1);
+            if name == LONG_SERVER {
+                assert_eq!(server.deferred_tools()[0].name, SHORTENED);
+            }
             builder = builder.extension(server.clone()).unwrap();
             servers.push(server);
         }
@@ -3950,6 +4066,65 @@ for line in sys.stdin:
             assert!(parse(invalid).is_err());
         }
     }
+    #[test]
+    fn long_mcp_names_keep_short_names_and_legacy_collision_suffixes() {
+        let server = "docs-search";
+        let prefix = "mcp__docs_search__";
+        let long = "a".repeat(75);
+        let other_long = format!("{}b", "a".repeat(74));
+        let boundary = "b".repeat(64 - prefix.len());
+        let colliding_short = format!("{}_7393ff07", "a".repeat(37));
+        let definitions: Vec<rmcp::model::Tool> = [
+            long.as_str(),
+            other_long.as_str(),
+            boundary.as_str(),
+            colliding_short.as_str(),
+            "read-file",
+            "read_file",
+        ]
+        .map(|name| {
+            serde_json::from_value(json!({"name": name, "inputSchema": {"type": "object"}}))
+                .unwrap()
+        })
+        .into();
+        let names = mcp_tool_names(server, prefix, &definitions);
+        assert_eq!(names["read-file"], "mcp__docs_search__read_file_a00b4bbe");
+        assert_eq!(names["read_file"], "mcp__docs_search__read_file_c9f8123b");
+        assert_eq!(names[boundary.as_str()], format!("{prefix}{boundary}"));
+        assert_eq!(
+            names[colliding_short.as_str()],
+            format!("{prefix}{colliding_short}")
+        );
+        assert_eq!(
+            names[other_long.as_str()],
+            "mcp__docs_search__aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_421dffa7"
+        );
+        assert_eq!(names[long.as_str()].len(), 64);
+        assert_eq!(names.values().collect::<BTreeSet<_>>().len(), names.len());
+        let unicode = format!("é😀{}", "b".repeat(70));
+        assert_eq!(
+            shortened_mcp_tool_name(server, &unicode, |_| false),
+            "mcp__docs_search_____bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_cde3186a"
+        );
+        let mut reversed = definitions.clone();
+        reversed.reverse();
+        assert_eq!(mcp_tool_names(server, prefix, &reversed), names);
+    }
+
+    #[test]
+    fn mcp_auxiliary_names_fit_the_registry_limit() {
+        let server = "s".repeat(54);
+        let prefix = format!("mcp__{server}__");
+        assert_eq!(
+            mcp_auxiliary_tool_name(&server, &prefix, "read_resource", "_resource", &[]),
+            "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296"
+        );
+        assert_eq!(
+            mcp_auxiliary_tool_name("docs", "mcp__docs__", "get_prompt", "_prompt", &[]),
+            "mcp__docs__get_prompt"
+        );
+    }
+
     #[test]
     fn normalizes_mcp_names_and_preserves_configuration_defaults() {
         assert_eq!(normalize("docs-search/read.file"), "docs_search_read_file");

@@ -1718,6 +1718,10 @@ description takes precedence over initialization instructions. Like Pi, the
 summary skips blank lines and headings ending in a colon when a descriptive
 line follows, and keeps the first heading if there is no descriptive line.
 
+MCP tool names that exceed 64 characters use Pi's eight-digit SHA-256 suffix.
+The registered script namespace keeps the full normalized server name.
+[Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
+
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
 configuration files against concurrent pi-rs writers and rechecks the
@@ -2826,9 +2830,11 @@ Use the exact flat key from `ALL_TOOLS` for such names. For example,
 `tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
 does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
 also carry the server name, so a server named `docs__v2` is never exposed
-as a child of `docs`. Use the exact flat key for a server with an embedded
-`__` or a leading or trailing underscore. A unique flat alias such as
-`Web__Search` still resolves to `web-search` alongside `web__status`, but
+as a child of `docs`. Use the exact flat key for names that cross such a
+server boundary, including matches that differ in case or punctuation.
+The exact flat key is also required for a server with a leading or trailing
+underscore. A unique flat alias such as `Web__Search` still resolves to
+`web-search` alongside `web__status`, but
 requires an exact name if `web__search` also exists. An exact namespace also
 takes precedence over a loosely matching tool here. For example,
 `tools.mcp.changes.update.preview()` stays under `update` even when

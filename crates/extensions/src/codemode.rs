@@ -4765,6 +4765,8 @@ mod tests {
                     "mcp__docs__v2_preview__run",
                     "mcp__docsv2__preview",
                     "mcp__docs__v2__search",
+                    "mcp__docs__V_3__search",
+                    "mcp__docs__v3__search",
                     "mcp__lab__info",
                     "mcp___lab__info",
                     "mcp__lab___list",
@@ -4788,6 +4790,8 @@ mod tests {
                     ("mcp__docs__v2_preview__run", "mcp__docs"),
                     ("mcp__docsv2__preview", "mcp__docsv2"),
                     ("mcp__docs__v2__search", "mcp__docs__v2"),
+                    ("mcp__docs__V_3__search", "mcp__docs"),
+                    ("mcp__docs__v3__search", "mcp__docs__v3"),
                     ("mcp__lab__info", "mcp__lab"),
                     ("mcp___lab__info", "mcp___lab"),
                     ("mcp__lab___list", "mcp__lab_"),
@@ -4815,6 +4819,11 @@ mod tests {
                     () => tools.mcp.docs___V2Preview.Run,
                     () => tools.mcp.Lab.Info, () => tools.mcp.docs__v2.Update,
                     () => tools.MCP__Docs__V2.Update, () => tools.mcp.docs__v2__Update,
+                    () => tools.mcp.docs.v3.search,
+                    () => tools.MCP.Docs.V_3.Search,
+                    () => tools.mcp.docs.V_3__search,
+                    () => tools.mcp.docs__V_3__search,
+                    () => tools.McpDocsV3Search,
                 ]) {
                     let error;
                     try { read(); } catch (e) { error = e; }
@@ -4829,6 +4838,8 @@ mod tests {
                     await tools.mcp.docs__V2Preview.Run() !== "mcp__docs__v2_preview__run" ||
                     await tools.mcp.docsv2.Preview() !== "mcp__docsv2__preview" ||
                     await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
+                    await tools.mcp__docs__V_3__search() !== "mcp__docs__V_3__search" ||
+                    await tools.mcp__docs__v3__search() !== "mcp__docs__v3__search" ||
                     await tools.mcp.lab.Info() !== "mcp__lab__info" ||
                     await tools.mcp___lab__info() !== "mcp___lab__info" ||
                     await tools.mcp__lab___list() !== "mcp__lab___list") {

@@ -68,14 +68,34 @@
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
     const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const checkEmbeddedNamespace = (parts, label) => {
+        if (!embeddedServers.size || parts.length < 3) return;
+        const path = parts.map(comparable).join("__");
+        for (const server of embeddedServers) {
+            const owner = server.split("__").map(comparable).join("__");
+            if (path === owner || path.startsWith(owner + "__")) {
+                throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+    };
+    const checkMemberPath = (prefix, key, label) => {
+        if (embeddedServers.size && prefix !== undefined) {
+            checkEmbeddedNamespace((prefix + key).split("__").slice(0, -1), label);
+        }
+    };
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
     const members = (target, names, label, prefix) => {
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || Object.hasOwn(object, key) || key in Object.prototype ||
+                if (typeof key !== "string" || key in Object.prototype ||
                     key === "then" || key === "toJSON") {
+                    return Reflect.get(object, key, receiver);
+                }
+                if (Object.hasOwn(object, key)) {
+                    // Only the full flat key identifies the tool across a server boundary.
+                    if (prefix) checkMemberPath(prefix, key, label + "." + key);
                     return Reflect.get(object, key, receiver);
                 }
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
@@ -109,7 +129,9 @@
                 }
                 if ((flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
-                    return object[matches[0].name];
+                    const name = matches[0].name;
+                    checkMemberPath(prefix, name, label + "." + key);
+                    return object[name];
                 }
                 if (prefix !== undefined && key.includes("___")) {
                     throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
@@ -212,11 +234,7 @@
         // server docs__v2. A namespace view cannot disambiguate that
         // path, so require an exact flat tool name before dispatch.
         const resolved = candidates[0].slice(0, parts.length);
-        for (let i = 3; i <= resolved.length && embeddedServers.size; i++) {
-            if (embeddedServers.has(resolved.slice(0, i).join("__"))) {
-                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
-            }
-        }
+        checkEmbeddedNamespace(resolved, "tools." + requested);
         const prefix = resolved.join("__");
         if (groups.has(prefix)) return groups.get(prefix);
         const label = "tools." + prefix;
