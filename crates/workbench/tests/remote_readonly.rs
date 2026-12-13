@@ -184,10 +184,10 @@ impl pi_rs::Model for ModelScript {
         requests.push(request);
         let calls = if requests.len() == 1 {
             [
-                ("read", json!({"path":"~/dir/file"})),
-                ("grep", json!({"path":"~/dir", "pattern":"needle"})),
-                ("find", json!({"path":"~/dir", "pattern":"*"})),
-                ("ls", json!({"path":"~/dir"})),
+                ("read", json!({"path":"@types/global.d.ts"})),
+                ("grep", json!({"path":"@types", "pattern":"needle"})),
+                ("find", json!({"path":"@types", "pattern":"*"})),
+                ("ls", json!({"path":"@types"})),
             ]
             .into_iter()
             .map(|(name, args)| pi_rs::ToolCall {
@@ -205,19 +205,19 @@ impl pi_rs::Model for ModelScript {
     }
 }
 #[tokio::test]
-async fn model_calls_use_one_remote_namespace() {
+async fn model_calls_keep_literal_at_paths_in_one_remote_namespace() {
     let base = tempfile::tempdir().unwrap();
-    let home = base.path().join("backend-home");
+    let root = base.path().join("backend-root");
     let backend = Arc::new(Backend {
         calls: Mutex::new(vec![]),
-        files: [(home.join("dir/file"), "remote needle".into())].into(),
+        files: [
+            (root.join("@types/global.d.ts"), "literal needle".into()),
+            (root.join("types/global.d.ts"), "plain needle".into()),
+            (root.join("types/plain-only.d.ts"), String::new()),
+        ]
+        .into(),
     });
-    let set = create_remote_read_only_tools(
-        &base.path().join("backend-root"),
-        backend.clone(),
-        Some(home.clone()),
-    )
-    .unwrap();
+    let set = create_remote_read_only_tools(&root, backend.clone(), None).unwrap();
     let mut registry = pi_rs::Registry::default();
     registry.register(Arc::new(set)).unwrap();
     let model = ModelScript(Mutex::new(vec![]));
@@ -263,17 +263,23 @@ async fn model_calls_use_one_remote_namespace() {
         assert!(!is_error, "{id}: {content}");
         assert!(
             content.contains(match id.as_str() {
-                "read" | "grep" => "remote needle",
-                _ => "file",
+                "read" | "grep" => "literal needle",
+                _ => "global.d.ts",
             }),
+            "{id}: {content}"
+        );
+        assert!(
+            !content.contains("plain needle") && !content.contains("plain-only.d.ts"),
             "{id}: {content}"
         );
     }
     let calls = backend.calls.lock().unwrap();
     assert_eq!(calls.len(), 4);
-    assert!(
-        calls.iter().all(
-            |(name, path)| path == &home.join(if *name == "read" { "dir/file" } else { "dir" })
-        )
-    );
+    assert!(calls.iter().all(|(name, path)| {
+        path == &root.join(if *name == "read" {
+            "@types/global.d.ts"
+        } else {
+            "@types"
+        })
+    }));
 }

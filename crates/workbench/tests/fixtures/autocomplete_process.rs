@@ -26,6 +26,8 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
             "joint" => joint_autocomplete_fixture_reply(&request),
             "range" => range_autocomplete_fixture_reply(&request),
             "rewrite" => rewrite_autocomplete_fixture_reply(&request),
+            "file-refresh" => file_refresh_fixture_reply(&request),
+            "file-provenance" => file_provenance_fixture_reply(&request),
             _ => autocomplete_fixture_reply(&request, scenario == "gated"),
         },
         Some("render_widget") if scenario == "joint" => json!({"lines":[[{
@@ -47,6 +49,7 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                     "joint" => &["joint"],
                     "range" => &["alias"],
                     "rewrite" => &["alias"],
+                    "file-refresh" | "file-provenance" => &["inner"],
                     "gated" if !std::path::Path::new("gate-suggestions").exists() => &["inner"],
                     _ => &["inner", "outer"],
                 };
@@ -193,21 +196,78 @@ fn range_autocomplete_fixture_reply(request: &serde_json::Value) -> serde_json::
     Value::Null
 }
 
-fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
+fn wait_for_release() -> bool {
+    let port = std::fs::read_to_string("autocomplete-gate").unwrap();
+    let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    socket
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    // The timeout test must observe the host cancelling this child.
+    // The parent closes the socket on any test failure.
+    socket.write_all(b"S").unwrap();
+    let mut release = [0];
+    socket.read_exact(&mut release).is_ok() && release == *b"R"
+}
+
+fn file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
     use serde_json::{Value, json};
 
-    fn wait_for_release() -> bool {
-        let port = std::fs::read_to_string("autocomplete-gate").unwrap();
-        let mut socket = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-        socket
-            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        // The timeout test must observe the host cancelling this child.
-        // The parent closes the socket on any test failure.
-        socket.write_all(b"S").unwrap();
-        let mut release = [0];
-        socket.read_exact(&mut release).is_ok() && release == *b"R"
+    let call = &request["call"];
+    if call["method"] != "getSuggestions" {
+        return Value::Null;
     }
+    if call["draft"]["text"] == "@rep" && !wait_for_release() {
+        return Value::Null;
+    }
+    json!({"type":"next"})
+}
+
+fn file_provenance_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    let call = &request["call"];
+    match (call["method"].as_str(), call["draft"]["text"].as_str()) {
+        (Some("getSuggestions"), Some("@rep")) => json!({
+            "type":"suggestions","prefix":"@rep",
+            "items":[{"value":"@report.txt","label":"Mention report"}],
+        }),
+        (Some("getSuggestions"), Some("@re")) => json!({"type":"next"}),
+        (Some("getSuggestions"), Some("force @re")) => {
+            assert_eq!(call["force"], false);
+            let mut forwarded = call.clone();
+            forwarded["force"] = json!(true);
+            json!({"type":"delegate","call":forwarded,"state":null})
+        }
+        (Some("afterDelegate"), _) if call["call"]["draft"]["text"] == "force @re" => {
+            assert_eq!(call["delegatedCall"]["draft"], call["call"]["draft"]);
+            assert_eq!(call["delegatedCall"]["force"], true);
+            assert_eq!(call["result"]["items"][0]["value"], "@report.txt");
+            call["result"].clone()
+        }
+        (Some("getSuggestions"), Some("mixed @re")) => json!({"type":"next"}),
+        (Some("afterNext"), _) if call["call"]["draft"]["text"] == "mixed @re" => {
+            let mut result = call["result"].clone();
+            let items = result["items"].as_array_mut().unwrap();
+            assert_eq!(items[0]["value"], "@report.txt");
+            items.insert(0, json!({"value":"@report.txt","label":"Mention report"}));
+            result
+        }
+        (Some("afterNext"), _) if call["call"]["draft"]["text"] == "@re" => {
+            let mut result = call["result"].clone();
+            assert_eq!(result["items"][0]["value"], "@report.txt");
+            result["items"][0]["label"] = json!("Wrapped report");
+            result
+        }
+        (Some("applyCompletion"), Some("@re")) => {
+            assert_eq!(call["item"]["label"], "Wrapped report");
+            json!({"type":"edit","start":3,"end":3,"text":"port.txt ","cursor":12})
+        }
+        _ => Value::Null,
+    }
+}
+
+fn autocomplete_fixture_reply(request: &serde_json::Value, gated: bool) -> serde_json::Value {
+    use serde_json::{Value, json};
 
     let call = &request["call"];
     let method = call["method"].as_str().unwrap();

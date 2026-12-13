@@ -1239,6 +1239,22 @@ fn model_listing_surfaces_resource_discovery_errors_during_option_validation() {
 }
 
 #[test]
+fn bare_at_is_an_attachment_even_after_a_prompt() {
+    for args in [
+        &["--print", "--offline", "--no-session", "@"][..],
+        &["--print", "--offline", "--no-session", "prompt", "--", "@"][..],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("expected a regular file"),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn rpc_rejects_file_arguments_before_startup() {
     for args in [
         &["--mode", "rpc", "@missing.txt"][..],

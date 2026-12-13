@@ -230,6 +230,29 @@ struct Snapshot {
     collapsed: Vec<CollapsedPaste>,
     paste_count: usize,
 }
+// This marker belongs to the current edit, never to a history or undo snapshot.
+struct FileCompletionTrigger {
+    start: usize,
+    before: String,
+    inserted: String,
+    trailing_space: bool,
+}
+
+pub(crate) fn completion_separator(ch: char) -> bool {
+    ch == '\u{feff}'
+        || (ch != '\u{85}' && ch.is_whitespace())
+        || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
+}
+
+pub(crate) fn completion_quotes(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut escaped = false;
+    text.char_indices().filter_map(move |(index, ch)| {
+        let quote = !escaped && ch == '"';
+        escaped = !cfg!(windows) && !escaped && ch == '\\';
+        quote.then_some(index)
+    })
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub text: String,
@@ -244,6 +267,7 @@ pub struct Editor {
     preferred_column: Option<usize>,
     scroll_offset: usize,
     jump_forward: Option<bool>,
+    file_completion_trigger: Option<FileCompletionTrigger>,
 }
 enum InputMode {
     Text,
@@ -275,6 +299,7 @@ impl Editor {
 
     /// Set a single-line input's value and end the current typing, kill or yank.
     pub(super) fn set_value(&mut self, text: String) {
+        self.forget_file_completion_trigger();
         if text == self.text {
             self.end_edit();
             self.cursor = self.text.len();
@@ -284,6 +309,7 @@ impl Editor {
     }
 
     pub fn replace(&mut self, text: String) {
+        self.forget_file_completion_trigger();
         self.remember();
         self.text = text;
         self.cursor = self.text.len();
@@ -396,6 +422,62 @@ impl Editor {
             return None;
         }
         Some((boundary, &self.text[boundary..self.cursor]))
+    }
+
+    fn file_completion_token(&self) -> Option<(&FileCompletionTrigger, &str)> {
+        let trigger = self.file_completion_trigger.as_ref()?;
+        let before_cursor = self.text.get(..self.cursor)?;
+        let line_start = before_cursor.rfind('\n').map_or(0, |index| index + 1);
+        if before_cursor.get(line_start..trigger.start)? != trigger.before {
+            return None;
+        }
+        let token = before_cursor.get(trigger.start..)?;
+        token
+            .starts_with(trigger.inserted.as_str())
+            .then_some((trigger, token))
+    }
+
+    pub(crate) fn removed_file_trigger(&self) -> Option<usize> {
+        let (trigger, token) = self.file_completion_token()?;
+        let in_token = match token.strip_prefix('"') {
+            Some(rest) => completion_quotes(rest).next().is_none(),
+            None => !token.chars().any(completion_separator),
+        };
+        in_token.then_some(trigger.start)
+    }
+
+    pub(crate) fn remember_file_completion_trigger(
+        &mut self,
+        start: usize,
+        inserted_end: usize,
+        trailing_space: bool,
+    ) {
+        let line_start = self.text[..start].rfind('\n').map_or(0, |index| index + 1);
+        self.file_completion_trigger = Some(FileCompletionTrigger {
+            start,
+            before: self.text[line_start..start].to_owned(),
+            inserted: self.text[start..inserted_end].to_owned(),
+            trailing_space,
+        });
+    }
+
+    pub(crate) fn forget_file_completion_trigger(&mut self) {
+        self.file_completion_trigger = None;
+    }
+
+    pub(crate) fn retain_file_completion_trigger(&mut self) {
+        // The inserted space is not part of the token. Keep the marker there so a
+        // backspace immediately after accepting a file can return to completion.
+        if self.removed_file_trigger().is_none()
+            && !self
+                .file_completion_token()
+                .is_some_and(|(trigger, token)| {
+                    trigger.trailing_space
+                        && token.strip_suffix(' ') == Some(trigger.inserted.as_str())
+                })
+        {
+            self.forget_file_completion_trigger();
+        }
     }
 
     pub fn visible_neighbors(&self) -> (Option<char>, Option<char>) {
@@ -666,6 +748,7 @@ impl Editor {
         self.remove(start..end, None);
     }
     pub fn take(&mut self) -> String {
+        self.forget_file_completion_trigger();
         self.remember();
         self.cursor = 0;
         self.collapsed.clear();
@@ -905,6 +988,7 @@ impl Editor {
             }
             "tui.editor.undo" => {
                 if let Some(snapshot) = self.undo.pop() {
+                    self.forget_file_completion_trigger();
                     self.text = snapshot.text;
                     self.cursor = snapshot.cursor;
                     self.collapsed = snapshot.collapsed;

@@ -8,7 +8,7 @@ pub(super) fn normalize(value: &str) -> Result<PathBuf> {
     input(value, home().as_deref().map(Path::new))
 }
 
-/// Normalize a filesystem path without rewriting its spaces or stripping a leading `@`.
+/// Normalize a filesystem path while preserving its spaces.
 pub fn normalize_plain(value: &str) -> Result<PathBuf> {
     plain_input(value, home().as_deref().map(Path::new))
 }
@@ -92,7 +92,7 @@ fn input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Result<P
             ch => ch,
         })
         .collect();
-    plain_input_with_policy(value.strip_prefix('@').unwrap_or(&value), home, remote)
+    plain_input_with_policy(&value, home, remote)
 }
 
 pub(super) fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
@@ -302,15 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_mentions_spaces_home_and_file_urls_without_trimming() {
+    fn normalizes_tool_paths_without_stripping_at_or_trimming() {
         let home = Path::new("/home/example");
         assert_eq!(
             input("@some\u{202f}file", Some(home)).unwrap(),
-            Path::new("some file")
+            Path::new("@some file")
         );
         assert_eq!(
             input("@@literal", Some(home)).unwrap(),
-            Path::new("@literal")
+            Path::new("@@literal")
         );
         assert_eq!(
             input(" spaced ", Some(home)).unwrap(),
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn local_tool_input_normalizes_mixed_case_shell_prefixes() {
         assert_eq!(
-            input("@/MnT/c/notes\u{202f}file.txt", None).unwrap(),
+            input("/MnT/c/notes\u{202f}file.txt", None).unwrap(),
             Path::new("C:\\notes file.txt")
         );
         assert_eq!(

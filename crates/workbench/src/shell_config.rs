@@ -249,6 +249,8 @@ impl ShellConfig {
 
     fn bash_executable(&self, root: &Path) -> Result<PathBuf> {
         if let Some(path) = &self.path {
+            // Preserve the configured shell path's historical optional prefix.
+            let path = path.strip_prefix('@').unwrap_or(path);
             let path = crate::coding_paths::resolve(root, &crate::coding_paths::normalize(path)?);
             if path.is_file() {
                 return Ok(path);
@@ -339,6 +341,15 @@ fn is_legacy_wsl_bash(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_shell_keeps_legacy_at_prefix_handling() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("custom-shell");
+        std::fs::write(&executable, "").unwrap();
+        let config = ShellConfig::new(Some("@custom-shell"), None);
+        assert_eq!(config.bash_executable(root.path()).unwrap(), executable);
+    }
 
     #[test]
     fn external_session_identity_is_forwarded_safely_and_can_be_reset() {

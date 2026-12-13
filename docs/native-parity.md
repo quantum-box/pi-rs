@@ -3396,6 +3396,24 @@ and registry restart. A PTY fixture built two versions of a Rust executable,
 invoked each version's tool through a model round trip, and verified that the
 same saved notes reached both requests.
 
+### Literal paths in file tools
+
+Native `read`, `write`, `edit`, `ls`, `grep` and `find` preserve a leading
+`@` in path arguments. For example, `@types/global.d.ts` resolves under
+`@types`, distinct from `types/global.d.ts`. Injected remote operations
+receive the resolved literal path and continue to apply backend access
+policy. Scoped native tools keep their workspace and traversal checks.
+The opt-in Durable `read`, `write` and `edit` tools share the workbench
+implementations.
+
+In CLI arguments, the first `@` still marks a file attachment. Use
+`@@types/global.d.ts` to attach a file whose path starts with `@`.
+As in Pi, a bare `@` is an attachment with an empty path, even after
+the prompt. The native reader rejects the resulting workspace directory
+because attachments must be regular files.
+[Pi attachment argument parsing](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/cli/args.ts#L289-L292)
+[Pi literal tool paths](https://github.com/earendil-works/pi/commit/7d0211f53adea9ec1e186267b157f946f497ea5a)
+
 ### Streaming search checkpoint
 
 Unrestricted local built-in tools coerce model arguments to their declared
@@ -4943,8 +4961,8 @@ Unrestricted local tools pass failures to the model and JSON/RPC clients
 as error-marked text with the tool's diagnostic. Direct and programmatic calls
 keep their native outcome representation.
 
-The file tools share Pi-style input normalization for leading `@`, home-directory
-paths, file URLs and Unicode space variants. Windows input also accepts drive
+The file tools preserve a leading `@` and share Pi-style normalization for
+home-directory paths, file URLs and Unicode space variants. Windows input also accepts drive
 paths written in Git Bash, Cygwin and WSL form, with case-insensitive `mnt` and
 `cygdrive` prefixes as in Pi. Dot segments resolve before file
 lookup. Existing canonical-path checks and parent traversal restrictions remain
@@ -7728,17 +7746,59 @@ selection replaces only the current word, preserving text to the right of
 the cursor. Enter and the configured `app.message.followUp` key submit the
 completed command from the slash command-name menu. Both keys insert a file
 completion and leave the draft in the editor. Tab inserts the selected
-completion, and Escape keeps the original draft. Command submission accepts
-Pi's leading whitespace, including a BOM. Ordinary prompts keep their draft
-whitespace, and confirming a multi-component absolute path leaves the completed
-path in the editor. Explicitly submitting a slash-led draft checks the full
-normalized command name in the worker, including a name such as `ops/status`.
+completion, and Escape keeps the original draft.
+
+Command submission accepts Pi's leading whitespace, including a BOM.
+Ordinary prompts keep their draft whitespace. Explicitly submitting a
+slash-led draft checks the full normalized command name in the worker,
+including a name such as `ops/status`.
 When a draft starts with whitespace or a BOM and command lookup misses,
 ordinary prompt handling receives the original draft, including all leading
 and trailing whitespace. This applies to both `/etc` and `/tmp/report.md`.
 A slash command typed without leading whitespace still reports
 `Unknown command. Use /help.` on a miss, even for a multi-component name.
 [Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
+
+Selecting a built-in `@` file completion removes the search trigger from
+the draft and keeps any `@` that belongs to the name, such as `@types`.
+The menu shows file names with their paths. Windows paths use forward slashes.
+Unix backslashes retain their filename meaning. A query such as `@ty` can match
+`@types` in the current search directory. Directory completions continue in the
+same token, including names such as `cfg=value/` and paths inside double
+quotes. Quoted Unix paths escape literal double quotes and backslashes.
+A file adds a separating space. A path such as `!date` becomes `./!date`.
+Native `@` completion quotes slash-led
+absolute paths, including `/export` and `/tmp/report.txt`, so they reach the
+model even if an extension registers the same path as a command. The
+provider sees the trigger while completion
+continues. Leaving the token, submitting, replacing or recalling the draft,
+undoing, or changing providers clears that state. Extension-owned completion
+values continue to use the existing API, including a literal `@` in items
+returned directly by an extension. A wrapper can change `force` and still
+retain native file behavior by delegating for the same text and cursor and
+keeping the native value and token prefix. For a tracked built-in file
+selection, the editor uses the native edit range when the reply produces the
+same text and caret. This works when `AfterDelegate` returns the edit or
+returns `null` to pass it through. A quoted file consumes the search marker
+even if the edit only adds a space after the closing quote. A quoted
+directory keeps its caret inside the closing quote without a separating
+space. Delegated edits that pass through a wrapper keep unchanged leading
+and trailing text outside the projected range. This preserves an unchanged
+collapsed paste even when an extension's own prefix spans it.
+Native rows match on value, label, and description first, consuming each
+source row once. For a decorated item, value alone can match when it occurs
+once in the returned menu and matches exactly one remaining native row. The
+existing protocol carries value, label, and description, so a single
+replacement with the same value is indistinguishable from a relabeling. If returned rows are
+identical, the first exact match consumes the native row. If several
+decorated rows have the same value and there is no exact match, their
+leading `@` stays literal. A wrapper
+can also insert only a suffix if the edit still produces the selected native
+token. The terminal withholds Enter and follow-up confirmation while a
+changed file menu is refreshing, including after Tab requests a forced
+refresh. Superseded replies cannot complete the pending selection.
+[Pi file completion update](https://github.com/earendil-works/pi/commit/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596)
+
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash
@@ -7750,8 +7810,7 @@ skill invocation. Equal scores preserve the native resource load order,
 including explicit path order and path-sorted directory scans. Native
 absolute paths with multiple components use file completion. An active `@`
 file token takes precedence over slash-name ranking, including after a tab
-or nonbreaking space. Native file completion keeps the `@` prefix in the
-inserted text.
+or nonbreaking space.
 [Pinned Pi file and slash provider](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/tui/src/autocomplete.ts#L338-L385)
 [Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)

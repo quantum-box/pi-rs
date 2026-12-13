@@ -295,28 +295,43 @@ where
         mut providers: &'a [AutocompleteCallback],
         call: &'a AutocompleteCall,
         use_fallback: bool,
-    ) -> futures_util::future::BoxFuture<'a, Option<AutocompleteResolution>> {
+    ) -> futures_util::future::BoxFuture<'a, Option<(AutocompleteResolution, bool)>> {
         Box::pin(async move {
             while let Some((provider, lower)) = providers.split_last() {
                 let Some(mut reply) = self.invoke(provider, call).await else {
                     providers = lower;
                     continue;
                 };
+                let mut reached_original_fallback = false;
                 loop {
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => (call.clone(), None),
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
                         reply => {
-                            return Some(AutocompleteResolution {
-                                reply,
-                                used_original_fallback: false,
-                            });
+                            return Some((
+                                AutocompleteResolution {
+                                    reply,
+                                    used_original_fallback: false,
+                                },
+                                reached_original_fallback,
+                            ));
                         }
                     };
                     let downstream = self.run(lower, &forwarded, true).await;
+                    let same_origin = match (call, &forwarded) {
+                        (
+                            AutocompleteCall::GetSuggestions { draft, .. },
+                            AutocompleteCall::GetSuggestions {
+                                draft: forwarded, ..
+                            },
+                        ) => forwarded == draft,
+                        _ => forwarded == *call,
+                    };
+                    reached_original_fallback =
+                        same_origin && downstream.as_ref().is_some_and(|(_, reached)| *reached);
                     let forwarded_result = downstream
                         .as_ref()
-                        .map(|resolution| &resolution.reply)
+                        .map(|(resolution, _)| &resolution.reply)
                         .filter(|result| !matches!(result, AutocompleteReply::Empty))
                         .cloned()
                         .map(Box::new);
@@ -341,18 +356,21 @@ where
                                 let used_original_fallback = forwarded == *call
                                     && downstream
                                         .as_ref()
-                                        .is_some_and(|result| result.used_original_fallback);
+                                        .is_some_and(|(result, _)| result.used_original_fallback);
                                 project_reply(
-                                    downstream.map(|resolution| resolution.reply),
+                                    downstream.map(|(resolution, _)| resolution.reply),
                                     &forwarded,
                                     call,
                                 )
                                 .filter(|reply| final_reply(reply, call))
                                 .map(|reply| {
-                                    AutocompleteResolution {
-                                        reply,
-                                        used_original_fallback,
-                                    }
+                                    (
+                                        AutocompleteResolution {
+                                            reply,
+                                            used_original_fallback,
+                                        },
+                                        reached_original_fallback,
+                                    )
                                 })
                             } else {
                                 downstream
@@ -365,9 +383,14 @@ where
                 (self.fallback)(call.clone())
                     .await
                     .filter(|reply| final_reply(reply, call))
-                    .map(|reply| AutocompleteResolution {
-                        reply,
-                        used_original_fallback: true,
+                    .map(|reply| {
+                        (
+                            AutocompleteResolution {
+                                reply,
+                                used_original_fallback: true,
+                            },
+                            true,
+                        )
                     })
             } else {
                 None
@@ -464,6 +487,25 @@ impl Registry {
         fallback: F,
         callback_timeout: std::time::Duration,
     ) -> Option<AutocompleteResolution>
+    where
+        F: Fn(AutocompleteCall) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
+    {
+        self.autocomplete_resolution_with_provenance(providers, call, fallback, callback_timeout)
+            .await
+            .map(|(resolution, _)| resolution)
+    }
+
+    /// The terminal also needs to know whether the final delegation reached
+    /// the fallback for the original call, even if a wrapper decorated its reply.
+    #[doc(hidden)]
+    pub async fn autocomplete_resolution_with_provenance<F, Fut>(
+        &self,
+        providers: &[AutocompleteCallback],
+        call: &AutocompleteCall,
+        fallback: F,
+        callback_timeout: std::time::Duration,
+    ) -> Option<(AutocompleteResolution, bool)>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<AutocompleteReply>> + Send,
@@ -587,6 +629,97 @@ mod tests {
     }
 
     #[test]
+    fn projected_quoted_edits_keep_unchanged_text_outside_the_range() {
+        let prefix = r#"@"report.txt"#;
+        let value = r#"@"report.txt""#;
+        let start = "see ".len();
+        let draft = AutocompleteDraft {
+            text: r#"see @"report.txt" END"#.into(),
+            cursor: start + prefix.len(),
+        };
+        let item = UiAutocompleteItem {
+            value: value.into(),
+            label: Some("report.txt".into()),
+            description: Some("report.txt".into()),
+        };
+        let apply = |draft, prefix: &str, item| AutocompleteCall::ApplyCompletion {
+            draft,
+            prefix: prefix.into(),
+            item,
+        };
+        let original = apply(draft.clone(), prefix, item.clone());
+        let decorated = apply(
+            draft.clone(),
+            prefix,
+            UiAutocompleteItem {
+                label: Some("Report".into()),
+                description: Some("Decorated".into()),
+                ..item.clone()
+            },
+        );
+        let cursor = start + value.len() + 1;
+        let edit = AutocompleteReply::Edit {
+            start,
+            end: draft.cursor + 1,
+            text: format!("{value} "),
+            cursor,
+        };
+        assert_eq!(
+            project_reply(Some(edit), &decorated, &original),
+            Some(AutocompleteReply::Edit {
+                start: cursor,
+                end: cursor,
+                text: " ".into(),
+                cursor,
+            })
+        );
+    }
+
+    #[test]
+    fn projected_full_draft_edits_leave_unchanged_pastes_outside_the_range() {
+        // A repeated byte immediately after a paste makes its position
+        // ambiguous if a wrapper replaces the entire editor contents.
+        let repeated = "x".repeat(1002);
+        for (leading, prefix) in [
+            (format!("{repeated} "), "#q".into()),
+            (format!("{repeated} "), "@q".into()),
+            (String::new(), format!("@{repeated}q")),
+        ] {
+            let text = format!("{leading}{prefix}");
+            let value = format!("{}done", prefix.strip_suffix('q').unwrap());
+            let draft = AutocompleteDraft {
+                cursor: text.len(),
+                text,
+            };
+            let apply = |label: &str| AutocompleteCall::ApplyCompletion {
+                draft: draft.clone(),
+                prefix: prefix.clone(),
+                item: UiAutocompleteItem {
+                    value: value.clone(),
+                    label: Some(label.into()),
+                    description: None,
+                },
+            };
+            let replacement = format!("{leading}{value}");
+            let edit = AutocompleteReply::Edit {
+                start: 0,
+                end: draft.cursor,
+                cursor: replacement.len(),
+                text: replacement.clone(),
+            };
+            assert_eq!(
+                project_reply(Some(edit), &apply("Decorated"), &apply("Original")),
+                Some(AutocompleteReply::Edit {
+                    start: draft.cursor - 1,
+                    end: draft.cursor,
+                    text: "done".into(),
+                    cursor: replacement.len(),
+                })
+            );
+        }
+    }
+
+    #[test]
     fn native_autocomplete_edits_validate_utf8_cursor_and_right_side_offsets() {
         let call = AutocompleteCall::ApplyCompletion {
             draft: AutocompleteDraft {
@@ -696,6 +829,17 @@ mod tests {
 
     #[tokio::test]
     async fn native_autocomplete_distinguishes_a_provider_reply_from_legacy_fallback() {
+        fn suggestions() -> AutocompleteReply {
+            AutocompleteReply::Suggestions {
+                prefix: "@le".into(),
+                items: vec![UiAutocompleteItem {
+                    value: "@legacy".into(),
+                    label: None,
+                    description: None,
+                }],
+            }
+        }
+
         struct Wrapper;
 
         #[async_trait::async_trait]
@@ -713,6 +857,24 @@ mod tests {
                 call: &AutocompleteCall,
             ) -> ExtensionResult<Option<AutocompleteReply>> {
                 match call {
+                    AutocompleteCall::GetSuggestions { .. } if key == "direct" => {
+                        Ok(Some(suggestions()))
+                    }
+                    AutocompleteCall::GetSuggestions { draft, .. }
+                        if matches!(key, "force" | "move" | "rewrite") =>
+                    {
+                        let mut draft = draft.clone();
+                        if key == "move" {
+                            draft.cursor -= 1;
+                        }
+                        if key == "rewrite" {
+                            draft.text = "@re".into();
+                        }
+                        Ok(Some(AutocompleteReply::Delegate {
+                            call: Box::new(AutocompleteCall::GetSuggestions { draft, force: true }),
+                            state: Value::Null,
+                        }))
+                    }
                     AutocompleteCall::GetSuggestions { .. } if key == "delegate" => {
                         Ok(Some(AutocompleteReply::Delegate {
                             call: Box::new(call.clone()),
@@ -737,29 +899,37 @@ mod tests {
             },
             force: false,
         };
-        let fallback = AutocompleteReply::Suggestions {
-            prefix: "@le".into(),
-            items: vec![UiAutocompleteItem {
-                value: "@legacy".into(),
-                label: None,
-                description: None,
-            }],
-        };
-        for (key, legacy) in [("pass", true), ("delegate", true), ("return", false)] {
-            let result = registry
-                .autocomplete_resolution_with(
-                    &[AutocompleteCallback {
-                        key: key.into(),
-                        extension: "wrapper".into(),
-                        triggers: vec![],
-                    }],
+        for (keys, legacy, reached_original) in [
+            (&["pass"][..], true, true),
+            (&["delegate"][..], true, true),
+            (&["return"][..], false, true),
+            (&["direct"][..], false, false),
+            (&["direct", "return"][..], false, false),
+            (&["force"][..], false, true),
+            (&["force", "return"][..], false, true),
+            (&["move", "return"][..], false, false),
+            (&["rewrite", "return"][..], false, false),
+        ] {
+            let providers: Vec<_> = keys
+                .iter()
+                .map(|key| AutocompleteCallback {
+                    key: (*key).into(),
+                    extension: "wrapper".into(),
+                    triggers: vec![],
+                })
+                .collect();
+            let (result, reached) = registry
+                .autocomplete_resolution_with_provenance(
+                    &providers,
                     &call,
-                    |_| std::future::ready(Some(fallback.clone())),
+                    |_| std::future::ready(Some(suggestions())),
+                    std::time::Duration::from_millis(300),
                 )
                 .await
                 .unwrap();
-            assert_eq!(result.reply, fallback);
-            assert_eq!(result.used_original_fallback, legacy);
+            assert_eq!(result.reply, suggestions(), "{keys:?}");
+            assert_eq!(result.used_original_fallback, legacy, "{keys:?}");
+            assert_eq!(reached, reached_original, "{keys:?}");
         }
     }
 }

@@ -2566,7 +2566,7 @@ async fn resolve_terminal_autocomplete<F, Fut>(
     providers: &[pi_rs::AutocompleteCallback],
     call: &pi_rs::AutocompleteCall,
     fallback: F,
-) -> Option<pi_rs::AutocompleteResolution>
+) -> Option<(pi_rs::AutocompleteResolution, bool)>
 where
     F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Option<pi_rs::AutocompleteReply>> + Send,
@@ -2585,7 +2585,7 @@ where
         };
         return tokio::time::timeout(
             Duration::from_secs(60),
-            registry.autocomplete_resolution_with_timeout(
+            registry.autocomplete_resolution_with_provenance(
                 providers,
                 call,
                 fallback,
@@ -2599,7 +2599,12 @@ where
 
     tokio::time::timeout(
         Duration::from_secs(1),
-        registry.autocomplete_resolution_with(providers, call, fallback),
+        registry.autocomplete_resolution_with_provenance(
+            providers,
+            call,
+            fallback,
+            Duration::from_millis(300),
+        ),
     )
     .await
     .ok()
@@ -2923,8 +2928,9 @@ fn read_requests(
                         ).await;
                         output(json!({
                             "type":"autocomplete_result", "id":id,
-                            "reply":reply.as_ref().map(|result| &result.reply),
-                            "native_fallback":reply.is_none_or(|result| result.used_original_fallback),
+                            "reply":reply.as_ref().map(|(result, _)| &result.reply),
+                            "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
+                            "original_fallback_reached":reply.as_ref().is_some_and(|(_, reached)| *reached),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });

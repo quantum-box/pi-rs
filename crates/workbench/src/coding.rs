@@ -7315,6 +7315,85 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_coding_tools_keep_literal_at_paths_distinct() {
+        for unrestricted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let plain_dir = root.path().join("types");
+            let literal_dir = root.path().join("@types");
+            std::fs::create_dir(&plain_dir).unwrap();
+            std::fs::create_dir(&literal_dir).unwrap();
+            let plain = plain_dir.join("global.d.ts");
+            let literal = literal_dir.join("global.d.ts");
+            std::fs::write(&plain, "plain needle\n").unwrap();
+            std::fs::write(&literal, "literal needle\n").unwrap();
+            std::fs::write(plain_dir.join("plain-only.d.ts"), "").unwrap();
+            std::fs::write(literal_dir.join("literal-only.d.ts"), "").unwrap();
+            let tools = if unrestricted {
+                CodingTools::local(root.path())
+            } else {
+                CodingTools::new(root.path())
+            }
+            .unwrap()
+            .tools();
+            let call = async |name: &str, args: Value| {
+                let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();
+                let args = tool.prepare_arguments(args).await.unwrap();
+                tool.invoke(
+                    args,
+                    ToolContext {
+                        operation_id: uuid::Uuid::new_v4(),
+                        cancellation: pi_rs::CancellationToken::new(),
+                    },
+                )
+                .await
+            };
+
+            let read = call("read", json!({"path":"@types/global.d.ts"})).await;
+            assert!(!read.is_error(), "{read:?}");
+            assert!(read.tool_content().contains("literal needle"), "{read:?}");
+            for (name, args) in [
+                ("ls", json!({"path":"@types"})),
+                ("find", json!({"path":"@types","pattern":"*.d.ts"})),
+            ] {
+                let result = call(name, args).await;
+                assert!(!result.is_error(), "{result:?}");
+                let output = result.tool_content();
+                assert!(output.contains("literal-only.d.ts"), "{name}: {output}");
+                assert!(!output.contains("plain-only.d.ts"), "{name}: {output}");
+            }
+            let grep = call("grep", json!({"path":"@types","pattern":"needle"})).await;
+            assert!(!grep.is_error(), "{grep:?}");
+            let output = grep.tool_content();
+            assert!(output.contains("literal needle"), "{output}");
+            assert!(!output.contains("plain needle"), "{output}");
+
+            let write = call(
+                "write",
+                json!({"path":"@types/global.d.ts","content":"written\n"}),
+            )
+            .await;
+            assert!(!write.is_error(), "{write:?}");
+            assert_eq!(std::fs::read_to_string(&literal).unwrap(), "written\n");
+            let edit = call(
+                "edit",
+                json!({"path":"@types/global.d.ts","oldText":"written","newText":"edited"}),
+            )
+            .await;
+            assert!(!edit.is_error(), "{edit:?}");
+            assert_eq!(std::fs::read_to_string(&literal).unwrap(), "edited\n");
+            if !unrestricted {
+                let denied = call(
+                    "write",
+                    json!({"path":"@types/../types/global.d.ts","content":"blocked"}),
+                )
+                .await;
+                assert!(denied.is_error(), "{denied:?}");
+            }
+            assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain needle\n");
+        }
+    }
+
     #[test]
     fn file_tools_share_path_normalization_and_reader_fallbacks() {
         let root = tempfile::tempdir().unwrap();
@@ -7326,7 +7405,7 @@ mod tests {
         };
         tool.write(&json!({"path":"@nested/some\u{202f}file.txt", "content":"hello"}))
             .unwrap();
-        let url = reqwest::Url::from_file_path(root.path().join("nested/some file.txt")).unwrap();
+        let url = reqwest::Url::from_file_path(root.path().join("@nested/some file.txt")).unwrap();
         let reader = CodingTool {
             kind: Kind::Read {
                 auto_resize: true,
@@ -7348,7 +7427,7 @@ mod tests {
         assert!(
             reader
                 .read(
-                    &json!({"path":"@../escape"}),
+                    &json!({"path":"@nested/../escape"}),
                     &pi_rs::CancellationToken::new()
                 )
                 .is_err()
