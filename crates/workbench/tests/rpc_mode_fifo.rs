@@ -1711,7 +1711,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     .unwrap();
     std::fs::write(
         root.join("settings.json"),
-        r#"{"steeringMode":"all","followUpMode":"all"}"#,
+        r#"{"steeringMode":"one-at-a-time","followUpMode":"all"}"#,
     )
     .unwrap();
     let (release_model, model_gate) = mpsc::channel();
@@ -1796,25 +1796,55 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let first = requests.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(first.to_string().contains("start held model"), "{first}");
 
-    rpc.send(json!({"type":"prompt","id":"gated-input","message":"gated input","streamingBehavior":"followUp"}));
-    wait_file("input-started");
-    rpc.send(json!({"type":"prompt","id":"model-command","message":"/probe model"}));
-    wait_file("command-started");
     rpc.send(json!({"type":"get_state","id":"held-state"}));
     let held = response(&rpc, &mut events, "held-state");
     assert_eq!(held["data"]["isStreaming"], true, "{held}");
-    assert!(!events.iter().any(|event| event["id"] == "model-command"));
-    assert!(!events.iter().any(|event| event["id"] == "gated-input"));
+    rpc.send(json!({"type":"prompt","id":"gated-input","message":"gated input","streamingBehavior":"followUp"}));
+    wait_file("input-started");
+    rpc.send(json!({"type":"set_steering_mode","id":"gated-mode","mode":"all"}));
+    rpc.send(json!({"type":"prompt","id":"gated-slash-text","message":"/unregistered"}));
+    rpc.send(json!({"type":"prompt","id":"model-command","message":"/probe model"}));
+    wait_file("command-started");
+
+    // This control can reply while the input hook, mode update and command
+    // callback are all held. The registered command alone bypasses the FIFO.
+    rpc.send(json!({"type":"abort_bash","id":"control-barrier"}));
+    assert_eq!(
+        response(&rpc, &mut events, "control-barrier")["success"],
+        true
+    );
+    let gated = [
+        "model-command",
+        "gated-input",
+        "gated-mode",
+        "gated-slash-text",
+    ];
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["id"].as_str().is_some_and(|id| gated.contains(&id)) })
+    );
+
     release("release-command");
     assert_eq!(
         response(&rpc, &mut events, "model-command"),
         handled("model-command")
     );
     release("release-input");
+    let slash = response(&rpc, &mut events, "gated-slash-text");
     assert_eq!(
-        response(&rpc, &mut events, "gated-input")["data"]["disposition"],
-        "queued"
+        slash["error"],
+        "streamingBehavior is required while running"
     );
+    for (id, disposition) in [("gated-input", Some("queued")), ("gated-mode", None)] {
+        let reply = events
+            .iter()
+            .find(|event| event["type"] == "response" && event["id"] == id)
+            .cloned();
+        let reply = reply.unwrap_or_else(|| response(&rpc, &mut events, id));
+        assert_eq!(reply["success"], true);
+        assert_eq!(reply["data"]["disposition"].as_str(), disposition);
+    }
 
     release_model.send(()).unwrap();
     wait_file("tool-started");
@@ -1880,6 +1910,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     rpc.send(json!({"type":"get_state","id":"queued-state"}));
     let queued = response(&rpc, &mut events, "queued-state");
     assert_eq!(queued["data"]["pendingMessageCount"], 2, "{queued}");
+    assert_eq!(queued["data"]["steeringMode"], "all", "{queued}");
     rpc.send(json!({"type":"prompt","id":"late","message":"/probe late"}));
     wait_file("late-started");
 
@@ -1934,6 +1965,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
     for id in [
         "start",
+        "gated-input",
+        "gated-mode",
+        "gated-slash-text",
         "model-command",
         "tool-command",
         "callback",

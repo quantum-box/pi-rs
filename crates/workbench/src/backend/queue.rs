@@ -104,17 +104,26 @@ impl Processor {
         content: &str,
         id: Option<Value>,
     ) -> bool {
-        let run_id = {
+        let run = {
             let state = self.active.lock().expect("worker control");
-            state.rpc_model_run.filter(|run_id| {
-                state.rpc_operation == Some(operation) && state.has_rpc_model_run(*run_id)
-            })
+            state
+                .rpc_model_run
+                .as_ref()
+                .filter(|_| state.rpc_operation == Some(operation))
+                .cloned()
         };
-        let Some(run_id) = run_id else {
+        let Some((run_id, scope)) = run else {
             return false;
         };
         let Some((command, arguments)) = self.registry.resolve_command(content) else {
             return false;
+        };
+        let admission = match scope.admit(run_id) {
+            Ok(admission) => admission,
+            Err(error) => {
+                control_response("prompt", id, Err(error));
+                return true;
+            }
         };
         let Ok(slot) = self.command_slots.clone().try_acquire_owned() else {
             control_response(
@@ -132,17 +141,17 @@ impl Processor {
         let inputs = self.inputs.clone();
         runtime.spawn(async move {
             let _slot = slot;
-            let admission = active.clone();
+            let control = active.clone();
             let settled = || Error::Session("extension command's model run has settled".into());
             let callback = tokio::task::spawn_blocking(move || {
                 let records = snapshot.lock().expect("session snapshot").records.clone();
                 let previous = Session::from_records(records)?
                     .extension_states()
                     .remove(&command.extension_id);
-                if !admission.lock().expect("worker control").has_rpc_model_run(run_id) {
+                if !control.lock().expect("worker control").has_rpc_model_run(operation, run_id) {
                     return Err(settled().into());
                 }
-                registry.active_extension_command(&command, &arguments, run_id, previous)
+                registry.active_extension_command(&command, &arguments, admission, previous)
             })
             .await;
             let result = match callback {
@@ -150,7 +159,7 @@ impl Processor {
                     let (reply, receiver) = oneshot::channel();
                     let delivery = {
                         let state = active.lock().expect("worker control");
-                        if state.has_rpc_model_run(run_id) {
+                        if state.has_rpc_model_run(operation, run_id) {
                             inputs
                                 .try_send(AgentInput::ApplyExtensionCommand { command, reply })
                                 .map_err(|_| queue_full())

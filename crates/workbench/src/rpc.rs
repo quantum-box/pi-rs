@@ -408,7 +408,25 @@ pub(super) fn run(
             )?;
             continue;
         }
+        // Registered commands can bypass input hooks and outstanding queue
+        // controls. Ordinary prompts, including slash text, still obey the FIFO.
+        let active_command = if request["type"] == "prompt" {
+            request["message"].as_str().and_then(|message| {
+                let active = worker.as_ref().filter(|active| {
+                    active.operation_busy() && active.recognizes_extension_command(message)
+                })?;
+                let (operation, phase) = active.rpc_phase();
+                Some(if phase == 0 {
+                    active.rpc_pending_submission().unwrap_or(operation)
+                } else {
+                    operation
+                })
+            })
+        } else {
+            None
+        };
         if transition.is_none()
+            && active_command.is_none()
             && (pending_thinking.is_some()
                 || pending_modes.iter().any(|pending| !pending.applied)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
@@ -549,7 +567,7 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            match submit_prompt(&request, &args, &mut worker) {
+            match submit_prompt(&request, &args, &mut worker, active_command) {
                 Ok(()) => pending_inputs.push(request),
                 Err(error) => response(&request, Err(error))?,
             }
@@ -1054,7 +1072,12 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
 
 pub(super) const STREAMING_BEHAVIOR_REQUIRED: &str = "streamingBehavior is required while running";
 
-fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Result<()> {
+fn submit_prompt(
+    request: &Value,
+    args: &Cli,
+    worker: &mut Option<Worker>,
+    active_command: Option<u64>,
+) -> Result<()> {
     use pi_rs::{InputKind, QueuedInput, QueuedMessage};
     let name = request["type"].as_str().expect("prompt command");
     let images: Vec<pi_rs::ImageContent> = request
@@ -1074,13 +1097,7 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
         Some("followUp") => Some(InputKind::FollowUp),
         _ => None,
     };
-    if name == "prompt"
-        && message.starts_with('/')
-        && let Some(active) = worker.as_ref().filter(|worker| worker.operation_busy())
-    {
-        let operation = active
-            .rpc_pending_submission()
-            .unwrap_or(active.rpc_phase().0);
+    if let Some(operation) = active_command {
         return Worker::control(
             worker,
             args,

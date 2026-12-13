@@ -290,6 +290,7 @@ pub(super) struct Worker {
     pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
     pub(super) pending_theme_requests: std::collections::BTreeSet<Uuid>,
     extension_sources: std::collections::BTreeMap<String, Value>,
+    extension_commands: std::collections::BTreeSet<String>,
     pub(super) message_renderer_types: std::collections::BTreeSet<String>,
     pub(super) entry_renderer_types: std::collections::BTreeSet<String>,
     pub(super) tool_rendering: bool,
@@ -626,6 +627,7 @@ impl Worker {
             pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
+            extension_commands: Default::default(),
             message_renderer_types: Default::default(),
             markdown_transformers: false,
             custom_markdown_transformers: false,
@@ -756,6 +758,13 @@ impl Worker {
                         .into_iter()
                         .flat_map(|sources| sources.iter())
                         .map(|(id, path)| (id.clone(), path.clone()))
+                        .collect();
+                    self.extension_commands = event["commands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
                         .collect();
                     return None;
                 }
@@ -1075,6 +1084,11 @@ impl Worker {
         self.busy || self.rpc_phase().1 != 0 || self.rpc_pending_submission.is_some()
     }
 
+    pub(super) fn recognizes_extension_command(&self, input: &str) -> bool {
+        pi_rs::split_extension_command(input)
+            .is_some_and(|(name, _)| self.extension_commands.contains(name))
+    }
+
     pub(super) fn rpc_pending_submission(&self) -> Option<u64> {
         self.rpc_pending_submission
     }
@@ -1392,6 +1406,7 @@ mod tests {
             pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
+            extension_commands: Default::default(),
             message_renderer_types: Default::default(),
             markdown_transformers: false,
             custom_markdown_transformers: false,

@@ -181,8 +181,6 @@ enum Request {
     ActivePrompt {
         operation: u64,
         content: String,
-        #[serde(default)]
-        images: Vec<pi_rs::ImageContent>,
         kind: Option<InputKind>,
         id: Option<serde_json::Value>,
     },
@@ -369,19 +367,19 @@ struct ControlState {
     pending_rpc_cancels: std::collections::HashSet<u64>,
     queued_rpc_operations: std::collections::HashSet<u64>,
     rpc_operation: Option<u64>,
-    rpc_model_run: Option<Uuid>,
+    rpc_model_run: Option<(Uuid, pi_rs::ActiveExtensionCommandScope)>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
 }
 
 impl ControlState {
-    fn has_rpc_model_run(&self, run_id: Uuid) -> bool {
-        self.rpc_model_run == Some(run_id)
+    fn has_rpc_model_run(&self, operation: u64, run_id: Uuid) -> bool {
+        self.rpc_operation == Some(operation)
             && self
-                .token
+                .rpc_model_run
                 .as_ref()
-                .is_some_and(|cancel| !cancel.is_cancelled())
+                .is_some_and(|(active, _)| *active == run_id)
     }
 
     fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
@@ -1114,8 +1112,14 @@ async fn run_worker(
     let mut model_reports_thinking = super::thinking::reported(&args).is_some();
     let mut runtime = runtime::configure(&args, true).await?;
     if args.mode == Some(super::OutputMode::Rpc) {
+        let commands: Vec<_> = runtime
+            .registry
+            .registered_commands()
+            .into_iter()
+            .map(|command| command.invocation_name)
+            .collect();
         super::output(
-            json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}),
+            json!({"type":"worker_extension_sources", "sources":runtime.extension_sources, "commands":commands}),
         );
     }
     let mut ui = super::extension_ui::Broker::new(args.terminal_managed_worker);
@@ -1684,6 +1688,8 @@ async fn run_worker(
                 prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
             }
             let session = run_session.insert(args.open_session()?);
+            let command_scope =
+                rpc_agent.then(|| session.active_extension_command_scope(cancel.clone()));
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
             session.set_retry_control(runtime.retry.clone());
             if let Some(control) = &live_model {
@@ -1753,8 +1759,9 @@ async fn run_worker(
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            if rpc_agent {
-                                active.lock().expect("worker control").rpc_model_run = Some(run_id);
+                            if let Some(scope) = &command_scope {
+                                active.lock().expect("worker control").rpc_model_run =
+                                    Some((run_id, scope.clone()));
                             }
                             if rpc_agent && !started {
                                 started = true;
@@ -1903,8 +1910,9 @@ async fn run_worker(
                         &mut queued,
                         &cancel,
                         &mut |run_id| {
-                            if rpc_agent {
-                                active.lock().expect("worker control").rpc_model_run = Some(run_id);
+                            if let Some(scope) = &command_scope {
+                                active.lock().expect("worker control").rpc_model_run =
+                                    Some((run_id, scope.clone()));
                             }
                             if rpc_agent && !started {
                                 if let Some(id) = prompt_response.take() {
@@ -2781,48 +2789,32 @@ fn read_requests(
                     continue;
                 }
             };
-            // A registered prompt command must not wait behind input hooks or
-            // queue controls. Unregistered slash text takes the normal queue path.
-            let request = match request {
+            match request {
                 Request::ActivePrompt {
                     operation,
                     content,
-                    images,
                     kind,
                     id,
                 } => {
-                    if processor.start_command(&runtime, operation, &content, id.clone()) {
-                        continue;
-                    }
-                    let Some(kind) = kind else {
+                    if !processor.start_command(&runtime, operation, &content, id.clone()) {
+                        // This was classified as a command in the frontend.
+                        // A run that just settled must not redirect it through
+                        // the input queue or into the next run.
+                        let error = if kind.is_some() {
+                            "an extension command cannot be queued"
+                        } else {
+                            super::rpc::STREAMING_BEHAVIOR_REQUIRED
+                        };
                         let mut request = json!({"type":"prompt"});
                         if let Some(id) = id {
                             request["id"] = id;
                         }
                         output(super::rpc::response_value(
                             &request,
-                            Err(Error::Config(
-                                super::rpc::STREAMING_BEHAVIOR_REQUIRED.into(),
-                            )),
+                            Err(Error::Config(error.into())),
                         ));
-                        continue;
-                    };
-                    Request::QueueInput {
-                        message: QueuedMessage {
-                            input: pi_rs::QueuedInput {
-                                id: Uuid::new_v4(),
-                                kind,
-                                content,
-                            },
-                            images,
-                        },
-                        command: "prompt".into(),
-                        id,
                     }
                 }
-                request => request,
-            };
-            match request {
                 Request::RenderChrome {
                     id,
                     renderer,
