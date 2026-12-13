@@ -6,7 +6,7 @@ use super::{
     render::{Line, Span, wrap},
     theme::Theme,
 };
-use crate::clipboard::BrowserUrlCopy;
+use crate::clipboard::{BrowserUrlCopy, osc52_sequence};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_rs::{Error, Result, UiRequest, UiResponse};
 use std::borrow::Cow;
@@ -32,7 +32,8 @@ pub struct Dialog {
 struct BrowserSignIn {
     authorization_url: reqwest::Url,
     pending: bool,
-    copy_job: Option<Receiver<BrowserUrlCopy>>,
+    copy_job: Option<Receiver<bool>>,
+    copy_osc52: Option<String>,
     copy_result: Option<BrowserUrlCopy>,
 }
 
@@ -113,6 +114,7 @@ impl Dialog {
             authorization_url,
             pending: false,
             copy_job: None,
+            copy_osc52: None,
             copy_result: None,
         });
         dialog
@@ -124,39 +126,51 @@ impl Dialog {
             .map(|sign_in| sign_in.authorization_url.as_str())
     }
 
-    pub fn start_authorization_url_copy(
-        &mut self,
-        start: impl FnOnce(String) -> Receiver<BrowserUrlCopy>,
-    ) {
+    pub fn start_authorization_url_copy(&mut self, start: impl FnOnce(String) -> Receiver<bool>) {
         if let Some(sign_in) = &mut self.browser_sign_in
             && !sign_in.pending
             && sign_in.copy_job.is_none()
+            && sign_in.copy_osc52.is_none()
         {
             sign_in.copy_job = Some(start(sign_in.authorization_url.as_str().to_owned()));
         }
     }
 
-    pub fn poll_authorization_url_copy(&mut self) -> bool {
+    pub fn poll_authorization_url_copy(&mut self, terminal: bool, remote: bool) -> bool {
         let Some(sign_in) = &mut self.browser_sign_in else {
             return false;
         };
         let Some(job) = &mut sign_in.copy_job else {
             return false;
         };
-        let status = match job.try_recv() {
-            Ok(status) => status,
+        let copied = match job.try_recv() {
+            Ok(copied) => copied,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Closed) => BrowserUrlCopy::Failed,
+            Err(TryRecvError::Closed) => false,
         };
         sign_in.copy_job = None;
-        sign_in.copy_result = Some(status);
+        if terminal && (remote || !copied) {
+            sign_in.copy_osc52 = osc52_sequence(sign_in.authorization_url.as_str());
+        }
+        sign_in.copy_result = Some(if copied {
+            BrowserUrlCopy::Copied
+        } else if sign_in.copy_osc52.is_some() {
+            BrowserUrlCopy::TerminalRequested
+        } else {
+            BrowserUrlCopy::Failed
+        });
         true
+    }
+
+    pub fn take_authorization_url_osc52(&mut self) -> Option<String> {
+        self.browser_sign_in.as_mut()?.copy_osc52.take()
     }
 
     pub fn wait_for_browser_sign_in(&mut self) {
         if let Some(sign_in) = &mut self.browser_sign_in {
             sign_in.pending = true;
             sign_in.copy_job = None;
+            sign_in.copy_osc52 = None;
             self.editor = Editor::default();
         }
     }
@@ -582,7 +596,8 @@ impl Dialog {
             {
                 let binding = keys::binding_hint(Some(copy));
                 let copy = format!("{binding} copy URL");
-                let (feedback, role) = match (sign_in.copy_job.is_some(), sign_in.copy_result) {
+                let copying = sign_in.copy_job.is_some();
+                let (feedback, role) = match (copying, sign_in.copy_result) {
                     (true, _) => (" · Copying…", "dim"),
                     (_, Some(BrowserUrlCopy::Copied)) => (" · Copied", "success"),
                     (_, Some(BrowserUrlCopy::TerminalRequested)) => (" · OSC 52 sent", "dim"),
@@ -602,12 +617,18 @@ impl Dialog {
                     heading.spans.push(Span::themed(&binding, theme, "dim"));
                 }
                 if !feedback.is_empty() {
-                    let feedback = if heading.spans.is_empty() {
-                        feedback.trim_start_matches(" · ")
+                    if heading.spans.is_empty() {
+                        let mut feedback = Cow::Borrowed(feedback.trim_start_matches(" · "));
+                        if !copying && sign_in.copy_result == Some(BrowserUrlCopy::Failed) {
+                            let retry = format!("✗ {binding} retry");
+                            if text_width(&retry) <= width {
+                                feedback = Cow::Owned(retry);
+                            }
+                        }
+                        heading.spans.push(Span::themed(feedback.as_ref(), theme, role));
                     } else {
-                        feedback
-                    };
-                    heading.spans.push(Span::themed(feedback, theme, role));
+                        heading.spans.push(Span::themed(feedback, theme, role));
+                    }
                 }
             }
             let cancel = keys.hint("tui.select.cancel");

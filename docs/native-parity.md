@@ -6500,12 +6500,12 @@ requires the URL to match the callback origin, path, and state, with a
 single code or error parameter. Use `--device-code` to sign in from
 another device. The dialog uses the message-copy shortcut (Ctrl+X by
 default) to copy the complete authorization URL even when it does not fit
-on screen. Copy runs in the background. On Unix over SSH, pi-rs tries the
-native clipboard first, then gives the terminal up to 250 ms to accept the
-OSC 52 request. When the terminal request is the only available route and
-the write succeeds, the dialog reports `OSC 52 sent`. Submitting the
-redirect cancels any pending URL copy and shows sign-in progress until
-the result arrives. Windows uses its native clipboard for the Radius URL.
+on screen. Native copy runs in the background with a five-second deadline.
+For remote terminals (including Windows), or when native copy fails, the
+TUI sends OSC 52 in its normal frame output while the dialog is active.
+The dialog reports `OSC 52 sent` when that is the only available route.
+Submitting the redirect or dismissing the dialog drops any copy work or
+terminal request still pending and prevents delayed terminal output.
 Escape cancels the TUI flow before credential saving begins.
 Once saving starts, the TUI waits for the actual result. `pi logout radius`
 and `/logout radius` clear the gateway's saved credentials.
