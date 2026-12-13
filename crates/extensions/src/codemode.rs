@@ -4072,12 +4072,11 @@ mod tests {
                 legacy_fingerprint: Option<String>,
             ) -> ExtensionResult<CodeModeStart> {
                 let mut start = self.start.lock().unwrap();
-                if let Some(saved) = start.as_ref() {
-                    if saved.fingerprint != candidate.fingerprint
+                if start.as_ref().is_some_and(|saved| {
+                    saved.fingerprint != candidate.fingerprint
                         && legacy_fingerprint.as_deref() != Some(saved.fingerprint.as_str())
-                    {
-                        return Err("Code Mode cannot resume a different script or VM".into());
-                    }
+                }) {
+                    return Err("Code Mode cannot resume a different script or VM".into());
                 }
                 Ok(start.get_or_insert(candidate).clone())
             }
