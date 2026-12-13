@@ -125,7 +125,10 @@ pub(super) fn picker(session: &Session, filter: TreeFilter) -> Picker {
                     String::new(),
                 ),
             ),
-            Event::CacheWarm { .. } | Event::SourceEntry { .. } | Event::ModelFinished { .. } => (
+            Event::UsageRecorded { .. }
+            | Event::CacheWarm { .. }
+            | Event::SourceEntry { .. }
+            | Event::ModelFinished { .. } => (
                 TreeEntryKind::Hidden,
                 tree_description("", "dim", String::new()),
             ),

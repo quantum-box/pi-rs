@@ -10,6 +10,7 @@ mod context_fingerprint;
 mod context_replay;
 mod extension;
 mod extension_boundary;
+mod extension_user_input;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod host_auth;
 mod journal;
@@ -39,6 +40,7 @@ mod tool_transcript;
 mod types;
 mod ui;
 mod ui_prompt;
+mod virtual_model;
 
 pub use agent::*;
 pub use autocomplete::*;
@@ -52,6 +54,9 @@ pub use extension_boundary::{
     AgentActivityOutcome, AgentBeforeSettle, BoundaryContext, BoundaryDecision, BoundaryDraft,
     TurnEndBoundary,
 };
+pub use extension_user_input::{
+    ExtensionCommandSubmission, ExtensionUserMessage, UserMessageDelivery,
+};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use host_auth::*;
 pub use journal::*;
@@ -63,6 +68,7 @@ pub use lifecycle::{
     notify_filtered_with_ui as notify_extension_lifecycle_filtered_with_ui,
     notify_in_session as notify_extension_lifecycle_in_session, notify_session_start_with_entries,
     notify_with_outcome as notify_extension_lifecycle_with_outcome,
+    notify_with_usage as notify_extension_lifecycle_with_usage,
 };
 pub use live_model::{LiveModelControl, LiveModelSelection, observed_request_thinking};
 pub use mcp_registration::{
@@ -85,6 +91,8 @@ pub use provider_retry::ProviderRetry;
 pub use resource::Resource;
 pub use retry::*;
 pub use sdk::*;
+#[doc(hidden)]
+pub use statistics::{BilledUsage, add_reported_cost};
 pub use statistics::{ContextUsage, SessionStats, TokenTotals};
 pub use strict_tool_schema::{
     EffectiveToolDeclaration, EffectiveToolSampling, STRICT_TOOL_NORMALIZATION_VERSION,
@@ -106,3 +114,7 @@ pub use tool_transcript::{
 pub use types::*;
 pub use ui::*;
 pub use ui_prompt::{UiPromptKind, UiPromptReason};
+pub use virtual_model::{
+    FailedModelRoute, ModelRoute, ModelRouteReason, ModelRouteRequest, ModelRouteTarget,
+    VirtualModel, VirtualModelInfo, VirtualModelRouter,
+};

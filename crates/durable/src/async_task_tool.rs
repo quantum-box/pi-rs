@@ -44,6 +44,80 @@ pub fn register_conversation_replay_safe_durable_tool(
     )
 }
 
+/// A replay-safe ordinary tool registered with conversation document state.
+/// Register `tool()` with the Harness and use `address()` to observe the
+/// committed state separately from the model-facing tool result.
+pub struct StatefulToolRegistration {
+    tool: Arc<crate::task_tool::TaskTool>,
+    kind: String,
+}
+
+impl StatefulToolRegistration {
+    pub fn tool(&self) -> &Arc<crate::task_tool::TaskTool> {
+        &self.tool
+    }
+
+    pub fn address(&self, conversation: uuid::Uuid) -> crate::document::Address {
+        state_address(conversation, &self.kind)
+    }
+}
+
+fn state_address(conversation: uuid::Uuid, kind: &str) -> crate::document::Address {
+    crate::document::Address {
+        scope: conversation.to_string(),
+        name: "tool-extension-state.v1".into(),
+        key: kind.into(),
+    }
+}
+
+/// Register an ordinary Tool whose `invoke_transaction` reads and replaces
+/// its own serialized `ExtensionState`. The state is a conversation document,
+/// copied at the fork boundary by default. Its key binds the tool definition,
+/// including the implementation, version, children and timeout. Changing one
+/// starts a new state. Keep implementation IDs stable and non-secret.
+///
+/// Only use this with replay-safe tools and without selected hooks. A document
+/// conflict can repeat the invocation. Progress and immediate child admission
+/// have their own commits. A replacement of at most 64 KiB commits with the
+/// task result. Pending and unknown outcomes cannot publish a replacement.
+pub fn register_conversation_replay_safe_tool_with_state(
+    registry: &mut crate::task_scheduler::Registry,
+    tool: Arc<dyn Tool>,
+    implementation: &str,
+    version: u32,
+    children: Vec<Arc<crate::task_tool::TaskTool>>,
+    child_timeout: std::time::Duration,
+    _authorization: ReplaySafeAuthorization,
+) -> Result<StatefulToolRegistration, String> {
+    let tool = replay_safe::register_conversation_candidate(
+        registry,
+        ConversationTool::Stateful(Arc::new(CheckpointableTool {
+            tool,
+            child_timeout: Some(child_timeout),
+            foreground: None,
+        })),
+        implementation,
+        version,
+        children,
+        None,
+        true,
+        None,
+    )?;
+    let kind = tool.identity().ok_or("missing stateful registration")?.kind;
+    Ok(StatefulToolRegistration { tool, kind })
+}
+
+enum ConversationTool {
+    Checkpointable(Arc<dyn DurableAsyncTool>),
+    Stateful(Arc<CheckpointableTool>),
+}
+
+impl From<Arc<dyn DurableAsyncTool>> for ConversationTool {
+    fn from(tool: Arc<dyn DurableAsyncTool>) -> Self {
+        Self::Checkpointable(tool)
+    }
+}
+
 /// Register a conversation-owned non-replayable checkpointable tool without
 /// hooks. Interrupted execution requires reconciliation; only a committed
 /// park authorizes a later wake. All children must use matching conversation
@@ -1299,6 +1373,26 @@ impl DurableAsyncTool for CheckpointableTool {
         _resume: DurableToolResume,
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
+        let reply = self
+            .run_ordinary(arguments, context, host, OrdinaryInvocation::Plain)
+            .await?;
+        Ok(DurableToolStep::Complete(reply.outcome))
+    }
+}
+
+enum OrdinaryInvocation<'a> {
+    Plain,
+    Transaction(Option<&'a pi_rs_core::ExtensionState>),
+}
+
+impl CheckpointableTool {
+    async fn run_ordinary(
+        &self,
+        arguments: serde_json::Value,
+        context: pi_rs_core::ToolContext,
+        host: &dyn DurableTaskHost,
+        invocation: OrdinaryInvocation<'_>,
+    ) -> Result<pi_rs_core::ToolReply, String> {
         use futures_util::{StreamExt, stream::FuturesUnordered};
 
         let (requests, mut incoming) = tokio::sync::mpsc::channel(1);
@@ -1312,17 +1406,26 @@ impl DurableAsyncTool for CheckpointableTool {
             }
             tools.push(ForegroundSubagent::spec());
         }
-        let invocation = self.tool.invoke_with_host(
-            arguments,
-            context,
-            None,
-            Arc::new(CheckpointableToolHost {
-                requests,
-                tools,
-                has_foreground_subagent,
-                next_call: std::sync::atomic::AtomicUsize::new(0),
-            }),
-        );
+        let ordinary_host = Arc::new(CheckpointableToolHost {
+            requests,
+            tools,
+            has_foreground_subagent,
+            next_call: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let invocation = async {
+            match invocation {
+                OrdinaryInvocation::Plain => self
+                    .tool
+                    .invoke_with_host(arguments, context, None, ordinary_host)
+                    .await
+                    .into(),
+                OrdinaryInvocation::Transaction(state) => {
+                    self.tool
+                        .invoke_transaction(arguments, context, state, ordinary_host)
+                        .await
+                }
+            }
+        };
         tokio::pin!(invocation);
         let mut calls = FuturesUnordered::new();
         let mut requests_open = true;
@@ -1370,7 +1473,7 @@ impl DurableAsyncTool for CheckpointableTool {
                 },
             }
         };
-        Ok(DurableToolStep::Complete(outcome))
+        Ok(outcome)
     }
 }
 
