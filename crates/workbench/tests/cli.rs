@@ -10666,6 +10666,136 @@ fn model_listing_uses_proxy_before_a_model_request() {
 }
 
 #[test]
+fn model_listings_do_not_refresh_expired_sign_ins() {
+    let root = tempfile::tempdir().unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let auth = root.path().join("auth.json");
+    let saved = json!({
+        "anthropic": {
+            "type": "oauth", "access": "sk-ant-oat-access", "refresh": "refresh", "expires": 0
+        },
+        "radius": {
+            "type": "oauth", "gateway": "https://radius.pi.dev/",
+            "access": "old-token", "refresh": "fixture-refresh", "expires": 0
+        }
+    })
+    .to_string();
+    std::fs::write(&auth, &saved).unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"httpProxy": format!("http://{proxy_addr}")}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"ollama":{"baseUrl":"http://127.0.0.1:1/v1"}}}).to_string(),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        handle_proxy_requests(proxy, |mut socket, mut reader, first| {
+            if first == "GET /done HTTP/1.1\r\n" {
+                return Some(std::mem::take(&mut requests));
+            }
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            requests.push(first);
+            // Reject every request without opening a tunnel to the destination.
+            socket
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            None
+        })
+    });
+
+    let command = || {
+        let mut command = isolated_cli_command(root.path());
+        command.args(["--no-session", "--no-trust", "--no-mcp", "--no-extensions"]);
+        command
+    };
+    let anthropic = command()
+        .args(["--provider", "anthropic", "--list-models=claude-opus-4-6"])
+        .output()
+        .unwrap();
+    let radius = command()
+        .args(["--provider", "radius", "--list-models=balanced"])
+        .output()
+        .unwrap();
+    let unscoped = command().args(["--list-models"]).output().unwrap();
+    let mut child = command()
+        .args([
+            "--mode",
+            "rpc",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-active",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"id\":\"models\",\"type\":\"get_available_models\"}\n")
+        .unwrap();
+    let rpc = child.wait_with_output().unwrap();
+
+    TcpStream::connect(proxy_addr)
+        .unwrap()
+        .write_all(b"GET /done HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert!(
+        requests.iter().all(|request| {
+            request.starts_with("CONNECT 127.0.0.1:1 ")
+                || request.starts_with("GET http://127.0.0.1:1/")
+        }),
+        "unexpected account request: {requests:?}"
+    );
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), saved);
+    for (output, models) in [
+        (anthropic, &["claude-opus-4-6"][..]),
+        (radius, &["balanced"][..]),
+        (unscoped, &["claude-opus-4-6", "balanced"][..]),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for &model in models {
+            assert!(stdout.contains(model), "missing fixture model {model}");
+        }
+    }
+    assert!(rpc.status.success(), "{rpc:?}");
+    let response = BufReader::new(rpc.stdout.as_slice())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .find(|response| response["id"] == "models")
+        .unwrap();
+    assert_eq!(response["success"], true, "{response}");
+    let models = response["data"]["models"].as_array().unwrap();
+    for (provider, id) in [("anthropic", "claude-opus-4-6"), ("radius", "balanced")] {
+        assert!(
+            models
+                .iter()
+                .any(|model| model["provider"] == provider && model["id"] == id),
+            "{provider}/{id} missing from RPC model list"
+        );
+    }
+}
+
+#[test]
 fn radius_auth_refresh_uses_proxy_from_settings() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
