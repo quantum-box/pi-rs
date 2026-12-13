@@ -642,7 +642,17 @@ impl Dialog {
                 let confirm = keys.hint("tui.select.confirm");
                 let full = format!("{confirm} send · {cancel} cancel");
                 if text_width(&full) > width && confirm == "Enter" {
-                    Cow::Owned(format!("↵ send · {cancel} cancel"))
+                    let compact = format!("↵ send · {cancel} cancel");
+                    if text_width(&compact) <= width {
+                        Cow::Owned(compact)
+                    } else {
+                        let short = format!("↵ send  {cancel} cancel");
+                        if text_width(&short) <= width {
+                            Cow::Owned(short)
+                        } else {
+                            Cow::Owned(format!("↵ · {cancel} cancel"))
+                        }
+                    }
                 } else {
                     Cow::Owned(full)
                 }

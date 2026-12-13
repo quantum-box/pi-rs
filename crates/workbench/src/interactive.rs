@@ -16450,6 +16450,7 @@ exit {exit}
         for (binding, width, label) in [
             ("ctrl+shift+x", 20, "✗ Ctrl+Shift+X retry"),
             ("ctrl+shift+x", 24, "✗ Ctrl+Shift+X retry"),
+            ("ctrl+shift+delete", 17, "Copy failed"),
             ("ctrl+shift+delete", 18, "Copy failed"),
             ("ctrl+shift+delete", 19, "✗ Ctrl+Shift+Delete"),
             ("ctrl+shift+delete", 20, "✗ Ctrl+Shift+Delete"),
@@ -16464,7 +16465,13 @@ exit {exit}
             }
             let frame = String::from_utf8(frame).unwrap();
             assert!(frame.contains(label), "{binding} at {width}: {frame:?}");
-            assert!(frame.contains("Esc cancel"));
+            let guide = match width {
+                17 => "↵ · Esc cancel",
+                18 => "↵ send  Esc cancel",
+                19 | 20 => "↵ send · Esc cancel",
+                _ => "Enter send · Esc cancel",
+            };
+            assert!(frame.contains(guide), "{binding} at {width}: {frame:?}");
         }
     }
 
