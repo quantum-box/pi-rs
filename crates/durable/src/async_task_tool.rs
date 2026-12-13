@@ -1084,6 +1084,17 @@ pub trait DurableTaskHost: Send + Sync {
         Err("immediate checkpointable child admission is unavailable".into())
     }
 
+    fn supports_code_mode_start(&self) -> bool {
+        false
+    }
+
+    async fn code_mode_start(
+        &self,
+        _candidate: pi_rs_core::CodeModeStart,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        Err("durable Code Mode startup is unavailable".into())
+    }
+
     /// Read the Code Mode journal under this replay-safe execution reservation.
     async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
         Err("durable Code Mode journal is unavailable".into())
@@ -1267,6 +1278,10 @@ struct CheckpointableTool {
 }
 
 enum ToolHostRequest {
+    CodeModeStart(
+        Box<pi_rs_core::CodeModeStart>,
+        tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
+    ),
     Progress(
         DurableToolProgress,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<()>>,
@@ -1286,6 +1301,7 @@ struct CheckpointableToolHost {
     requests: tokio::sync::mpsc::Sender<ToolHostRequest>,
     tools: Vec<ToolSpec>,
     has_foreground_subagent: bool,
+    code_mode_start: bool,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1320,6 +1336,22 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.requests
             .send(ToolHostRequest::Progress(progress, reply))
+            .await
+            .map_err(|_| "durable tool invocation ended")?;
+        result.await.map_err(|_| "durable tool invocation ended")?
+    }
+
+    fn supports_code_mode_start(&self) -> bool {
+        self.code_mode_start
+    }
+
+    async fn code_mode_start(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.requests
+            .send(ToolHostRequest::CodeModeStart(Box::new(candidate), reply))
             .await
             .map_err(|_| "durable tool invocation ended")?;
         result.await.map_err(|_| "durable tool invocation ended")?
@@ -1490,6 +1522,7 @@ impl CheckpointableTool {
             requests,
             tools,
             has_foreground_subagent,
+            code_mode_start: host.supports_code_mode_start(),
             next_call: std::sync::atomic::AtomicUsize::new(0),
         });
         let invocation = async {
@@ -1515,6 +1548,11 @@ impl CheckpointableTool {
                 outcome = &mut invocation => break outcome,
                 _ = calls.next(), if !calls.is_empty() => {}
                 request = incoming.recv(), if requests_open && calls.len() < 16 => match request {
+                    Some(ToolHostRequest::CodeModeStart(candidate, reply)) => {
+                        if !reply.is_closed() {
+                            let _ = reply.send(host.code_mode_start(*candidate).await);
+                        }
+                    }
                     Some(ToolHostRequest::Progress(partial, reply)) => {
                         let _ = reply.send(host.report_progress(partial).await);
                     }
@@ -3088,6 +3126,7 @@ mod tests {
                 parameters: json!({}),
             }],
             has_foreground_subagent: false,
+            code_mode_start: false,
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();

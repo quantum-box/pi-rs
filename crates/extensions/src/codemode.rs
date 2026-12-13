@@ -6,12 +6,13 @@ use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use pi_rs_core::{
-    Extension, ExtensionResult, ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint,
-    ToolContext, ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
+    CodeModeStart, Extension, ExtensionResult, ExtensionState, Outcome, RequestPurpose, Tool,
+    ToolConstraint, ToolContext, ToolGrammarVariants, ToolHost, ToolReply, ToolSpec,
+    json_syntax_diagnostic,
 };
 use rquickjs::{
     AsyncContext, AsyncRuntime, Promise,
@@ -19,10 +20,15 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::tool_search::{SearchDocument, rank};
 
 const ID: &str = "codemode";
+// Bump when the native Rust VM protocol or global host calling convention changes.
+const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
+const BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
+const REPLAY_CLOCK: &str = include_str!("codemode-replay-clock.js");
 const SOURCE_GRAMMAR: &str = r#"
 start: options_source | plain_source
 options_source: OPTIONS_LINE NEWLINE SOURCE
@@ -503,6 +509,14 @@ impl Tool for ScriptTool {
         host_timeout: Option<Duration>,
     ) -> ToolReply {
         let started = Instant::now();
+        let replay_started = match host
+            .supports_code_mode_start()
+            .then(wall_time_millis)
+            .transpose()
+        {
+            Ok(started) => started,
+            Err(error) => return Outcome::Failed(error).into(),
+        };
         let Some(code) = arguments["code"].as_str() else {
             return Outcome::Failed("code must be a string".into()).into();
         };
@@ -510,20 +524,43 @@ impl Tool for ScriptTool {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let (options, source) = match options(code, maximum) {
+        let (mut options, source) = match options(code, maximum) {
             Ok(value) => value,
             Err(error) => return Outcome::Failed(error).into(),
         };
         if previous.is_some_and(|state| state.version != 1 || !state.data.is_object()) {
             return Outcome::Failed("invalid codemode store state".into()).into();
         }
-        let deadline = match options
-            .timeout
-            .map(|timeout| ScriptDeadline::new(started, timeout))
-            .transpose()
-        {
-            Ok(deadline) => deadline,
-            Err(error) => return Outcome::Failed(error).into(),
+        let store = previous
+            .map(|state| state.data.clone())
+            .unwrap_or_else(|| json!({}));
+        let (input, deadline) = if let Some(replay_started) = replay_started {
+            let restored = restore_script_start(
+                code,
+                &options,
+                &context,
+                host.as_ref(),
+                store,
+                replay_started,
+            )
+            .await;
+            let (restored, deadline) = match restored {
+                Ok(restored) => restored,
+                Err(error) => return Outcome::Failed(error).into(),
+            };
+            options.max_output_tokens = restored.max_output_tokens;
+            options.timeout = restored.timeout_millis.map(Duration::from_millis);
+            (ScriptInput::Durable(Box::new(restored)), deadline)
+        } else {
+            let deadline = match options
+                .timeout
+                .map(|timeout| ScriptDeadline::new(started, timeout))
+                .transpose()
+            {
+                Ok(deadline) => deadline,
+                Err(error) => return Outcome::Failed(error).into(),
+            };
+            (ScriptInput::Live(store), deadline)
         };
         static WORKERS: OnceLock<Arc<WorkerPool>> = OnceLock::new();
         let workers = WORKERS.get_or_init(|| WorkerPool::new(worker_limit));
@@ -557,9 +594,6 @@ impl Tool for ScriptTool {
                 return error.reply(started.elapsed(), options.timeout, (workers.limit)());
             }
         };
-        let store = previous
-            .map(|state| state.data.clone())
-            .unwrap_or_else(|| json!({}));
         let sink = Arc::new(Mutex::new(Output::default()));
         let worker_sink = sink.clone();
         let worker_cancel = context.cancellation.child_token();
@@ -596,7 +630,7 @@ impl Tool for ScriptTool {
                 let cancellation = worker_context.cancellation.clone();
                 let result = evaluate(
                     &source,
-                    store,
+                    input,
                     host.clone(),
                     worker_context,
                     deadline,
@@ -841,6 +875,18 @@ impl ScriptDeadline {
         Ok(Self { at, timeout })
     }
 
+    fn from_start(start: &CodeModeStart, now_millis: i64) -> Result<Option<Self>, String> {
+        let Some(deadline) = start.deadline_millis()? else {
+            return Ok(None);
+        };
+        let timeout = Duration::from_millis(start.timeout_millis.ok_or("Invalid script deadline")?);
+        let remaining = deadline.saturating_sub(now_millis).max(0) as u64;
+        let at = Instant::now()
+            .checked_add(Duration::from_millis(remaining))
+            .ok_or("Invalid script deadline")?;
+        Ok(Some(Self { at, timeout }))
+    }
+
     fn elapsed(self) -> bool {
         Instant::now() >= self.at
     }
@@ -853,9 +899,91 @@ impl ScriptDeadline {
     }
 }
 
+fn wall_time_millis() -> Result<i64, String> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Invalid Code Mode wall clock")?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| "Invalid Code Mode wall clock".into())
+}
+
+fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
+    host.tools()
+        .into_iter()
+        .filter(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "codemode" | "tool_search" | MODEL_OPERATION
+            )
+        })
+        .collect()
+}
+
+async fn restore_script_start(
+    code: &str,
+    options: &Options,
+    context: &ToolContext,
+    host: &dyn ToolHost,
+    store: Value,
+    started_at_millis: i64,
+) -> Result<(CodeModeStart, Option<ScriptDeadline>), String> {
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(REPLAY_VM_PROTOCOL);
+    for source in [BOOTSTRAP, REPLAY_CLOCK] {
+        let normalized = source.replace("\r\n", "\n");
+        fingerprint.update((normalized.len() as u64).to_le_bytes());
+        fingerprint.update(normalized);
+    }
+    fingerprint.update(code);
+    let fingerprint = format!("{:x}", fingerprint.finalize());
+    let random_seed = u32::from_be_bytes(context.operation_id.as_bytes()[..4].try_into().unwrap());
+    let timeout_millis = options
+        .timeout
+        .map(|timeout| {
+            u64::try_from(timeout.as_millis().max(1)).map_err(|_| "Invalid script deadline")
+        })
+        .transpose()?;
+    let candidate = CodeModeStart {
+        fingerprint: fingerprint.clone(),
+        started_at_millis,
+        random_seed,
+        timeout_millis,
+        max_output_tokens: options.max_output_tokens,
+        tools: visible_script_tools(host),
+        output_schemas: host
+            .script_output_schemas()
+            .into_iter()
+            .map(|(name, schema)| (name, (*schema).clone()))
+            .collect(),
+        store,
+    };
+    let saved = tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err("Script cancelled during Code Mode startup".into()),
+        start = host.code_mode_start(candidate) => start?,
+    };
+    if saved.fingerprint != fingerprint {
+        return Err("Code Mode cannot resume a different script or VM".into());
+    }
+    let deadline = ScriptDeadline::from_start(&saved, wall_time_millis()?)?;
+    if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
+        return Err(deadline.error());
+    }
+    Ok((saved, deadline))
+}
+
+enum ScriptInput {
+    Live(Value),
+    Durable(Box<CodeModeStart>),
+}
+
+struct ScriptEnvironment {
+    store: Value,
+    output_schemas: BTreeMap<String, Arc<Value>>,
+}
+
 async fn evaluate(
     source: &str,
-    store: Value,
+    input: ScriptInput,
     host: Arc<dyn ToolHost>,
     context: ToolContext,
     deadline: Option<ScriptDeadline>,
@@ -880,15 +1008,31 @@ async fn evaluate(
     let javascript = AsyncContext::full(&runtime)
         .await
         .map_err(|error| error.to_string())?;
-    let documents: Arc<Vec<_>> = Arc::new(
-        host.tools()
+    let (tools, environment, clock) = match input {
+        ScriptInput::Live(store) => (
+            visible_script_tools(host.as_ref()),
+            ScriptEnvironment {
+                store,
+                output_schemas: host.script_output_schemas(),
+            },
+            None,
+        ),
+        ScriptInput::Durable(start) => (
+            start.tools,
+            ScriptEnvironment {
+                store: start.store,
+                output_schemas: start
+                    .output_schemas
+                    .into_iter()
+                    .map(|(name, schema)| (name, Arc::new(schema)))
+                    .collect(),
+            },
+            Some((start.started_at_millis, start.random_seed)),
+        ),
+    };
+    let documents = Arc::new(
+        tools
             .into_iter()
-            .filter(|tool| {
-                !matches!(
-                    tool.name.as_str(),
-                    "codemode" | "tool_search" | MODEL_OPERATION
-                )
-            })
             .map(|tool| SearchDocument {
                 namespace: tool_namespace(&tool.name),
                 tool,
@@ -902,11 +1046,17 @@ async fn evaluate(
         .map(|progress| (progress.clone(), host.clone()));
     let operation = javascript.async_with(async move |ctx| {
         let result: rquickjs::Result<String> = async {
+            if let Some((started_at, seed)) = clock {
+                ctx.globals()
+                    .set("__piReplayStartedAt", started_at as f64)?;
+                ctx.globals().set("__piReplaySeed", seed)?;
+                ctx.eval::<(), _>(REPLAY_CLOCK)?;
+            }
             install_globals(
                 &ctx,
                 documents,
                 host,
-                store,
+                environment,
                 sink,
                 output_cancellation,
                 progress,
@@ -989,12 +1139,16 @@ fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
     documents: Arc<Vec<SearchDocument>>,
     host: Arc<dyn ToolHost>,
-    store: Value,
+    environment: ScriptEnvironment,
     sink: Arc<Mutex<Output>>,
     cancellation: pi_rs_core::CancellationToken,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
 ) -> rquickjs::Result<()> {
-    let output_schemas = Arc::new(host.script_output_schemas());
+    let ScriptEnvironment {
+        store,
+        output_schemas,
+    } = environment;
+    let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
     let catalogue: Vec<_> = documents
         .iter()
@@ -1223,7 +1377,7 @@ fn install_globals(
             }
         }),
     )?;
-    ctx.eval::<(), _>(include_str!("codemode-bootstrap.js"))?;
+    ctx.eval::<(), _>(BOOTSTRAP)?;
     Ok(())
 }
 fn nested_tool_value(name: &str, outcome: Outcome) -> Value {
@@ -3413,6 +3567,143 @@ mod tests {
                 ),
             )
     }
+    #[tokio::test]
+    async fn codemode_quickjs_restores_startup_inputs_and_original_deadline() {
+        #[derive(Default)]
+        struct ReplayHost {
+            saved: Mutex<Option<CodeModeStart>>,
+            stalled: std::sync::atomic::AtomicBool,
+            waiting: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl ToolHost for ReplayHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                let name = if self.saved.lock().unwrap().is_some() {
+                    "replacement"
+                } else {
+                    "first"
+                };
+                vec![ToolSpec {
+                    name: name.into(),
+                    description: name.into(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+            async fn code_mode_start(
+                &self,
+                mut candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.waiting.notify_one();
+                    return std::future::pending().await;
+                }
+                let mut saved = self.saved.lock().unwrap();
+                if let Some(saved) = saved.as_ref() {
+                    return Ok(saved.clone());
+                }
+                candidate.started_at_millis = 1234;
+                *saved = Some(candidate.clone());
+                Ok(candidate)
+            }
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("the fixture only reads declarations")
+            }
+        }
+
+        let script = ScriptTool { timeout: None };
+        let host = Arc::new(ReplayHost::default());
+        let code = r#"store("observation", {
+            clock: Date.now(), constructed: new Date().getTime(),
+            dateFunctionMatches: Date() === new Date(1234).toString(),
+            iso: new Date(0).toISOString(),
+            random: [Math.random(), Math.random()],
+            catalog: ALL_TOOLS.map(tool => tool.name), original: load("input")
+        });"#;
+        async fn execute(
+            script: &ScriptTool,
+            host: Arc<dyn ToolHost>,
+            code: &str,
+            id: u8,
+            previous: &ExtensionState,
+        ) -> ToolReply {
+            let context = ToolContext {
+                operation_id: format!("0000000{id}-0000-0000-0000-000000000001")
+                    .parse()
+                    .unwrap(),
+                cancellation: Default::default(),
+            };
+            script
+                .invoke_transaction(json!({"code":code}), context, Some(previous), host)
+                .await
+        }
+        let original = ExtensionState {
+            version: 1,
+            data: json!({"input":"initial"}),
+        };
+        let changed = ExtensionState {
+            version: 1,
+            data: json!({"input":"replacement"}),
+        };
+        let first = execute(&script, host.clone(), code, 1, &original)
+            .await
+            .state
+            .unwrap()
+            .data;
+        let replay = execute(&script, host.clone(), code, 2, &changed)
+            .await
+            .state
+            .unwrap()
+            .data;
+        assert_eq!(first, replay);
+        let observation = &replay["observation"];
+        assert_eq!(observation["clock"], 1234);
+        assert_eq!(observation["constructed"], 1234);
+        assert_eq!(observation["dateFunctionMatches"], true);
+        assert_eq!(observation["iso"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(observation["catalog"], json!(["first"]));
+        assert_eq!(observation["original"], "initial");
+        assert_ne!(observation["random"][0], observation["random"][1]);
+
+        let changed_script = execute(&script, host.clone(), "text('different')", 3, &changed).await;
+        assert!(
+            matches!(changed_script.outcome, Outcome::Failed(message) if message.contains("different script or VM"))
+        );
+        host.saved.lock().unwrap().as_mut().unwrap().timeout_millis = Some(50);
+        let expired = execute(&script, host.clone(), code, 4, &changed).await;
+        assert!(
+            matches!(expired.outcome, Outcome::Failed(message) if message.contains("after 50 ms"))
+        );
+        assert!(expired.state.is_none());
+
+        host.stalled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let token = pi_rs_core::CancellationToken::new();
+        let blocked = script.invoke_transaction(
+            json!({"code":code}),
+            ToolContext {
+                operation_id: "00000005-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: token.clone(),
+            },
+            Some(&changed),
+            host.clone(),
+        );
+        tokio::pin!(blocked);
+        tokio::select! {
+            _ = host.waiting.notified() => {},
+            reply = &mut blocked => panic!("startup returned early: {:?}", reply.outcome),
+        }
+        token.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .unwrap();
+        assert!(
+            matches!(cancelled.outcome, Outcome::Failed(message) if message.contains("cancelled during Code Mode startup"))
+        );
+    }
+
     #[test]
     fn codemode_declares_the_raw_source_grammar_for_compatible_providers() {
         let mut registry = pi_rs_core::Registry::default();
@@ -4104,7 +4395,7 @@ mod tests {
                 Duration::from_secs(15),
                 evaluate(
                     &code,
-                    json!({}),
+                    ScriptInput::Live(json!({})),
                     Arc::new(CountingHost(calls.clone())),
                     ToolContext {
                         operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -4240,7 +4531,7 @@ mod tests {
             let sink = Arc::new(Mutex::new(Output::default()));
             let mut script = std::pin::pin!(evaluate(
                 "text('hello')",
-                json!({}),
+                ScriptInput::Live(json!({})),
                 host.clone(),
                 ToolContext {
                     operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5050,7 +5341,7 @@ mod tests {
             }));
             let result = evaluate(
                 code,
-                json!({}),
+                ScriptInput::Live(json!({})),
                 Arc::new(Host),
                 ToolContext {
                     operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5077,7 +5368,7 @@ mod tests {
             format!("image({{type:'image', mimeType:'image/png', data:'{data}', extra:'界😀'}})");
         let result = evaluate(
             &code,
-            json!({}),
+            ScriptInput::Live(json!({})),
             Arc::new(Host),
             ToolContext {
                 operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5102,7 +5393,7 @@ mod tests {
         let sink = Arc::new(Mutex::new(Output::default()));
         let result = evaluate(
             "text('界'.repeat(16 * 1024 * 1024))",
-            json!({}),
+            ScriptInput::Live(json!({})),
             Arc::new(Host),
             ToolContext {
                 operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),

@@ -6,6 +6,43 @@ use std::{collections::HashSet, num::NonZeroU32};
 
 pub(crate) const KEY: &str = "delivery";
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+pub(crate) const START_KEY: &str = "start";
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct StartDocument {
+    pub start: Option<pi_rs_core::CodeModeStart>,
+}
+
+pub(crate) fn start_definition() -> TaskDocument<StartDocument> {
+    TaskDocument {
+        kind: "codemode.run".into(),
+        version: NonZeroU32::MIN,
+        initial: StartDocument::default(),
+    }
+}
+
+pub(crate) fn validate_start(start: &pi_rs_core::CodeModeStart) -> Result<(), String> {
+    let mut tools = HashSet::new();
+    if start.fingerprint.is_empty()
+        || !(0..=8_640_000_000_000_000).contains(&start.started_at_millis)
+        || !start.store.is_object()
+        || start
+            .tools
+            .iter()
+            .any(|tool| tool.name.is_empty() || !tools.insert(&tool.name))
+    {
+        return Err("invalid Code Mode startup snapshot".into());
+    }
+    start.deadline_millis()?;
+    if serde_json::to_vec(start)
+        .map_err(|error| error.to_string())?
+        .len()
+        > durable_store::MAX_SCOPED_DOCUMENT_FRAME_BYTES
+    {
+        return Err("Code Mode startup exceeds 8 MiB".into());
+    }
+    Ok(())
+}
 
 pub(crate) fn definition() -> TaskDocument<CodeModeJournal> {
     TaskDocument {
@@ -249,6 +286,29 @@ mod tests {
             host: &dyn DurableTaskHost,
         ) -> Result<DurableToolStep, String> {
             let saved = host.code_mode_journal().await?;
+            let initial = pi_rs_core::CodeModeStart {
+                fingerprint: "first-script".into(),
+                started_at_millis: 450,
+                random_seed: 7,
+                timeout_millis: Some(150),
+                max_output_tokens: 100,
+                tools: vec![],
+                output_schemas: Default::default(),
+                store: json!({"initial":"store"}),
+            };
+            let mut candidate = initial.clone();
+            if saved.revision() != 0 {
+                candidate.started_at_millis = 800;
+                candidate.random_seed = 23;
+                candidate.timeout_millis = None;
+                candidate.store = json!({"changed":"store"});
+                let mut incompatible = candidate.clone();
+                incompatible.fingerprint = "different-vm".into();
+                assert!(host.code_mode_start(incompatible).await.is_err());
+            }
+            let start = host.code_mode_start(candidate).await?;
+            assert_eq!(start, initial);
+            assert_eq!(start.deadline_millis()?, Some(600));
             if let Some(checkpoint) = resume.checkpoint {
                 let call: AsyncTaskCall = serde_json::from_value(checkpoint).unwrap();
                 assert_eq!(resume.ended, [call.task_id()]);
@@ -375,6 +435,90 @@ mod tests {
         }
     }
 
+    struct StartupBridgeTool;
+
+    #[async_trait::async_trait]
+    impl Tool for StartupBridgeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "startup_bridge".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the ordinary tool must receive the checkpointable host")
+        }
+
+        async fn invoke_with_host(
+            &self,
+            _: Value,
+            _: ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            host: Arc<dyn pi_rs_core::ToolHost>,
+        ) -> Outcome {
+            assert!(host.supports_code_mode_start());
+            let start = pi_rs_core::CodeModeStart {
+                fingerprint: "bridge-script".into(),
+                started_at_millis: 100,
+                random_seed: 5,
+                timeout_millis: Some(25),
+                max_output_tokens: 100,
+                tools: host.tools(),
+                output_schemas: Default::default(),
+                store: json!({}),
+            };
+            let first = host.code_mode_start(start.clone()).await.unwrap();
+            let next = host
+                .code_mode_start(pi_rs_core::CodeModeStart {
+                    started_at_millis: 999,
+                    ..start
+                })
+                .await
+                .unwrap();
+            assert_eq!(next, first);
+            assert_eq!(next.deadline_millis().unwrap(), Some(125));
+            Outcome::Succeeded("bridged".into())
+        }
+    }
+
+    #[test]
+    fn code_mode_startup_uses_the_ordinary_checkpointable_host_bridge() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = StandaloneNoHooksHost::open(
+            directory.path().join("tasks.sqlite"),
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let root = host
+            .register_replay_safe_durable_tool(
+                crate::async_task_tool::checkpointable_tool(
+                    Arc::new(StartupBridgeTool),
+                    std::time::Duration::from_secs(1),
+                ),
+                "startup-bridge-v1",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let task = host.start_replay_safe_root(&root, json!({}), 4).unwrap();
+        let mut scheduler = host.into_scheduler_for_test();
+        for _ in 0..8 {
+            if !scheduler.tick(0).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            scheduler.get(task).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("bridged".into())).unwrap()
+            ),
+        );
+    }
+
     #[test]
     fn delivery_journal_survives_reopen_before_handler_settlement() {
         let directory = tempfile::tempdir().unwrap();
@@ -414,7 +558,18 @@ mod tests {
             &TaskState::Running
         );
         let address = definition().address(task, KEY);
+        let startup = start_definition().address(task, START_KEY);
         let owner = scheduler.owner();
+        let startup_doc = Documents::new(owner.store())
+            .get(&startup)
+            .unwrap()
+            .unwrap();
+        let startup_snapshot =
+            StartDocument::deserialize(Value::Object(startup_doc.value)).unwrap();
+        assert_eq!(
+            startup_snapshot.start.unwrap().deadline_millis().unwrap(),
+            Some(600)
+        );
         let document = Documents::new(owner.store())
             .get(&address)
             .unwrap()
@@ -439,6 +594,12 @@ mod tests {
             &TaskState::Succeeded(
                 serde_json::to_value(Outcome::Succeeded("recovered".into())).unwrap()
             ),
+        );
+        assert!(
+            Documents::new(scheduler.owner().store())
+                .get(&startup)
+                .unwrap()
+                .is_none()
         );
         assert!(
             Documents::new(scheduler.owner().store())

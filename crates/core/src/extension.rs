@@ -555,6 +555,33 @@ pub enum ToolExecution {
     ExternalJob,
 }
 
+/// Initial inputs to a Code Mode VM. A replay host returns the snapshot it
+/// committed for the first invocation of this operation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CodeModeStart {
+    pub fingerprint: String,
+    pub started_at_millis: i64,
+    pub random_seed: u32,
+    pub timeout_millis: Option<u64>,
+    pub max_output_tokens: usize,
+    pub tools: Vec<ToolSpec>,
+    pub output_schemas: BTreeMap<String, Value>,
+    pub store: Value,
+}
+
+impl CodeModeStart {
+    pub fn deadline_millis(&self) -> ExtensionResult<Option<i64>> {
+        self.timeout_millis
+            .map(|timeout| {
+                i64::try_from(timeout)
+                    .ok()
+                    .and_then(|timeout| self.started_at_millis.checked_add(timeout))
+                    .ok_or_else(|| "Invalid script deadline".into())
+            })
+            .transpose()
+    }
+}
+
 /// Mediates nested tool calls through the same journal and policies as model calls.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -572,6 +599,16 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+
+    /// Whether the host can restore the initial inputs of a replayable Code Mode invocation.
+    fn supports_code_mode_start(&self) -> bool {
+        false
+    }
+
+    async fn code_mode_start(&self, _candidate: CodeModeStart) -> ExtensionResult<CodeModeStart> {
+        Err("durable Code Mode startup is unavailable".into())
+    }
+
     /// Whether this callback can publish tools for its owning extension.
     fn supports_tool_registration(&self) -> bool {
         false

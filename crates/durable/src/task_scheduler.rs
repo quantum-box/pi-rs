@@ -8178,6 +8178,71 @@ impl AdmissionHandle<'_> {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn code_mode_start(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        candidate: &pi_rs_core::CodeModeStart,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        use crate::code_mode_journal::{START_KEY, start_definition, validate_start};
+        let task = &self.running.task;
+        if !task.replay_safe() || cancellation.is_cancelled() {
+            return Err("Code Mode startup requires a live replay-safe task".into());
+        }
+        let store = self.lease.attachment.owner.store();
+        let definition = start_definition();
+        for _ in 0..8 {
+            let mut docs = crate::document::TaskDocuments::new(store, task)
+                .map_err(|error| error.to_string())?;
+            let start = if let Some(existing) = docs
+                .defined_document(&definition, START_KEY)
+                .map_err(|error| error.to_string())?
+            {
+                let start = existing
+                    .value
+                    .start
+                    .ok_or("missing Code Mode startup snapshot")?;
+                if start.fingerprint != candidate.fingerprint {
+                    return Err("Code Mode cannot resume a different script or VM".into());
+                }
+                validate_start(&start)?;
+                start
+            } else {
+                validate_start(candidate)?;
+                docs.edit_defined_document(&definition, START_KEY, |document| {
+                    document.start = Some(candidate.clone());
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+                candidate.clone()
+            };
+            match self.commit_code_mode_documents(docs, cancellation) {
+                Ok(()) => return Ok(start),
+                Err(HookFenceError::Conflict) => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("Code Mode startup conflicted with concurrent changes".into())
+    }
+
+    fn commit_code_mode_documents(
+        &self,
+        docs: crate::document::TaskDocuments<'_>,
+        cancellation: &pi_rs_core::CancellationToken,
+    ) -> Result<(), HookFenceError> {
+        let mut transaction = crate::document::Transaction::new();
+        docs.stage_acquisitions(&mut transaction)
+            .map_err(|error| error.to_string())?;
+        let batch = docs.into_batch().map_err(|error| error.to_string())?;
+        self.replay_safe_durable_fence(
+            false,
+            true,
+            Some(cancellation),
+            CheckpointableFence::ScriptJournal(transaction.task_document_acquisitions()),
+            (&batch.checks, &batch.mutations),
+        )
+        .map(|_| ())
+    }
+
     pub(crate) fn code_mode_journal(
         &self,
         cancellation: &pi_rs_core::CancellationToken,
@@ -8220,18 +8285,8 @@ impl AdmissionHandle<'_> {
                 })
                 .map_err(|error| error.to_string())?;
             }
-            let mut transaction = crate::document::Transaction::new();
-            docs.stage_acquisitions(&mut transaction)
-                .map_err(|error| error.to_string())?;
-            let batch = docs.into_batch().map_err(|error| error.to_string())?;
-            match self.replay_safe_durable_fence(
-                false,
-                true,
-                Some(cancellation),
-                CheckpointableFence::ScriptJournal(transaction.task_document_acquisitions()),
-                (&batch.checks, &batch.mutations),
-            ) {
-                Ok(_) => return Ok(next),
+            match self.commit_code_mode_documents(docs, cancellation) {
+                Ok(()) => return Ok(next),
                 Err(HookFenceError::Conflict) => continue,
                 Err(error) => return Err(error.to_string()),
             }
