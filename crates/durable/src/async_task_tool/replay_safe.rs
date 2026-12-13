@@ -531,7 +531,7 @@ pub(crate) fn park_cancel_provenance_checks(
     if !task.replay_safe() {
         return super::unsafe_park_proof::cancel_checks(store, task, graph_version);
     }
-    if task.ended_children().is_some() {
+    if task.ended_children().is_some() || task.registry_wake().is_some() {
         return Err("park epoch was already woken".into());
     }
     let parked: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
@@ -1234,6 +1234,16 @@ impl DurableTaskHost for Host<'_, '_> {
         self.admission
             .admit_checkpointable_subagent(request, self.cancellation)
             .map_err(|error| error.to_string())
+    }
+
+    fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
+        self.admission
+            .registry_epoch()
+            .map_err(|error| error.to_string())
+    }
+
+    fn registry_wake(&self) -> Option<crate::task::RegistryWake> {
+        self.task.registry_wake()
     }
 
     fn child_tools(&self) -> Vec<ToolSpec> {
@@ -3641,7 +3651,10 @@ impl Handler for Executor {
                     Some(stored.arguments),
                 )
             }
-            "replay-safe-async-wait" if task.ended_children().is_some() => {
+            "replay-safe-async-wait"
+                if task.ended_children().is_some()
+                    || (self.replay_safe && task.registry_wake().is_some()) =>
+            {
                 let stored: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
                     .map_err(|_| "invalid durable checkpoint")?;
                 if !matches!(stored.version, 1 | 2)
@@ -3815,6 +3828,18 @@ impl Handler for Executor {
                 let condition = match wait {
                     DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
                     DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
+                    DurableWait::RegistryChange {
+                        observed,
+                        until_millis,
+                    } => {
+                        if !self.replay_safe {
+                            return Err("registry waits require a replay-safe tool".into());
+                        }
+                        WaitFor::RegistryChange {
+                            observed: *observed,
+                            until_millis: *until_millis,
+                        }
+                    }
                     #[cfg(test)]
                     DurableWait::Signal(_) => return Err("signal waits are unsupported".into()),
                 };

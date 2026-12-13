@@ -4337,6 +4337,15 @@ impl DetachedInvocation {
 }
 
 impl AdmissionHandle<'_> {
+    /// The registry publication visible to this invocation. Save it with a
+    /// registry wait and re-check availability after the wait wakes.
+    pub fn registry_epoch(&self) -> Result<Uuid, Error> {
+        self.definitions
+            .read()
+            .map(|definitions| definitions.registry_epoch)
+            .map_err(|_| Error::Poisoned)
+    }
+
     pub(crate) fn checkpointable_subagent_status(
         &self,
         child: &crate::owned_subagent::Admission,
@@ -9770,6 +9779,7 @@ impl DetachedInvocation {
 #[derive(Clone)]
 struct WakeDefinitions {
     registry: Registry,
+    registry_epoch: Uuid,
     failed_migrations: HashMap<Uuid, (Arc<()>, String)>,
     foreground_dispatch_parent: Option<Uuid>,
 }
@@ -9888,7 +9898,7 @@ impl WakeReader {
             .map_err(|_| Error::Poisoned)?
             .as_ref()
             .map(|value| value.load(std::sync::atomic::Ordering::SeqCst));
-        let ts = TaskStore::new(self.owner.store());
+        let ts = TaskStore::new(self.owner.store()).at_registry_epoch(definitions.registry_epoch);
         let tasks = ts.list()?;
         let mut result = WakeSnapshot {
             active: false,
@@ -9974,7 +9984,10 @@ impl WakeReader {
                 }
                 TaskState::Waiting(wait) => {
                     let deadline = match wait {
-                        WaitFor::DeadlineMillis(at) => Some(*at),
+                        WaitFor::DeadlineMillis(at)
+                        | WaitFor::RegistryChange {
+                            until_millis: at, ..
+                        } => Some(*at),
                         WaitFor::Sleep { until_millis, .. }
                         | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
                         _ => None,
@@ -10224,6 +10237,7 @@ pub struct Scheduler {
     failure_fence: Arc<Mutex<()>>,
     wake_reader: WakeReader,
     registry: Registry,
+    registry_epoch: Uuid,
     // Only normal dispatch of this foreground kind is limited. Abort and
     // settlement remain available across the whole store.
     foreground_dispatch_parent: Option<Uuid>,
@@ -13205,6 +13219,7 @@ impl Scheduler {
             .write()
             .map_err(|_| Error::Poisoned)?;
         view.registry = self.registry.clone();
+        view.registry_epoch = self.registry_epoch;
         view.failed_migrations.clone_from(&self.failed_migrations);
         Ok(())
     }
@@ -13494,12 +13509,14 @@ impl Scheduler {
             return Err(Error::UntrustedToolInheritance);
         }
         let live_invocations = Arc::new(Mutex::new(InvocationState::default()));
+        let registry_epoch = Uuid::new_v4();
         let wake_reader = WakeReader {
             owner: owner.clone(),
             live_invocations: live_invocations.clone(),
             extension_generation: Arc::new(std::sync::RwLock::new(None)),
             definitions: Arc::new(std::sync::RwLock::new(WakeDefinitions {
                 registry: registry.clone(),
+                registry_epoch,
                 failed_migrations: HashMap::new(),
                 foreground_dispatch_parent: None,
             })),
@@ -13510,6 +13527,7 @@ impl Scheduler {
             failure_fence: Arc::new(Mutex::new(())),
             wake_reader,
             registry,
+            registry_epoch,
             foreground_dispatch_parent: None,
             validator: None,
             cleanup_jobs: tokio::task::JoinSet::new(),
@@ -13798,6 +13816,7 @@ impl Scheduler {
                 .map_err(|_| Error::Registration)?;
         }
         self.registry = registry;
+        self.registry_epoch = Uuid::new_v4();
         self.publish_wake_definitions()?;
         self.activity.notify();
         self.reconcile()?;
@@ -17233,11 +17252,11 @@ impl Scheduler {
                         hook();
                     }
                 }
+                let tasks = self.ts().at_registry_epoch(self.registry_epoch);
                 let wake = if independent_only {
-                    self.ts()
-                        .poll_wait_with_graph_fence(&snapshot, now_millis, wake_graph_version)
+                    tasks.poll_wait_with_graph_fence(&snapshot, now_millis, wake_graph_version)
                 } else {
-                    self.ts().poll_wait(&snapshot, now_millis)
+                    tasks.poll_wait(&snapshot, now_millis)
                 };
                 match wake {
                     Ok(WakeResult::Woken { .. }) => progress = true,

@@ -497,6 +497,16 @@ tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
 child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
 are outside this Rust API.
 
+A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
+The wait stores the publication returned by `DurableTaskHost::registry_epoch`
+and an absolute deadline. A new registry publication or a scheduler reopen
+before the deadline lets the tool resolve its request again. The deadline also
+wakes the parked task. The scheduler preserves the wake reason through recovery
+and exposes it through `DurableTaskHost::registry_wake`. The wait releases the
+worker before the registry is replaced. A tool that parks again can carry the
+original deadline forward in its checkpoint. This scheduler primitive leaves upstream
+namespace resolution and Code Mode script replay as separate work.
+
 ### Parallel parked nested calls: compatibility boundary
 
 Compared with upstream pi at [`c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0`](https://github.com/earendil-works/pi/blob/c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0/packages/durable/README.md#tools-that-park), this is not just a concurrency restriction. Upstream starts or finds each nested call as a caller-owned tool task with `executeTool(..., { key, wait: false })`; the returned task ID can be used in a parent park with an `any` wait. A wake re-enters the parent with its checkpoint and ended task IDs. Explicit keys are required after a wake, and a parked parent retains its children across restart, including when the parent is replay-unsafe. Settlement or abort handles its remaining children; parking does not settle them. A normal awaited nested call instead keeps the parent invocation alive.
