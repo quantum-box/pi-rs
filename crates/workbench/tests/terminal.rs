@@ -5617,9 +5617,17 @@ if event['type'] == 'session_start':
 fn submitted_multi_component_extension_commands_reach_the_worker_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
         let (mut master, _process) = start_ui_extension_script(
             root.path(),
-            &["--tui-mode", mode],
+            &[
+                "--tui-mode",
+                mode,
+                "--session",
+                journal.to_str().unwrap(),
+                "--endpoint",
+                "http://127.0.0.1:9",
+            ],
             r#"#!/usr/bin/env python3
 import json, sys
 request = json.load(sys.stdin)
@@ -5652,48 +5660,67 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 &format!("Extension received {argument}"),
             );
         }
+
+        master
+            .write_all(b"\x1b[200~/ops/stauts check\x1b[201~\r")
+            .unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Unknown command. Use /help.",
+        );
+        assert!(
+            pi_rs::Session::snapshot(&journal)
+                .unwrap()
+                .records()
+                .iter()
+                .all(|record| !matches!(&record.event, pi_rs::Event::User { .. })),
+            "{mode} must not submit a misspelled command as a prompt"
+        );
     }
 }
 
 fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
-        let root = tempfile::tempdir().unwrap();
-        let journal = root.path().join("session.jsonl");
-        let (mut master, _process) = start_ui_extension(
-            root.path(),
-            &[
-                "--tui-mode",
-                mode,
-                "--session",
-                journal.to_str().unwrap(),
-                "--endpoint",
-                "http://127.0.0.1:9",
-            ],
-            "if event['type'] == 'session_start': notify('Padded path prompt ready')",
-            "",
-        );
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Padded path prompt ready");
-        let draft = "  /tmp/report.md  ";
-        write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
-        read_terminal_until(
-            &mut master,
-            Duration::from_secs(10),
-            &format!("{mode} committed padded path prompt"),
-            |_| {
-                pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
-                    let prompts: Vec<_> = session
-                        .records()
-                        .iter()
-                        .filter_map(|record| match &record.event {
-                            pi_rs::Event::User { content, .. } => Some(content.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    prompts == [draft]
-                })
-            },
-            String::new,
-        );
+        for draft in ["  /tmp/report.md  ", "\u{feff}\u{a0}/tmp/report.md  "] {
+            let root = tempfile::tempdir().unwrap();
+            let journal = root.path().join("session.jsonl");
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &[
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                    journal.to_str().unwrap(),
+                    "--endpoint",
+                    "http://127.0.0.1:9",
+                ],
+                "if event['type'] == 'session_start': notify('Padded path prompt ready')",
+                "",
+            );
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Padded path prompt ready");
+            write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
+            read_terminal_until(
+                &mut master,
+                Duration::from_secs(10),
+                &format!("{mode} committed padded path prompt"),
+                |_| {
+                    pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+                        let prompts: Vec<_> = session
+                            .records()
+                            .iter()
+                            .filter_map(|record| match &record.event {
+                                pi_rs::Event::User { content, .. } => Some(content.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        prompts == [draft]
+                    })
+                },
+                String::new,
+            );
+        }
     }
 }
 

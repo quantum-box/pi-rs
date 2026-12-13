@@ -9874,10 +9874,10 @@ pub(super) async fn run(
                                     if let Some(mut request) = view.pending_request.take() {
                                         let prompt = request["type"] == "prompt";
                                         if prompt {
-                                            // Nested slash names can be paths or extension
-                                            // commands. Probe with normalized text, but keep
-                                            // the original for a miss.
+                                            // Leading space can expose a nested command that
+                                            // previously went through the ordinary prompt path.
                                             if request["require_command"] == true
+                                                && input.starts_with(autocomplete::pi_whitespace)
                                                 && command_name
                                                     .strip_prefix('/')
                                                     .is_some_and(|name| name.contains('/'))
