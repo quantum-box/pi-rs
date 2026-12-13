@@ -1933,6 +1933,145 @@ fn list_models_accepts_pi_models_json_comments_and_trailing_commas() {
 }
 
 #[test]
+fn google_ai_ultra_cli_catalog_and_auth_stay_on_the_dedicated_route() {
+    let root = tempfile::tempdir().unwrap();
+    let auth = root.path().join("auth.json");
+    let command = |client: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .env_remove("PI_GOOGLE_AI_ULTRA_CLIENT_ID")
+            .env_remove("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET")
+            .env_remove("PI_RS_MODEL_TOKEN")
+            .env("GEMINI_API_KEY", "unrelated-api-key")
+            .args(["--offline", "--no-trust", "--no-extensions"]);
+        if let Some(client) = client {
+            command
+                .env("PI_GOOGLE_AI_ULTRA_CLIENT_ID", client)
+                .env("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET", "fixture-client-secret");
+        }
+        command
+    };
+    let model_list = ["--mode", "json", "--list-models=google-ai-ultra"];
+    let output = command(None).args(model_list).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("google-ai-ultra"));
+
+    let client = "123-test.apps.googleusercontent.com";
+    let output = command(Some(client)).args(model_list).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let models: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(models.len(), 4);
+    assert!(
+        models
+            .iter()
+            .all(|model| model["provider"] == "google-ai-ultra")
+    );
+
+    let mut saved = json!({"google-ai-ultra":{
+        "type": "oauth",
+        "clientId": client,
+        "access": "fixture-ultra-access",
+        "refresh": "fixture-ultra-refresh",
+        "expires": 4102444800000_u64,
+        "dpopKey": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+            "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+            "d": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE"
+        },
+        "dpopNonce": "fixture-nonce"
+    }});
+    let check = |client, include_secret| {
+        let mut command = command(Some(client));
+        command.args([
+            "--provider",
+            "google-ai-ultra",
+            "auth",
+            "check",
+            "--json",
+            "--no-refresh",
+        ]);
+        if include_secret {
+            command.arg("--credentials");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("fixture-ultra"));
+        assert!(!stdout.contains("fixture-nonce"));
+        assert!(!stdout.contains("fixture-client-secret"));
+        (
+            output.status.code(),
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+        )
+    };
+
+    let (code, status) = check(client, false);
+    assert_eq!(code, Some(1));
+    assert_eq!(status["reason"], "credentials_not_configured");
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let (code, status) = check(client, false);
+    assert_eq!(code, Some(0), "{status}");
+    assert_eq!(status["authType"], "oauth");
+    let (code, status) = check(client, true);
+    assert_eq!(code, Some(1));
+    assert_eq!(status["reason"], "credential_not_available");
+    assert_eq!(
+        check("456-other.apps.googleusercontent.com", false).0,
+        Some(2)
+    );
+
+    for (arguments, error) in [
+        (&["auth", "print-bearer-token"][..], "reserved"),
+        (
+            &["--endpoint", "http://127.0.0.1:1", "--list-models"][..],
+            "official",
+        ),
+        (
+            &[
+                "--api-key",
+                "irrelevant-inline-key",
+                "--model",
+                "gemini-4-hydrogen",
+                "-p",
+                "fixture",
+            ][..],
+            "account sign-in",
+        ),
+    ] {
+        let output = command(Some(client))
+            .args(["--provider", "google-ai-ultra"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("fixture-ultra"));
+    }
+
+    saved["google-ai-ultra"]["expires"] = 1.into();
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    assert_eq!(check(client, false).0, Some(2));
+    let output = command(None)
+        .args(["auth", "logout", "google-ai-ultra"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&auth).unwrap()).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
 fn malformed_models_json_warns_and_keeps_the_builtin_listing() {
     let root = tempfile::tempdir().unwrap();
     let models = root.path().join("models.json");
