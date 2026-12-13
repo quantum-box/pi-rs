@@ -6694,22 +6694,31 @@ available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
 RPC. The host normalizes text blocks with newlines, runs input hooks with
 `InputSource::Extension`, and journals the result as a user message.
 A handled input does not start a turn. An idle command can submit one initial
-user message.
+user message. Workbench applies the selected model's image resize settings to
+command-submitted images after input hooks, including images supplied by a
+hook. The terminal draws committed user text and images in the live transcript
+using the same message content as replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
-session owner records the queue entries. The same delivery modes are
-available to model-invoked tools through `ToolHost::send_user_message` on
-the native agent. The executable protocol advertises `active_input_commands`
+session owner records the queue entries. For terminal input, command lookup
+trims leading and trailing Pi whitespace. An unmatched draft keeps its
+original whitespace, including indentation and spaces within a path. The same
+delivery modes are available to model-invoked tools through
+`ToolHost::send_user_message` on the native agent. The executable protocol
+advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
 
 Extension input is literal. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
-[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652) ·
+[Pi image normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2192-L2211) ·
+[Pi terminal submission](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3448-L3453) ·
+[Pi live user messages](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3760-L3767)
 
 ### Active-run native custom messages
 

@@ -4252,10 +4252,19 @@ impl View {
                         | "custom_message"
                         | "custom_message_delivered"
                         | "custom_entry"
+                        | "user"
+                        | "user_with_images"
                 )
             ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial")
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
+            if matches!(
+                record.event,
+                pi_rs::Event::User { .. } | pi_rs::Event::UserWithImages { .. }
+            ) {
+                self.show_user_record(&record, false);
+                return;
+            }
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
             {
@@ -4425,15 +4434,7 @@ impl View {
                 pi_rs::Event::User { content, .. }
                 | pi_rs::Event::UserWithImages { content, .. } => {
                     self.remember_prompt(content);
-                    self.lines
-                        .push(Entry::user_markdown(TranscriptMarkdown::from_record(
-                            content.clone(),
-                            record,
-                        )));
-                    if let pi_rs::Event::UserWithImages { images, .. } = &record.event {
-                        self.append(&format!("{} attached image(s)", images.len()));
-                        self.add_images(images);
-                    }
+                    self.show_user_record(record, true);
                 }
                 pi_rs::Event::ImportedUnattributedToolResult {
                     call_id,
@@ -4589,6 +4590,25 @@ impl View {
         }
         Ok(())
     }
+    fn show_user_record(&mut self, record: &pi_rs::Record, restored: bool) {
+        let (content, images) = match &record.event {
+            pi_rs::Event::User { content, .. } => (content, None),
+            pi_rs::Event::UserWithImages { content, images, .. } => (content, Some(images)),
+            _ => return,
+        };
+        self.lines
+            .push(Entry::user_markdown(TranscriptMarkdown::from_record(
+                content.clone(),
+                record,
+            )));
+        if let Some(images) = images {
+            if restored {
+                self.append(&format!("{} attached image(s)", images.len()));
+            }
+            self.add_images(images);
+        }
+    }
+
     fn add_images(&mut self, images: &[pi_rs::ImageContent]) {
         self.lines.extend(
             images
@@ -4772,11 +4792,6 @@ impl View {
 
     fn receive(&mut self, value: &Value) {
         match value["type"].as_str() {
-            Some("prompt_fallback") => {
-                if let Some(content) = value["content"].as_str() {
-                    self.lines.push(Entry::user(content.to_owned()));
-                }
-            }
             Some("bash_execution_start") => {
                 self.shell_running = true;
                 self.lines.push(Entry::Tool {
@@ -4943,7 +4958,7 @@ render_call_id: None,
             Some("record") => {
                 let event = &value["record"]["event"];
                 match event["type"].as_str() {
-                    Some("user_with_images" | "user_images") => {
+                    Some("user_images") => {
                         if let Ok(images) = serde_json::from_value::<Vec<pi_rs::ImageContent>>(
                             event["images"].clone(),
                         ) {
@@ -7201,12 +7216,7 @@ fn slash(
             view.restore(args)?;
         }
         _ => {
-            if let Some(expanded) = view
-                .resources
-                .expand(input)
-                .or_else(|| input.starts_with("/skill:").then(|| input.to_owned()))
-            {
-                view.lines.push(Entry::user(expanded.clone()));
+            if input.starts_with("/skill:") || view.resources.expand(input).is_some() {
                 view.pending_request = Some(json!({"type":"prompt","content":input}));
                 return Ok(None);
             }
@@ -8479,16 +8489,7 @@ pub(super) async fn run(
             && let Some((prompt, images)) = initial.pop_front()
         {
             match start_prompt(&args, &prompt, &images, &mut worker) {
-                Ok(()) => {
-                    let display = if prompt.starts_with("/skill:") {
-                        view.resources.expand(&prompt)
-                    } else {
-                        None
-                    };
-                    view.lines
-                        .push(Entry::user(display.unwrap_or_else(|| prompt.clone())));
-                    view.remember_prompt(&prompt);
-                }
+                Ok(()) => view.remember_prompt(&prompt),
                 Err(error) => view.append(&error.to_string()),
             }
             dirty = true;
@@ -10068,7 +10069,6 @@ pub(super) async fn run(
                                 Err(error) => view.append(&error.to_string()),
                             }
                         } else {
-                            view.lines.push(Entry::user(input.clone()));
                             match start_prompt(&args, &input, &view.draft_images, &mut worker) {
                                 Ok(()) => view.draft_images.clear(),
                                 Err(error) => view.append(&error.to_string()),
@@ -18268,6 +18268,62 @@ exit {exit}
                 }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn committed_user_input_renders_once_live_and_in_replay() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let mut session = Session::open(&args.session).unwrap();
+        session
+            .append_user_with_images("ordinary input".into(), vec![], None)
+            .unwrap();
+        session
+            .append_user_with_images(
+                "caption after hooks".into(),
+                vec![pi_rs::ImageContent {
+                    data: "aW1hZ2U=".into(),
+                    mime_type: "image/png".into(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        let mut view = View::default();
+        view.receive_worker(
+            json!({"type":"prompt_fallback","content":" /tmp/path  "}),
+            &mut args,
+        );
+        for record in session.records() {
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+        drop(session);
+        for replay in [false, true] {
+            if replay {
+                view.restore(&args).unwrap();
+            }
+            let texts: Vec<_> = view
+                .lines
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::User(text) => Some(text.original.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, ["ordinary input", "caption after hooks"]);
+            assert_eq!(
+                view.lines
+                    .iter()
+                    .filter(|entry| matches!(entry, Entry::Image(_)))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

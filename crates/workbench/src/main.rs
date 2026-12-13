@@ -617,12 +617,18 @@ impl Cli {
     }
 
     fn model_image_resize(&self) -> Option<pi_rs_workbench::image_profile::ImageResizeProfile> {
+        self.model_image_resize_for(&self.provider, &self.model)
+    }
+
+    fn model_image_resize_for(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<pi_rs_workbench::image_profile::ImageResizeProfile> {
         if !self.settings.resize_model_images() {
             return None;
         }
-        self.model_profiles
-            .model(&self.provider, &self.model)?
-            .image_resize()
+        self.model_profiles.model(provider, model)?.image_resize()
     }
 
     fn allow_model_probes(&self) -> bool {
@@ -3774,9 +3780,10 @@ async fn execute(
             }
         }
         if let Some(event) = command_input {
-            let Some(event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
+            let Some(mut event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
                 continue;
             };
+            backend::resize_extension_images(&mut event, args.model_image_resize()).await?;
             input = Some(event.text);
             images = event.images;
         }
