@@ -1141,9 +1141,14 @@ tree transition clears its status before notifying its completion callbacks.
 A host can call `SessionControl::abort_compaction()` from another task or
 Tauri command while manual or automatic compaction is preparing its commit.
 An aborted manual request returns cancellation. Aborting an optional threshold
-summary lets the active prompt proceed within its remaining limits. Aborting
-overflow recovery ends that recovery attempt. If the provider already produced
-a successful answer, the answer stays available. If compaction cancellation
+summary lets the active prompt proceed within its remaining limits, including
+after an interrupted extension continuation is reopened. The continuation
+retains its prepared virtual-model route when the selection is still current.
+Resume requires a recorded optional skip. A cancelled summary without that
+record, including an older journal or a required compaction, stays cancelled.
+Aborting overflow recovery ends that recovery attempt. A subsequent activity
+requested by an extension can proceed in the same run. If the provider already
+produced a successful answer, the answer stays available. If compaction cancellation
 coincides with a summary model preparation error, the SDK records the skipped
 recovery and returns that answer. Cancellation after the summary model reports
 an error or a truncated answer also skips recovery once usage settlement succeeds.
