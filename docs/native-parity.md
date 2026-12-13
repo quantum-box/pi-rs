@@ -758,17 +758,21 @@ as strings and do not distinguish a transport error unless they override the
 classified callback.
 RPC validates images before command dispatch. An idle command that triggers a
 model turn reports `handled` before that turn completes, as in Pi. During an
-active model run, RPC `prompt` dispatches a registered extension command before
-input hooks and queue handling, with or without `streamingBehavior`. The
-response follows the callback and acceptance of its effects. Direct `steer`
-and `follow_up` reject registered commands. A command's explicit custom messages
-can steer the current run (`TriggerMessage`) or add context after the tool
-results (`Message`). Native rejects unapplied effects when the originating run
+active model run, including one resumed from the input queue after an abort,
+RPC `prompt` dispatches a registered extension command before input hooks and
+queue handling, with or without `streamingBehavior`. The response follows the
+callback and acceptance of its effects. Direct `steer` and `follow_up` reject
+registered commands. A command's explicit custom messages can steer the current
+run (`TriggerMessage`) or add context after the tool results (`Message`). Native
+rechecks the run and compaction state after migration, before invoking the
+command callback. It also rejects unapplied effects when the originating run
 has ended or was cancelled, or when the command overlaps session compaction.
-State writes also require settled tools and an unchanged extension state.
+State writes require settled tools and an unchanged extension state.
 Commands submitted during other busy operations retain the native admission
-rules. A normal model turn returns `started` before completion. Wait for
-`agent_settled` to know the run is idle.
+rules. While manual compaction is pending, ordinary RPC prompts are rejected
+before input hooks, including prompts with `streamingBehavior`. A normal model
+turn returns `started` before completion. Wait for `agent_settled` to know the
+run is idle.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start`. Each `agent_end` carries the messages

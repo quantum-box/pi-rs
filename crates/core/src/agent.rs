@@ -148,10 +148,23 @@ impl Registry {
         arguments: &str,
         admission: ActiveExtensionCommandAdmission,
         previous: Option<crate::ExtensionState>,
+        run_is_active: impl Fn() -> bool,
     ) -> std::result::Result<Option<ActiveExtensionCommand>, CommandDispatchError> {
-        admission.check()?;
+        let check = || {
+            admission.check()?;
+            if !run_is_active() {
+                return Err(Error::Session(
+                    "extension command's model run has settled".into(),
+                ));
+            }
+            Ok(())
+        };
+        check()?;
         let extension = command_extension(self, &command.extension_id, &command.name)?;
-        let migrated = hook(extension, extension.migrate(previous.as_ref()))?;
+        let migrated = extension.migrate(previous.as_ref());
+        // Migration can block while the command's run is cancelled or settles.
+        check()?;
+        let migrated = hook(extension, migrated)?;
         let mut effects = rpc_command_effects(
             extension,
             &command.name,
@@ -14217,7 +14230,13 @@ mod tree_tests {
         let scope = session.active_extension_command_scope(cancel.clone());
         let (registered, arguments) = registry.resolve_command("/write").unwrap();
         let mut command = registry
-            .active_extension_command(&registered, arguments, scope.admit(run_id).unwrap(), None)
+            .active_extension_command(
+                &registered,
+                arguments,
+                scope.admit(run_id).unwrap(),
+                None,
+                || true,
+            )
             .unwrap()
             .unwrap();
         command
@@ -14308,6 +14327,7 @@ mod tree_tests {
                     arguments,
                     scope.admit(run_id).unwrap(),
                     previous,
+                    || true,
                 )
                 .unwrap()
                 .unwrap()

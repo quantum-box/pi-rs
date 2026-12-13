@@ -425,6 +425,23 @@ pub(super) fn run(
         } else {
             None
         };
+        if request["type"] == "prompt"
+            && active_command.is_none()
+            && pending_compact.is_some()
+            && worker.as_ref().is_some_and(|active| {
+                let (operation, phase) = active.rpc_phase();
+                phase == 0 || is_compaction_operation(&pending_compact, Some(operation))
+            })
+        {
+            response(
+                &request,
+                Err(Error::Config(
+                    "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
+                        .into(),
+                )),
+            )?;
+            continue;
+        }
         if transition.is_none()
             && active_command.is_none()
             && (pending_thinking.is_some()

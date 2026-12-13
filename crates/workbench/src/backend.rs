@@ -1689,7 +1689,7 @@ async fn run_worker(
             }
             let session = run_session.insert(args.open_session()?);
             let command_scope =
-                rpc_agent.then(|| session.active_extension_command_scope(cancel.clone()));
+                rpc_operation.map(|_| session.active_extension_command_scope(cancel.clone()));
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
             session.set_retry_control(runtime.retry.clone());
             if let Some(control) = &live_model {

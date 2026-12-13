@@ -80,6 +80,18 @@ impl Rpc {
     fn next(&self) -> Value {
         self.events.recv_timeout(Duration::from_secs(20)).unwrap()
     }
+    fn response(&self, id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("RPC did not acknowledge {id}: {error}"));
+            if event["type"] == "response" && event["id"] == id {
+                return event;
+            }
+        }
+    }
 }
 
 #[test]
@@ -1620,6 +1632,258 @@ fn write_loopback_response(mut socket: std::net::TcpStream, status: &str, mime: 
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+fn loopback_model(root: &std::path::Path) -> std::net::TcpListener {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        root.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    listener
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_active_extension_command_on_resumed_queue_stops_at_aborted_migration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let extension = root.join("probe.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+r = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+result = None
+if r["type"] == "describe":
+    result = {"id":"probe","dependencies":[],"commands":["probe"],"tools":[],
+              "command_effects":True,"command_failure_classification_v1":True}
+elif r["type"] == "migrate" and (root / "gate-migrate").exists():
+    (root / "migrate-started").touch()
+    deadline = time.monotonic() + 30
+    while not (root / "release-migrate").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("migration gate timed out")
+        time.sleep(0.01)
+elif r["type"] == "command_effects_classified_v1":
+    if r["arguments"] == "interrupted":
+        (root / "unexpected-callback").touch()
+        result = {"Ok":{}}
+    else:
+        assert r["arguments"] == "resumed"
+        result = {"Ok":{"actions":[{"type":"entry","entry":{"customType":"resumed-command"}}]}}
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = loopback_model(root);
+    let (release, releases) = mpsc::channel();
+    let (send_request, requests) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, request) = read_loopback_request(&listener);
+            write!(
+                socket,
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+                )
+            )
+            .unwrap();
+            socket.flush().unwrap();
+            send_request.send(request).unwrap();
+            releases.recv_timeout(Duration::from_secs(40)).unwrap();
+        }
+    });
+    let journal = root.join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--tool-timeout-secs",
+            "45",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+
+    rpc.send(json!({"type":"prompt","id":"first","message":"hold first response"}));
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"automatically resumed input"}));
+    assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
+    rpc.send(json!({"type":"abort","id":"first-abort"}));
+    assert_abort_response(&rpc.response("first-abort"), json!("first-abort"));
+    release.send(()).unwrap();
+
+    let resumed = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(
+        resumed["messages"]
+            .to_string()
+            .contains("automatically resumed input")
+    );
+    rpc.send(json!({"type":"prompt","id":"resumed-command","message":"/probe resumed"}));
+    assert_eq!(
+        rpc.response("resumed-command")["data"]["disposition"],
+        "handled"
+    );
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert!(session.branch().iter().any(|record| {
+        matches!(&record.event, pi_rs::Event::CustomEntry { entry } if entry.custom_type == "resumed-command")
+    }));
+
+    std::fs::write(root.join("gate-migrate"), "").unwrap();
+    rpc.send(json!({"type":"prompt","id":"interrupted","message":"/probe interrupted"}));
+    wait_for_callback_file(
+        root,
+        "migration",
+        "migrate-started",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"abort","id":"second-abort"}));
+    assert_abort_response(&rpc.response("second-abort"), json!("second-abort"));
+    std::fs::write(root.join("release-migrate"), "").unwrap();
+    let response = rpc.response("interrupted");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["error"], "execution cancelled");
+    assert!(!root.join("unexpected-callback").exists());
+
+    release.send(()).unwrap();
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[test]
+fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    let mut session = pi_rs::Session::open(&journal).unwrap();
+    for text in ["earlier context", "more recent context"] {
+        session
+            .append(pi_rs::Event::User {
+                content: text.into(),
+                input_id: None,
+            })
+            .unwrap();
+        session
+            .append(pi_rs::Event::Assistant {
+                content: format!("answer to {text}"),
+                invocations: vec![],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+    }
+    drop(session);
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"compaction":{"keepRecentTokens":1}}"#,
+    )
+    .unwrap();
+    let listener = loopback_model(root);
+    let (send_request, requests) = mpsc::channel();
+    let (release_summary, summary_gate) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for (turn, answer) in ["manual summary", "normal response"]
+            .into_iter()
+            .enumerate()
+        {
+            let (socket, request) = read_loopback_request(&listener);
+            send_request.send(request).unwrap();
+            if turn == 0 {
+                summary_gate.recv_timeout(Duration::from_secs(40)).unwrap();
+            }
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"content":answer},"finish_reason":null}]});
+            let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                &format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
+            );
+        }
+    });
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--no-extensions",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+        ],
+    );
+
+    rpc.send(json!({"type":"compact","id":"compact"}));
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    rpc.send(json!({"type":"get_state","id":"compacting"}));
+    assert_eq!(rpc.response("compacting")["data"]["isCompacting"], true);
+    for (id, behavior) in [
+        ("plain", None),
+        ("steer", Some("steer")),
+        ("followup", Some("followUp")),
+    ] {
+        let mut prompt = json!({"type":"prompt","id":id,"message":format!("must reject {id}")});
+        if let Some(behavior) = behavior {
+            prompt["streamingBehavior"] = json!(behavior);
+        }
+        rpc.send(prompt);
+        let response = rpc.response(id);
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(
+            response["error"],
+            "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+        );
+    }
+    release_summary.send(()).unwrap();
+    assert_eq!(rpc.response("compact")["data"]["summary"], "manual summary");
+
+    rpc.send(json!({"type":"prompt","id":"accepted","message":"after compaction"}));
+    assert_eq!(rpc.response("accepted")["data"]["disposition"], "started");
+    let next = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(next["messages"].to_string().contains("after compaction"));
+    assert!(
+        !next["messages"].to_string().contains("must reject"),
+        "{next}"
+    );
+    while rpc.next()["type"] != "agent_settled" {}
+    let journal = std::fs::read_to_string(journal).unwrap();
+    assert!(!journal.contains("must reject"));
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
 }
 
 #[cfg(unix)]

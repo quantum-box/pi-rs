@@ -148,10 +148,9 @@ impl Processor {
                 let previous = Session::from_records(records)?
                     .extension_states()
                     .remove(&command.extension_id);
-                if !control.lock().expect("worker control").has_rpc_model_run(operation, run_id) {
-                    return Err(settled().into());
-                }
-                registry.active_extension_command(&command, &arguments, admission, previous)
+                registry.active_extension_command(&command, &arguments, admission, previous, || {
+                    control.lock().expect("worker control").has_rpc_model_run(operation, run_id)
+                })
             })
             .await;
             let result = match callback {
