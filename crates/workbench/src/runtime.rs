@@ -510,6 +510,7 @@ impl Runtime {
                     }
                 }
             }
+            mcp_config::apply_connection_status(&mut inspection, &servers, &self.mcp_auth_required);
             let selected = status.as_ref().and_then(|(name, message)| {
                 if *message == "Reconnecting" {
                     servers
@@ -525,9 +526,7 @@ impl Runtime {
                 _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
                 request = mcp_config::inspect_servers(
                     &mut view,
-                    &inspection,
-                    &servers,
-                    &self.mcp_auth_required,
+                    inspection,
                     selected,
                     args.trusted,
                     ui,
