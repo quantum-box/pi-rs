@@ -446,22 +446,17 @@ impl Processor {
         }
         let state = self.active.lock().expect("worker control");
         check_command_dispatch(&state, &run, &admission)?;
-        let permits = self
-            .inputs
-            .try_reserve_many(submissions.len())
-            .map_err(|_| queue_full())?;
-        Ok(permits
-            .zip(submissions)
-            .map(|(permit, message)| {
-                let (reply, response) = oneshot::channel();
-                permit.send(AgentInput::EnqueueExtensionInput {
-                    admission: admission.clone(),
-                    message,
-                    reply,
-                });
-                response
-            })
-            .collect())
+        if submissions.is_empty() {
+            return if self.inputs.is_closed() {
+                Err(queue_full().into())
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        let reply = admission
+            .try_enqueue_user_inputs(&self.inputs, submissions)
+            .ok_or_else(queue_full)?;
+        Ok(vec![reply])
     }
 
     async fn prepare(
@@ -846,24 +841,27 @@ mod tests {
             _: Option<&pi_rs::ExtensionState>,
         ) -> pi_rs::ExtensionResult<pi_rs::ExtensionCommandEffects> {
             assert_eq!(arguments, "current");
-            let action = if name == "probe-input" {
-                pi_rs::ExtensionCommandAction::SendUserMessage {
-                    message: pi_rs::ExtensionUserMessage {
-                        content: pi_rs::ContextContent::Text(arguments.into()),
-                        deliver_as: Some(pi_rs::UserMessageDelivery::Steer),
-                    },
-                }
+            let actions = if name == "probe-input" {
+                [arguments, "next"]
+                    .into_iter()
+                    .map(|text| pi_rs::ExtensionCommandAction::SendUserMessage {
+                        message: pi_rs::ExtensionUserMessage {
+                            content: pi_rs::ContextContent::Text(text.into()),
+                            deliver_as: Some(pi_rs::UserMessageDelivery::Steer),
+                        },
+                    })
+                    .collect()
             } else {
-                pi_rs::ExtensionCommandAction::Entry {
+                vec![pi_rs::ExtensionCommandAction::Entry {
                     entry: pi_rs::CustomEntry {
                         custom_type: "probe".into(),
                         data: None,
                     },
-                }
+                }]
             };
             Ok(pi_rs::ExtensionCommandEffects {
                 state: None,
-                actions: vec![action],
+                actions,
             })
         }
     }
@@ -874,7 +872,7 @@ mod tests {
     ) -> (Arc<Processor>, mpsc::Receiver<AgentInput>) {
         let mut registry = Registry::default();
         registry.register(Arc::new(ProbeCommand)).unwrap();
-        let (inputs, receive) = mpsc::channel(1);
+        let (inputs, receive) = mpsc::channel(2);
         let processor = Arc::new(Processor {
             commands: mpsc::channel(1).0,
             inputs,
@@ -1034,11 +1032,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let reply = match input {
-                AgentInput::ApplyExtensionCommand { reply, .. } if !active_input => reply,
-                AgentInput::EnqueueExtensionInput { reply, .. } if active_input => reply,
-                _ => panic!("unexpected journal input for {prompt}"),
+            let AgentInput::ApplyExtensionCommand { command, reply } = input else {
+                panic!("unexpected journal input for {prompt}");
             };
+            assert!(receive.is_empty(), "unexpected second journal input for {prompt}");
 
             // The owner has taken the input but its write is still in progress
             // when the parent ends the shutdown grace period.
@@ -1062,6 +1059,7 @@ mod tests {
             } else {
                 Err(Error::Session("probe journal write failed".into()))
             };
+            drop(command);
             assert!(
                 reply.send(written).is_ok(),
                 "{prompt} lost its journal receiver"

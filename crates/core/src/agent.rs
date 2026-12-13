@@ -61,9 +61,19 @@ enum CommandInvocation {
 #[doc(hidden)]
 pub struct ActiveExtensionCommand {
     admission: ActiveExtensionCommandAdmission,
-    extension_id: String,
-    previous: Option<crate::ExtensionState>,
-    effects: crate::ExtensionCommandEffects,
+    payload: ActiveCommandPayload,
+}
+
+enum ActiveCommandPayload {
+    Effects {
+        extension_id: String,
+        previous: Option<crate::ExtensionState>,
+        effects: crate::ExtensionCommandEffects,
+    },
+    UserInputs {
+        messages: Vec<QueuedMessage>,
+        reserved_slots: Vec<mpsc::OwnedPermit<AgentInput>>,
+    },
 }
 
 #[derive(Clone)]
@@ -142,6 +152,31 @@ impl ActiveExtensionCommandAdmission {
         }
         self.check()
     }
+
+    /// Hand off a nonempty batch with one journal reply and one channel slot per message.
+    #[doc(hidden)]
+    pub fn try_enqueue_user_inputs(
+        self,
+        inputs: &mpsc::Sender<AgentInput>,
+        messages: Vec<QueuedMessage>,
+    ) -> Option<oneshot::Receiver<Result<()>>> {
+        let permit = inputs.try_reserve().ok()?;
+        let reserved_slots = (1..messages.len())
+            .map(|_| inputs.clone().try_reserve_owned().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let (reply, response) = oneshot::channel();
+        permit.send(AgentInput::ApplyExtensionCommand {
+            command: ActiveExtensionCommand {
+                admission: self,
+                payload: ActiveCommandPayload::UserInputs {
+                    messages,
+                    reserved_slots,
+                },
+            },
+            reply,
+        });
+        Some(response)
+    }
 }
 
 #[doc(hidden)]
@@ -195,9 +230,11 @@ impl Registry {
         }
         Ok(Some(ActiveExtensionCommand {
             admission,
-            extension_id: command.extension_id.clone(),
-            previous,
-            effects,
+            payload: ActiveCommandPayload::Effects {
+                extension_id: command.extension_id.clone(),
+                previous,
+                effects,
+            },
         }))
     }
 }
@@ -373,9 +410,29 @@ fn apply_command_effects(
 
 impl ActiveExtensionCommand {
     fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
-        self.admission.check_session(session)?;
-        validate_command_effects(&self.effects, CommandInvocation::Rpc)?;
-        if self.effects.state.is_some() {
+        let Self { admission, payload } = self;
+        admission.check_session(session)?;
+        let (extension_id, previous, effects) = match payload {
+            ActiveCommandPayload::Effects {
+                extension_id,
+                previous,
+                effects,
+            } => (extension_id, previous, effects),
+            ActiveCommandPayload::UserInputs {
+                messages,
+                reserved_slots,
+            } => {
+                // Once admitted, record all inputs even if an abort arrives
+                // while the journal owner is writing them.
+                for message in messages {
+                    queue_message(session, message, observer)?;
+                }
+                drop(reserved_slots);
+                return Ok(());
+            }
+        };
+        validate_command_effects(&effects, CommandInvocation::Rpc)?;
+        if effects.state.is_some() {
             // A running tool can still commit state computed from an earlier
             // snapshot. Keep the existing settlement requirement for state writes.
             ensure_settled(session.operations()).map_err(|_| {
@@ -383,7 +440,7 @@ impl ActiveExtensionCommand {
                     "extension command cannot change state while tools are unsettled".into(),
                 )
             })?;
-            if session.extension_states().get(&self.extension_id) != self.previous.as_ref() {
+            if session.extension_states().get(&extension_id) != previous.as_ref() {
                 return Err(Error::Session(
                     "extension command state changed during execution".into(),
                 ));
@@ -391,8 +448,8 @@ impl ActiveExtensionCommand {
         }
         // The input can be drained after cancellation or after a compaction
         // that finished while the callback was running.
-        self.admission.check()?;
-        apply_command_effects(session, self.extension_id, self.effects, observer, true)
+        admission.check()?;
+        apply_command_effects(session, extension_id, effects, observer, true)
     }
 }
 
@@ -15188,8 +15245,10 @@ mod tree_tests {
             )
             .unwrap()
             .unwrap();
-        command
-            .effects
+        let ActiveCommandPayload::Effects { effects, .. } = &mut command.payload else {
+            panic!("expected ordinary command effects");
+        };
+        effects
             .actions
             .push(crate::ExtensionCommandAction::TriggerMessage {
                 message: crate::CustomMessage {
@@ -15276,17 +15335,17 @@ mod tree_tests {
             )
             .unwrap()
             .unwrap();
-        command.effects.state = None;
+        let ActiveCommandPayload::Effects { effects, .. } = &mut command.payload else {
+            panic!("expected ordinary command effects");
+        };
+        effects.state = None;
         for name in ["first", "second"] {
-            command
-                .effects
-                .actions
-                .push(crate::ExtensionCommandAction::Entry {
-                    entry: crate::CustomEntry {
-                        custom_type: name.into(),
-                        data: None,
-                    },
-                });
+            effects.actions.push(crate::ExtensionCommandAction::Entry {
+                entry: crate::CustomEntry {
+                    custom_type: name.into(),
+                    data: None,
+                },
+            });
         }
         let (sender, mut inputs) = mpsc::channel(1);
         let mut reply = buffer_extension_command(&sender, command);
@@ -15308,6 +15367,125 @@ mod tree_tests {
             })
             .collect();
         assert_eq!(entries, ["first", "second"]);
+    }
+
+    #[test]
+    fn active_extension_user_inputs_are_admitted_together_on_abort() {
+        struct SendTwoInputs;
+
+        #[async_trait::async_trait]
+        impl crate::Extension for SendTwoInputs {
+            fn id(&self) -> &str {
+                "send-two-inputs"
+            }
+
+            fn command_names(&self) -> Vec<&str> {
+                vec!["send-two"]
+            }
+
+            fn command_accepts_active_input(&self, name: &str) -> bool {
+                name == "send-two"
+            }
+
+            fn command_effects(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+                let actions = [
+                    ("first", crate::UserMessageDelivery::Steer),
+                    ("second", crate::UserMessageDelivery::FollowUp),
+                ]
+                .into_iter()
+                .map(
+                    |(text, delivery)| crate::ExtensionCommandAction::SendUserMessage {
+                        message: crate::ExtensionUserMessage {
+                            content: crate::ContextContent::Text(text.into()),
+                            deliver_as: Some(delivery),
+                        },
+                    },
+                )
+                .collect();
+                Ok(crate::ExtensionCommandEffects {
+                    state: None,
+                    actions,
+                })
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(SendTwoInputs)).unwrap();
+        let (command, arguments) = registry.resolve_extension_command("/send-two").unwrap();
+        for abort_before_apply in [true, false] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let run_id = Uuid::new_v4();
+            session.set_run_id(Some(run_id));
+            let cancel = CancellationToken::new();
+            let admission = session
+                .active_extension_command_scope(cancel.clone())
+                .admit(run_id)
+                .unwrap();
+            let events = registry
+                .dispatch_active_input_command(
+                    &command,
+                    arguments,
+                    &session.extension_states(),
+                    true,
+                    Some(admission.cancellation()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(events.len(), 2);
+            let messages: Vec<_> = events
+                .into_iter()
+                .map(|event| QueuedMessage {
+                    input: crate::QueuedInput {
+                        id: Uuid::new_v4(),
+                        kind: event.streaming_behavior.unwrap(),
+                        content: event.text,
+                    },
+                    images: event.images,
+                })
+                .collect();
+            let (sender, mut inputs) = mpsc::channel(2);
+            let occupied = sender.try_reserve().unwrap();
+            assert!(
+                admission
+                    .clone()
+                    .try_enqueue_user_inputs(&sender, messages.clone())
+                    .is_none()
+            );
+            assert_eq!(inputs.len(), 0);
+            assert_eq!(sender.capacity(), 1);
+            drop(occupied);
+
+            let mut reply = admission
+                .try_enqueue_user_inputs(&sender, messages.clone())
+                .unwrap();
+            assert_eq!(sender.capacity(), 0);
+            if abort_before_apply {
+                cancel.cancel();
+            }
+            queue_inputs(&mut session, &mut inputs, &mut |notification| {
+                if let Notification::Committed(record) = notification
+                    && matches!(&record.event, Event::InputQueued { input } if input.id == messages[0].input.id)
+                {
+                    cancel.cancel();
+                }
+            })
+            .unwrap();
+            assert!(cancel.is_cancelled());
+            assert_eq!(sender.capacity(), 2);
+            let result = reply.try_recv().unwrap();
+            if abort_before_apply {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(session.queued_inputs().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(session.queued_inputs(), messages);
+            }
+        }
     }
 
     #[test]

@@ -766,7 +766,8 @@ registered commands. Commands that opt into active user input can submit literal
 user messages with explicit `Steer` or `FollowUp` delivery. The command's delivery
 choice governs each message, including when the RPC request supplies
 `streamingBehavior`. The input hooks receive the extension source before the
-session owner records the queue entries. Once the run is recorded, opted-in
+session owner checks admission once for the command and records its prepared
+queue entries in order. Once the run is recorded, opted-in
 input commands can submit input while the start hooks are pending. Other
 commands become eligible after those hooks finish. A terminal run record
 closes command admission before the idle `agent_end` hook starts.
