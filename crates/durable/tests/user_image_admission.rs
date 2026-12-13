@@ -580,7 +580,7 @@ impl pi_rs_durable::task::scheduler::Handler for StagedImageTask {
             return Ok(Step::Fail(error));
         }
         if let Some(adapter) = &self.profile_after {
-            adapter.0.store(25, std::sync::atomic::Ordering::SeqCst);
+            adapter.width.store(25, std::sync::atomic::Ordering::SeqCst);
         }
         let address = pi_rs_durable::document::Address {
             scope: "test".into(),
@@ -702,7 +702,7 @@ fn task_fitted_images_fence_profile_changes_before_task_commit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut h = Harness::open_paused(&path, options()).unwrap();
-    let adapter = Arc::new(MutableProfileAdapter(12.into()));
+    let adapter = Arc::new(MutableProfileAdapter::new(12));
     h.install_provider_adapter(adapter.clone()).unwrap();
     let id = h.create_conversation(config("first")).unwrap();
     h.select_provider_adapter(id, true).unwrap();
@@ -772,6 +772,131 @@ fn task_fitted_images_fence_profile_changes_before_task_commit() {
     driver.shutdown().unwrap();
 }
 
+struct ProfileChangingImageProcessor {
+    adapter: Arc<MutableProfileAdapter>,
+    processor: Processor,
+    profile_reads: u32,
+}
+
+#[async_trait]
+impl ImageProcessor for ProfileChangingImageProcessor {
+    async fn prepare(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+        limits: ImageLimits,
+    ) -> Result<Option<PreparedImage>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let output = self.processor.prepare(bytes, mime_type, limits).await?;
+        if limits.max_width == 12 {
+            self.adapter
+                .reads_until_change
+                .store(self.profile_reads, SeqCst);
+        }
+        Ok(output)
+    }
+}
+
+#[test]
+fn task_image_preparation_profile_conflicts_replay_with_the_new_profile() {
+    check_task_image_preparation_profile_conflicts(true);
+}
+
+#[test]
+fn task_image_preparation_profile_conflicts_require_reconciliation_when_unsafe() {
+    check_task_image_preparation_profile_conflicts(false);
+}
+
+fn check_task_image_preparation_profile_conflicts(replay_safe: bool) {
+    use durable_store::Store;
+    use pi_rs_durable::document::{Address, Documents};
+    use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+
+    // The first read follows image processing. The next checks the resulting
+    // session transaction before it is staged in the task step.
+    for profile_reads in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let adapter = Arc::new(MutableProfileAdapter::new(12));
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let id = h.create_conversation(config("first")).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        let processor = Arc::new(ProfileChangingImageProcessor {
+            adapter,
+            processor: Processor::default(),
+            profile_reads,
+        });
+        let mut registry = Registry::default();
+        registry.register(
+            "image-profile",
+            replay_safe,
+            StagedImageTask {
+                admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                fail: false,
+                profile_after: None,
+                target: None,
+                entry: None,
+            },
+        );
+        let driver = h.start_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(id),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!(null),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("image-profile".into(), replay_safe);
+        driver.submit(&task).unwrap();
+        let store = Store::open(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let state = loop {
+            if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
+                && matches!(
+                    state.task.state(),
+                    TaskState::Waiting(_) | TaskState::Failed(_)
+                )
+            {
+                break state.task.state().clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task did not settle after profile read {profile_reads}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let submissions = h.conversation(id).unwrap().submissions;
+        let address = Address {
+            scope: "test".into(),
+            name: "image-effect".into(),
+            key: "".into(),
+        };
+        let document = Documents::new(&store).get(&address).unwrap();
+        let widths = processor.processor.0.lock().unwrap();
+        if replay_safe {
+            assert!(matches!(state, TaskState::Waiting(_)), "{state:?}");
+            assert_eq!(&*widths, &[12, 25], "profile read {profile_reads}");
+            assert_eq!(submissions.len(), 1);
+            assert!(document.is_some());
+        } else {
+            assert!(
+                matches!(&state, TaskState::Failed(reason) if reason.contains("execution outcome requires reconciliation")),
+                "profile read {profile_reads}: {state:?}"
+            );
+            assert_eq!(&*widths, &[12]);
+            assert!(submissions.is_empty());
+            assert!(document.is_none());
+        }
+        drop(widths);
+        driver.shutdown().unwrap();
+    }
+}
+
 struct CancelledImageTask(Arc<UserImageAdmission>);
 
 #[test]
@@ -783,7 +908,7 @@ fn unsafe_task_profile_change_requires_reconciliation_without_image_commit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut h = Harness::open_paused(&path, options()).unwrap();
-    let adapter = Arc::new(MutableProfileAdapter(12.into()));
+    let adapter = Arc::new(MutableProfileAdapter::new(12));
     h.install_provider_adapter(adapter.clone()).unwrap();
     let id = h.create_conversation(config("first")).unwrap();
     h.select_provider_adapter(id, true).unwrap();
@@ -2384,7 +2509,19 @@ async fn transaction_fitted_duplicate_preserves_notes_and_skips_processing() {
     assert_eq!(processor.0.lock().unwrap().len(), 1);
 }
 
-struct MutableProfileAdapter(std::sync::atomic::AtomicU32);
+struct MutableProfileAdapter {
+    width: std::sync::atomic::AtomicU32,
+    reads_until_change: std::sync::atomic::AtomicU32,
+}
+
+impl MutableProfileAdapter {
+    fn new(width: u32) -> Self {
+        Self {
+            width: width.into(),
+            reads_until_change: 0.into(),
+        }
+    }
+}
 #[async_trait]
 impl ProviderAdapter for MutableProfileAdapter {
     fn id(&self) -> &str {
@@ -2394,10 +2531,18 @@ impl ProviderAdapter for MutableProfileAdapter {
         true
     }
     fn image_profile(&self, _: &str) -> Option<ModelImageProfile> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .reads_until_change
+            .fetch_update(SeqCst, SeqCst, |reads| reads.checked_sub(1))
+            == Ok(1)
+        {
+            self.width.store(25, SeqCst);
+        }
         Some(ModelImageProfile {
             supports_images: true,
             limits: ImageLimits {
-                max_width: self.0.load(std::sync::atomic::Ordering::SeqCst),
+                max_width: self.width.load(SeqCst),
                 ..Default::default()
             },
         })
@@ -2427,7 +2572,7 @@ async fn transaction_profile_change_after_fit_rolls_back_entire_candidate() {
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let adapter = Arc::new(MutableProfileAdapter(12.into()));
+    let adapter = Arc::new(MutableProfileAdapter::new(12));
     let mut h = Harness::open_paused(&path, options()).unwrap();
     h.install_provider_adapter(adapter.clone()).unwrap();
     let c = h.create_conversation(config("first")).unwrap();
@@ -2447,7 +2592,7 @@ async fn transaction_profile_change_after_fit_rolls_back_entire_candidate() {
                 )
                 .await?;
                 tx.append_entry("note", None)?;
-                adapter.0.store(25, std::sync::atomic::Ordering::SeqCst);
+                adapter.width.store(25, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             })
         })
