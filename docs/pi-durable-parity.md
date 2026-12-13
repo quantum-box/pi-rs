@@ -528,8 +528,12 @@ when no outstanding child has a running handler. The timer-aware parent wait
 also releases the worker while children are queued, so they can acquire an
 ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
 replays the saved deliveries. Each result advances its
-logical clock before settling the corresponding promise. Finishing the script
-cancels unfinished owned children. Hosts with foreground conversation or native
+logical clock before settling the corresponding promise. The journal records
+child admission failures and the host's absolute deadline for each admitted
+call. A rejected or timed-out child rejects its own promise, so the script can
+catch the error or keep running other calls after a restart. A namespace lookup
+uses its own connection deadline while the catalog is pending. Finishing the
+script cancels unfinished owned children. Hosts with foreground conversation or native
 model-operation capabilities continue through their ordinary invocation path.
 A macOS standalone-host exercise killed the process after the first result was
 journalled, reopened the same SQLite store, and verified the result order and
