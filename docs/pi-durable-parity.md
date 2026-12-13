@@ -459,6 +459,32 @@ Explicit tool selections and additions are offered in stored order. Empty added 
 
 **Explicit keys from registered ordinary tools:** A `Tool` wrapped with the checkpointable tool adapter can use `ToolHost::call_with_key` for a registered task-backed child. The journal scopes the key to the parent task and resolves it to the original child when the tool and arguments match. A conflicting identity fails before dispatch. Explicit keys occupy a separate namespace from positional calls, so inserting a named call does not shift later positional calls. The same live-parent, registration, cancellation and recovery rules apply to both forms. Replay-unsafe parents still require reconciliation after interruption. Foreground subagents continue to take their key in their arguments, and hosts without keyed dispatch skip explicit requests. A standalone sealed leaf cannot dispatch children. If it ignores a skipped keyed call and reports success, the executor records the result as unknown and retains the reply for reconciliation. Upstream provides keyed admission in [`executeTool`](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/durable/src/harness/tool.ts#L770).
 
+### Code Mode and durable child waits
+
+[Upstream Code Mode](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/docs/spec.md#L5130-L5211)
+can stop its VM while only parked nested calls remain. It replays its journal
+on wake and reconnects by key. Calls completed during the pause reach the
+script in completion order, with call ID breaking ties. A timed script can park
+when the deadline task is installed. Its original deadline wins even if a
+reply arrives in the same tick.
+
+In pi-rs, a [checkpointable Rust tool](../crates/durable/src/async_task_tool.rs)
+explicitly returns `DurableToolStep::Park` and chooses `DurableWait::All` or
+`DurableWait::Any`. At reservation the [task store](../crates/durable/src/task_store.rs)
+freezes the ended child IDs in wait-list order. For example, if B completed
+after A but the list is `[B, A]` and both finished before reservation, the
+parent sees `[B, A]`. Restarting the reserved attempt preserves that list.
+Using its first ID as the winner of a JavaScript `Promise.race` would give
+the wrong answer.
+
+[Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
+deadline for the current invocation. The Durable host has no built-in adapter
+that parks the VM, replays the script journal, or manages a
+`pi.codemode.deadline` task across process loss. The [Rust kill and reopen
+tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
+child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
+are outside this Rust API.
+
 ### Parallel parked nested calls: compatibility boundary
 
 Compared with upstream pi at [`c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0`](https://github.com/earendil-works/pi/blob/c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0/packages/durable/README.md#tools-that-park), this is not just a concurrency restriction. Upstream starts or finds each nested call as a caller-owned tool task with `executeTool(..., { key, wait: false })`; the returned task ID can be used in a parent park with an `any` wait. A wake re-enters the parent with its checkpoint and ended task IDs. Explicit keys are required after a wake, and a parked parent retains its children across restart, including when the parent is replay-unsafe. Settlement or abort handles its remaining children; parking does not settle them. A normal awaited nested call instead keeps the parent invocation alive.
