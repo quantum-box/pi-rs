@@ -457,6 +457,20 @@ async fn connected_catalog_with_lookup(
         provider.check_google_ai_ultra_route(provider.adapter(), args.endpoint_for(&provider))?;
         return Ok(Catalog::static_models(args, provider, models));
     }
+    let mut listing_args;
+    let args = if matches!(lookup, CatalogLookup::Listing(_)) && provider.id() == "github-copilot" {
+        // A sign-in saved since startup must be visible before client construction.
+        listing_args = args.clone();
+        args.copilot_listing_snapshot
+            .refresh_keys(
+                &super::config::agent_dir().join("auth.json"),
+                &mut listing_args.model_keys,
+            )
+            .await;
+        &listing_args
+    } else {
+        args
+    };
     let client = catalog_client(args, &provider, &mut models)?;
     catalog_with_client(args, provider, probe, models, client, lookup).await
 }
@@ -600,9 +614,14 @@ async fn catalog_with_client(
         );
     }
     if matches!(credential, Some(Credential::Copilot)) {
-        // Another process may have updated the saved list. Reading it does not resolve OAuth.
-        let current = super::model_auth::Keys::load_async().await?;
-        if let Some(available) = current.available_model_ids(&provider, endpoint) {
+        let current;
+        let keys = if listing {
+            &args.model_keys
+        } else {
+            current = super::model_auth::Keys::load_async().await?;
+            &current
+        };
+        if let Some(available) = keys.available_model_ids(&provider, endpoint) {
             models.retain(|model| available.contains(model));
         }
     }

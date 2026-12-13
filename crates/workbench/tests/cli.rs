@@ -10734,6 +10734,12 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
         .output()
         .unwrap();
     let unscoped = command().args(["--list-models"]).output().unwrap();
+    let copilot = saved
+        .as_object_mut()
+        .unwrap()
+        .remove("github-copilot")
+        .unwrap();
+    std::fs::write(&auth, saved.to_string()).unwrap();
     let mut child = command()
         .args([
             "--mode",
@@ -10759,10 +10765,10 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
             }
         }
     });
-    let mut request_models = |id| {
+    let mut request_models = |id, timeout| {
         let request = json!({"id":id,"type":"get_available_models"});
         writeln!(input, "{request}").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
         loop {
             let response = receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -10776,11 +10782,24 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
             }
         }
     };
-    let before = request_models("before");
+    let timeout = Duration::from_secs(20);
+    let signed_out = request_models("signed-out", timeout);
+    saved["github-copilot"] = copilot;
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let signed_in = request_models("signed-in", timeout);
     saved["github-copilot"]["availableModelIds"] = json!(["gemini-4-neon"]);
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let updated = request_models("updated", timeout);
+
+    let lock = root.path().join("auth.json.lock");
+    std::fs::create_dir(&lock).unwrap();
+    saved["github-copilot"]["availableModelIds"] = json!([]);
     let saved = saved.to_string();
     std::fs::write(&auth, &saved).unwrap();
-    let after = request_models("after");
+    let locked = request_models("locked", Duration::from_secs(5));
+    assert!(lock.is_dir());
+    std::fs::remove_dir(lock).unwrap();
+    let unlocked = request_models("unlocked", timeout);
     drop(input);
     let rpc = child.wait_with_output().unwrap();
     reader.join().unwrap();
@@ -10819,7 +10838,13 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
         }
     }
     assert!(rpc.status.success(), "{rpc:?}");
-    for (response, expected) in [(&before, "gpt-6.2-sol"), (&after, "gemini-4-neon")] {
+    for (response, expected) in [
+        (&signed_out, None),
+        (&signed_in, Some("gpt-6.2-sol")),
+        (&updated, Some("gemini-4-neon")),
+        (&locked, Some("gemini-4-neon")),
+        (&unlocked, None),
+    ] {
         assert_eq!(response["success"], true, "{response}");
         let copilot: Vec<_> = response["data"]["models"]
             .as_array()
@@ -10828,9 +10853,9 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
             .filter(|model| model["provider"] == "github-copilot")
             .map(|model| model["id"].as_str().unwrap())
             .collect();
-        assert_eq!(copilot, [expected]);
+        assert_eq!(copilot.as_slice(), expected.as_slice(), "{response}");
     }
-    let models = after["data"]["models"].as_array().unwrap();
+    let models = locked["data"]["models"].as_array().unwrap();
     for (provider, id) in [("anthropic", "claude-opus-4-6"), ("radius", "balanced")] {
         assert!(
             models

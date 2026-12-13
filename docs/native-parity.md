@@ -6091,8 +6091,10 @@ including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
-data and retain models discovered at startup. GitHub Copilot uses the latest
-locally saved availability list. Local and API key routes retain live discovery.
+data and retain models discovered at startup. GitHub Copilot listings reread
+saved sign-in data with a 100 ms wait for the auth lock. On read failure they
+reuse the last readable snapshot, initially the startup state. Local and API key
+routes retain live discovery.
 Loopback tests exercised all three providers in one session and a PTY verified
 provider toggling, reordering, and persistence.
 

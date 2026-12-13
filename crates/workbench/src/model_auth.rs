@@ -263,6 +263,38 @@ struct SavedKey {
     env: Option<serde_json::Map<String, Value>>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct CopilotListingSnapshot(Arc<Mutex<Option<Keys>>>);
+
+impl CopilotListingSnapshot {
+    pub(super) async fn refresh_keys(&self, path: &std::path::Path, keys: &mut Keys) {
+        const PROVIDER: &str = "github-copilot";
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+        if let Ok(Ok(guard)) =
+            tokio::time::timeout(LOCK_WAIT, super::auth_lock::acquire_async(path)).await
+            && let Ok(value) = config::read_auth_object_locked(&guard)
+        {
+            let mut current = Keys::parse(&value);
+            current
+                .entries
+                .retain(|provider, entry| provider == PROVIDER && entry.oauth);
+            // Publish while holding the auth lock so overlapping lists cannot
+            // restore an older snapshot after a newer read.
+            *self.0.lock().expect("Copilot listing snapshot") = Some(current);
+        }
+
+        let snapshot = self.0.lock().expect("Copilot listing snapshot");
+        if let Some(snapshot) = snapshot.as_ref() {
+            if let Some(entry) = snapshot.entries.get(PROVIDER) {
+                keys.entries.insert(PROVIDER.into(), entry.clone());
+            } else if keys.entries.get(PROVIDER).is_some_and(|entry| entry.oauth) {
+                keys.forget(PROVIDER);
+            }
+        }
+    }
+}
+
 impl Keys {
     pub fn load() -> Result<Self> {
         Self::load_path(&config::agent_dir().join("auth.json"))
@@ -1189,6 +1221,35 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn copilot_listing_uses_startup_keys_on_first_contended_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let mut keys = Keys::parse(&json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": ["gpt-6.2-sol"]
+            }
+        }));
+        let held = super::super::auth_lock::acquire_async(&path).await.unwrap();
+        std::fs::write(&path, "{}").unwrap();
+
+        let snapshot = CopilotListingSnapshot::default();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            snapshot.refresh_keys(&path, &mut keys),
+        )
+        .await
+        .expect("model listing must return while the auth lock is held");
+        held.check().unwrap();
+        assert_eq!(
+            keys.available_model_ids(&provider, provider.default_endpoint())
+                .unwrap(),
+            ["gpt-6.2-sol"]
+        );
+    }
 
     #[tokio::test]
     async fn async_key_read_and_openrouter_save_wait_for_shared_lock() {
