@@ -142,7 +142,10 @@ async fn dispatch<T>(
             if let Some(hook) = &state.after_commit {
                 hook();
             }
-            state.last_token = token.take();
+            // An anonymous reconnect must not forget how to close the session.
+            if let Some(sent) = token.take() {
+                state.last_token = Some(sent);
+            }
         }
         let result = future.as_mut().poll(cx);
         // A later login or logout may proceed once the HTTP operation starts.
@@ -330,6 +333,23 @@ mod tests {
             matches!(result, Err(HttpError::UnexpectedServerResponse(message))
             if message.contains("differs from the authorized resource"))
         );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_probe_keeps_the_last_session_token_for_close() {
+        let gate = Mutex::new(DispatchState::default());
+        for sent in ["initial", "refreshed"] {
+            dispatch(&gate, None, Some(sent.into()), async { Ok(()) })
+                .await
+                .unwrap();
+            // A different login may be active when the old stream reconnects.
+            let result: Result<(), HttpError> = dispatch(&gate, None, None, async {
+                Err(HttpError::UnexpectedServerResponse("unauthorized".into()))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(gate.lock().unwrap().last_token.as_deref(), Some(sent));
+        }
     }
 
     #[test]
