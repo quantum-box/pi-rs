@@ -509,6 +509,7 @@ impl Runtime {
                     }
                 }
             }
+            mcp_config::apply_connection_status(&mut inspection, &servers, &self.mcp_auth_required);
             let selected = status.as_ref().and_then(|(name, message)| {
                 if *message == "Reconnecting" {
                     servers
@@ -524,9 +525,7 @@ impl Runtime {
                 _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
                 request = mcp_config::inspect_servers(
                     &mut view,
-                    &inspection,
-                    &servers,
-                    &self.mcp_auth_required,
+                    inspection,
                     selected,
                     args.trusted,
                     ui,
@@ -729,11 +728,8 @@ impl Runtime {
         }
         self.mcp_sign_in.retain(|pending| pending != name);
         self.mcp_auth_required.remove(name);
-        let attempt = mcp_config::BackgroundDiscovery::reconnect(
-            args.clone(),
-            name.into(),
-            config.clone(),
-        );
+        let attempt =
+            mcp_config::BackgroundDiscovery::reconnect(args.clone(), name.into(), config.clone());
         catalog
             .startups
             .lock()
@@ -1666,8 +1662,10 @@ impl LiveMcpCatalog {
         &self,
         current: &Registry,
     ) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
-        self.startups.lock().expect("MCP startups").take_ready(
-            |name, attempt, result| {
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .take_ready(|name, attempt, result| {
                 // Check while holding the catalog mutation lock. An exposure edit
                 // updates the pending config and tool list before publication.
                 if attempt.reconnecting
@@ -1684,8 +1682,7 @@ impl LiveMcpCatalog {
                     return Err(Arc::new(error));
                 }
                 result
-            },
-        )
+            })
     }
 
     async fn publish_startups(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {

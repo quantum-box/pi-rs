@@ -3354,8 +3354,16 @@ has no separate default timeout, while the caller's configured tool deadline
 continues to apply. A shell that exits while descendants hold its output pipes
 returns after both pipes close or 100 ms without further output. Output from
 an active descendant resets that idle period. Unlike Pi, pi-rs also caps the
-post-exit drain at two seconds to bound continuously writing descendants. Unit and CLI fixtures cover line/byte
-limits, file recovery, Unicode boundaries, timeout output and inherited pipes.
+post-exit drain at two seconds to bound continuously writing descendants.
+Paused-clock tests exercise that cap with ready readers and with output
+backpressure. Gated real-process fixtures check both shell paths across
+three idle windows, including stdout and stderr after exit, explicit
+timeout and process-group cleanup. A separate paused-clock fixture verifies
+the cancellation and timeout results after reaping the shell while a writer
+in another process group keeps supplying stdout and stderr. The test
+synchronizes each write and reaps the detached writer during cleanup.
+Unit and CLI fixtures also cover line and byte limits, file recovery and
+Unicode boundaries.
 
 If a local model shell exits before its timeout while background processes
 hold the output pipes open, the diagnostic includes the shell's exit code
@@ -6682,6 +6690,31 @@ existing Rust SDK methods and submissions in a session's callback scope use
 [Pi prompt input](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2281-L2298) ·
 [Pi steering and follow-ups](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2412-L2471)
 
+### Extension user input
+
+An extension command can return `ExtensionCommandAction::SendUserMessage` to
+start a model turn from text or text-and-image blocks. The command path is
+available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
+RPC. The host normalizes text blocks with newlines, runs input hooks with
+`InputSource::Extension`, and journals the result as a user message.
+A handled input does not start a turn. An idle command can submit one initial
+user message.
+
+A Workbench extension can opt specific commands into execution during an
+agent run through `command_accepts_active_input`. These commands read a
+snapshot of extension state and return user input effects with explicit
+`steer` or `followUp` delivery. The worker acknowledges them after the
+session owner records the queue entries. The same delivery modes are
+available to model-invoked tools through `ToolHost::send_user_message` on
+the native agent. The executable protocol advertises `active_input_commands`
+and negotiates the tool host call with `has_user_messages`. The browser SDK
+does not load native executable extensions.
+
+Extension input is literal. Pi also provides opt-in prompt-template,
+skill, and slash-command expansion, and supports user-input sends from
+additional lifecycle callbacks. Those surfaces remain open in Rust.
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+
 ### Active-run native custom messages
 
 A native tool or supported extension callback can call `ToolHost::send_message`
@@ -8720,8 +8753,15 @@ Native extensions can cancel new sessions, resumes, and forks through
 are configured, the terminal and RPC start a worker for the first
 transition even before a model request. A veto keeps the active journal and skips creating
 the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the same fork
-hook through `AgentSession::fork_with_hooks`.
+position immediately before it. The owned SDK exposes the fork hook through
+`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+`new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
+`Error::Cancelled` before destination journal I/O. After an accepted switch,
+`session_shutdown` on the source precedes `session_start` on the destination.
+SDK hosts supply the destination builder, including the model and extensions,
+and select the native journal path or in-memory storage for a new session.
+They rebind controls and subscriptions to the new session. The browser
+JavaScript API retains its separate, host-managed storage and session handles.
 
 ### Tool-call argument mutation checkpoint
 

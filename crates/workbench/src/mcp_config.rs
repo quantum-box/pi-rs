@@ -1710,18 +1710,12 @@ enum ManagerSubmenu {
     Exposure,
 }
 
-pub(super) async fn inspect_servers(
-    view: &mut ManagerView,
-    configured: &[Inspection],
+pub(super) fn apply_connection_status(
+    entries: &mut [Inspection],
     connected: &[Arc<McpExtension>],
     pending: &BTreeMap<String, PendingSignIn>,
-    selected: Option<(&str, &str)>,
-    project_trusted: bool,
-    ui: &super::extension_ui::Broker,
-    cancel: &CancellationToken,
-) -> Result<Option<ManagerRequest>> {
-    let mut entries = configured.to_vec();
-    for entry in &mut entries {
+) {
+    for entry in entries {
         if let Some(server) = connected
             .iter()
             .find(|server| server.server_name == entry.name)
@@ -1750,6 +1744,16 @@ pub(super) async fn inspect_servers(
             entry.oauth = Some(ManagerAction::SignIn);
         }
     }
+}
+
+pub(super) async fn inspect_servers(
+    view: &mut ManagerView,
+    mut entries: Vec<Inspection>,
+    selected: Option<(&str, &str)>,
+    project_trusted: bool,
+    ui: &super::extension_ui::Broker,
+    cancel: &CancellationToken,
+) -> Result<Option<ManagerRequest>> {
     // Put disconnected and invalid entries first, as the Pi manager does.
     entries.sort_by_key(|entry| {
         !matches!(
