@@ -70,7 +70,10 @@ pub fn resolve_session_workspace(value: &str) -> Result<PathBuf> {
     if literal.is_dir() {
         // Resolve parent components through the filesystem before callers
         // join paths lexically. A symlink followed by ".." can change the root.
-        if literal.components().any(|part| part == Component::ParentDir) {
+        if literal
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
             return Ok(literal.canonicalize()?);
         }
         return Ok(literal.to_owned());
