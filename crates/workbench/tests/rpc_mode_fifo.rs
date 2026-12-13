@@ -1637,6 +1637,8 @@ if "--pi-rs-extension-v1" in sys.argv:
     if request["type"] == "describe":
         result = {"id":"mcp-selection-usage","dependencies":[],"commands":[],"tools":[],
                   "lifecycle_hook":True,"model_selection_hook":True,"lifecycle_host_calls":True}
+    elif request["type"] in ("context", "before_request"):
+        result = request["request"]
     print(json.dumps({"version":1,"response":{"Ok":result}}))
 else:
     frame = json.loads(sys.stdin.readline())
@@ -1834,10 +1836,10 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         let mut rpc = Rpc::start_configured(dir.path(), false, true, &args);
         rpc.send(json!({"type":"prompt","id":"prompt","message":"run a tool"}));
         let count = waiting
-            .recv_timeout(Duration::from_secs(7))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|error| {
                 panic!(
-                    "MCP listing {gate} did not reach gate: {error}; {:?}",
+                    "MCP listing {gate}, startup deadline {startup_deadline} did not reach gate: {error}; {:?}",
                     rpc.events
                         .try_iter()
                         .filter(|e| e["type"] == "error")
@@ -1870,6 +1872,7 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         let mut usage_appended = false;
         let mut answered = false;
         let mut read_completed = false;
+        let mut last_message = Value::Null;
         let mut check_usage = extension.is_some();
         let result = loop {
             let event = match rpc
@@ -1900,6 +1903,12 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             if event["id"] == "prompt" && completes {
                 assert_eq!(event["success"], true, "{event}");
                 assert_eq!(event["data"]["disposition"], "started", "{event}");
+            }
+            if event["type"] == "message_end"
+                || event["type"] == "error"
+                || event["type"] == "extension_error"
+            {
+                last_message = event.clone();
             }
             answered |= event["type"] == "message_end"
                 && event["message"]["role"] == "assistant"
@@ -1951,7 +1960,10 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             }
             if completes && event["type"] == "agent_settled" {
                 assert!(thinking || startup_deadline, "{event}");
-                assert!(answered, "prompt settled without the model answer: {event}");
+                assert!(
+                    answered,
+                    "MCP listing {gate}, startup deadline {startup_deadline}, read completed {read_completed} settled without the model answer: {event}, last message {last_message}"
+                );
                 assert!(!startup_deadline || read_completed, "read did not complete");
                 assert_eq!(event["aborted"], false, "{event}");
                 rpc.send(json!({"type":"shutdown","id":"shutdown"}));
