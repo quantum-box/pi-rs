@@ -774,7 +774,7 @@ impl<'agent> Agent<'agent> {
 
     pub(crate) fn can_resume_overflow_recovery(&self, session: &Session, run_id: Uuid) -> bool {
         let branch = session.branch();
-        unstarted_length_recovery(&branch, run_id)
+        unstarted_length_recovery(&branch, run_id).is_some()
             || OVERFLOW_MARKERS.iter().any(|marker| {
                 self.saved_overflow_summary(session, run_id, marker)
                     .is_some()
@@ -900,6 +900,90 @@ impl<'agent> Agent<'agent> {
             self.compaction_tokens(session).keep_recent_tokens,
             1,
         )
+    }
+
+    fn length_recovery_retention(
+        &self,
+        session: &Session,
+        run_id: Uuid,
+        next_request_index: usize,
+    ) -> Option<RetentionPlan> {
+        if !session.auto_compaction_control().enabled()
+            || next_request_index >= self.limits.model_requests
+            || overflow_recovery_attempted(session, run_id)
+        {
+            return None;
+        }
+        self.overflow_recovery_retention(session)
+            .ok()
+            .filter(|retention| has_summary_prefix(session, retention.boundary))
+    }
+
+    fn revalidate_settled_length_recovery(
+        &self,
+        session: &Session,
+        branch: &[&Record],
+        run_id: Uuid,
+    ) -> Result<()> {
+        let Some((request_id, _, UsageReport::Measured { usage }, reply)) =
+            unstarted_length_recovery(branch, run_id)
+        else {
+            return Ok(());
+        };
+        if !length_reply_settled(branch, run_id, request_id) {
+            // Replay must retry accounting when success was never recorded.
+            return Ok(());
+        }
+
+        // Replay excludes the saved reply from prior usage and consumes one
+        // request slot for it before deciding whether it can retry the turn.
+        let (prior_requests, prior_output) = request_usage(
+            branch
+                .iter()
+                .copied()
+                .filter(|record| record.run_id == Some(run_id)),
+            &[Some(request_id)],
+            &HashSet::new(),
+        );
+        let budget =
+            u64::from(self.limits.output_tokens_per_run).saturating_sub(prior_output) as u32;
+        let (allowance, output_ceiling) =
+            self.recovered_reply_limits(branch, request_id, &reply, budget);
+        if allowance > 0
+            && usage.output_tokens <= u64::from(allowance)
+            && usage.output_tokens < u64::from(output_ceiling)
+            && let Some(retention) =
+                self.length_recovery_retention(session, run_id, prior_requests.saturating_add(1))
+        {
+            retention.prepare_summary(session)?;
+        }
+        Ok(())
+    }
+
+    fn recovered_reply_limits(
+        &self,
+        branch: &[&Record],
+        request_id: Uuid,
+        reply: &RecordedReply,
+        budget: u32,
+    ) -> (u32, u32) {
+        let mut limits = self.limits.clone();
+        let ceiling = virtual_model::recorded_route(branch, request_id).map_or(
+            limits.output_tokens_per_request,
+            |route| {
+                route.output_ceiling.unwrap_or_else(|| {
+                    self.registry
+                        .virtual_models
+                        .apply_limits(&route.target, &mut limits);
+                    limits.output_tokens_per_request
+                })
+            },
+        );
+        let allowance = reply
+            .max_output_tokens
+            .min(self.limits.output_tokens_per_request)
+            .min(budget);
+        (allowance, ceiling)
     }
 
     /// A fresh prompt appends a user message. Resume starts from the existing branch.
@@ -1266,14 +1350,8 @@ impl<'agent> Agent<'agent> {
                 && pending_boundary.is_none()
                 && pending_preflight.is_none()
                 && latest_run == Some((run_id, RunState::Failed))
-                && session.auto_compaction_control().enabled()
-                && unstarted_length_recovery(&branch, run_id)
             {
-                // Return a persistent prefix error before restarting and settling the run again.
-                let retention = self.overflow_recovery_retention(session)?;
-                if has_summary_prefix(session, retention.boundary) {
-                    retention.prepare_summary(session)?;
-                }
+                self.revalidate_settled_length_recovery(session, &branch, run_id)?;
             }
         }
         let branch_model = handoff
@@ -2707,6 +2785,20 @@ impl<'agent> Agent<'agent> {
             .as_ref()
             .map(|_| session.compaction_status.begin());
         let mut settled = HashSet::new();
+        if let Some((id, metadata, usage, _)) = &pending
+            && metadata.finish_reason.as_deref() == Some("length")
+        {
+            if !length_reply_settled(&session.branch(), run_id, *id) {
+                session
+                    .wait_with_live_model(
+                        observer,
+                        self.recovered_settlement(session, *id, usage, metadata),
+                    )
+                    .await?;
+                mark_length_reply_settled(session, *id, observer)?;
+            }
+            settled.insert(*id);
+        }
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
                 session
@@ -2717,17 +2809,6 @@ impl<'agent> Agent<'agent> {
                     .await?;
                 settled.insert(id);
             }
-        }
-        if let Some((id, metadata, usage, _)) = &pending
-            && metadata.finish_reason.as_deref() == Some("length")
-            && settled.insert(*id)
-        {
-            session
-                .wait_with_live_model(
-                    observer,
-                    self.recovered_settlement(session, *id, usage, metadata),
-                )
-                .await?;
         }
         if let Some(saved) = &saved_summary
             && settled.insert(saved.request_id)
@@ -3035,21 +3116,8 @@ impl<'agent> Agent<'agent> {
                         )
                         .await?;
                 }
-                let mut reply_limits = active.limits.clone();
-                let output_ceiling = virtual_model::recorded_route(&session.branch(), request)
-                    .map_or(reply_limits.output_tokens_per_request, |route| {
-                        route.output_ceiling.unwrap_or_else(|| {
-                            active
-                                .registry
-                                .virtual_models
-                                .apply_limits(&route.target, &mut reply_limits);
-                            reply_limits.output_tokens_per_request
-                        })
-                    });
-                let allowance = recorded
-                    .max_output_tokens
-                    .min(active.limits.output_tokens_per_request)
-                    .min(budget);
+                let (allowance, output_ceiling) =
+                    active.recovered_reply_limits(&session.branch(), request, &recorded, budget);
                 let measured = match usage {
                     UsageReport::Measured { usage } => Some(usage),
                     UsageReport::Estimated { output_tokens }
@@ -3664,18 +3732,16 @@ impl<'agent> Agent<'agent> {
                 && reply.usage.is_some()
                 && output_tokens < u64::from(output_ceiling);
             if recoverable_length
-                && session.auto_compaction_control().enabled()
-                && request_index + 1 < active.limits.model_requests
-                && !overflow_recovery_attempted(session, run_id)
-                && configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )
-                .is_ok_and(|retention| has_summary_prefix(session, retention.boundary))
+                && active
+                    .length_recovery_retention(session, run_id, next_request_index)
+                    .is_some()
             {
                 // ModelFinished preserves the truncated reply for replay. The
                 // next iteration validates the prefix before recording recovery.
+                // Checkpoint successful accounting before that validation.
+                if !settled.contains(&reply.request_id) {
+                    mark_length_reply_settled(session, reply.request_id, observer)?;
+                }
                 pending_length_recovery = Some(reply.request_id);
                 continue;
             }
@@ -8629,11 +8695,52 @@ pub(crate) fn resolved_overflow_recovery(session: &Session, run_id: Uuid) -> Opt
 }
 
 // A saved length reply can be pending before any compaction hook starts.
-fn unstarted_length_recovery(branch: &[&Record], run_id: Uuid) -> bool {
+fn unstarted_length_recovery(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
     let epoch = overflow_recovery_epoch(branch, run_id);
-    last_overflow_recovery_marker(epoch, run_id).is_none()
-        && pending_reply_on_branch(branch, run_id)
-            .is_some_and(|(_, metadata, _, _)| metadata.finish_reason.as_deref() == Some("length"))
+    if last_overflow_recovery_marker(epoch, run_id).is_some() {
+        return None;
+    }
+    pending_reply_on_branch(branch, run_id)
+        .filter(|(_, metadata, _, _)| metadata.finish_reason.as_deref() == Some("length"))
+}
+
+const LENGTH_REPLY_SETTLED: &str = "pi-rs:length-reply-settled-v1";
+
+fn mark_length_reply_settled(
+    session: &mut Session,
+    request_id: Uuid,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    commit(
+        session,
+        Event::SourceEntry {
+            format: LENGTH_REPLY_SETTLED.into(),
+            entry: serde_json::json!({"requestId": request_id}),
+        },
+        observer,
+    )
+}
+
+fn length_reply_settled(branch: &[&Record], run_id: Uuid, request_id: Uuid) -> bool {
+    // Match a checkpoint after the completion on this branch. ModelFinished
+    // precedes the host call and can survive a failed settlement by itself.
+    let completion = branch.iter().rposition(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::ModelFinished {
+                request_id: id, metadata, reply: Some(_), failure: None, ..
+            } if *id == request_id && metadata.finish_reason.as_deref() == Some("length"))
+    });
+    completion.is_some_and(|index| {
+        let id = request_id.to_string();
+        branch[index + 1..].iter().any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(&record.event, Event::SourceEntry { format, entry }
+                    if format == LENGTH_REPLY_SETTLED && entry["requestId"].as_str() == Some(id.as_str()))
+        })
+    })
 }
 
 fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usize> {
@@ -8771,6 +8878,7 @@ fn durable_recovery_usage(
         ids.push((id, true));
     }
     ids.into_iter()
+        .filter(|(id, _)| !length_reply_settled(&branch, run_id, *id))
         .filter_map(|(id, unconfirmed)| {
             epoch
                 .iter()

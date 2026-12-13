@@ -7194,9 +7194,11 @@ compaction accept extension-provided summaries before model generation.
 Supported overflow recovery also invokes the hook. Length-stop recovery
 validates the compaction prefix before recording that recovery has started.
 SDK resume with extensions can replay the saved length-stop reply before that
-marker exists. For a failed run, SDK resume returns a persistent prefix
-validation error before restarting the run. Ambiguous interrupted requests or
-hooks are not automatically repeated.
+marker exists. Resume retries unconfirmed usage settlement with the original
+request ID. For a failed run with recorded settlement, SDK resume returns a
+persistent prefix validation error before restarting only when the saved reply
+still qualifies for compact-and-retry under the current limits. Ambiguous
+interrupted requests or hooks are not automatically repeated.
 For host-bound workbench sessions, resource discovery
 uses the state-only API and session transitions require the owning host. The
 state-only `Registry::discover_resources` and `session_transition_cancelled`

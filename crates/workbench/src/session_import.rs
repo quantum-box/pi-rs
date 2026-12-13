@@ -1101,10 +1101,32 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_resume_revalidates_corrupt_import_after_length_stop() {
-        use std::sync::Arc;
+        assert_sdk_length_recovery_of_corrupt_import(false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_retries_failed_length_reply_settlement() {
+        assert_sdk_length_recovery_of_corrupt_import(true, 2).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_preserves_length_reply_without_a_model_retry_slot() {
+        for fail_first_settlement in [false, true] {
+            assert_sdk_length_recovery_of_corrupt_import(fail_first_settlement, 1).await;
+        }
+    }
+
+    async fn assert_sdk_length_recovery_of_corrupt_import(
+        fail_first_settlement: bool,
+        resume_model_requests: usize,
+    ) {
+        use std::sync::{Arc, Mutex};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct LengthModel;
+        struct LengthModel {
+            fail_first_settlement: bool,
+            settlements: Mutex<Vec<Uuid>>,
+        }
 
         #[async_trait::async_trait]
         impl pi_rs::Model for LengthModel {
@@ -1124,6 +1146,30 @@ mod tests {
                         }),
                     }),
                 ])))
+            }
+
+            async fn record_usage_with_metadata(
+                &self,
+                request: Uuid,
+                usage: &pi_rs::UsageReport,
+                metadata: &pi_rs::ModelMetadata,
+            ) -> Result<()> {
+                assert_eq!(metadata.finish_reason.as_deref(), Some("length"));
+                assert_eq!(
+                    *usage,
+                    pi_rs::UsageReport::Measured {
+                        usage: pi_rs::Usage {
+                            input_tokens: 4,
+                            output_tokens: 1,
+                        },
+                    }
+                );
+                let mut settlements = self.settlements.lock().unwrap();
+                settlements.push(request);
+                if self.fail_first_settlement && settlements.len() == 1 {
+                    return Err(Error::RetryableModel("fixture settlement failed".into()));
+                }
+                Ok(())
             }
         }
 
@@ -1165,14 +1211,18 @@ mod tests {
             }
         }
 
+        let model = Arc::new(LengthModel {
+            fail_first_settlement,
+            settlements: Mutex::new(Vec::new()),
+        });
         let settled_hooks = Arc::new(AtomicUsize::new(0));
-        let build = |journal| {
-            pi_rs::SessionBuilder::new(Arc::new(LengthModel), "fixture")
+        let build = |journal, model_requests| {
+            pi_rs::SessionBuilder::new(model.clone(), "fixture")
                 .extension(Arc::new(RecoveryHooks(settled_hooks.clone())))
                 .unwrap()
                 .limits(pi_rs::Limits {
                     context_window: Some(100_000),
-                    model_requests: 2,
+                    model_requests,
                     output_tokens_per_request: 16,
                     compaction_tokens: Some(pi_rs::CompactionTokens {
                         reserve_tokens: Some(0),
@@ -1183,30 +1233,52 @@ mod tests {
                 .build(journal)
                 .unwrap()
         };
+        let assert_prefix_error = |error| {
+            assert!(
+                matches!(error, Error::Session(ref message)
+                    if message == "invalid imported Pi conversion provenance"),
+                "{error:?}"
+            );
+        };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("after-length.jsonl");
-        let mut sdk = build(corrupt_conversion_count());
+        let mut sdk = build(corrupt_conversion_count(), 2);
         let mut settlements = sdk.subscribe_run_settlement();
         let initial_error = sdk.prompt("next").await.unwrap_err();
-        let (run_id, before_resume) = {
+        if fail_first_settlement {
+            assert!(
+                matches!(initial_error, Error::RetryableModel(ref message)
+                    if message == "fixture settlement failed"),
+                "{initial_error:?}"
+            );
+        } else {
+            assert_prefix_error(initial_error);
+        }
+        let (run_id, request_id, before_resume) = {
             let journal = sdk.journal().unwrap();
-            let run_id = journal
+            let (run_id, request_id) = journal
                 .records()
                 .iter()
-                .find(|record| {
-                    matches!(&record.event, Event::ModelFinished { metadata, reply: Some(_), .. }
-                        if metadata.finish_reason.as_deref() == Some("length"))
+                .find_map(|record| match &record.event {
+                    Event::ModelFinished {
+                        request_id,
+                        metadata,
+                        reply: Some(_),
+                        ..
+                    } if metadata.finish_reason.as_deref() == Some("length") => {
+                        Some((record.run_id.unwrap(), *request_id))
+                    }
+                    _ => None,
                 })
-                .expect("the length reply was recorded")
-                .run_id
-                .unwrap();
+                .expect("the length reply was recorded");
             assert!(journal.records().iter().any(|record| {
                 record.run_id == Some(run_id)
                     && matches!(record.event, Event::Run { state: pi_rs::RunState::Failed, .. })
             }));
             journal.export_jsonl(&path).unwrap();
-            (run_id, journal.records().len())
+            (run_id, request_id, journal.records().len())
         };
+        assert_eq!(*model.settlements.lock().unwrap(), [request_id]);
         let settlement = settlements.try_recv().unwrap();
         assert_eq!(settlement.run_id, run_id);
         assert!(!settlement.aborted);
@@ -1217,24 +1289,37 @@ mod tests {
         ));
         drop(sdk);
 
-        let mut reopened = build(read(&path).unwrap());
+        let mut reopened = build(read(&path).unwrap(), resume_model_requests);
         let mut settlements = reopened.subscribe_run_settlement();
-        let resume_error = reopened.resume().await.unwrap_err();
-        for error in [initial_error, resume_error] {
-            assert!(
-                matches!(error, Error::Session(ref message)
-                    if message == "invalid imported Pi conversion provenance"),
-                "{error:?}"
+        let resume = reopened.resume().await;
+        if resume_model_requests == 1 {
+            assert_eq!(resume.unwrap(), "partial");
+        } else {
+            assert_prefix_error(resume.unwrap_err());
+            let (records_after_retry, hooks_after_retry) = if fail_first_settlement {
+                assert_eq!(settlements.try_recv().unwrap().run_id, run_id);
+                let journal = reopened.journal().unwrap();
+                (journal.records().len(), 2)
+            } else {
+                (before_resume, 1)
+            };
+            assert_prefix_error(reopened.resume().await.unwrap_err());
+            assert_eq!(settled_hooks.load(Ordering::SeqCst), hooks_after_retry);
+            assert!(matches!(
+                settlements.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                reopened.journal().unwrap().records().len(),
+                records_after_retry
             );
         }
-        assert_eq!(settled_hooks.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            settlements.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        assert_eq!(
+            *model.settlements.lock().unwrap(),
+            vec![request_id; 1 + usize::from(fail_first_settlement)]
+        );
         let journal = reopened.journal().unwrap();
         let records = journal.records();
-        assert_eq!(records.len(), before_resume);
         assert_eq!(
             records
                 .iter()
@@ -1246,8 +1331,21 @@ mod tests {
             record.run_id == Some(run_id)
                 && (matches!(&record.event,
                     Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery")
-                    || matches!(record.event, Event::Assistant { .. } | Event::Compacted { .. }))
+                    || matches!(record.event, Event::Compacted { .. }))
         }));
+        let replies: Vec<_> = records
+            .iter()
+            .filter(|record| record.run_id == Some(run_id))
+            .filter_map(|record| match &record.event {
+                Event::Assistant { content, request_id, .. } => Some((content.as_str(), *request_id)),
+                _ => None,
+            })
+            .collect();
+        if resume_model_requests == 1 {
+            assert_eq!(replies, [("partial", Some(request_id))]);
+        } else {
+            assert!(replies.is_empty());
+        }
     }
 
     struct RejectMigration;
