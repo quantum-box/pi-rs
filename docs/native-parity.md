@@ -6707,11 +6707,13 @@ user message. For image-bearing input, Workbench saves the text and original
 images with the run marker in the native journal so an interrupted preflight
 can resume. The copy is retained in native JSONL and stays outside the
 transcript. Stores without record metadata write a separate recovery record
-before the first hook. Workbench passes those images to `before_agent_start`, then
-prepares them once using the image resize profile of the model selected at the
-start of image preparation. A later switch during `agent_start` can change
-the model used for the first request while the request and transcript keep
-the prepared images. Workbench omits each image
+before the run marker. That record is enough to resume the same pending run.
+Workbench passes the original images to `before_agent_start` and saves the
+hook results before preparing images using the selected model's resize profile.
+The saved hook results and prepared input are reused on resume. A later switch
+during `agent_start` can change the model used for the first request while the
+request and transcript keep the prepared images. Cancelling during `agent_start`
+still records the prepared input in the transcript. Workbench omits each image
 that fails preparation and appends the reason to the user text. The terminal
 draws committed user text and images using the same content for live display
 and replay.
