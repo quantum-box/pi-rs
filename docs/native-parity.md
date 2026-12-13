@@ -3749,8 +3749,14 @@ its preview asynchronously when call arguments are complete. pi-rs computes the
 preview for a standalone edit after argument normalization and authorization,
 after preceding sequential tools have run. The live heading uses the authorized
 path, including any extension rewrite, and keeps it when the tool finishes.
-The preview reads that target without write access and uses the same replacement
-and numbered diff logic as execution.
+Custom call and result renderers receive the same normalized, authorized
+arguments used for execution. The result renderer receives the committed
+result, including any result hook changes. When the authorized preview arrives,
+the frontend drops earlier call rendering and uses the standard heading with
+the authorized path while waiting for the custom renderer. The worker keeps
+these live arguments in memory. Reopened history uses the recorded invocation.
+The preview reads the authorized target without write access and uses the same
+replacement and numbered diff logic as execution.
 [Pi edit renderer](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/renderers/edit.ts#L173-L233)
 Arrays, single objects,
 JSON-encoded edits and legacy oldText/newText arguments use the same normalization
@@ -3789,9 +3795,10 @@ preview may therefore be omitted. There is no additional file-size limit.
 Validation errors rejected before authorization appear as execution diagnostics.
 
 PTY checks cover fast sequential edit previews in regular and restored fullscreen
-sessions, an edit redirected by an authorization hook, and a short-deadline
-Codemode edit with the fullscreen model picker open. The standalone preview
-checks suppress the final diff so only pre-execution output can satisfy them.
+sessions, an edit redirected by an authorization hook with both standard and
+custom headings, and a short-deadline Codemode edit with the fullscreen model
+picker open. The standalone preview checks suppress the final diff so only
+pre-execution output can satisfy them.
 A worker protocol check holds the frame acknowledgement to verify that the
 file has not changed and that cancellation prevents mutation.
 

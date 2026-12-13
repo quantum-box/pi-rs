@@ -3266,7 +3266,8 @@ impl View {
                             && records.result.is_none()
                             && records.progress > pending.records.progress
                             && records.started == pending.records.started
-                            && records.invocation == pending.records.invocation)) =>
+                            && records.invocation == pending.records.invocation
+                            && records.authorized_edit == pending.records.authorized_edit)) =>
                 {
                     Some((index, *records, rendered))
                 }
@@ -4612,6 +4613,7 @@ impl View {
                 started: None,
                 result: None,
                 progress: 0,
+                authorized_edit: false,
             }),
             render_call_id: Some(invocation.call.id.clone()),
             rendered: None,
@@ -4863,14 +4865,22 @@ render_call_id: None,
             Some("compaction_end") => self.summarizing = false,
             Some("internal_edit_preview") => {
                 if let Some(operation) = value["operationId"].as_str()
-                    && let Some(Entry::Tool { parts, .. }) = self.lines.iter_mut().rev().find(|entry| {
-                        matches!(entry, Entry::Tool { id, name, finished: false, .. }
-                            if id == operation && name == "edit")
-                    })
+                    && let Some(Entry::Tool { parts, render_records, rendered, .. }) =
+                        self.lines.iter_mut().rev().find(|entry| {
+                            matches!(entry, Entry::Tool { id, name, finished: false, .. }
+                                if id == operation && name == "edit")
+                        })
                 {
-                    if let Some(path) = value["path"].as_str() {
+                    if value["authorizedArgs"] == true {
+                        if let Some(records) = render_records {
+                            records.authorized_edit = true;
+                        }
+                        // Drop any renderer output produced from the original call.
+                        *rendered = None;
                         parts.retain(|part| !matches!(part, ToolPart::EditPath(_)));
-                        parts.push(ToolPart::EditPath(path.to_owned()));
+                        parts.push(ToolPart::EditPath(
+                            value["path"].as_str().unwrap_or_default().to_owned()
+                        ));
                     }
                     if let Some(text) = value["text"].as_str() {
                         parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
@@ -5033,7 +5043,7 @@ render_call_id: None,
                                     parts: Vec::new(),
                                     numbered_diff: false,
                                     render_records: value["record"]["id"].as_u64().map(|invocation| {
-                                        super::backend::ToolRenderRecords { invocation, started: None, result: None, progress: 0 }
+                                        super::backend::ToolRenderRecords { invocation, started: None, result: None, progress: 0, authorized_edit: false }
                                     }),
                                     render_call_id: call["call"]["id"].as_str().map(str::to_owned),
                                     rendered: None,
@@ -17496,6 +17506,73 @@ exit {exit}
     }
 
     #[test]
+    fn authorized_edit_preview_discards_stale_call_rendering() {
+        use super::*;
+
+        let operation_id = uuid::Uuid::new_v4();
+        let operation = operation_id.to_string();
+        let mut view = View::default();
+        view.add_tool(
+            &pi_rs::Invocation {
+                operation_id,
+                call: pi_rs::ToolCall {
+                    id: "call".into(),
+                    name: "edit".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                },
+            },
+            Some(1),
+        );
+        let (_, _, original) = view.next_journal_tool_render().unwrap();
+        let request = uuid::Uuid::new_v4();
+        view.tool_render_attempted
+            .insert(operation.clone(), original);
+        view.tool_render_pending = Some(PendingToolRender {
+            request,
+            operation: operation.clone(),
+            records: original,
+            retried: false,
+        });
+        if let Entry::Tool { rendered, .. } = &mut view.lines[0] {
+            *rendered = Some(Default::default());
+        }
+        view.receive(&json!({
+            "type":"internal_edit_preview", "operationId":operation,
+            "authorizedArgs":true, "path":"b.txt", "text":"+1 new", "awaitFrame":true
+        }));
+        assert!(matches!(&view.lines[0], Entry::Tool { rendered: None, .. }));
+        assert!(!view.receive_tool_render(json!({
+            "id":request, "rendered":pi_rs::RenderedTool::default(),
+        })));
+        let (_, _, authorized) = view.next_journal_tool_render().unwrap();
+        assert_eq!(
+            authorized,
+            super::backend::ToolRenderRecords {
+                authorized_edit: true,
+                ..original
+            }
+        );
+        let rows = view.lines[0].render(
+            &crate::ui::theme::Theme::system(),
+            80,
+            false,
+            true,
+            Default::default(),
+        );
+        let text = rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("edit b.txt"));
+        assert!(!text.contains("a.txt"));
+        assert!(
+            rows.iter()
+                .any(|row| row.edit_preview_frame == Some(operation_id))
+        );
+    }
+
+    #[test]
     fn edit_preview_is_complete_in_both_expansion_states_and_settles_once() {
         use super::*;
 
@@ -19553,6 +19630,7 @@ exit {exit}
             started: Some(2),
             result: None,
             progress: 1,
+            authorized_edit: false,
         };
         let request = uuid::Uuid::new_v4();
         view.tool_render_attempted.insert(operation.clone(), first);
@@ -19670,6 +19748,7 @@ exit {exit}
             started: None,
             result: None,
             progress: 0,
+            authorized_edit: false,
         };
         let request = uuid::Uuid::new_v4();
         view.tool_render_attempted

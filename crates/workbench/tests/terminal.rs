@@ -11835,6 +11835,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         regular_edit_preview_reaches_scrollback_under_settings,
         edits_finish_under_the_fullscreen_model_picker,
         edit_preview_heading_follows_the_authorized_path,
+        edit_preview_custom_renderers_use_authorized_arguments,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
         edit_preview_stays_out_of_public_json_and_rpc,
         slow_large_edit_reports_omitted_preview_before_mutation,
@@ -11963,11 +11964,17 @@ fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
 import json, os, sys
 
 redirect = os.environ.get("PI_RS_TEST_EDIT_REDIRECT")
+custom_renderer = os.environ.get("PI_RS_TEST_EDIT_RENDERER") == "1"
 request = json.load(sys.stdin)
 result = None
 if request["type"] == "describe":
     result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],
               "tool_result_hook":True,"tool_call_hook":redirect is not None}
+    if custom_renderer:
+        result["tool_renderer_overrides"] = [{
+            "id":"edit-args","selector":{"kind":"exact","value":"edit"},
+            "call":"replace","result":"replace"
+        }]
 elif request["type"] == "before_request":
     result = request["request"]
 elif request["type"] == "before_tool":
@@ -11976,7 +11983,21 @@ elif request["type"] == "tool_call":
     args = request["arguments"]
     if request["name"] == "edit" and redirect is not None:
         args["path"] = redirect
+        if custom_renderer:
+            args["edits"][0]["newText"] = "authorized-new"
     result = [args, {"allow":True,"reason":None}]
+elif request["type"] == "render_tool_override":
+    context = request["context"]
+    args = context["args"]
+    if request["section"] == "call":
+        text = "custom edit " + args.get("path", "?")
+    else:
+        expected = {"path":redirect,"edits":[{"oldText":"old","newText":"authorized-new"}]}
+        if args == expected:
+            text = "authorized edit result: " + context["result"]["content"][0]["text"]
+        else:
+            text = "unexpected edit arguments: " + json.dumps(args)
+    result = {"lines":[[{"text":text,"color":"accent"}]]}
 elif request["type"] == "tool_result" and request["outcome"]["status"] == "succeeded_with_details":
     result = {"status":"succeeded","detail":"Fixture edit committed"}
 print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
@@ -12316,6 +12337,14 @@ text("nested edit finished");"#;
 }
 
 fn edit_preview_heading_follows_the_authorized_path() {
+    assert_authorized_edit_preview(false);
+}
+
+fn edit_preview_custom_renderers_use_authorized_arguments() {
+    assert_authorized_edit_preview(true);
+}
+
+fn assert_authorized_edit_preview(custom_renderer: bool) {
     use serde_json::json;
 
     let root = tempfile::tempdir().unwrap();
@@ -12325,29 +12354,49 @@ fn edit_preview_heading_follows_the_authorized_path() {
     }
     let extension = edit_preview_extension(&workspace);
     let (endpoint, server) = edit_preview_model(
-        vec![json!({"path":"a.txt","edits":[{"oldText":"old","newText":"new"}]})],
+        vec![json!({"path":"a.txt","oldText":"old","newText":"new"})],
         1,
     );
     let mut command = edit_preview_command(&workspace, &endpoint);
     command
         .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+        .env(
+            "PI_RS_TEST_EDIT_RENDERER",
+            if custom_renderer { "1" } else { "0" },
+        )
         .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
         .arg(extension);
     let (mut master, _process) = spawn_capability_test_terminal(&mut command);
     output_until(&mut master, |text| text.contains("Ctrl+O"));
     master.write_all(b"edit the first file\r").unwrap();
+    let replacement = if custom_renderer {
+        "authorized-new"
+    } else {
+        "new"
+    };
+    let result = if custom_renderer {
+        "authorized edit result: Fixture edit committed"
+    } else {
+        "Fixture edit committed"
+    };
+    let heading = if custom_renderer {
+        "custom edit b.txt"
+    } else {
+        "edit b.txt"
+    };
     output_until(&mut master, |text| {
         let live = completed_frame(text, |frame| {
             let plain = completion_terminal_text(frame);
-            plain.contains("edit b.txt")
-                && plain.contains("-1 old")
-                && plain.contains("+1 new")
-                && !plain.contains("edit a.txt")
+            if plain.contains("-1 old") && plain.contains(&format!("+1 {replacement}")) {
+                assert!(!plain.contains("edit a.txt"), "{plain}");
+                return plain.contains("edit b.txt");
+            }
+            false
         });
         let settled = completed_frame(text, |frame| {
             let plain = completion_terminal_text(frame);
-            plain.contains("edit b.txt")
-                && plain.contains("Fixture edit committed")
+            plain.contains(heading)
+                && plain.contains(result)
                 && plain.contains("Edit fixture finished")
                 && !plain.contains("edit a.txt")
         });
@@ -12359,7 +12408,7 @@ fn edit_preview_heading_follows_the_authorized_path() {
     );
     assert_eq!(
         std::fs::read_to_string(workspace.join("b.txt")).unwrap(),
-        "new\n"
+        format!("{replacement}\n")
     );
     server.join().unwrap();
 }

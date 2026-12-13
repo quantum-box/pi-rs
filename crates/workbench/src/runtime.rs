@@ -1587,11 +1587,27 @@ async fn load_configured_extensions(
 }
 
 #[derive(Default)]
-pub(super) struct EditPreviewFrames {
+pub(super) struct EditPreviewState {
     pending: Mutex<BTreeMap<Uuid, oneshot::Sender<()>>>,
+    authorized_arguments: Mutex<BTreeMap<Uuid, Arc<serde_json::Value>>>,
 }
 
-impl EditPreviewFrames {
+impl EditPreviewState {
+    fn remember_arguments(&self, operation: Uuid, args: &serde_json::Value) {
+        self.authorized_arguments
+            .lock()
+            .expect("authorized edit arguments")
+            .insert(operation, Arc::new(args.clone()));
+    }
+
+    pub(super) fn arguments(&self, operation: Uuid) -> Option<Arc<serde_json::Value>> {
+        self.authorized_arguments
+            .lock()
+            .expect("authorized edit arguments")
+            .get(&operation)
+            .cloned()
+    }
+
     pub(super) fn release(&self, operation: Uuid) {
         if let Some(sender) = self
             .pending
@@ -1628,7 +1644,7 @@ impl EditPreviewFrames {
 }
 
 struct PendingEditPreviewFrame<'a> {
-    frames: &'a EditPreviewFrames,
+    frames: &'a EditPreviewState,
     operation: Uuid,
 }
 
@@ -1645,11 +1661,11 @@ impl Drop for PendingEditPreviewFrame<'_> {
 pub(super) struct EditPreview {
     workspace: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
-    frames: Arc<EditPreviewFrames>,
+    frames: Arc<EditPreviewState>,
 }
 
 impl EditPreview {
-    pub(super) fn new(workspace: std::path::PathBuf, frames: Arc<EditPreviewFrames>) -> Self {
+    pub(super) fn new(workspace: std::path::PathBuf, frames: Arc<EditPreviewState>) -> Self {
         Self {
             workspace,
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1883,12 +1899,14 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
             }
             PreviewResult::Cancelled => return,
         };
+        self.frames.remember_arguments(context.operation_id, args);
         let released = self
             .frames
             .wait_for_frame(context.operation_id, &context.cancellation, || {
                 output(json!({
                     "type": "internal_edit_preview", "operationId": context.operation_id,
-                    "path": path, "text": text, "isError": is_error, "omitted": omitted,
+                    "authorizedArgs": true, "path": path, "text": text,
+                    "isError": is_error, "omitted": omitted,
                     "awaitFrame": true,
                 }));
             })
@@ -1910,11 +1928,11 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
         context: &pi_rs::ToolContext,
     ) {
         // The result supplies the diff without spending the script's deadline on preview work.
-        if Self::handles(owner, name, context)
-            && let Some(path) = args["path"].as_str()
-        {
+        if Self::handles(owner, name, context) {
+            self.frames.remember_arguments(context.operation_id, args);
             output(json!({
-                "type": "internal_edit_preview", "operationId": context.operation_id, "path": path,
+                "type": "internal_edit_preview", "operationId": context.operation_id,
+                "authorizedArgs": true, "path": args["path"].as_str(),
             }));
         }
     }
@@ -2475,7 +2493,7 @@ mod session_lifecycle_tests {
 
     #[tokio::test(start_paused = true)]
     async fn edit_preview_frame_wait_expires_and_cleans_up() {
-        let frames = EditPreviewFrames::default();
+        let frames = EditPreviewState::default();
         let cancellation = CancellationToken::new();
         let operation = Uuid::new_v4();
         assert!(
