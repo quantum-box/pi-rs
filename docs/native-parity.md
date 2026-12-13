@@ -2540,10 +2540,10 @@ state on the current branch. When SDK resume finds a pending provider retry, the
 router receives the recorded failed target and failure classification.
 On resume, the SDK counts validated scheduled failures toward the model-request
 limit. For those failures, unconfirmed usage leaves the same output budget as
-an uninterrupted retry. When the journal records that an optional threshold
-compaction was cancelled, SDK resume preserves the pending response retry
-number and charges the summary requests against the run's request and output
-limits.
+an uninterrupted retry. After a recorded optional threshold compaction skip,
+SDK resume preserves the pending response retry number for both physical and
+virtual models. The summary requests still count toward the run's request and
+output limits.
 A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and

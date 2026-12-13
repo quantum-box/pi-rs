@@ -880,18 +880,22 @@ async fn reopen_restores_output_budget_only_for_validated_scheduled_attempts() {
 
 #[tokio::test]
 async fn reopen_keeps_retry_output_budget_after_aborted_threshold_compaction() {
-    assert_reopened_retry_after_aborted_threshold_compaction(64, false, 32).await;
+    for legacy_checkpoint in [false, true] {
+        assert_reopened_retry_after_aborted_threshold_compaction(64, false, 32, legacy_checkpoint)
+            .await;
+    }
 }
 
 #[tokio::test]
 async fn reopen_keeps_retry_attempt_after_aborted_threshold_compaction() {
-    assert_reopened_retry_after_aborted_threshold_compaction(192, true, 64).await;
+    assert_reopened_retry_after_aborted_threshold_compaction(192, true, 64, false).await;
 }
 
 async fn assert_reopened_retry_after_aborted_threshold_compaction(
     output_tokens_per_run: u32,
     fail_after_reopen: bool,
     expected_allowance: u32,
+    legacy_checkpoint: bool,
 ) {
     use pi_rs_core::{CompactionTokens, Limits, Notification, RetryEvent, UsageReport};
 
@@ -968,8 +972,16 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
                 failure: Some(ModelFailure::Cancelled), ..
             } if request_id == summary_id)
     }));
+    let mut interrupted = records[..=cutoff].to_vec();
+    let Event::SourceEntry { entry, .. } = &mut interrupted[cutoff].event else {
+        unreachable!();
+    };
+    assert_eq!(entry["summaryRequestIds"], json!([summary_id]));
+    if legacy_checkpoint {
+        entry.as_object_mut().unwrap().remove("summaryRequestIds");
+    }
     let path = dir.path().join("interrupted.jsonl");
-    pi_rs_core::Session::from_records(records[..=cutoff].to_vec())
+    pi_rs_core::Session::from_records(interrupted)
         .unwrap()
         .export_jsonl(&path)
         .unwrap();

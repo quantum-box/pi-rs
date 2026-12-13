@@ -1,11 +1,12 @@
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use pi_rs_core::{
-    Compaction, CompactionEvent, CompactionTokens, CompactionTrigger, Error, Event, Model,
-    ModelEvent, ModelRequest, ModelStream, RetrySettings, SessionBuilder, SessionEvent, Usage,
+    Compaction, CompactionEvent, CompactionTokens, CompactionTrigger, Error, Event, Limits, Model,
+    ModelEvent, ModelFailure, ModelRequest, ModelStream, Record, RetrySettings, RunState, Session,
+    SessionBuilder, SessionEvent, Usage, UsageReport,
 };
 use tokio::sync::broadcast::{self, error::TryRecvError};
 
@@ -20,6 +21,7 @@ struct Fixture {
     wait_for_turn: Option<(usize, Arc<tokio::sync::Notify>)>,
     turn_attempts: AtomicUsize,
     summary_attempts: AtomicUsize,
+    settlements: Mutex<Vec<uuid::Uuid>>,
 }
 
 #[derive(Default)]
@@ -85,12 +87,13 @@ impl Model for Fixture {
     }
     async fn record_usage_with_metadata(
         &self,
-        _: uuid::Uuid,
-        usage: &pi_rs_core::UsageReport,
+        request_id: uuid::Uuid,
+        usage: &UsageReport,
         _: &pi_rs_core::ModelMetadata,
     ) -> pi_rs_core::Result<()> {
+        self.settlements.lock().unwrap().push(request_id);
         if let Some(settlement) = &self.summary_settlement
-            && matches!(usage, pi_rs_core::UsageReport::Measured { usage } if usage.input_tokens == 11)
+            && matches!(usage, UsageReport::Measured { usage } if usage.input_tokens == 11)
             && !settlement.seen.swap(true, Ordering::SeqCst)
         {
             settlement.saved.notify_one();
@@ -404,28 +407,38 @@ async fn response_retry_attempt_is_cleared_when_overflow_starts_a_summary_retry(
 
 #[tokio::test]
 async fn aborting_threshold_compaction_restores_the_response_retry_attempt() {
-    use pi_rs_core::{Limits, Message, Notification, RetryEvent};
-
-    let model = Arc::new(Fixture {
-        transient_failure_at: Some(2),
-        ..Fixture::default()
-    });
-    let mut session = SessionBuilder::new(model, "fixture")
-        .limits(Limits {
+    abort_threshold_compaction_during_response_retry(
+        Arc::new(Fixture {
+            transient_failure_at: Some(2),
+            ..Fixture::default()
+        }),
+        Limits {
             context_window: Some(16_384),
             ..Limits::default()
-        })
+        },
+    )
+    .await;
+}
+
+const RESPONSE_RETRY: RetrySettings = RetrySettings {
+    enabled: true,
+    max_retries: 1,
+    base_delay_ms: 1,
+    max_agent_delay_ms: 1,
+};
+
+async fn abort_threshold_compaction_during_response_retry(
+    model: Arc<Fixture>,
+    limits: Limits,
+) -> Vec<Record> {
+    use pi_rs_core::{Message, Notification, RetryEvent};
+
+    let mut session = SessionBuilder::new(model, "fixture")
+        .limits(limits)
         .in_memory()
         .unwrap();
     let control = session.controls();
-    control
-        .set_retry_settings(RetrySettings {
-            enabled: true,
-            max_retries: 1,
-            base_delay_ms: 0,
-            max_agent_delay_ms: 0,
-        })
-        .unwrap();
+    control.set_retry_settings(RESPONSE_RETRY).unwrap();
     control
         .set_compaction_tokens(CompactionTokens {
             reserve_tokens: Some(0),
@@ -474,14 +487,224 @@ async fn aborting_threshold_compaction_restores_the_response_retry_attempt() {
     assert!(summary_aborted);
     assert!(observed_resend);
     assert_eq!(control.retry_attempt().unwrap(), 0);
+    let records = session.journal().unwrap().records().to_vec();
     assert!(
-        !session
-            .journal()
-            .unwrap()
-            .records()
+        !records
             .iter()
-            .any(|entry| matches!(entry.event, pi_rs_core::Event::Compacted { .. }))
+            .any(|record| matches!(record.event, Event::Compacted { .. }))
     );
+    records
+}
+
+fn physical_retry_limits(output_tokens_per_run: u32) -> Limits {
+    Limits {
+        model_requests: 4,
+        output_tokens_per_request: 64,
+        output_tokens_per_run,
+        context_window: Some(16_384),
+        ..Limits::default()
+    }
+}
+
+fn threshold_abort_index(records: &[Record]) -> usize {
+    records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:threshold-compaction-aborted-v1")
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn resume_restores_physical_retry_budget_after_aborted_threshold_compaction() {
+    let limits = physical_retry_limits(64);
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(2),
+        ..Fixture::default()
+    });
+    let records =
+        abort_threshold_compaction_during_response_retry(model.clone(), limits.clone()).await;
+    let cutoff = threshold_abort_index(&records);
+    let run_id = records[cutoff].run_id.unwrap();
+    let summary_id = records[..cutoff]
+        .iter()
+        .find_map(|record| match record.event {
+            Event::ModelFinished {
+                request_id,
+                failure: Some(ModelFailure::Cancelled),
+                usage: UsageReport::Unconfirmed,
+                ..
+            } if record.run_id == Some(run_id) => Some(request_id),
+            _ => None,
+        })
+        .expect("the summary was cancelled and recorded");
+    assert!(model.settlements.lock().unwrap().contains(&summary_id));
+    assert!(
+        !records[..=cutoff]
+            .iter()
+            .any(|record| matches!(record.event, Event::RequestCallbackStarted { .. }))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interrupted.jsonl");
+    Session::from_records(records[..=cutoff].to_vec())
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+    let reopened_model = Arc::new(Fixture::default());
+    let mut reopened = SessionBuilder::new(reopened_model.clone(), "fixture")
+        .limits(limits)
+        .open(&path)
+        .unwrap();
+    assert_eq!(reopened.resume().await.unwrap(), "response");
+
+    // The failed turn's reservation is released, and the settled summary
+    // still spends 32 tokens. The only new settlement is for the resumed turn.
+    let journal = reopened.journal().unwrap();
+    let requests: Vec<_> = journal.records()[cutoff + 1..]
+        .iter()
+        .filter_map(|record| match record.event {
+            Event::ModelRequested {
+                request_id: Some(request_id),
+                max_output_tokens,
+                ..
+            } => Some((record.run_id, request_id, max_output_tokens)),
+            _ => None,
+        })
+        .collect();
+    let &[(resumed_run, request_id, allowance)] = requests.as_slice() else {
+        panic!("expected exactly one resumed request");
+    };
+    assert_eq!(resumed_run, Some(run_id));
+    assert_eq!(allowance, 32);
+    assert_eq!(*reopened_model.settlements.lock().unwrap(), [request_id]);
+    assert_eq!(reopened_model.turn_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(reopened_model.summary_attempts.load(Ordering::SeqCst), 0);
+    assert!(journal.records()[cutoff + 1..].iter().any(|record| {
+        record.run_id == Some(run_id)
+            && matches!(
+                record.event,
+                Event::Run {
+                    state: RunState::Completed,
+                    ..
+                }
+            )
+    }));
+}
+
+#[tokio::test]
+async fn reopen_restores_physical_retry_attempt_after_aborted_threshold_compaction() {
+    use pi_rs_core::{Notification, RetryEvent};
+
+    let limits = physical_retry_limits(192);
+    let records = abort_threshold_compaction_during_response_retry(
+        Arc::new(Fixture {
+            transient_failure_at: Some(2),
+            ..Fixture::default()
+        }),
+        limits.clone(),
+    )
+    .await;
+    let cutoff = threshold_abort_index(&records);
+    let run_id = records[cutoff].run_id.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interrupted.jsonl");
+    Session::from_records(records[..=cutoff].to_vec())
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(0),
+        ..Fixture::default()
+    });
+    let mut reopened = SessionBuilder::new(model.clone(), "fixture")
+        .limits(limits)
+        .open(&path)
+        .unwrap();
+    let controls = reopened.controls();
+    controls.set_retry_settings(RESPONSE_RETRY).unwrap();
+
+    // The limits allow another request. The recorded attempt number must
+    // exhaust the retry policy when the resumed provider call also fails.
+    let mut attempts = Vec::new();
+    let result = reopened
+        .run(None, run_id, &mut |event| {
+            if let Notification::Retry(RetryEvent::Start { attempt, .. }) = event {
+                assert_eq!(controls.retry_attempt().unwrap(), attempt);
+                attempts.push(attempt);
+            }
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::RetryableModel(message)) if message == "temporary response outage"
+    ));
+    assert_eq!(attempts, [1]);
+    assert_eq!(controls.retry_attempt().unwrap(), 0);
+    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn resume_does_not_reuse_a_dispatched_physical_retry() {
+    let limits = physical_retry_limits(64);
+    let records = abort_threshold_compaction_during_response_retry(
+        Arc::new(Fixture {
+            transient_failure_at: Some(2),
+            ..Fixture::default()
+        }),
+        limits.clone(),
+    )
+    .await;
+    let cutoff = threshold_abort_index(&records);
+    let run_id = records[cutoff].run_id.unwrap();
+    let dispatched = records[cutoff + 1..]
+        .iter()
+        .position(|record| matches!(record.event, Event::ModelRequested { .. }))
+        .unwrap()
+        + cutoff
+        + 1;
+    assert_eq!(records[dispatched].run_id, Some(run_id));
+    let dir = tempfile::tempdir().unwrap();
+    for (filename, checkout) in [("dispatched.jsonl", false), ("checked-out.jsonl", true)] {
+        // Stop before the response or terminal run state was recorded so
+        // the dispatch itself must block restoration of the old retry.
+        let mut snapshot = Session::from_records(records[..=dispatched].to_vec()).unwrap();
+        if checkout {
+            snapshot.checkout(records[cutoff].id).unwrap();
+            assert!(
+                snapshot
+                    .branch()
+                    .iter()
+                    .all(|record| record.id != records[dispatched].id)
+            );
+        }
+        let before_resume = snapshot.records().len();
+        let path = dir.path().join(filename);
+        snapshot.export_jsonl(&path).unwrap();
+        let mut reopened = SessionBuilder::new(Arc::new(Fixture::default()), "fixture")
+            .limits(limits.clone())
+            .open(&path)
+            .unwrap();
+        assert_eq!(reopened.resume().await.unwrap(), "response");
+        let journal = reopened.journal().unwrap();
+        let new_records = &journal.records()[before_resume..];
+        assert!(
+            new_records
+                .iter()
+                .all(|record| record.run_id != Some(run_id))
+        );
+        assert!(new_records.iter().any(|record| {
+            matches!(
+                record.event,
+                Event::ModelRequested {
+                    max_output_tokens: 64,
+                    ..
+                }
+            )
+        }));
+    }
 }
 
 #[tokio::test]

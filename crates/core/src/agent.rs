@@ -4393,7 +4393,7 @@ impl<'agent> Agent<'agent> {
                 .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
         if (aborted || cancelled_handoff)
             && let Err(error) = abandon_request_callback(session, RequestPurpose::Summary, observer)
-                .and_then(|()| recovery.record(session, Some(summary_id), observer))
+                .and_then(|()| recovery.record(session, &[summary_id], observer))
         {
             result = Err(error);
             aborted = false;
@@ -7537,19 +7537,20 @@ impl<'agent> Agent<'agent> {
                     let Some(recovery) = abort_checkpoint else {
                         return Ok(());
                     };
-                    let summary_id =
-                        session.records()[before_summary..]
-                            .iter()
-                            .rev()
-                            .find_map(|record| match &record.event {
-                                Event::ModelRequested { request_id, .. }
-                                    if record.run_id == session.current_run_id() =>
-                                {
-                                    *request_id
-                                }
-                                _ => None,
-                            });
-                    recovery.record(session, summary_id, observer)
+                    // This scope owns every model dispatch since before_summary,
+                    // including any retries of the summary.
+                    let summary_ids: Vec<_> = session.records()[before_summary..]
+                        .iter()
+                        .filter_map(|record| match record.event {
+                            Event::ModelRequested { request_id, .. }
+                                if record.run_id == session.current_run_id() =>
+                            {
+                                request_id
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    recovery.record(session, &summary_ids, observer)
                 });
             if let Err(error) = resolution {
                 progress.failure = SummaryFailure::Checkpoint;
@@ -8502,9 +8503,10 @@ impl CompactionAbort<'_> {
     fn record(
         self,
         session: &mut Session,
-        summary_id: Option<Uuid>,
+        summary_ids: &[Uuid],
         observer: &mut Observer<'_>,
     ) -> Result<()> {
+        let summary_id = summary_ids.last().copied();
         match self {
             Self::Explicit(request_id) => commit(
                 session,
@@ -8521,7 +8523,7 @@ impl CompactionAbort<'_> {
                 session,
                 Event::SourceEntry {
                     format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
-                    entry: serde_json::json!({ "route": route }),
+                    entry: serde_json::json!({ "route": route, "summaryRequestIds": summary_ids }),
                 },
                 observer,
             ),
@@ -10699,8 +10701,34 @@ fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSe
         return HashSet::new();
     };
     let before_abort = &branch[..branch.partition_point(|record| record.id < checkpoint.id)];
-    // Routed summaries have a durable request callback boundary even when the
-    // summary itself was retried. Stop at the most recent callback or run.
+    if let Event::SourceEntry { entry, .. } = &checkpoint.event
+        && let Some(ids) = entry.get("summaryRequestIds")
+    {
+        let Ok(ids) = serde_json::from_value::<HashSet<Uuid>>(ids.clone()) else {
+            return HashSet::new();
+        };
+        // Exempt these branch records from retry detection only. Accounting
+        // still sees the requests, and dispatches on sibling branches block replay.
+        return before_abort
+            .iter()
+            .filter(|record| record.run_id == Some(run_id))
+            .filter_map(|record| match record.event {
+                Event::ModelRequested {
+                    request_id: Some(id),
+                    ..
+                }
+                | Event::ModelFinished { request_id: id, .. }
+                    if ids.contains(&id) =>
+                {
+                    Some(record.id)
+                }
+                _ => None,
+            })
+            .collect();
+    }
+
+    // Older markers can identify summaries through the request callback.
+    // Stop at the most recent callback or run.
     let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
         record.run_id == Some(run_id)
             && matches!(
