@@ -7174,7 +7174,7 @@ def autocomplete(request):
             assert command['value'] == 'quit'
             saved = call['state']
             # Identical metadata forces the distinction to use the two values.
-            saved['items'][0]['label'] = command['label'] = 'Retained quit path'
+            assert saved['items'][0]['label'] == command['label'] == 'Catalog quit path'
             assert saved['items'][0].get('description') == command.get('description')
             saved['items'].append(command)
             return saved
@@ -7194,7 +7194,12 @@ def autocomplete(request):
             b"\x1b[200~/q\x1b[201~u"
         };
         master.write_all(draft).unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Retained quit path");
+        let label = if same_command {
+            "Catalog quit path"
+        } else {
+            "Retained quit path"
+        };
+        wait_for_fixture_frame(&mut master, root.path(), mode, label);
         if select_command {
             master.write_all(b"\x1b[B\r").unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
