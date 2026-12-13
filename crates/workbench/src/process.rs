@@ -1010,16 +1010,17 @@ impl Worker {
             }
         }
     }
+    /// Returns true if a replacement worker was started.
     pub(super) fn transition(
         slot: &mut Option<Self>,
         args: &Cli,
         reason: SessionStartReason,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(active) = slot.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         if active.session == args.session && !matches!(reason, SessionStartReason::Reload) {
-            return Ok(());
+            return Ok(false);
         }
         if active.operation_busy() || active.bashing {
             return Err(Error::Config(
@@ -1047,7 +1048,7 @@ impl Worker {
         next.pending_events = pending_events;
         next.extension_sources = extension_sources;
         *slot = Some(next);
-        Ok(())
+        Ok(true)
     }
 
     fn take_events_for_replacement(&mut self) -> Vec<Value> {

@@ -2163,9 +2163,15 @@ else:
     if frame['request']['event']['type'] == 'session_start':
         assert frame['has_custom_entries'] and frame['has_custom_entry_read']
         assert not frame['has_ui'] and not frame['has_custom_messages']
-        assert read() == [1]
-        assert call(type='append_entry',entry={'customType':'fixture','data':2}) is None
-        assert read() == [1,2]
+        reason = frame['request']['event']['reason']
+        previous = read()
+        if reason == 'startup':
+            assert previous == [1]
+            value = 2
+        else:
+            value = {'reason':reason,'previous':previous}
+        assert call(type='append_entry',entry={'customType':'fixture','data':value}) is None
+        assert read() == previous + [value]
         import pathlib
         pathlib.Path(__file__).with_suffix('.ok').touch()
     print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
@@ -2223,8 +2229,86 @@ else:
     assert_eq!(streamed.len(), 1);
     // The idle worker has not retained a journal lock.
     drop(pi_rs::Session::open_existing(&journal).unwrap());
+
+    // The inactive branch must not leak into the replacement's startup hook.
+    let target = root.path().join("resume.jsonl");
+    let entry_id = {
+        let mut session = pi_rs::Session::open(&target).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        let fixture = |value| pi_rs::CustomEntry {
+            custom_type: "fixture".to_owned(),
+            data: Some(json!(value)),
+        };
+        session.append_custom_entry(fixture(3)).unwrap();
+        let branch = session.head();
+        session.append_custom_entry(fixture(99)).unwrap();
+        session.checkout(branch).unwrap();
+        session
+            .append_user_with_images("fork here".into(), vec![], None)
+            .unwrap();
+        session.head().to_string()
+    };
+    let new_entry = json!({"reason":"new","previous":[]});
+    for (request, expected) in [
+        (json!({"type":"new_session"}), new_entry.clone()),
+        (
+            json!({"type":"clone"}),
+            json!({"reason":"fork","previous":[new_entry]}),
+        ),
+        (
+            json!({"type":"switch_session","sessionPath":target}),
+            json!({"reason":"resume","previous":[3]}),
+        ),
+        (
+            json!({"type":"fork","entryId":entry_id}),
+            json!({"reason":"fork","previous":[3]}),
+        ),
+    ] {
+        let mut request = request;
+        let command = request["type"].clone();
+        request["id"] = command.clone();
+        rpc.send(request);
+        rpc.send(json!({"type":"get_entries","id":"after-start"}));
+        let mut seen = Vec::new();
+        let mut responded = false;
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "worker_session_started", "{event}");
+            assert_ne!(event["type"], "extension_error", "{event}");
+            if event["type"] == "entry_appended" && event["entry"]["customType"] == "fixture" {
+                seen.push(event["entry"].clone());
+            }
+            if event["id"] == command {
+                assert!(!responded);
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["cancelled"], false, "{event}");
+                assert_eq!(seen.len(), 1, "{command} {seen:?}");
+                assert_eq!(seen[0]["data"], expected, "{command}");
+                responded = true;
+            }
+            if event["id"] == "after-start" {
+                assert!(responded, "{command} {event}");
+                assert_eq!(seen.len(), 1, "{command} {seen:?}");
+                assert!(
+                    event["data"]["entries"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&seen[0]),
+                    "{command} {event}"
+                );
+                break;
+            }
+        }
+    }
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    while rpc.next()["id"] != "shutdown" {}
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "worker_session_started");
+        assert_ne!(event["entry"]["customType"], "fixture");
+        if event["id"] == "shutdown" {
+            break;
+        }
+    }
     assert!(rpc.child.wait().unwrap().success());
 }
 

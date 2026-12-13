@@ -1197,6 +1197,13 @@ async fn run_worker(
         previous_session_file,
     )
     .await?;
+    if args.mode == Some(super::OutputMode::Rpc)
+        && matches!(startup_reason, SessionStartReason::New | SessionStartReason::Resume | SessionStartReason::Fork)
+    {
+        // Sent on the same stream as entry_appended. Resource discovery has
+        // its own readiness signal and can take much longer than session_start.
+        output(json!({"type":"worker_session_started"}));
+    }
     let mut session = Session::snapshot(&args.session)?;
     // Startup entry writes have already released their journal locks.
     // Discovery needs its own writer only if it can save state.
