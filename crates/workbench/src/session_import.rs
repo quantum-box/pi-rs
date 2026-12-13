@@ -654,37 +654,50 @@ mod tests {
                     "firstKeptEntryId":"kept-result","summary":"earlier summary"}),
             ];
             if let Some(target) = omit_target {
-                entries.push(json!({"type":"context_edit","id":"omit","parentId":"previous",
-                    "targetId":target,"replacement":null}));
+                entries.push(
+                    json!({"type":"context_edit","id":"omit","parentId":"previous",
+                    "targetId":target,"replacement":null}),
+                );
             }
-            let parent = if omit_target.is_some() { "omit" } else { "previous" };
+            let parent = if omit_target.is_some() {
+                "omit"
+            } else {
+                "previous"
+            };
             entries.extend([
                 json!({"type":"message","id":"summarized","parentId":parent,
                     "message":{"role":"user","content":"summarized turn"}}),
-                json!({"type":"message","id":"latest","parentId":"summarized",
+                json!({"type":"message","id":"answer","parentId":"summarized",
+                    "message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}),
+                json!({"type":"message","id":"latest","parentId":"answer",
                     "message":{"role":"user","content":"retained turn"}}),
             ]);
-            let mut session = import_pi(entries).unwrap();
-            summarize_import(&mut session).await.unwrap();
-            let record = session
-                .records()
-                .iter()
-                .rev()
-                .find(|record| matches!(record.event, Event::Compacted { .. }))
-                .unwrap();
-            let omit_result = omit_target == Some("kept-result");
-            let expected_summary = if omit_result {
-                "summary"
-            } else {
-                "summary\n\n<modified-files>\nkept.ts\n</modified-files>"
-            };
-            let modified: &[&str] = if omit_result { &[] } else { &["kept.ts"] };
-            assert!(matches!(&record.event, Event::Compacted { summary, .. }
+            let imported = import_pi(entries).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("import.jsonl");
+            imported.export_jsonl(&path).unwrap();
+            for mut session in [imported, read(&path).unwrap()] {
+                summarize_import(&mut session).await.unwrap();
+                let record = session
+                    .records()
+                    .iter()
+                    .rev()
+                    .find(|record| matches!(record.event, Event::Compacted { .. }))
+                    .unwrap();
+                let omit_result = omit_target == Some("kept-result");
+                let expected_summary = if omit_result {
+                    "summary"
+                } else {
+                    "summary\n\n<modified-files>\nkept.ts\n</modified-files>"
+                };
+                let modified: &[&str] = if omit_result { &[] } else { &["kept.ts"] };
+                assert!(matches!(&record.event, Event::Compacted { summary, .. }
                 if summary == expected_summary));
-            assert_eq!(
-                session.record_metadata(record.id).unwrap()["details"],
-                json!({"readFiles": [], "modifiedFiles": modified})
-            );
+                assert_eq!(
+                    session.record_metadata(record.id).unwrap()["details"],
+                    json!({"readFiles": [], "modifiedFiles": modified})
+                );
+            }
         }
     }
 
@@ -4254,28 +4267,51 @@ mod tests {
                 "cost":{"input":0.25,"output":0.125,"cacheRead":0.0625,"cacheWrite":0.0625}}}),
             json!({"type":"usage","id":"free","parentId":"old","usage":{"output":1,
                 "cost":{"input":1,"total":0}}}),
-        ]).unwrap();
+        ])
+        .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("imported.jsonl");
         session.export_jsonl(&path).unwrap();
         let reopened = Session::open(&path).unwrap();
         reopened.validated_pi_conversion_counts().unwrap();
-        assert!(reopened.records().iter().any(|record| matches!(&record.event,
+        assert!(
+            reopened
+                .records()
+                .iter()
+                .any(|record| matches!(&record.event,
             Event::ModelFinished { metadata, usage: pi_rs::UsageReport::Measured { usage }, .. }
-                if usage.input_tokens == 10 && metadata.cost_usd.is_none())));
+                if usage.input_tokens == 10 && metadata.cost_usd.is_none()))
+        );
         assert_eq!(reopened.statistics().cost, Some(0.5));
         let summary = super::super::sessions::summary(&path, &reopened);
         assert_eq!(summary.cost, 0.5);
         let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
-        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"/","cost":0.5,"tokens":11}]));
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([{"key":"/","cost":0.5,"tokens":11}])
+        );
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: $0.500"));
         drop(reopened);
 
         let source = std::fs::read_to_string(&path).unwrap();
-        let mut rows: Vec<Value> = source.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        let old = rows.iter_mut().find(|row| row["event"]["entry"]["id"] == "old").unwrap();
+        let mut rows: Vec<Value> = source
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let old = rows
+            .iter_mut()
+            .find(|row| row["event"]["entry"]["id"] == "old")
+            .unwrap();
         old["event"]["entry"]["usage"]["cost"]["input"] = json!(0.5);
-        std::fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
         let reopened = Session::open(&path).unwrap();
         assert!(reopened.validated_pi_conversion_counts().is_err());
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: Unknown"));
@@ -4379,7 +4415,11 @@ mod tests {
 
             let mut missing_result = rows.clone();
             missing_result[usage + before + 1]["event"] =
-                serde_json::to_value(Event::SessionInfo { name: None, cwd: None }).unwrap();
+                serde_json::to_value(Event::SessionInfo {
+                    name: None,
+                    cwd: None,
+                })
+                .unwrap();
             write_jsonl(&path, &missing_result);
             assert_eq!(read(&path).unwrap().statistics().cost, None);
 
@@ -4408,11 +4448,15 @@ mod tests {
                 "usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,"cost":{"total":-0.125}}
             }}),
         ]).unwrap();
-        let summary = super::super::sessions::summary(std::path::Path::new("fixture.jsonl"), &session);
+        let summary =
+            super::super::sessions::summary(std::path::Path::new("fixture.jsonl"), &session);
         assert_eq!(summary.total_tokens, 5);
         assert_eq!(summary.cost, 0.0);
         let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
-        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":5,"cost":0.0}]));
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([{"key":"Tools/summaries","tokens":5,"cost":0.0}])
+        );
     }
 
     #[test]
