@@ -608,7 +608,7 @@ mod tests {
             }
         }
         async fn call(&self, name: &str, _: Value) -> Outcome {
-            assert_eq!(name, "read");
+            assert!(name == "read" || self.ready_tool.is_some_and(|(tool, _)| tool == name));
             Outcome::TextResult {
                 output: "static".into(),
                 details: None,
@@ -804,6 +804,30 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn ready_tool_prefix_stays_callable_without_hiding_a_pending_descendant() {
+        let host = Late::with_ready_tool(
+            &["notes", "stalled"],
+            Some(("mcp__notes___update__item", "mcp__notes_")),
+        );
+        host.run(
+            r#"
+            const prefix = tools.mcp__notes___update.item;
+            if (await prefix() !== "static") throw Error("not the ready tool");
+            if (await prefix.status() !== "arrived") throw Error("missing descendant");
+            await tools.mcp__notes___update__item.status();
+            await tools.mcp__notes___update__item__status();
+        "#,
+        )
+        .await;
+        let expected = (
+            "mcp__notes".to_owned(),
+            "_update__item__status".to_owned(),
+            json!({}),
+        );
+        assert_eq!(*host.calls.lock().unwrap(), vec![expected; 3]);
     }
 
     #[tokio::test]

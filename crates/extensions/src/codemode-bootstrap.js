@@ -64,10 +64,11 @@
         if (!result.ok) throw new Error(result.error);
         return result.value;
     };
-    const pendingTool = (owner, member, flat = false) => {
+    const pendingOwner = key => pendingByLength.find(name => key.startsWith(name + "__") && key.length > name.length + 2);
+    const pendingTool = (owner, member, flat = false, ready = null) => {
         // Namespace access cannot implicitly select the shorter server
         // when an embedded server reserves the same path.
-        if (embeddedServers.size && member.includes("__")) {
+        if (!ready && embeddedServers.size && member.includes("__")) {
             const path = member.split("__");
             for (const server of embeddedServers) {
                 if (!server.startsWith(owner + "__")) continue;
@@ -81,7 +82,7 @@
         }
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
-        const call = (args = {}) => invoke(owner + "__" + member, args, owner, flat);
+        const call = (args = {}) => ready ? ready(args) : invoke(owner + "__" + member, args, owner, flat);
         delete call.name;
         delete call.length;
         return new Proxy(Object.freeze(call), {
@@ -117,8 +118,8 @@
                     return Reflect.get(object, key, receiver);
                 }
                 if (prefix === "" && pending.size) {
-                    const owner = pendingByLength.find(name => key.startsWith(name + "__"));
-                    if (owner && key.length > owner.length + 2) {
+                    const owner = pendingOwner(key);
+                    if (owner) {
                         return pendingTool(owner, key.slice(owner.length + 2), true);
                     }
                 }
@@ -298,6 +299,14 @@
         groups.set(prefix, view);
         return view;
     };
+    // A ready tool may also be a prefix of a pending tool. Calling it still
+    // goes to the ready tool; reading another member continues the flat lookup.
+    if (pending.size) {
+        for (const key of Object.keys(tools)) {
+            const owner = pendingOwner(key);
+            if (owner) tools[key] = pendingTool(owner, key.slice(owner.length + 2), true, tools[key]);
+        }
+    }
     const exposedTools = members(tools, identifiers, "tools", "");
     globalThis.tools = exposedTools;
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
