@@ -1431,6 +1431,9 @@ async fn run_worker(
     let mut pending_discovery_trigger = startup_trigger;
     let cache = super::cache_warming::Controller::default();
     while !stopping.load(Ordering::SeqCst) {
+        // Resource discovery owns its initial trigger ahead of any reserved
+        // RPC request. Shutdown drains that trigger before the reservation.
+        let discovery_trigger = pending_discovery_trigger.is_some();
         let (request, scheduled) = if let Some(run_id) = pending_discovery_trigger.take() {
             (Request::TriggerCustom { run_id }, false)
         } else {
@@ -1971,7 +1974,9 @@ async fn run_worker(
                         return Err(Error::Session("run is no longer pending".into()));
                     }
                     agent_preflight = rpc_agent;
-                    begin_prompt_preparation()?;
+                    if !discovery_trigger {
+                        begin_prompt_preparation()?;
+                    }
                     let answer = Box::pin(agent.run_correlated_with_prompt_start(
                         session,
                         run_id,
@@ -2015,7 +2020,6 @@ async fn run_worker(
                         ));
                     }
                     if queued_only {
-                        agent_preflight = rpc_agent;
                         begin_prompt_preparation()?;
                         if !agent
                             .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
@@ -2135,7 +2139,9 @@ async fn run_worker(
                     // Let an input hook acknowledge a handled prompt before
                     // rejecting a continuation after shutdown.
                     begin_prompt_preparation()?;
-                    agent_preflight = rpc_agent;
+                    // A queued follow-up has already been acknowledged. Even
+                    // cancellation in agent_start must settle it before abort.
+                    agent_preflight = rpc_agent && !queued_only;
                     let run_id = Uuid::new_v4();
                     if !rpc_agent && !images.is_empty() {
                         agent
