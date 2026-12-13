@@ -756,6 +756,19 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(reopened.len(), 1, "reopen must not emit model events");
     assert_eq!(reopened[0]["data"]["pendingMessageCount"], 2);
     assert_eq!(reopened[0]["data"]["isStreaming"], false);
+    assert_eq!(reopened[0]["data"]["durablePendingInputs"], 1);
+    assert!(!reopened[0].to_string().contains("idle image"));
+    let previews = rpc_batch(&[
+        json!({"type":"durable_get_pending_inputs"}),
+        json!({"type":"durable_get_pending_inputs"}),
+    ]);
+    assert_eq!(previews.len(), 2);
+    let expected = json!({"sessionId":id, "total":2, "inputs":[
+        {"inputMode":"steer", "text":"steer before first model", "imageCount":0},
+        {"inputMode":"followUp", "text":"idle image", "imageCount":1}
+    ]});
+    assert_eq!(previews[0]["data"], expected);
+    assert_eq!(previews[1]["data"], expected);
 
     let released = rpc_batch(&[json!({"type":"prompt", "message":"start idle queue"})]);
     assert_eq!(released[0]["data"]["disposition"], "started");
@@ -772,6 +785,30 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(users[1][0]["text"], "steer before first model");
     assert_eq!(users[2][0]["text"], "idle image");
     assert_eq!(users[2][1], image);
+
+    let mut many = vec![json!({"type":"follow_up","message":"saved follow-up"})];
+    for i in 0..9 {
+        many.push(json!({"type":"steer", "message":format!("{i}{}", "界".repeat(300))}));
+    }
+    many.extend([
+        json!({"type":"durable_get_pending_inputs"}),
+        json!({"type":"clear_queue"}),
+        json!({"type":"durable_get_pending_inputs"}),
+    ]);
+    let frames = rpc_batch(&many);
+    let preview = &frames[10]["data"];
+    assert_eq!(preview["total"], 10);
+    assert_eq!(preview["inputs"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        preview["inputs"][0]["text"],
+        format!("0{}…", "界".repeat(255))
+    );
+    assert_eq!(frames[11]["data"]["steering"].as_array().unwrap().len(), 9);
+    assert_eq!(frames[11]["data"]["followUp"], json!(["saved follow-up"]));
+    assert_eq!(
+        frames[12]["data"],
+        json!({"sessionId":id, "total":0, "inputs":[]})
+    );
 
     let staged_restart =
         rpc_batch(&[json!({"type":"steer", "message":"steering for reopened prompt"})]);

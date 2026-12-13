@@ -410,6 +410,22 @@ impl ChatCompatibility {
         self
     }
 
+    pub fn with_llama_template_effort(mut self) -> Self {
+        self.thinking_format = Some(ThinkingFormat::ChatTemplate);
+        self.supports_reasoning_effort = Some(false);
+        self.chat_template_kwargs = Some(serde_json::Map::from_iter([
+            (
+                "enable_thinking".into(),
+                json!({"$var": "thinking.enabled"}),
+            ),
+            (
+                "reasoning_effort".into(),
+                json!({"$var": "thinking.effort"}),
+            ),
+        ]));
+        self
+    }
+
     pub fn supports_mid_conversation_system_messages(&self) -> bool {
         self.supports_mid_convo_system_messages.unwrap_or(false)
     }

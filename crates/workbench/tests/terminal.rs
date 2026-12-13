@@ -1290,6 +1290,91 @@ sys.stdin.read()
     });
 }
 
+fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("keybindings.json"),
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode": mode, "quietStartup":true, "theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, sys
+session = '00000000-0000-0000-0000-000000000001'
+pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
+           {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request['type']
+    if command == 'get_state':
+        data = dict(sessionId=session, durablePendingInputs=1, pendingMessageCount=len(pending))
+    elif command == 'get_messages':
+        data = dict(messages=[])
+    elif command == 'durable_get_pending_inputs':
+        data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'clear_queue':
+        assert request['includeContent'] and pending
+        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        pending = []
+    else:
+        raise AssertionError(command)
+    print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Steering: FIRST-QUEUED")
+                    && frame.contains("Follow-up: [1 image] SECOND-QUEUED")
+                    && frame.contains("Ctrl+Q to edit all queued messages")
+            })
+        });
+        master.write_all(b"LATER-DRAFT").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
+        });
+        master.write_all(b"\x11").unwrap();
+        output_until(&mut master, |text| {
+            assert!(
+                !text.contains("\x1b[3J"),
+                "{mode} cleared scrollback on dequeue"
+            );
+            completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                let Some((_, remaining)) = frame.split_once("FIRST-QUEUED") else {
+                    return false;
+                };
+                let Some((_, remaining)) = remaining.split_once("SECOND-QUEUED") else {
+                    return false;
+                };
+                remaining.contains("LATER-DRAFT")
+                    && !frame.contains("Steering:")
+                    && !frame.contains("edit all queued messages")
+            })
+        });
+    }
+}
+
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -8749,6 +8834,10 @@ fn llama_idle_model_selection_refreshes_thinking_after_sleep() {
                 r#"{"data":[{"id":"chat","status":{"value":"sleeping"}}]}"#,
             ),
             (
+                "/router/props?model=chat&autoload=false",
+                r#"{"chat_template":"plain"}"#,
+            ),
+            (
                 "/router/models",
                 r#"{"data":[{"id":"chat","status":{"value":"loaded"}}]}"#,
             ),
@@ -11870,6 +11959,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
+        durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_early_interrupt_restores_legacy_companion_input,
