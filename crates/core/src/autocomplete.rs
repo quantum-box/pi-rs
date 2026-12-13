@@ -296,7 +296,7 @@ where
         mut providers: &'a [AutocompleteCallback],
         call: &'a AutocompleteCall,
         use_fallback: bool,
-    ) -> futures_util::future::BoxFuture<'a, Option<(AutocompleteResolution, Option<P>)>>
+    ) -> futures_util::future::BoxFuture<'a, Option<(AutocompleteResolution, Vec<P>)>>
     where
         P: 'a,
     {
@@ -306,7 +306,7 @@ where
                     providers = lower;
                     continue;
                 };
-                let mut provenance = None;
+                let mut provenance = Vec::new();
                 loop {
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => (call.clone(), None),
@@ -331,11 +331,13 @@ where
                         ) => forwarded == draft,
                         _ => forwarded == *call,
                     };
-                    let (downstream, source) = match downstream {
+                    let (downstream, mut source) = match downstream {
                         Some((resolution, source)) => (Some(resolution), source),
-                        None => (None, None),
+                        None => (None, Vec::new()),
                     };
-                    provenance = if same_origin { source } else { None };
+                    if !same_origin {
+                        source.clear();
+                    }
                     let forwarded_result = downstream
                         .as_ref()
                         .map(|resolution| &resolution.reply)
@@ -356,7 +358,12 @@ where
                         }
                     };
                     match self.invoke(provider, &continuation).await {
-                        Some(next) => reply = next,
+                        Some(next) => {
+                            // A later continuation can return items from any earlier call
+                            // on this draft, including after a probe on a different draft.
+                            provenance.append(&mut source);
+                            reply = next;
+                        }
                         None => {
                             return if matches!(continuation, AutocompleteCall::AfterDelegate { .. })
                             {
@@ -376,11 +383,11 @@ where
                                             reply,
                                             used_original_fallback,
                                         },
-                                        provenance,
+                                        source,
                                     )
                                 })
                             } else {
-                                downstream.map(|resolution| (resolution, provenance))
+                                downstream.map(|resolution| (resolution, source))
                             };
                         }
                     }
@@ -396,7 +403,7 @@ where
                                 reply,
                                 used_original_fallback: true,
                             },
-                            Some(provenance),
+                            vec![provenance],
                         )
                     })
             } else {
@@ -511,8 +518,8 @@ impl Registry {
         .map(|(resolution, _)| resolution)
     }
 
-    /// Preserve host metadata from the fallback that produced the response,
-    /// even if a wrapper decorated it. Changing the draft drops that metadata.
+    /// Preserve host metadata from fallbacks the wrapper can return or decorate.
+    /// Only fallbacks for the original draft and caret contribute metadata.
     #[doc(hidden)]
     pub async fn autocomplete_resolution_with_provenance<F, Fut, P>(
         &self,
@@ -520,7 +527,7 @@ impl Registry {
         call: &AutocompleteCall,
         fallback: F,
         callback_timeout: std::time::Duration,
-    ) -> Option<(AutocompleteResolution, Option<P>)>
+    ) -> Option<(AutocompleteResolution, Vec<P>)>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
@@ -953,7 +960,10 @@ mod tests {
             }
             assert_eq!(
                 source,
-                reached_original.then_some(expected_source),
+                reached_original
+                    .then_some(expected_source)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
                 "{keys:?}"
             );
         }

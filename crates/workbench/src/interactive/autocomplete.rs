@@ -112,6 +112,10 @@ pub(super) fn slash_name(prefix: &str) -> bool {
         && at_file_start(prefix).is_none()
 }
 
+pub(super) fn native_slash_name(editor: &Editor) -> bool {
+    completion_prefix(editor).is_some_and(|(boundary, prefix)| boundary == 0 && slash_name(&prefix))
+}
+
 /// Return the command name and the normalized command text for terminal submission.
 pub(super) fn slash_submission(input: &str) -> Option<(&str, &str)> {
     let command = input.trim_matches(pi_whitespace);
@@ -309,7 +313,11 @@ fn accepted_file_edit(
     Some(suffix.starts_with(' ') && cursor == token + value.len() + 1)
 }
 
-fn equivalent_edits(draft: &str, reply: &AutocompleteReply, native: &AutocompleteReply) -> bool {
+fn preserve_native_edit_range(
+    draft: &str,
+    reply: AutocompleteReply,
+    mut native: AutocompleteReply,
+) -> AutocompleteReply {
     let (
         AutocompleteReply::Edit {
             start,
@@ -323,22 +331,28 @@ fn equivalent_edits(draft: &str, reply: &AutocompleteReply, native: &Autocomplet
             text: native_text,
             cursor: native_cursor,
         },
-    ) = (reply, native)
+    ) = (&reply, &mut native)
     else {
-        return false;
+        return reply;
     };
-    // Compare the text between the two unchanged boundaries.
+    // Compare the text between the two unchanged boundaries. The wrapper's
+    // caret may differ, even if it produced exactly the native completion.
     let left = *start.min(native_start);
     let right = *end.max(native_end);
-    cursor == native_cursor
-        && draft[left..*start]
+    if draft[left..*start]
+        .bytes()
+        .chain(text.bytes())
+        .chain(draft[*end..right].bytes())
+        .eq(draft[left..*native_start]
             .bytes()
-            .chain(text.bytes())
-            .chain(draft[*end..right].bytes())
-            .eq(draft[left..*native_start]
-                .bytes()
-                .chain(native_text.bytes())
-                .chain(draft[*native_end..right].bytes()))
+            .chain(native_text.bytes())
+            .chain(draft[*native_end..right].bytes()))
+    {
+        *native_cursor = *cursor;
+        native
+    } else {
+        reply
+    }
 }
 
 fn utf16_byte_offset(line: &str, mut units: usize) -> Option<usize> {
@@ -799,8 +813,7 @@ impl View {
         if self.dynamic_autocomplete.providers.is_empty() || self.editor.text.len() > 128 * 1024 {
             return false;
         }
-        let slash = completion_prefix(&self.editor)
-            .is_some_and(|(boundary, prefix)| boundary == 0 && slash_name(&prefix));
+        let slash = native_slash_name(&self.editor);
         if !explicit && !refresh && !self.has_autocomplete_trigger() {
             return false;
         }
@@ -837,10 +850,16 @@ impl View {
         editor: &Editor,
         draft_text: &str,
         force: bool,
-        implicit_paths: bool,
+        delegated: bool,
     ) -> Option<SuggestionFallback> {
+        let (boundary, line) = completion_prefix(editor)?;
+        // The editor's slash menu is for line one. An extension calling the
+        // combined provider can explicitly request commands on its current line.
+        let slash = !force
+            && (boundary == 0 || delegated && editor.completion_starts_at_line(boundary))
+            && slash_name(&line);
         if let Some((range, items)) =
-            catalog_candidates(editor, &self.autocomplete_providers, force)
+            catalog_candidates(editor, &self.autocomplete_providers, force || slash)
         {
             return Some(SuggestionFallback {
                 reply: AutocompleteReply::Suggestions {
@@ -851,11 +870,9 @@ impl View {
                 file_completion: FileCompletion::None,
             });
         }
-        let (boundary, line) = completion_prefix(editor)?;
-        let slash = !force && boundary == 0 && slash_name(&line);
         let at_file = editor.removed_file_trigger().is_some() || at_file_start(&line).is_some();
         let path = &line[path_token_start(&line)..];
-        let implicit_path = implicit_paths
+        let implicit_path = delegated
             && (path.starts_with(['"', '.'])
                 || path.contains('/')
                 || (path.is_empty() && line.ends_with(token_separator)));
@@ -1107,13 +1124,12 @@ impl View {
         };
         // Projection can move a separating space outside the file token.
         // Only a tracked native file can recover its equivalent token edit.
-        let native_file_edit = matches!(pending.file_completion, FileCompletion::Selected { .. })
-            && override_reply
-                .as_ref()
-                .zip(pending.fallback.as_ref())
-                .is_some_and(|(reply, fallback)| equivalent_edits(&draft.text, reply, fallback));
-        let reply = if native || native_file_edit {
+        let reply = if native {
             pending.fallback
+        } else if let FileCompletion::Selected { .. } = pending.file_completion
+            && let Some(fallback) = pending.fallback
+        {
+            override_reply.map(|reply| preserve_native_edit_range(&draft.text, reply, fallback))
         } else {
             override_reply
         };
@@ -1700,6 +1716,123 @@ mod tests {
         // The same key arriving after the reply bypasses the pending queue.
         assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
         assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn at_file_completion_filters_literal_at_by_contiguous_query() {
+        use super::super::complete_input;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("@report.txt"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+        for (query, expected) in [
+            ("@rep", "@report.txt "),
+            ("@port", "@report.txt "),
+            ("@@rep", "@report.txt "),
+            ("@rpt", "@rpt"),
+            ("@@rpt", "@@rpt"),
+        ] {
+            view.editor.replace(query.into());
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, expected, "{query}");
+            assert!(view.picker.is_none(), "{query}");
+        }
+    }
+
+    #[test]
+    fn wrapped_quoted_file_completion_preserves_adjusted_caret() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let before = "猫 ";
+        let prefix = r#"@"@rep"#;
+        let value = r#"@"@report.txt""#;
+        for tracked in [true, false] {
+            let mut view = View::default();
+            view.editor.replace(format!("{before}{prefix}\" END"));
+            view.editor.cursor = before.len() + prefix.len();
+            let draft = view.autocomplete_draft();
+            let range = before.len()..draft.cursor;
+            let fallback = native_edit(&view.editor, &draft, range, value, tracked);
+            let id = set_pending(
+                &mut view,
+                AutocompleteCall::ApplyCompletion {
+                    draft: draft.clone(),
+                    prefix: prefix.into(),
+                    item: UiAutocompleteItem {
+                        value: value.into(),
+                        label: Some("Renamed report".into()),
+                        description: None,
+                    },
+                },
+            );
+            let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
+            pending.fallback = Some(fallback);
+            if tracked {
+                pending.file_completion = FileCompletion::Selected {
+                    start: before.len(),
+                    value: value.into(),
+                };
+            }
+
+            // A wrapper returns the complete draft and moves the caret one byte
+            // left, just before the separating space.
+            let cursor = before.len() + value.len();
+            assert!(view.receive_dynamic_autocomplete(
+                &args,
+                None,
+                &json!({"id":id,"reply":{
+                    "type":"edit","start":0,"end":draft.text.len(),
+                    "text":format!("{before}{value}  END"),"cursor":cursor,
+                }}),
+            ));
+            let expected = if tracked { &value[1..] } else { value };
+            assert_eq!(view.editor.text, format!("{before}{expected}  END"));
+            assert_eq!(view.editor.cursor, before.len() + expected.len());
+        }
+    }
+
+    #[test]
+    fn delegated_multiline_completion_returns_current_line_commands() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+        view.paste_editor_text("猫 \"unfinished\n/mo");
+        assert!(!native_slash_name(&view.editor));
+        assert!(!natural_builtin(&view));
+        let draft = view.autocomplete_draft();
+        assert!(
+            view.suggestion_fallback(&args, &view.editor, &draft.text, false, false)
+                .is_none()
+        );
+        let plain = view.delegated_fallback(
+            &args,
+            &AutocompleteCall::GetSuggestions { draft, force: false },
+        );
+        let Some((AutocompleteReply::Suggestions { prefix, items }, false)) = plain else {
+            panic!("expected delegated commands on the current line");
+        };
+        assert_eq!(prefix, "/mo");
+        assert_eq!(items[0].value, "model");
+
+        // A marker on the same visible line doesn't make this a slash command.
+        view.editor.replace(String::new());
+        view.paste_editor_text(&format!("{}\n", "猫".repeat(1001)));
+        view.editor.insert("/mo");
+        let fallback = view.suggestion_fallback(
+            &args,
+            &view.editor,
+            &view.autocomplete_draft().text,
+            false,
+            true,
+        );
+        assert!(!fallback.is_some_and(|result| result.command));
     }
 
     #[test]

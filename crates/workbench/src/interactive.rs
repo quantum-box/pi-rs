@@ -9181,11 +9181,7 @@ pub(super) async fn run(
                                     && if picker.is_extension_completion() {
                                         view.dynamic_autocomplete.submits_command()
                                     } else {
-                                        autocomplete::completion_prefix(&view.editor).is_some_and(
-                                            |(boundary, prefix)| {
-                                                boundary == 0 && autocomplete::slash_name(&prefix)
-                                            },
-                                        )
+                                        autocomplete::native_slash_name(&view.editor)
                                     };
                             if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
@@ -13101,7 +13097,7 @@ type EditorCandidates = (std::ops::Range<usize>, Vec<pi_rs::UiAutocompleteItem>)
 fn catalog_candidates(
     editor: &Editor,
     providers: &[(String, pi_rs::UiAutocompleteProvider)],
-    explicit: bool,
+    slash_allowed: bool,
 ) -> Option<EditorCandidates> {
     if providers.is_empty() {
         return None;
@@ -13110,7 +13106,7 @@ fn catalog_candidates(
     let token_offset = autocomplete::symbol_token_start(&prefix);
     let token = &prefix[token_offset..];
     let trigger = token.chars().next()?;
-    if trigger == '/' && !explicit && (boundary != 0 || !autocomplete::slash_name(&prefix)) {
+    if trigger == '/' && !slash_allowed {
         return None;
     }
     let range = boundary + token_offset..boundary + prefix.len();
@@ -13147,7 +13143,7 @@ fn builtin_candidates(
         Other,
     }
     let (boundary, prefix) = autocomplete::completion_prefix(editor)?;
-    let command = command_names && boundary == 0 && autocomplete::slash_name(&prefix);
+    let command = command_names && autocomplete::slash_name(&prefix);
     let start_in_prefix = if command {
         prefix.len() - prefix.trim_start_matches(autocomplete::pi_whitespace).len()
     } else if let Some(start) = editor.removed_file_trigger() {
@@ -13214,6 +13210,7 @@ fn builtin_candidates(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
+        let literal_at_query = (at_file && !name.starts_with('@')).then(|| name.to_lowercase());
         let ends_in_separator = file_word.ends_with(std::path::is_separator);
         let directory = if ends_in_separator {
             args.workspace.join(path)
@@ -13228,11 +13225,11 @@ fn builtin_candidates(
                 let file_name = entry.file_name().into_string().ok()?;
                 let matches = ends_in_separator
                     || file_name.starts_with(name)
-                    || (at_file
-                        && !name.starts_with('@')
-                        && file_name
+                    || literal_at_query.as_deref().is_some_and(|query| {
+                        file_name
                             .strip_prefix('@')
-                            .is_some_and(|bare| super::model_selection::fuzzy(name, bare)));
+                            .is_some_and(|bare| bare.to_lowercase().contains(query))
+                    });
                 if !matches {
                     return None;
                 }
@@ -13345,8 +13342,9 @@ fn builtin_candidates(
 }
 
 fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool {
+    let slash_allowed = explicit || autocomplete::native_slash_name(&view.editor);
     let Some((range, items)) =
-        catalog_candidates(&view.editor, &view.autocomplete_providers, explicit)
+        catalog_candidates(&view.editor, &view.autocomplete_providers, slash_allowed)
     else {
         return false;
     };
@@ -13365,7 +13363,12 @@ fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool
 fn complete_natural_input(args: &Cli, view: &mut View) {
     if !complete_extension_input(args, view, false)
         && autocomplete::natural_builtin(view)
-        && let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true)
+        && let Some((range, items)) = builtin_candidates(
+            args,
+            &view.editor,
+            &view.resources,
+            autocomplete::native_slash_name(&view.editor),
+        )
     {
         let draft = view.autocomplete_draft();
         let prefix = &draft.text[range.clone()];
@@ -13386,7 +13389,12 @@ fn complete_input(args: &Cli, view: &mut View) {
     if complete_extension_input(args, view, true) {
         return;
     }
-    if let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true) {
+    if let Some((range, items)) = builtin_candidates(
+        args,
+        &view.editor,
+        &view.resources,
+        autocomplete::native_slash_name(&view.editor),
+    ) {
         let at_file = view.autocomplete_draft().text[range.clone()].starts_with('@');
         if items.len() == 1 {
             view.insert_native_completion(range, &items[0].value, at_file);

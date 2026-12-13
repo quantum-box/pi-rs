@@ -3864,10 +3864,13 @@ The last registered callback wraps earlier callbacks and the native fallback.
 lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
 lower call or replace its result. The terminal calculates built-in and catalog
 fallback for the forwarded snapshot and keeps a delegated null distinct from
-falling through on the original snapshot. Application of a callback's
-suggestions uses Pi's combined provider semantics on the supplied draft and
-cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
-which the combined application prefixes with a slash. Quoted built-in directory
+falling through on the original snapshot. For a non-forced delegated lookup,
+the combined provider can return slash-command candidates on the cursor's
+current line. The editor opens its native slash menu on the first line.
+Application of a callback's suggestions uses Pi's combined provider semantics
+on the supplied draft and cursor, including virtual prefixes. Built-in slash
+candidates passed to a callback carry bare command names, which the combined
+application prefixes with a slash. Quoted built-in directory
 candidates carry slash-terminated labels, so forwarded application leaves the
 cursor inside the closing quote for continued completion. Unmodified native
 built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
@@ -7764,9 +7767,10 @@ Selecting a built-in `@` file completion removes the search trigger from
 the draft and keeps any `@` that belongs to the name, such as `@types`.
 The menu shows file names with their paths. Windows paths use forward slashes.
 Unix backslashes retain their filename meaning. A query such as `@ty` can match
-`@types` in the current search directory. Like Pi, file completion scans the
-current line up to the cursor, so an unmatched quote on another line has no
-effect. A closing double quote ends the quoted file token. An equals sign can
+`@types` in the current search directory by matching consecutive characters in the
+name. Like Pi, file completion scans the current line up to the cursor, so an
+unmatched quote on another line has no effect. A closing double quote ends
+the quoted file token. An equals sign can
 introduce a token such as `mode=@file`. Pi-rs also supports literal equals
 signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
 the same token. Directory completions continue inside double quotes.
@@ -7785,12 +7789,14 @@ values continue to use the existing API, including a literal `@` in items
 returned directly by an extension. A wrapper can change `force` and retain
 native file behavior by delegating for the same text and cursor and keeping
 the native value and token prefix. The editor tracks the candidates actually
-returned by that fallback, including files that appear during the request.
-For a tracked built-in file
-selection, the editor uses the native edit range when the reply produces the
-same text and caret. This works when `AfterDelegate` returns the edit or
-returns `null` to pass it through. A quoted file consumes the search marker
-even if the edit only adds a space after the closing quote. A quoted
+returned by that fallback, including files that appear during the request
+and candidates kept across repeated delegation. Only calls on the original
+draft and caret can contribute built-in file candidates.
+For a tracked built-in file selection, the editor uses the native edit range
+when the reply produces the same text and keeps the caret from the reply.
+This works when `AfterDelegate` returns the edit or returns `null` to pass it
+through. A quoted file consumes the search marker even if the edit only adds
+a space after the closing quote. A quoted
 directory keeps its caret inside the closing quote without a separating
 space. Pi inserts a marker for a long paste and uses that line for
 completion. Pi-rs keeps the expanded draft in its extension API and uses

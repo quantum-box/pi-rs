@@ -2573,7 +2573,7 @@ async fn resolve_terminal_autocomplete<F, Fut, P>(
     providers: &[pi_rs::AutocompleteCallback],
     call: &pi_rs::AutocompleteCall,
     fallback: F,
-) -> Option<(pi_rs::AutocompleteResolution, Option<P>)>
+) -> Option<(pi_rs::AutocompleteResolution, Vec<P>)>
 where
     F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Option<(pi_rs::AutocompleteReply, P)>> + Send,
@@ -2617,6 +2617,30 @@ where
     .await
     .ok()
     .flatten()
+}
+
+fn native_file_suggestions(
+    reply: &pi_rs::AutocompleteReply,
+    sources: &[Option<pi_rs::AutocompleteReply>],
+) -> Option<pi_rs::AutocompleteReply> {
+    use pi_rs::AutocompleteReply::Suggestions;
+
+    let Suggestions { prefix, items } = reply else {
+        return None;
+    };
+    let mut native = Vec::new();
+    for source in sources.iter().flatten() {
+        if let Suggestions { prefix: searched, items: rows } = source
+            && searched == prefix
+        {
+            for row in rows {
+                if items.iter().any(|item| item.value == row.value) && !native.contains(row) {
+                    native.push(row.clone());
+                }
+            }
+        }
+    }
+    (!native.is_empty()).then(|| Suggestions { prefix: prefix.clone(), items: native })
 }
 
 #[cfg(test)]
@@ -2946,7 +2970,7 @@ fn read_requests(
                             "type":"autocomplete_result", "id":id,
                             "reply":reply.as_ref().map(|(result, _)| &result.reply),
                             "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
-                            "native_file_suggestions":reply.as_ref().and_then(|(_, source)| source.as_ref()?.as_ref()),
+                            "native_file_suggestions":reply.as_ref().and_then(|(result, sources)| native_file_suggestions(&result.reply, sources)),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });

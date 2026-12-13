@@ -447,6 +447,11 @@ impl Editor {
         Some((line_start, &self.text[line_start..self.cursor]))
     }
 
+    /// A completion span can begin after a paste marker on the same visible line.
+    pub(crate) fn completion_starts_at_line(&self, start: usize) -> bool {
+        start == 0 || start > self.completion_boundary()
+    }
+
     fn file_completion_token(&self) -> Option<(&FileCompletionTrigger, &str)> {
         let trigger = self.file_completion_trigger.as_ref()?;
         // The collapsed paste separates the cursor from a token on its left,

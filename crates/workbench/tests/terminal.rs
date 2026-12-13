@@ -5351,6 +5351,28 @@ fn force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_mo
     }
 }
 
+fn repeated_delegate_keeps_the_original_native_file_row_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "file-provenance", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+
+        for (selection, expected) in [
+            (&b"\rL"[..], "repeat @report.txt L"),
+            (&b"\x1b[B\rN"[..], "repeat report.txt N"),
+        ] {
+            master
+                .write_all(b"\x15\x1b[200~repeat @r\x1b[201~e")
+                .unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Mention report");
+            master.write_all(selection).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, expected);
+        }
+    }
+}
+
 fn delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -12029,6 +12051,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         accepted_absolute_file_bypasses_a_matching_extension_command_in_both_modes,
         matching_extension_literal_and_wrapped_native_file_keep_their_own_triggers_in_both_modes,
         force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_modes,
+        repeated_delegate_keeps_the_original_native_file_row_in_both_modes,
         delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes,
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,

@@ -244,6 +244,29 @@ fn file_provenance_fixture_reply(request: &serde_json::Value) -> serde_json::Val
             assert_eq!(call["result"]["items"][0]["value"], "@report.txt");
             call["result"].clone()
         }
+        (Some("getSuggestions"), Some("repeat @re")) => {
+            let mut forwarded = call.clone();
+            forwarded["force"] = json!(true);
+            json!({"type":"delegate","call":forwarded,"state":null})
+        }
+        (Some("afterDelegate"), _) if call["call"]["draft"]["text"] == "repeat @re" => {
+            if call["state"].is_null() {
+                assert_eq!(call["result"]["items"][0]["value"], "@report.txt");
+                json!({
+                    "type":"delegate",
+                    "call":{"method":"getSuggestions","draft":{"text":"plain","cursor":5},"force":false},
+                    "state":call["result"],
+                })
+            } else {
+                assert!(call["result"].is_null());
+                let mut saved = call["state"].clone();
+                saved["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, json!({"value":"@report.txt","label":"Mention report"}));
+                saved
+            }
+        }
         (Some("getSuggestions"), Some("mixed @re")) => json!({"type":"next"}),
         (Some("afterNext"), _) if call["call"]["draft"]["text"] == "mixed @re" => {
             let mut result = call["result"].clone();
