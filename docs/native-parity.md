@@ -1349,12 +1349,15 @@ type and format its details differently in collapsed and expanded views. The
 first registration in load order wins. The terminal supports themed rows and
 fallback rendering for missing, failed or slow callbacks. This presentation
 does not alter the messages stored in the journal or sent to the model. SDK
-hosts can reuse the callbacks with their own palette. Native inline images
-retain their existing rendering. The native API uses styled rows. Pi also
-supports arbitrary components, custom entry renderers and additional
-renderer hooks. A separately built extension was exercised in the fullscreen
-and regular macOS terminal modes for live delivery, expansion, fallback,
-journal preservation and restored history.
+hosts can reuse the callbacks with their own palette. In-process Rust
+renderers can read the displayed journal record's timestamp for both live
+and reopened messages. Older records without a timestamp pass `None`.
+Executable renderers continue to receive the message and layout options
+through the existing protocol. Native inline images retain their existing
+rendering. The native API uses styled rows. Pi also supports arbitrary
+components and additional renderer hooks. A separately built extension was
+exercised in the fullscreen and regular macOS terminal modes for live
+delivery, expansion, fallback, journal preservation and restored history.
 
 ### Native custom entry renderers
 
@@ -2344,9 +2347,18 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. A complete image can
-move to scrollback with following live text. A partially visible image uses
-the active crop until all of its reserved rows leave the visible body.
+Matching rows are retained when the turn completes. The bounded Markdown
+fallback preserves blank runs from a top-level paragraph to the next visible
+block, including gaps with repeated or unused reference definitions and
+comment-only blocks. The fallback uses the comment ranges from the render
+parser, so long comments and gaps around display math preserve their spacing
+without reparsing the gaps. An indented comment immediately following
+paragraph text retains its line break in both paths.
+After the render deadline, those gaps keep their blank rows and display math
+uses its original source, including delimiters.
+A complete image can move to scrollback with following live text. A partially
+visible image uses the active crop until all of its reserved rows leave the
+visible body.
 iTerm2 history output uses screen-sized bands for images taller than the
 terminal. This path was checked with synthetic placement commands and crops.
 Resizing during a live turn rebuilds the transcript and composites any
@@ -2496,6 +2508,37 @@ ASCII or UTF-8 host input, and remains stricter than Node 22 for the mixed
 non-ASCII case. Valid Unicode host normalization still applies. Backends enforce access controls and search semantics,
 including matching, ignore rules, and ordering. A set is an `Extension` and can
 be registered directly with `Registry`; overlapping sets have duplicate tool names.
+
+### SDK virtual models
+
+Native extensions declare virtual models with `Extension::virtual_models`.
+Rust hosts list them through `AgentSession::virtual_models` and commit a
+provider-qualified selection and thinking level with
+`AgentSession::select_virtual_model`. The selected identity remains visible
+through tool continuations, retries, compaction, checkout, forks, and native
+reopen. Each agent request routes to a physical identity. The completion records
+that physical model and context checks use its capacity.
+
+The router receives the request reason, model-visible messages, the selected
+thinking level, the previous physical reply, retry information, and its JSON
+state on the current branch. A successful routing decision can update that
+state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+custom entries, so checkout restores older state and forks inherit only their
+ancestor state. Compaction and branch summaries route as direct requests and
+skip router state. A summary supplied by an extension requires no routing.
+When reopening interrupted compaction with extensions, the SDK settles
+recorded usage on the physical client before reporting that the existing
+extension reconciliation policy applies.
+
+A virtual declaration contains display metadata and a Rust router. The route
+names an exact physical model from the host's `ModelCatalog`; a host can
+also supply a resolver for per-request thinking levels. Opaque client
+construction and credentials remain entirely host-owned. The Rust entry
+points are available to embedded hosts using `AgentSession`, including a
+host-built Tauri session. The browser JavaScript facade and terminal model
+picker expose their existing host-specific catalog APIs.
+[Pi virtual model example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/jev-router.ts)
+[Pi virtual model regression tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/test/suite/virtual-models.test.ts)
 
 ### Persistent runtime checkpoint
 
@@ -7132,12 +7175,12 @@ request already dispatched when its callback ends can still commit; queued
 requests are rejected after closure.
 A trigger requested by a session shutdown callback remains queued for the next
 session start because the closing session cannot start another run.
-Command effects retain their existing return-value mechanism; custom message
-renderers are unsupported. The default terminal rendering uses Pi's `[type]`
-label, custom-message theme and Markdown, joining text blocks with newlines;
-both immediate and delivered queued messages appear live and on session reopen.
-Hidden messages and their details remain undisplayed. Native additionally keeps
-its existing inline-image display for image blocks when graphics are enabled.
+Command effects return their actions as before. Both immediate messages and
+delivered queued messages use the [native custom message renderer](#native-custom-message-renderers)
+live and on session reopen. The fallback uses Pi's `[type]` label and
+custom-message theme, with text blocks joined by newlines for Markdown
+rendering. Hidden messages and their details remain undisplayed. Native inline
+images appear when terminal graphics are enabled.
 
 ### Native system prompt model identity
 
@@ -9442,6 +9485,18 @@ Older unmarked failures and summary partials remain excluded. RPC keeps
 unmodified imported blocks, including signed thinking, when restoring an empty
 normal reply after tool-call repair.
 [Pinned Pi assistant text selection](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L4522-L4549)
+
+### SDK latest response model
+
+`AgentSession::last_response_model()` matches
+[Pi's latest successful response selection](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/virtual-models.ts)
+on the current branch. Successful tool-use and length-limited responses
+qualify alongside ordinary replies. The Rust query reads the recorded
+response provider and model for any selection, including a native server-side
+fallback. Pi's `routedModel` uses that response under a virtual selection and
+also exposes its thinking level. Rust returns `None` when the latest
+qualifying response has no matched, recorded identity. See the
+[SDK embedding guide](sdk-embedding.md#latest-response-model).
 
 ### SDK skill commands
 
