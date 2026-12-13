@@ -593,9 +593,10 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
     });
 }
 
+#[derive(Clone)]
 pub struct McpExtension {
     id: String,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<McpTool>>,
     server_tool_names: Vec<String>,
     deferred: BTreeSet<String>,
     has_codemode: bool,
@@ -1042,7 +1043,7 @@ impl McpExtension {
             .collect();
         let prefix = format!("{}__", connection.tool_namespace());
         let names = mcp_tool_names(&name, &prefix, &catalog.definitions);
-        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut tools = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut has_codemode = false;
         let mut demoted_direct_tools = BTreeSet::new();
@@ -1238,6 +1239,11 @@ impl McpExtension {
             .filter(|tool| self.deferred.contains(&tool.name))
             .collect()
     }
+    /// Whether two catalog snapshots use the same transport.
+    pub fn shares_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection, &other.connection)
+    }
+
     /// Immediately prevent further requests to an obsolete catalog connection.
     pub fn retire(&self) -> bool {
         let was_closed = self.connection.closed.swap(true, Ordering::SeqCst);
@@ -1273,7 +1279,11 @@ impl Extension for McpExtension {
         &self.id
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools.clone()
+        self.tools
+            .iter()
+            .cloned()
+            .map(|tool| -> Arc<dyn Tool> { tool })
+            .collect()
     }
     async fn shutdown(&self) -> pi_rs::ExtensionResult<()> {
         self.close().await;
@@ -1295,6 +1305,7 @@ impl Extension for McpExtension {
         Ok(pi_rs::ContextChange::Unchanged)
     }
 }
+#[derive(Clone)]
 struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
@@ -2527,9 +2538,9 @@ fn mcp_auxiliary_tool_name(
     prefix: &str,
     tool: &str,
     suffix: &str,
-    tools: &[Arc<dyn Tool>],
+    tools: &[Arc<McpTool>],
 ) -> String {
-    let is_taken = |name: &str| tools.iter().any(|tool| tool.spec().name == name);
+    let is_taken = |name: &str| tools.iter().any(|tool| tool.spec.name == name);
     let mut member = tool.to_owned();
     loop {
         let name = format!("{prefix}{member}");
@@ -2540,6 +2551,59 @@ fn mcp_auxiliary_tool_name(
             return name;
         }
         member.push_str(suffix);
+    }
+}
+
+/// Reservations for MCP names published during this runtime, including withdrawn names.
+#[derive(Clone, Default)]
+pub struct McpToolNameOwners(BTreeMap<String, String>);
+
+impl McpToolNameOwners {
+    fn owned_by_other_server(&self, name: &str, server: &str) -> bool {
+        self.0.get(name).is_some_and(|owner| owner != server)
+    }
+
+    /// Preserve local assignments unless their names already belong to another server.
+    pub fn resolve(&self, mut server: Arc<McpExtension>) -> Arc<McpExtension> {
+        if !server
+            .tools
+            .iter()
+            .any(|tool| self.owned_by_other_server(&tool.spec.name, &server.server_name))
+        {
+            return server;
+        }
+
+        let extension = Arc::make_mut(&mut server);
+        let server_name = &extension.server_name;
+        let prefix = format!("{}__", extension.connection.tool_namespace());
+        let mut used: BTreeSet<_> =
+            mcp_tool_names(server_name, &prefix, &extension.catalog.definitions)
+                .into_values()
+                .collect();
+        used.extend(extension.tools.iter().map(|tool| tool.spec.name.clone()));
+        for tool in &mut extension.tools {
+            if self.owned_by_other_server(&tool.spec.name, server_name) {
+                let name = shortened_mcp_tool_name(server_name, &tool.remote_name, |candidate| {
+                    used.contains(candidate) || self.owned_by_other_server(candidate, server_name)
+                });
+                used.insert(name.clone());
+                let tool = Arc::make_mut(tool);
+                if extension.deferred.remove(&tool.spec.name) {
+                    extension.deferred.insert(name.clone());
+                }
+                tool.spec.name = name;
+            }
+        }
+        server
+    }
+
+    /// Record the names once the server's registry update has succeeded.
+    pub fn remember(&mut self, server: &McpExtension) {
+        for tool in &server.tools {
+            self.0
+                .entry(tool.spec.name.clone())
+                .or_insert_with(|| server.server_name.clone());
+        }
     }
 }
 
@@ -4115,6 +4179,98 @@ for line in sys.stdin:
         let mut reversed = definitions.clone();
         reversed.reverse();
         assert_eq!(mcp_tool_names(server, prefix, &reversed), names);
+    }
+
+    #[tokio::test]
+    async fn provider_names_stay_with_the_first_mcp_server() {
+        let workspace = tempfile::tempdir().unwrap();
+        let long_server = format!("docs__{}", "s".repeat(54));
+        let literal = format!("{}_b92fef78", "s".repeat(44));
+        let shared = format!("mcp__docs__{literal}");
+
+        let config = |remote: &str| {
+            let definitions = json!([{"name":remote,"inputSchema":{"type":"object"}}]);
+            let command = if cfg!(windows) { "python" } else { "python3" };
+            serde_json::from_value(json!({
+                "command":command,
+                "args":["-c", STATIC_TOOL_SERVER, definitions.to_string()],
+                "exposure":"direct",
+            }))
+            .unwrap()
+        };
+        let long_config = config("lookup");
+        let docs_config = config(&literal);
+        let long = Arc::new(
+            McpExtension::connect(&long_server, &long_config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let docs = Arc::new(
+            McpExtension::connect("docs", &docs_config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(long.tools[0].spec.name, shared);
+        assert_eq!(docs.tools[0].spec.name, shared);
+
+        for (first, second, remote, second_config) in [
+            (&long, &docs, literal.as_str(), &docs_config),
+            (&docs, &long, "lookup", &long_config),
+        ] {
+            let mut registry = pi_rs::Registry::default();
+            let mut owners = McpToolNameOwners::default();
+            let first = owners.resolve(first.clone());
+            registry.register(first.clone()).unwrap();
+            owners.remember(&first);
+
+            let renamed = owners.resolve(second.clone());
+            assert!(second.shares_connection(&renamed));
+            assert!(!Arc::ptr_eq(second, &renamed));
+            let fallback = &renamed.tools[0].spec.name;
+            assert_eq!(
+                fallback,
+                &shortened_mcp_tool_name(&second.server_name, remote, |name| name
+                    == shared.as_str())
+            );
+            assert_ne!(fallback, &shared);
+            assert_eq!(renamed.tools[0].remote_name, remote);
+            registry.register(renamed.clone()).unwrap();
+            owners.remember(&renamed);
+            assert_eq!(
+                registry.registered_tool(&shared).unwrap().extension_id,
+                first.id()
+            );
+
+            let refreshed = owners.resolve(Arc::new(second.refresh().await.unwrap()));
+            assert_eq!(&refreshed.tools[0].spec.name, fallback);
+            assert!(registry.replace(refreshed.clone()).unwrap());
+
+            let deferred = owners.resolve(Arc::new(refreshed.with_exposure("deferred".into())));
+            assert_eq!(&deferred.deferred_tools()[0].name, fallback);
+            assert!(deferred.shares_connection(&renamed));
+            assert!(registry.replace(deferred).unwrap());
+
+            // Neither withdrawal nor a new transport releases the first server's name.
+            registry.try_unregister(first.id()).unwrap();
+            let reconnected = Arc::new(
+                McpExtension::connect(&second.server_name, second_config, workspace.path())
+                    .await
+                    .unwrap(),
+            );
+            let reconnected = owners.resolve(reconnected);
+            assert!(!reconnected.shares_connection(&renamed));
+            assert_eq!(&reconnected.tools[0].spec.name, fallback);
+            registry.try_unregister(second.id()).unwrap();
+            registry.register(reconnected.clone()).unwrap();
+            assert!(registry.registered_tool(&shared).is_none());
+            assert_eq!(
+                registry.registered_tool(fallback).unwrap().extension_id,
+                second.id()
+            );
+            reconnected.close().await;
+        }
+        long.close().await;
+        docs.close().await;
     }
 
     #[test]

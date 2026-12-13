@@ -5,6 +5,7 @@ use pi_rs::{
     Session, UiRequest, UiResponse,
 };
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
+use pi_rs_workbench::mcp::McpToolNameOwners;
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
 use std::sync::Arc;
@@ -610,13 +611,16 @@ impl Runtime {
         let catalog = self.catalog.clone();
         let _mutation = catalog.refresh.lock().await;
         let mut servers = catalog.servers();
+        let mut tool_name_owners = catalog.tool_name_owners();
         let staged = if let Some(index) = servers
             .iter()
             .position(|server| server.server_name == request.name)
         {
-            let updated = Arc::new(servers[index].with_exposure(exposure.into()));
+            let updated =
+                tool_name_owners.resolve(Arc::new(servers[index].with_exposure(exposure.into())));
             let mut registry = self.registry.clone();
             registry.replace(updated.clone())?;
+            tool_name_owners.remember(&updated);
             servers[index] = updated;
             let system_prompt = catalog.select_mcp_tools(&mut registry, &servers, None)?;
             Some((registry, system_prompt))
@@ -639,6 +643,7 @@ impl Runtime {
             }
         }
         if let Some((registry, system_prompt)) = staged {
+            catalog.set_tool_name_owners(tool_name_owners);
             self.registry = registry;
             self.system_prompt = system_prompt;
             catalog.state.lock().expect("MCP catalog").servers = servers;
@@ -775,8 +780,9 @@ impl Runtime {
             _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
             result = mcp_config::connect(args, name, config) => result,
         };
+        let mut tool_name_owners = catalog.tool_name_owners();
         let replacement = match result {
-            Ok(server) => Arc::new(server),
+            Ok(server) => tool_name_owners.resolve(Arc::new(server)),
             Err(error) => {
                 check_config()?;
                 let failure = FailedMcpStartup::new(name, config, &error, true);
@@ -804,6 +810,8 @@ impl Runtime {
             let mut registry = self.registry.clone();
             registry.register(replacement.clone())?;
             let prompt = catalog.select_mcp_tools(&mut registry, &servers, None)?;
+            tool_name_owners.remember(&replacement);
+            catalog.set_tool_name_owners(tool_name_owners);
             self.registry = registry;
             self.system_prompt = prompt;
             let declaration = catalog.declared_configs(&self.registry).remove(name);
@@ -1356,6 +1364,7 @@ struct McpStartups {
     pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
     first_model_deadline: Option<tokio::time::Instant>,
+    published_tool_names: McpToolNameOwners,
 }
 
 struct FailedMcpStartup {
@@ -1495,6 +1504,7 @@ struct McpCatalogState {
 
 struct PreparedMcpRefresh {
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
+    tool_name_owners: McpToolNameOwners,
     installed_ids: std::collections::BTreeSet<String>,
     update: pi_rs::RegistryUpdate,
 }
@@ -1506,8 +1516,12 @@ struct PendingMcpConnections<'a> {
 
 impl PendingMcpConnections<'_> {
     fn retain_unadopted(&mut self, servers: &[Arc<pi_rs_workbench::mcp::McpExtension>]) {
-        self.servers
-            .retain(|pending| !servers.iter().any(|adopted| Arc::ptr_eq(pending, adopted)));
+        // Resolving a name collision can wrap an adopted transport in a new extension.
+        self.servers.retain(|pending| {
+            !servers
+                .iter()
+                .any(|adopted| pending.shares_connection(adopted))
+        });
     }
 }
 
@@ -1704,11 +1718,27 @@ impl LiveMcpCatalog {
             .collect();
         let prepared = self.prepare_refresh(current, &previous, servers, &ready.servers)?;
         ready.retain_unadopted(&prepared.servers);
+        self.set_tool_name_owners(prepared.tool_name_owners);
         report_mcp_demotions(&previous.servers, &prepared.servers);
         let mut state = self.state.lock().expect("MCP catalog");
         state.servers = prepared.servers;
         state.installed_ids = prepared.installed_ids;
         Ok(Some(prepared.update))
+    }
+
+    fn tool_name_owners(&self) -> McpToolNameOwners {
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .published_tool_names
+            .clone()
+    }
+
+    fn set_tool_name_owners(&self, owners: McpToolNameOwners) {
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .published_tool_names = owners;
     }
 
     fn snapshot(&self) -> McpCatalogState {
@@ -1854,6 +1884,17 @@ impl LiveMcpCatalog {
         // Keep the request's transports for dispatch. Same-name replacements
         // become callable only at a new model request.
         let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
+        // The state must keep the same extension instances as the dispatch registry.
+        for server in &mut catalog {
+            if let Some(registered) = prepared
+                .servers
+                .iter()
+                .find(|registered| server.shares_connection(registered))
+            {
+                *server = registered.clone();
+            }
+        }
+        self.set_tool_name_owners(prepared.tool_name_owners);
         report_mcp_demotions(&previous.servers, &catalog);
         let mut state = self.state.lock().expect("MCP catalog");
         state.servers = catalog;
@@ -1994,6 +2035,7 @@ impl LiveMcpCatalog {
                 continue;
             }
             pending.retain_unadopted(&prepared.servers);
+            self.set_tool_name_owners(prepared.tool_name_owners);
             report_mcp_demotions(&previous.servers, &prepared.servers);
             *self.state.lock().expect("MCP catalog") = McpCatalogState {
                 declarations,
@@ -2023,14 +2065,21 @@ impl LiveMcpCatalog {
         {
             registry.try_unregister(removed)?;
         }
-        for server in &servers {
+        let mut tool_name_owners = self.tool_name_owners();
+        for server in &mut servers {
+            *server = tool_name_owners.resolve(server.clone());
             if !registry.replace(server.clone())? {
                 registry.register(server.clone())?;
             }
+            tool_name_owners.remember(server);
         }
         for server in added {
+            let server = tool_name_owners.resolve(server.clone());
             match registry.register(server.clone()) {
-                Ok(()) => servers.push(server.clone()),
+                Ok(()) => {
+                    tool_name_owners.remember(&server);
+                    servers.push(server);
+                }
                 Err(error) => {
                     eprintln!("MCP {}: {error}", server.server_name);
                 }
@@ -2041,6 +2090,7 @@ impl LiveMcpCatalog {
         installed_ids.extend(servers.iter().map(|server| server.id().to_owned()));
         Ok(PreparedMcpRefresh {
             servers,
+            tool_name_owners,
             installed_ids,
             update: pi_rs::RegistryUpdate {
                 registry,
@@ -2164,6 +2214,7 @@ async fn configure_after(
         .await?
     };
     let mut mcp_connections = std::mem::take(&mut discovered.connected);
+    let mut tool_name_owners = McpToolNameOwners::default();
     let result = async {
         let only_code = match args.settings.value()["codemode"]["mode"]
             .as_str()
@@ -2233,7 +2284,9 @@ async fn configure_after(
         if let Some(endpoint) = args.fixtures.as_deref() {
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
-        for connection in &mcp_connections {
+        for connection in &mut mcp_connections {
+            *connection = tool_name_owners.resolve(connection.clone());
+            tool_name_owners.remember(connection);
             extensions.push(connection.clone());
         }
 
@@ -2351,9 +2404,12 @@ async fn configure_after(
         mcp_connections.extend(startups.take_ready(|_, _, result| result));
         let startup = startups.rows();
 
-        for connection in &mcp_connections[configured_count..] {
+        for connection in &mut mcp_connections[configured_count..] {
+            *connection = tool_name_owners.resolve(connection.clone());
             registry.register(connection.clone())?;
+            tool_name_owners.remember(connection);
         }
+        startups.published_tool_names = tool_name_owners;
         let (selection, documents, hidden) =
             tool_discovery(args, &registry, &mcp_connections, &startup)?;
         if builtin_tool_search {
