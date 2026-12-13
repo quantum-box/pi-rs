@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::before_agent_start::{ImagePromptSource, prepared_image_prompt};
 use crate::extension::{RegisteredTool, hook};
 use crate::journal::{conversation_entries, ensure_settled};
 use crate::{
@@ -754,11 +755,11 @@ impl Agent<'_> {
         }
     }
 
-    async fn commit_starting_image_prompt(
+    pub(crate) async fn commit_starting_image_prompt(
         &self,
         session: &mut Session,
         run_id: Uuid,
-        source: Option<u64>,
+        source: Option<ImagePromptSource>,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         if let Some(source) = source
@@ -768,7 +769,14 @@ impl Agent<'_> {
                     if id == run_id
             ))
         {
-            let event = crate::before_agent_start::prepared_image_prompt(session, run_id, source)?;
+            let event = match source {
+                ImagePromptSource::Original(prompt) => {
+                    Session::user_input_event(prompt.text, prompt.images, Some(run_id))?
+                }
+                ImagePromptSource::Prepared(source) => {
+                    prepared_image_prompt(session, run_id, source)?
+                }
+            };
             let event = self.edit_input_event(session, event, observer).await;
             commit(session, event, observer)?;
         }
@@ -1467,7 +1475,8 @@ impl Agent<'_> {
                 // AgentStart can be cancelled before drive publishes the prepared input.
                 let preserve_prompt = async {
                     let source = crate::before_agent_start::plan(session, run_id)?
-                        .and_then(|(_, plan)| plan.image_prompt_record);
+                        .and_then(|(_, plan)| plan.image_prompt_record)
+                        .map(ImagePromptSource::Prepared);
                     self.commit_starting_image_prompt(session, run_id, source, observer)
                         .await
                 };
@@ -2200,7 +2209,10 @@ impl Agent<'_> {
                 let event = self.edit_input_event(session, event, observer).await;
                 commit(session, event, observer)?;
             } else {
-                let source = plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record);
+                let source = plan
+                    .as_ref()
+                    .and_then(|(_, plan)| plan.image_prompt_record)
+                    .map(ImagePromptSource::Prepared);
                 self.commit_starting_image_prompt(session, run_id, source, observer)
                     .await?;
             }

@@ -26,6 +26,11 @@ pub(crate) struct ImagePrompt {
     pub(crate) images: Vec<crate::ImageContent>,
 }
 
+pub(crate) enum ImagePromptSource {
+    Original(ImagePrompt),
+    Prepared(u64),
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Plan {
@@ -488,7 +493,7 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
             loop {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = cancel.cancelled() => break 'handlers,
                     result = &mut callback => match result {
                         Ok(Ok(result)) => break result,
                         Ok(Err(_)) => break Err("handler panicked".into()),
@@ -563,10 +568,20 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
             Err(error) => report(extension.id(), &error, observer),
         }
     }
-    if image_prompt.is_none() {
+    if image_prompt.is_none() && !cancel.is_cancelled() {
         crate::agent::queue_inputs(session, inputs, observer)?;
     }
     if cancel.is_cancelled() {
+        if let Some(prompt) = image_prompt {
+            // The hook was interrupted before image preparation. Keep the admitted input.
+            Box::pin(agent.commit_starting_image_prompt(
+                session,
+                run_id,
+                Some(ImagePromptSource::Original(prompt)),
+                observer,
+            ))
+            .await?;
+        }
         return Err(Error::Cancelled);
     }
     plan.system_prompt_sections = edits.into_iter().collect();

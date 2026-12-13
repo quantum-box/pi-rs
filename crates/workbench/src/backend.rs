@@ -1733,6 +1733,7 @@ async fn run_worker(
                 && matches!(&request, Request::TriggerCustom { .. }));
         let mut started = !rpc_agent;
         let mut agent_preflight = false;
+        let mut rpc_precommitted_input = None;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let session_id = snapshot.lock().expect("session snapshot").session_id();
@@ -2046,6 +2047,9 @@ async fn run_worker(
                                 &mut observer,
                             )
                             .await?;
+                        if rpc_agent {
+                            rpc_precommitted_input = Some(run_id);
+                        }
                         observer(pi_rs::Notification::Committed(
                             session.records().last().expect("appended user input"),
                         ));
@@ -2448,9 +2452,21 @@ async fn run_worker(
         {
             output(json!({"type":"error","message":error.to_string()}));
         }
-        output(
-            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
-        );
+        let aborted = matches!(result, Err(Error::Cancelled));
+        let mut settled = json!({
+            "type":"agent_settled",
+            "success":result.is_ok(),
+            "aborted":aborted,
+            "started":started,
+            "preflight":agent_preflight,
+            "_rpc_operation":rpc_operation
+        });
+        if aborted && !started
+            && let Some(input_id) = rpc_precommitted_input
+        {
+            settled["_rpc_precommitted_input"] = json!(input_id);
+        }
+        output(settled);
         #[cfg(debug_assertions)]
         if test_pause_after_trigger
             && let Some(path) = std::env::var_os("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE")

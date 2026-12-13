@@ -116,10 +116,14 @@ impl Stream {
         false
     }
 
-    pub fn has_committed_rpc_initial_input(&self) -> bool {
-        self.rpc_initial_input
-            .as_ref()
-            .is_some_and(|event| is_run_input(&event["record"]))
+    pub fn has_committed_rpc_initial_input(&self, precommitted_input: Option<&str>) -> bool {
+        self.rpc_initial_input.as_ref().is_some_and(|event| {
+            let record = &event["record"];
+            // Direct attachments are committed before the journal has a run ID.
+            is_run_input(record)
+                || precommitted_input
+                    .is_some_and(|id| record["event"]["input_id"].as_str() == Some(id))
+        })
     }
 
     pub fn aborted(&self) -> bool {
@@ -1318,6 +1322,7 @@ mod streaming_tool_tests {
 
     #[test]
     fn rpc_initial_image_waits_for_agent_start() {
+        let input_id = Uuid::from_u128(1);
         let record = Record {
             version: 3,
             id: 2,
@@ -1330,13 +1335,15 @@ mod streaming_tool_tests {
                     data: "aW1hZ2U=".into(),
                     mime_type: "image/png".into(),
                 }],
-                input_id: None,
+                input_id: Some(input_id),
             },
         };
         let mut stream = Stream::default();
         let event = json!({"type":"record","record":record});
         assert!(stream.defer_rpc_initial_input(&event));
-        assert!(!stream.has_committed_rpc_initial_input());
+        assert!(!stream.has_committed_rpc_initial_input(None));
+        assert!(!stream.has_committed_rpc_initial_input(Some(&Uuid::nil().to_string())));
+        assert!(stream.has_committed_rpc_initial_input(Some(&input_id.to_string())));
         assert!(stream.messages.is_empty());
         let events = stream.start_rpc_agent(&Cli::parse_from(["pi"]));
         let start = events
