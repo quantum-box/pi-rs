@@ -58,6 +58,8 @@ pub struct CodeModeJournal {
     revision: u64,
     first_issued: Option<u32>,
     entries: Vec<CodeModeJournalEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    call_fingerprints: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +103,8 @@ pub struct CodeModeJournalBatch {
     pub expected_revision: u64,
     pub acknowledgements: Vec<CodeModeAcknowledgement>,
     pub deliveries: Vec<CodeModeDelivery>,
+    /// Identities of newly acknowledged calls, starting after the saved prefix.
+    pub call_fingerprints: Vec<String>,
 }
 
 impl CodeModeJournal {
@@ -123,6 +127,10 @@ impl CodeModeJournal {
             .filter_map(|entry| entry.issued_after)
             .max()
             .unwrap_or_else(|| self.first_issued.unwrap_or_default())
+    }
+
+    pub(crate) fn call_fingerprints(&self) -> &[String] {
+        &self.call_fingerprints
     }
 
     pub(crate) fn updated(&self, batch: &CodeModeJournalBatch) -> Result<Self, String> {
@@ -158,6 +166,15 @@ impl CodeModeJournal {
                 }
                 issued = count;
             }
+        }
+
+        next.call_fingerprints
+            .extend_from_slice(&batch.call_fingerprints);
+        if !next.call_fingerprints.is_empty()
+            && (next.call_fingerprints.len() != issued as usize
+                || (self.call_fingerprints.is_empty() && self.authorized_through() != 0))
+        {
+            return Err("Code Mode acknowledged calls without matching identities".into());
         }
 
         let mut seen = HashSet::new();
@@ -354,6 +371,7 @@ mod tests {
                             issued: 2,
                         }],
                         deliveries: vec![global(2), global(1)],
+                        ..Default::default()
                     })
                     .await?;
                 assert_eq!(committed.revision(), 1);
@@ -380,6 +398,7 @@ mod tests {
                         issued: 3,
                     }],
                     deliveries: vec![],
+                    ..Default::default()
                 },
                 CodeModeJournalBatch {
                     expected_revision: 1,
@@ -388,6 +407,7 @@ mod tests {
                         issued: 3,
                     }],
                     deliveries: vec![],
+                    ..Default::default()
                 },
                 CodeModeJournalBatch {
                     expected_revision: 1,
@@ -396,6 +416,7 @@ mod tests {
                         issued: 3,
                     }],
                     deliveries: vec![global(2)],
+                    ..Default::default()
                 },
             ] {
                 assert!(host.commit_code_mode_journal(batch).await.is_err());
@@ -410,6 +431,7 @@ mod tests {
                         issued: 3,
                     }],
                     deliveries: vec![],
+                    ..Default::default()
                 })
                 .await?;
             assert_eq!(committed.revision(), 2);
@@ -645,6 +667,218 @@ mod tests {
                     &TaskState::Cancelled
                 );
             }
+        }
+    }
+
+    struct RoundBridgeTool {
+        change_input: Arc<std::sync::atomic::AtomicBool>,
+        finish_after_first: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for RoundBridgeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "round_bridge".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the fixture uses the ordinary checkpointable host")
+        }
+
+        async fn invoke_with_host(
+            &self,
+            _: Value,
+            _: ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            host: Arc<dyn pi_rs_core::ToolHost>,
+        ) -> Outcome {
+            use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound};
+            assert!(host.supports_code_mode_rounds());
+            host.code_mode_start(pi_rs_core::CodeModeStart {
+                fingerprint: "round-bridge".into(),
+                started_at_millis: 0,
+                random_seed: 1,
+                timeout_millis: None,
+                max_output_tokens: 100,
+                tools: host.tools(),
+                output_schemas: Default::default(),
+                store: json!({}),
+            })
+            .await
+            .unwrap();
+            let mut calls = [("slow_child", 1), ("fast_child", 2)]
+                .into_iter()
+                .map(|(name, value)| CodeModeCall {
+                    name: name.into(),
+                    arguments: json!({"value": value + u32::from(self.change_input.load(
+                        std::sync::atomic::Ordering::SeqCst,
+                    ))}),
+                })
+                .collect();
+            let mut order = Vec::new();
+            loop {
+                let complete = order.len() == 2 || (self.finish_after_first && order.len() == 1);
+                let result = host
+                    .advance_code_mode(CodeModeRound {
+                        delivered: order.len(),
+                        calls: std::mem::take(&mut calls),
+                        finished: complete,
+                    })
+                    .await;
+                match result {
+                    Ok(CodeModeNext::Running) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                    }
+                    Ok(CodeModeNext::Deliver { id, outcome, .. }) => {
+                        let Outcome::Failed(reason) = outcome else {
+                            panic!("expected child deadline: {outcome:?}");
+                        };
+                        assert!(reason.contains(if id == 2 { "100 ms" } else { "200 ms" }));
+                        order.push(id);
+                    }
+                    Ok(CodeModeNext::Parked) => return Outcome::Skipped("VM has stopped".into()),
+                    Ok(CodeModeNext::Finished) => return Outcome::Succeeded(format!("{order:?}")),
+                    Err(error) => return Outcome::Failed(error),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_mode_round_bridge_replays_in_completion_order_without_readmitting_children() {
+        use crate::async_task_tool::checkpointable_tool;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        // A parent may keep running while a newly admitted child still has to
+        // enter its wait. Drive reservations independently, as the driver does.
+        fn drive(scheduler: &mut Scheduler, now: i64) {
+            std::thread::scope(|scope| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut jobs = Vec::<std::thread::ScopedJoinHandle<'_, _>>::new();
+                loop {
+                    let mut i = 0;
+                    while i < jobs.len() {
+                        if jobs[i].is_finished() {
+                            let completed = jobs.swap_remove(i).join().unwrap();
+                            scheduler.settle_invocation(completed).unwrap();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    match scheduler.reserve_tick(now).unwrap() {
+                        TickReservation::Invocation(job) => {
+                            jobs.push(scope.spawn(move || job.execute().unwrap()));
+                        }
+                        TickReservation::Progress(false) if jobs.is_empty() => break,
+                        TickReservation::Progress(false) => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
+                        TickReservation::Progress(true) => {}
+                        TickReservation::Maintenance(_) => {
+                            panic!("unexpected detached maintenance")
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "Code Mode stopped progressing");
+                }
+            });
+        }
+
+        for (change_input, finish_after_first) in [(false, false), (true, false), (false, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("tasks.sqlite");
+            let mut host = StandaloneNoHooksHost::open(
+                &path,
+                Registry::default(),
+                UnhookedAuthorization::standalone_only(),
+            )
+            .unwrap();
+            let invocations = Arc::new(AtomicUsize::new(0));
+            let mut children = Vec::new();
+            for (name, timeout_millis) in [("slow_child", 200), ("fast_child", 100)] {
+                children.push(
+                    host.register_replay_safe_durable_tool(
+                        Arc::new(DeadlineFixture {
+                            name,
+                            child: None,
+                            timeout_millis,
+                            invocations: invocations.clone(),
+                        }),
+                        name,
+                        1,
+                        vec![],
+                        ReplaySafeAuthorization::host_attests_replay_safe(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let changed = Arc::new(AtomicBool::new(false));
+            let parent = host
+                .register_replay_safe_durable_tool(
+                    checkpointable_tool(
+                        Arc::new(RoundBridgeTool {
+                            change_input: changed.clone(),
+                            finish_after_first,
+                        }),
+                        Duration::from_secs(1),
+                    ),
+                    "code-mode-round-bridge",
+                    1,
+                    children,
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let root = host.start_replay_safe_root(&parent, json!({}), 4).unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+            drive(&mut scheduler, 0);
+            let root_task = scheduler.get(root).unwrap().unwrap();
+            let TaskState::Waiting(crate::task::WaitFor::TasksAny(children)) = root_task.state()
+            else {
+                panic!("parent VM must park: {:?}", root_task.state());
+            };
+            let child_ids = children.clone();
+            assert_eq!(child_ids.len(), 2);
+            assert_eq!(invocations.load(Ordering::SeqCst), 2);
+
+            drive(&mut scheduler, 100);
+            if !finish_after_first {
+                let owner = scheduler.owner();
+                let doc = Documents::new(owner.store())
+                    .get(&definition().address(root, KEY))
+                    .unwrap()
+                    .unwrap();
+                let journal = CodeModeJournal::deserialize(Value::Object(doc.value)).unwrap();
+                assert_eq!(journal.first_issued(), Some(2));
+                assert_eq!(journal.entries()[0].delivery.call_id, 2);
+                assert_eq!(journal.entries()[0].issued_after, Some(2));
+                assert_eq!(journal.call_fingerprints().len(), 2);
+            }
+            let registry = scheduler.registry_snapshot();
+            drop(scheduler);
+            changed.store(change_input, Ordering::SeqCst);
+            let mut scheduler = Scheduler::open(&path, registry).unwrap();
+            drive(&mut scheduler, 200);
+            let outcome = if change_input {
+                Outcome::Failed("Code Mode replay diverged at call 1".into())
+            } else if finish_after_first {
+                assert_eq!(
+                    scheduler.get(child_ids[0]).unwrap().unwrap().state(),
+                    &TaskState::Cancelled
+                );
+                Outcome::Succeeded("[2]".into())
+            } else {
+                Outcome::Succeeded("[2, 1]".into())
+            };
+            assert_eq!(
+                scheduler.get(root).unwrap().unwrap().state(),
+                &TaskState::Succeeded(serde_json::to_value(outcome).unwrap())
+            );
+            assert_eq!(invocations.load(Ordering::SeqCst), 2);
+            assert_eq!(scheduler.list().unwrap().len(), 3);
         }
     }
 

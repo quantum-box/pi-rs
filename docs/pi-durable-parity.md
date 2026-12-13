@@ -490,18 +490,20 @@ Using its first ID as the winner of a JavaScript `Promise.race` would give
 the wrong answer. For replay adapters, `DurableTaskHost::settled_children_in_commit_order`
 now reads the eligible direct children at one storage boundary. It orders them
 by the commit of their terminal state, with caller-supplied call order breaking
-ties within a commit. A replay adapter still needs to read each authenticated outcome
-and record its delivery before resuming the script. Upstream uses its harness clock
-for completion timestamps. The Rust host currently uses the SQLite commit
-sequence and does not change the ordinary wake list.
+ties within a commit. The Code Mode adapter reads each authenticated outcome
+and records its delivery before resuming the script. Rust uses the SQLite commit
+sequence for ordering and records the logical clock when it selects a delivery.
+Upstream uses its harness clock for completion timestamps. The ordinary wake list
+keeps its wait-list order.
 
 `DurableTaskHost::commit_code_mode_journal` records acknowledged call counts
 and result deliveries in a single task document commit before the VM can be
 notified. An interrupted replay-safe attempt can reload the same journal.
 Tool entries reference settled owned children, and global entries retain
 their arguments and outcome. The live journal retires with the parent task.
-The Rust journal is bounded to 1 MiB. The QuickJS adapter still needs to
-drive these operations.
+The Rust journal is bounded to 1 MiB. The checkpointable host records the
+issued count and a fingerprint of each new call before admission. It verifies
+the replayed prefix before reattaching outstanding children by call ID.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.
@@ -520,12 +522,16 @@ A timeout completes the tool through the usual settlement path, which also
 closes unfinished owned work. New timed wait records require a reader that
 supports this wait variant.
 
-The remaining native adapter work covers entering this wait from QuickJS
-and advancing its logical clock and resolving promises in journal order.
-The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
-cover explicit child waits. The upstream
-[timed wake cases](https://github.com/earendil-works/pi/blob/0e2afac2db7fe39f41340af7694a9361eeda302d/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
-remain open end to end for native JavaScript execution.
+For a replay-safe checkpointable host with registered task children, QuickJS
+drains its jobs before sending a round to the host. When all outstanding children
+are waiting, the adapter stops QuickJS and uses the timer-aware parent wait.
+Restarting QuickJS replays the saved deliveries. Each result advances its
+logical clock before settling the corresponding promise. Finishing the script
+cancels unfinished owned children. Hosts with foreground conversation or native
+model-operation capabilities continue through their ordinary invocation path.
+Pending namespace admission and the end-to-end process-kill cases for native
+JavaScript remain open. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
 The wait stores the publication returned by `DurableTaskHost::registry_epoch`

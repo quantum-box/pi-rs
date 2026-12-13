@@ -418,6 +418,18 @@ impl<'a> TaskStore<'a> {
         parent: &Task,
         children: &[Uuid],
     ) -> Result<Vec<Uuid>, Error> {
+        self.child_wait_snapshot(parent, children)
+            .map(|(ended, _)| ended)
+    }
+
+    /// Capture completion order and whether all remaining children are waiting
+    /// in the same snapshot. A child that changes after the snapshot is still
+    /// covered by the scheduler's persistent wait.
+    pub(crate) fn child_wait_snapshot(
+        &self,
+        parent: &Task,
+        children: &[Uuid],
+    ) -> Result<(Vec<Uuid>, bool), Error> {
         if children.len() > 256 {
             return Err(Error::InvalidChild);
         }
@@ -437,6 +449,7 @@ impl<'a> TaskStore<'a> {
 
             let mut seen = std::collections::HashSet::with_capacity(children.len());
             let mut ended = Vec::new();
+            let mut all_waiting = !children.is_empty();
             for &id in children {
                 if !seen.insert(id) {
                     return Err(Error::InvalidChild);
@@ -451,10 +464,12 @@ impl<'a> TaskStore<'a> {
                 }
                 if child.task.is_terminal() {
                     ended.push((sequence.ok_or(Error::MissingChildCompletionCommit)?, id));
+                } else {
+                    all_waiting &= matches!(child.task.state(), crate::task::TaskState::Waiting(_));
                 }
             }
             ended.sort_by_key(|&(sequence, _)| sequence);
-            Ok(ended.into_iter().map(|(_, id)| id).collect())
+            Ok((ended.into_iter().map(|(_, id)| id).collect(), all_waiting))
         })
     }
 

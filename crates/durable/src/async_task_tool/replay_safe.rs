@@ -1400,6 +1400,30 @@ impl DurableTaskHost for Host<'_, '_> {
             .settled_children_in_commit_order(&ids)
     }
 
+    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .cancel_children_on_completion = true;
+        Ok(())
+    }
+
+    async fn code_mode_child_wait_snapshot(
+        &self,
+        calls: &[AsyncTaskCall],
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
+        if self.cancellation.is_cancelled()
+            || calls.iter().any(|call| !call.0.belongs_to(self.task.id()))
+        {
+            return Err("Code Mode wait requires a live parent and its direct children".into());
+        }
+        let ids: Vec<_> = calls.iter().map(AsyncTaskCall::task_id).collect();
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .child_wait_snapshot(&ids)
+    }
+
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
         let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
         if !child.0.belongs_to(self.task.id()) {
@@ -3856,7 +3880,7 @@ impl Handler for Executor {
             };
             let result = if let Some(ordinary) = &self.stateful {
                 let (address, state) = host.load_tool_state()?;
-                let reply = ordinary
+                let result = ordinary
                     .run_ordinary(
                         args.clone(),
                         context,
@@ -3864,13 +3888,17 @@ impl Handler for Executor {
                         super::OrdinaryInvocation::Transaction(state.as_ref()),
                     )
                     .await?;
-                if let Some(replacement) = reply.state {
-                    let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
-                        return Err("invalid tool state".into());
-                    };
-                    pending_state = Some((address, value));
+                if let Some(calls) = result.park {
+                    super::code_mode_park(calls)
+                } else {
+                    if let Some(replacement) = result.reply.state {
+                        let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
+                            return Err("invalid tool state".into());
+                        };
+                        pending_state = Some((address, value));
+                    }
+                    DurableToolStep::Complete(result.reply.outcome)
                 }
-                DurableToolStep::Complete(reply.outcome)
             } else {
                 self.tool.execute_durable(args.clone(), context, resume, &host).await?
             };

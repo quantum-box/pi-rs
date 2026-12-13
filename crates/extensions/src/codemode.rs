@@ -10,12 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use pi_rs_core::{
-    CodeModeStart, Extension, ExtensionResult, ExtensionState, Outcome, RequestPurpose, Tool,
-    ToolConstraint, ToolContext, ToolGrammarVariants, ToolHost, ToolReply, ToolSpec,
-    json_syntax_diagnostic,
+    CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Extension, ExtensionResult,
+    ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint, ToolContext,
+    ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
 };
 use rquickjs::{
-    AsyncContext, AsyncRuntime, Promise,
+    Array, AsyncContext, AsyncRuntime, Ctx, Exception, Function, Object, Promise,
     function::{Async, Func},
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,7 @@ const ID: &str = "codemode";
 const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
 const BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
 const REPLAY_CLOCK: &str = include_str!("codemode-replay-clock.js");
+const REPLAY_CALLS: &str = include_str!("codemode-replay-calls.js");
 const SOURCE_GRAMMAR: &str = r#"
 start: options_source | plain_source
 options_source: OPTIONS_LINE NEWLINE SOURCE
@@ -535,6 +536,8 @@ impl Tool for ScriptTool {
             .map(|state| state.data.clone())
             .unwrap_or_else(|| json!({}));
         let (input, deadline) = if let Some(replay_started) = replay_started {
+            let rounds = host.supports_code_mode_rounds()
+                && !host.tools().iter().any(|tool| tool.name == MODEL_OPERATION);
             let restored = restore_script_start(
                 code,
                 &options,
@@ -542,6 +545,7 @@ impl Tool for ScriptTool {
                 host.as_ref(),
                 store,
                 replay_started,
+                rounds,
             )
             .await;
             let (restored, deadline) = match restored {
@@ -550,7 +554,13 @@ impl Tool for ScriptTool {
             };
             options.max_output_tokens = restored.max_output_tokens;
             options.timeout = restored.timeout_millis.map(Duration::from_millis);
-            (ScriptInput::Durable(Box::new(restored)), deadline)
+            (
+                ScriptInput::Durable {
+                    start: Box::new(restored),
+                    rounds,
+                },
+                deadline,
+            )
         } else {
             let deadline = match options
                 .timeout
@@ -641,7 +651,7 @@ impl Tool for ScriptTool {
                 cancellation.cancel();
                 if let Some(progress) = progress {
                     let progress = progress.lock().await;
-                    if !progress.calls.is_empty() {
+                    if !matches!(result, Ok(None)) && !progress.calls.is_empty() {
                         progress.publish(host.as_ref(), true).await;
                     }
                 }
@@ -688,7 +698,8 @@ impl Tool for ScriptTool {
                 json!({}),
                 Some("Script output limit exceeded".into()),
             ),
-            Ok(result) => (result.ok, result.changed, result.store, result.error),
+            Ok(None) => return Outcome::Skipped("Code Mode VM parked".into()).into(),
+            Ok(Some(result)) => (result.ok, result.changed, result.store, result.error),
             Err(error) => (false, false, json!({}), Some(error)),
         };
         let elapsed = started.elapsed();
@@ -925,10 +936,16 @@ async fn restore_script_start(
     host: &dyn ToolHost,
     store: Value,
     started_at_millis: i64,
+    rounds: bool,
 ) -> Result<(CodeModeStart, Option<ScriptDeadline>), String> {
     let mut fingerprint = Sha256::new();
     fingerprint.update(REPLAY_VM_PROTOCOL);
-    for source in [BOOTSTRAP, REPLAY_CLOCK] {
+    let source_files = [
+        BOOTSTRAP,
+        REPLAY_CLOCK,
+        if rounds { REPLAY_CALLS } else { "" },
+    ];
+    for source in source_files {
         let normalized = source.replace("\r\n", "\n");
         fingerprint.update((normalized.len() as u64).to_le_bytes());
         fingerprint.update(normalized);
@@ -973,12 +990,16 @@ async fn restore_script_start(
 
 enum ScriptInput {
     Live(Value),
-    Durable(Box<CodeModeStart>),
+    Durable {
+        start: Box<CodeModeStart>,
+        rounds: bool,
+    },
 }
 
 struct ScriptEnvironment {
     store: Value,
     output_schemas: BTreeMap<String, Arc<Value>>,
+    rounds: bool,
 }
 
 async fn evaluate(
@@ -989,7 +1010,7 @@ async fn evaluate(
     deadline: Option<ScriptDeadline>,
     sink: Arc<Mutex<Output>>,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
-) -> Result<Completion, String> {
+) -> Result<Option<Completion>, String> {
     if context.cancellation.is_cancelled() {
         return Err("Script cancelled".into());
     }
@@ -1014,10 +1035,11 @@ async fn evaluate(
             ScriptEnvironment {
                 store,
                 output_schemas: host.script_output_schemas(),
+                rounds: false,
             },
             None,
         ),
-        ScriptInput::Durable(start) => (
+        ScriptInput::Durable { start, rounds } => (
             start.tools,
             ScriptEnvironment {
                 store: start.store,
@@ -1026,6 +1048,7 @@ async fn evaluate(
                     .into_iter()
                     .map(|(name, schema)| (name, Arc::new(schema)))
                     .collect(),
+                rounds,
             },
             Some((start.started_at_millis, start.random_seed)),
         ),
@@ -1044,26 +1067,45 @@ async fn evaluate(
     let startup_progress = progress
         .as_ref()
         .map(|progress| (progress.clone(), host.clone()));
+    let rounds = environment.rounds;
     let operation = javascript.async_with(async move |ctx| {
-        let result: rquickjs::Result<String> = async {
-            if let Some((started_at, seed)) = clock {
+        let result: rquickjs::Result<Option<String>> = async {
+            let clock = if let Some((started_at, seed)) = clock {
                 ctx.globals()
                     .set("__piReplayStartedAt", started_at as f64)?;
                 ctx.globals().set("__piReplaySeed", seed)?;
-                ctx.eval::<(), _>(REPLAY_CLOCK)?;
-            }
+                Some(ctx.eval::<Function, _>(REPLAY_CLOCK)?)
+            } else {
+                None
+            };
             install_globals(
                 &ctx,
                 documents,
-                host,
+                host.clone(),
                 environment,
                 sink,
-                output_cancellation,
-                progress,
+                output_cancellation.clone(),
+                progress.clone(),
             )?;
-            match ctx.eval::<Promise, _>(code) {
-                Ok(promise) => promise.into_future::<String>().await,
-                Err(error) => Err(error),
+            if rounds {
+                let queue = ctx.eval::<Object, _>(REPLAY_CALLS)?;
+                queue.set("clock", clock.expect("initialized replay clock"))?;
+                let promise = ctx.eval::<Promise, _>(code)?;
+                advance_script(
+                    &ctx,
+                    queue,
+                    promise,
+                    host.as_ref(),
+                    progress,
+                    &output_cancellation,
+                    deadline,
+                )
+                .await
+            } else {
+                ctx.eval::<Promise, _>(code)?
+                    .into_future::<String>()
+                    .await
+                    .map(Some)
             }
         }
         .await;
@@ -1085,6 +1127,7 @@ async fn evaluate(
     let mut operation = std::pin::pin!(operation);
     let operation = poll_fn(|cx| match operation.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending if rounds => Poll::Pending,
         Poll::Pending => {
             // async_with polls host futures and drains QuickJS jobs before it
             // yields. This runtime belongs to this script, and a pending host
@@ -1132,9 +1175,98 @@ async fn evaluate(
     if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
         return Err(deadline.error());
     }
-    let result = result?;
-    serde_json::from_str(&result).map_err(|error| error.to_string())
+    result?
+        .map(|result| serde_json::from_str(&result).map_err(|error| error.to_string()))
+        .transpose()
 }
+
+async fn advance_script<'js>(
+    ctx: &Ctx<'js>,
+    queue: Object<'js>,
+    promise: Promise<'js>,
+    host: &dyn ToolHost,
+    progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
+    cancellation: &pi_rs_core::CancellationToken,
+    deadline: Option<ScriptDeadline>,
+) -> rquickjs::Result<Option<String>> {
+    let clock: Function = queue.get("clock")?;
+    let take: Function = queue.get("take")?;
+    let deliver: Function = queue.get("deliver")?;
+    let mut calls = Vec::new();
+    let mut delivered = 0;
+    loop {
+        while promise.state() == rquickjs::promise::PromiseState::Pending
+            && ctx.execute_pending_job()
+        {
+            if cancellation.is_cancelled() || deadline.is_some_and(ScriptDeadline::elapsed) {
+                return Err(rquickjs::Error::Exception);
+            }
+        }
+        let completed = promise.result::<String>().transpose()?;
+        let queued: Array = take.call(())?;
+        let mut new_calls = Vec::with_capacity(queued.len());
+        for pair in queued.iter::<Array>() {
+            let pair = pair?;
+            let name: String = pair.get(0)?;
+            let arguments: String = pair.get(1)?;
+            let input = serde_json::from_str(&arguments)
+                .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
+            let progress_id = if let Some(progress) = &progress {
+                progress.lock().await.start(host, &name, &arguments).await
+            } else {
+                None
+            };
+            calls.push((name.clone(), progress_id, Instant::now()));
+            new_calls.push(CodeModeCall {
+                name,
+                arguments: input,
+            });
+        }
+        let result = host
+            .advance_code_mode(CodeModeRound {
+                delivered,
+                calls: new_calls,
+                finished: completed.is_some(),
+            })
+            .await
+            .map_err(|error| Exception::throw_message(ctx, &error))?;
+        match result {
+            CodeModeNext::Running => tokio::time::sleep(Duration::from_millis(10)).await,
+            CodeModeNext::Parked => return Ok(None),
+            CodeModeNext::Finished => {
+                return completed.map(Some).ok_or_else(|| {
+                    Exception::throw_message(ctx, "Code Mode completed before the script")
+                });
+            }
+            CodeModeNext::Deliver {
+                id,
+                at_millis,
+                outcome,
+            } => {
+                let call = id
+                    .checked_sub(1)
+                    .and_then(|index| calls.get(index as usize));
+                let Some((name, progress_id, started)) = call else {
+                    return Err(Exception::throw_message(
+                        ctx,
+                        "Code Mode delivered an unknown call",
+                    ));
+                };
+                if let Some((progress, index)) = progress.as_ref().zip(*progress_id) {
+                    progress
+                        .lock()
+                        .await
+                        .complete(host, index, *started, &outcome, cancellation.is_cancelled())
+                        .await;
+                }
+                clock.call::<_, ()>((at_millis as f64,))?;
+                deliver.call::<_, ()>((id, nested_tool_value(name, outcome).to_string()))?;
+                delivered += 1;
+            }
+        }
+    }
+}
+
 fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
     documents: Arc<Vec<SearchDocument>>,
@@ -1147,6 +1279,7 @@ fn install_globals(
     let ScriptEnvironment {
         store,
         output_schemas,
+        rounds,
     } = environment;
     let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
@@ -1377,6 +1510,22 @@ fn install_globals(
             }
         }),
     )?;
+    if rounds {
+        // No model-operation capability is registered on this replay host.
+        // Its deterministic fallback must not introduce a Rust-backed Promise
+        // into the VM's drain, which only handles QuickJS jobs.
+        globals.set(
+            "__call_model_operation",
+            Func::from(|arguments: String| {
+                match serde_json::from_str::<Value>(&arguments) {
+                    Ok(args) if args["action"] == "list" => json!({"ok":true,"value":[]}),
+                    Ok(_) => json!({"ok":false,"error":"native model operations are unavailable"}),
+                    Err(error) => json!({"ok":false,"error":error.to_string()}),
+                }
+                .to_string()
+            }),
+        )?;
+    }
     ctx.eval::<(), _>(BOOTSTRAP)?;
     Ok(())
 }
@@ -3568,6 +3717,170 @@ mod tests {
             )
     }
     #[tokio::test]
+    async fn codemode_quickjs_parks_and_resumes_with_journalled_calls() {
+        #[derive(Default)]
+        struct RoundHost {
+            start: Mutex<Option<CodeModeStart>>,
+            attempts: Mutex<usize>,
+            first_call: Mutex<Option<Value>>,
+            polled: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for RoundHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "fixture".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                *self.attempts.lock().unwrap() += 1;
+                Ok(self.start.lock().unwrap().get_or_insert(candidate).clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("journalled calls cannot bypass the rounds")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                let start = self
+                    .start
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .started_at_millis;
+                match (
+                    *self.attempts.lock().unwrap(),
+                    round.delivered,
+                    round.finished,
+                    round.calls.as_slice(),
+                ) {
+                    (attempt, 0, false, [first, second]) => {
+                        assert_eq!(first.name, "fixture");
+                        assert_eq!(first.arguments, second.arguments);
+                        assert_eq!(first.arguments["time"], start);
+                        assert_eq!(first.arguments["value"], "original");
+                        if attempt == 1 {
+                            *self.first_call.lock().unwrap() = Some(first.arguments.clone());
+                            return Ok(CodeModeNext::Parked);
+                        }
+                        assert_eq!(
+                            self.first_call.lock().unwrap().as_ref(),
+                            Some(&first.arguments)
+                        );
+                        Ok(CodeModeNext::Deliver {
+                            id: 2,
+                            at_millis: start + 10,
+                            outcome: Outcome::Succeeded("second".into()),
+                        })
+                    }
+                    (2, 1, false, [next]) => {
+                        assert_eq!(
+                            next.arguments,
+                            json!({"time": start + 10, "result": "second"})
+                        );
+                        *self.polled.lock().unwrap() = true;
+                        Ok(CodeModeNext::Running)
+                    }
+                    (2, 1, false, []) => {
+                        assert!(*self.polled.lock().unwrap());
+                        Ok(CodeModeNext::Deliver {
+                            id: 3,
+                            at_millis: start + 20,
+                            outcome: Outcome::Succeeded("third".into()),
+                        })
+                    }
+                    (2, 2, true, []) => Ok(CodeModeNext::Finished),
+                    _ => panic!("unexpected Code Mode round"),
+                }
+            }
+        }
+
+        let host = Arc::new(RoundHost::default());
+        let tool = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let arguments = json!({"code": r#"
+            const input = { time: Date.now(), random: Math.random(), value: load('initial') };
+            const result = await Promise.race([tools.fixture(input), tools.fixture(input)]);
+            const final = await tools.fixture({ time: Date.now(), result });
+            store('finished', { final, time: new Date().getTime() });
+            return [result, final];
+        "#});
+        let context = || ToolContext {
+            operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            cancellation: Default::default(),
+        };
+        let parked = tool
+            .invoke_transaction(
+                arguments.clone(),
+                context(),
+                Some(&ExtensionState {
+                    version: 1,
+                    data: json!({"initial":"original"}),
+                }),
+                host.clone(),
+            )
+            .await;
+        assert_eq!(
+            parked.outcome,
+            Outcome::Skipped("Code Mode VM parked".into())
+        );
+        assert!(parked.state.is_none());
+        let finished = tool
+            .invoke_transaction(
+                arguments,
+                context(),
+                Some(&ExtensionState {
+                    version: 1,
+                    data: json!({"initial":"different"}),
+                }),
+                host.clone(),
+            )
+            .await;
+        let Outcome::Structured { data, .. } = finished.outcome else {
+            panic!("Code Mode failed to resume: {:?}", finished.outcome);
+        };
+        assert!(
+            data["content"][0]["text"]
+                .as_str()
+                .is_some_and(|value| value.contains(r#"["second","third"]"#)),
+            "{data:?}",
+        );
+        let start = host
+            .start
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .started_at_millis;
+        assert_eq!(
+            finished.state.unwrap().data,
+            json!({
+                "initial": "original",
+                "finished": {"final": "third", "time": start + 20}
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn codemode_quickjs_restores_startup_inputs_and_original_deadline() {
         #[derive(Default)]
         struct ReplayHost {
@@ -4562,7 +4875,7 @@ mod tests {
                 assert!(sink.lock().unwrap().items.is_empty());
             } else {
                 acknowledge.send(()).unwrap();
-                assert!(script.await.unwrap().ok);
+                assert!(script.await.unwrap().unwrap().ok);
                 assert!(
                     matches!(&sink.lock().unwrap().items[..], [Item::Text(text)] if text == "hello")
                 );
@@ -5379,6 +5692,7 @@ mod tests {
             None,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(result.ok);
         let output = sink.lock().unwrap();
@@ -5404,6 +5718,7 @@ mod tests {
             None,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(result.ok);
         let output = sink.lock().unwrap();
