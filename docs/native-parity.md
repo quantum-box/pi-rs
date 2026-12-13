@@ -1349,12 +1349,15 @@ type and format its details differently in collapsed and expanded views. The
 first registration in load order wins. The terminal supports themed rows and
 fallback rendering for missing, failed or slow callbacks. This presentation
 does not alter the messages stored in the journal or sent to the model. SDK
-hosts can reuse the callbacks with their own palette. Native inline images
-retain their existing rendering. The native API uses styled rows. Pi also
-supports arbitrary components, custom entry renderers and additional
-renderer hooks. A separately built extension was exercised in the fullscreen
-and regular macOS terminal modes for live delivery, expansion, fallback,
-journal preservation and restored history.
+hosts can reuse the callbacks with their own palette. In-process Rust
+renderers can read the displayed journal record's timestamp for both live
+and reopened messages. Older records without a timestamp pass `None`.
+Executable renderers continue to receive the message and layout options
+through the existing protocol. Native inline images retain their existing
+rendering. The native API uses styled rows. Pi also supports arbitrary
+components and additional renderer hooks. A separately built extension was
+exercised in the fullscreen and regular macOS terminal modes for live
+delivery, expansion, fallback, journal preservation and restored history.
 
 ### Native custom entry renderers
 
@@ -7061,12 +7064,12 @@ request already dispatched when its callback ends can still commit; queued
 requests are rejected after closure.
 A trigger requested by a session shutdown callback remains queued for the next
 session start because the closing session cannot start another run.
-Command effects retain their existing return-value mechanism; custom message
-renderers are unsupported. The default terminal rendering uses Pi's `[type]`
-label, custom-message theme and Markdown, joining text blocks with newlines;
-both immediate and delivered queued messages appear live and on session reopen.
-Hidden messages and their details remain undisplayed. Native additionally keeps
-its existing inline-image display for image blocks when graphics are enabled.
+Command effects return their actions as before. Both immediate messages and
+delivered queued messages use the [native custom message renderer](#native-custom-message-renderers)
+live and on session reopen. The fallback uses Pi's `[type]` label and
+custom-message theme, with text blocks joined by newlines for Markdown
+rendering. Hidden messages and their details remain undisplayed. Native inline
+images appear when terminal graphics are enabled.
 
 ### Native system prompt model identity
 

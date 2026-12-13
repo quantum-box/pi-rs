@@ -85,11 +85,69 @@ applies its active theme and wraps the rows to fit. The callback runs off the
 terminal paint path with a one-second deadline. A missing or failed
 renderer leaves the default transcript presentation in place.
 
-Rust SDK hosts can acquire the same renderer snapshot through
-`AgentSession::custom_message_renderers`, invoke it asynchronously with a
-host-defined deadline, and apply their own palette. RPC and HTML exports
-retain the original custom-message content. This API uses native styled
-rows. Pi extensions can return arbitrary interactive TypeScript components.
+In-process Rust extensions that need the message's journal timestamp implement
+`render_custom_message_with_context`. The context supplies the same layout
+options and an optional timestamp string. Workbench uses the displayed record
+for immediate and delivered messages, both live and after reopening. A record
+without a stored timestamp passes `None`. Executable renderers and callbacks
+that only need layout options continue to use `render_custom_message`.
+
+This renderer uses the standard transcript fallback for messages without a
+timestamp or with block content.
+
+```rust
+use pi_rs::{
+    ContextContent, CustomMessage, CustomMessageRenderContext, Extension, ExtensionResult,
+    RenderedCustomMessage, UiComponentSpan,
+};
+
+struct NoticeRenderer;
+
+#[async_trait::async_trait]
+impl Extension for NoticeRenderer {
+    fn id(&self) -> &str {
+        "notice-renderer"
+    }
+
+    fn custom_message_renderer_types(&self) -> Vec<&str> {
+        vec!["notice"]
+    }
+
+    async fn render_custom_message_with_context(
+        &self,
+        message: &CustomMessage,
+        context: &CustomMessageRenderContext<'_>,
+    ) -> ExtensionResult<Option<RenderedCustomMessage>> {
+        let (Some(timestamp), ContextContent::Text(text)) = (context.timestamp, &message.content)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(RenderedCustomMessage {
+            lines: vec![
+                vec![UiComponentSpan {
+                    text: timestamp.into(),
+                    color: Some("dim".into()),
+                    ..Default::default()
+                }],
+                vec![UiComponentSpan {
+                    text: text.clone(),
+                    ..Default::default()
+                }],
+            ],
+            padding: context.options.output_pad,
+            background: Some("customMessageBg".into()),
+        }))
+    }
+}
+```
+
+Rust SDK hosts can obtain the renderer snapshot through
+`AgentSession::custom_message_renderers`. Call `render_with_context` with
+`record.timestamp.as_deref()` for the record being displayed, or call
+`render` when only the message and layout options are available. The host
+sets the deadline and applies its palette to the styled rows. RPC and HTML
+exports retain the original custom-message content. Pi extensions can return
+arbitrary interactive TypeScript components.
 
 For UI-only custom entries, use `custom_entry_renderer_types` and
 `render_custom_entry`. Entry data remains outside model context. An entry
