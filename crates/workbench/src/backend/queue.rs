@@ -193,37 +193,55 @@ impl Processor {
             .map_err(|_| Error::Config("too many active extension commands".into()))?;
         let processor = self.clone();
         let arguments = arguments.to_owned();
-        let invocation = command.invocation_name.clone();
         runtime.spawn(async move {
             let _slot = slot;
-            let _cancel_on_drop = admission.cancellation().clone().drop_guard();
-            let result = if active_input {
-                processor.submit_active_input(PendingActiveInput {
+            let result = processor
+                .rpc_command_response(run, admission, command, arguments, active_input)
+                .await;
+            control_response("prompt", id, result);
+        });
+        Ok(())
+    }
+
+    async fn rpc_command_response(
+        &self,
+        run: ActiveModelRun,
+        admission: ActiveExtensionCommandAdmission,
+        command: RegisteredCommand,
+        arguments: String,
+        active_input: bool,
+    ) -> Result<Value> {
+        let invocation = command.invocation_name.clone();
+        let _cancel_on_drop = admission.cancellation().clone().drop_guard();
+        let result = if active_input {
+            self.submit_active_input(
+                PendingActiveInput {
                     run,
                     admission: Ok(admission),
                     command,
                     arguments,
-                }, true).await
-            } else {
-                processor.apply_rpc_command(run, admission, command, arguments).await
-            };
-            // The callback and the session owner check cancellation before
-            // committing. A later abort must not turn a completed write into
-            // a failure that invites the client to repeat it.
-            let result = match result {
-                Err(CommandDispatchError::Callback { id, message }) => {
-                    output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{invocation}"),"event":"command","message":message}));
-                    Ok(())
-                }
-                result => result.map_err(CommandDispatchError::into_error),
-            };
-            control_response(
-                "prompt",
-                id,
-                result.map(|()| json!({"disposition":"handled"})),
-            );
-        });
-        Ok(())
+                },
+                true,
+            )
+            .await
+        } else {
+            self.apply_rpc_command(run, admission, command, arguments)
+                .await
+        };
+        // The callback and session owner check cancellation before applying
+        // effects. A later abort must not turn an acknowledged journal write
+        // into a failure that invites the client to repeat it.
+        match result {
+            Err(CommandDispatchError::Callback { id, message }) => {
+                output(json!({
+                    "type":"extension_error", "extension":id,
+                    "extensionPath":format!("command:{invocation}"), "event":"command",
+                    "message":message
+                }));
+            }
+            result => result.map_err(CommandDispatchError::into_error)?,
+        }
+        Ok(json!({"disposition":"handled"}))
     }
 
     async fn apply_rpc_command(
@@ -237,17 +255,24 @@ impl Processor {
         let registry = self.registry.clone();
         let control = self.active.clone();
         let callback_run = run.clone();
+        let callback_admission = admission.clone();
         let command = tokio::task::spawn_blocking(move || {
             let records = snapshot.lock().expect("session snapshot").records.clone();
             let previous = Session::from_records(records)?
                 .extension_states()
                 .remove(&command.extension_id);
-            registry.active_extension_command(&command, &arguments, admission, previous, || {
-                control
-                    .lock()
-                    .expect("worker control")
-                    .command_run_is_active(&callback_run)
-            })
+            registry.active_extension_command(
+                &command,
+                &arguments,
+                callback_admission,
+                previous,
+                || {
+                    control
+                        .lock()
+                        .expect("worker control")
+                        .command_run_is_active(&callback_run)
+                },
+            )
         })
         .await
         .map_err(|error| Error::Session(format!("extension command task failed: {error}")))??;
@@ -257,9 +282,7 @@ impl Processor {
         let (reply, receiver) = oneshot::channel();
         {
             let state = self.active.lock().expect("worker control");
-            if !state.command_run_is_active(&run) {
-                return Err(settled().into());
-            }
+            check_command_dispatch(&state, &run, &admission)?;
             self.inputs
                 .try_send(AgentInput::ApplyExtensionCommand { command, reply })
                 .map_err(|_| queue_full())?;
@@ -350,10 +373,7 @@ impl Processor {
         }
         let replies = {
             let state = self.active.lock().expect("worker control");
-            admission.check()?;
-            if !state.command_run_is_active(&run) {
-                return Err(settled().into());
-            }
+            check_command_dispatch(&state, &run, &admission)?;
             let permits = self
                 .inputs
                 .try_reserve_many(submissions.len())
@@ -671,6 +691,19 @@ fn mode_command(kind: InputKind) -> &'static str {
     }
 }
 
+fn check_command_dispatch(
+    state: &ControlState,
+    run: &ActiveModelRun,
+    admission: &ActiveExtensionCommandAdmission,
+) -> Result<()> {
+    // A cancelled run can also have settled while the callback was returning.
+    admission.check()?;
+    if !state.command_run_is_active(run) {
+        return Err(settled());
+    }
+    Ok(())
+}
+
 fn queue_full() -> Error {
     Error::Config("queue control channel is full or closed".into())
 }
@@ -726,7 +759,8 @@ mod tests {
         let session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
         let phase = RpcPhase::create().unwrap();
         let operation = phase.begin();
-        let scope = session.active_extension_command_scope(pi_rs::CancellationToken::new());
+        let cancel = pi_rs::CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
         let mut control = ControlState {
             rpc_operation: Some(operation),
             ..Default::default()
@@ -786,5 +820,51 @@ mod tests {
             panic!("expected current run's command effects");
         };
         reply.send(Ok(())).unwrap();
+
+        let run = processor
+            .active
+            .lock()
+            .unwrap()
+            .rpc_model_run(current.generation)
+            .unwrap()
+            .clone();
+        let admission = run.scope.admit(run.id).unwrap();
+        let before_send = run.scope.admit(run.id).unwrap();
+        let (command, _) = processor
+            .registry
+            .resolve_extension_command("/probe current")
+            .unwrap();
+        let response = {
+            let processor = processor.clone();
+            let run = run.clone();
+            tokio::spawn(async move {
+                processor
+                    .rpc_command_response(run, admission, command, "current".into(), false)
+                    .await
+            })
+        };
+        let input = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let AgentInput::ApplyExtensionCommand { reply, .. } = input else {
+            panic!("expected a second command");
+        };
+        // No yield between the journal acknowledgement and abort. The task
+        // consumes the reply only after the originating run has stopped.
+        reply.send(Ok(())).unwrap();
+        cancel.cancel();
+        {
+            let mut state = processor.active.lock().unwrap();
+            state.clear_model_run(Some(&phase));
+            assert!(matches!(
+                check_command_dispatch(&state, &run, &before_send),
+                Err(Error::Cancelled)
+            ));
+        }
+        assert_eq!(
+            response.await.unwrap().unwrap(),
+            json!({"disposition":"handled"})
+        );
     }
 }
