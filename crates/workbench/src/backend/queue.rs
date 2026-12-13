@@ -153,13 +153,7 @@ impl Processor {
                 result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
                     .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
             };
-            if let Some(mut input) = prepared {
-                let profile = self.active.lock().expect("worker control").input_image_profile;
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(Error::Cancelled),
-                    result = super::resize_extension_images(&mut input, profile) => result?,
-                }
+            if let Some(input) = prepared {
                 let message = QueuedMessage {
                     input: QueuedInput { id: Uuid::new_v4(), kind, content: input.text },
                     images: input.images,
