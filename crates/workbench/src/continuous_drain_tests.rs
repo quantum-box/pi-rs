@@ -270,7 +270,7 @@ async fn shell_keeps_draining_active_descendants_after_exit() {
     for backend in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().to_owned();
-        let mut cleanup = FixtureCleanup(Some(cwd.join("shell-pid")));
+        let mut cleanup = FixtureCleanup::new(cwd.join("shell-pid"));
         let cancellation = CancellationToken::new();
         let _cancel_on_failure = cancellation.clone().drop_guard();
         let (progress, mut receiver) = tokio::sync::mpsc::channel(16);
@@ -352,8 +352,11 @@ exit 0
                 "missing stderr: {output:?}"
             );
         }
-        wait_for_fixture("writer to exit", || reap_fixture_group(pid).then_some(())).await;
-        cleanup.0 = None;
+        wait_for_fixture("writer to exit", || {
+            reap_fixture_process(-pid).then_some(())
+        })
+        .await;
+        cleanup.shell_pid_path = None;
     }
 }
 
@@ -365,7 +368,7 @@ async fn real_descendant_output_survives_shell_exit_and_timeout_reaps_group() {
     }
 
     let root = tempfile::tempdir().unwrap();
-    let mut cleanup = FixtureCleanup(Some(root.path().join("shell-pid")));
+    let mut cleanup = FixtureCleanup::new(root.path().join("shell-pid"));
     let operations = create_local_bash_operations(None);
     let (output, mut receiver) = tokio::sync::mpsc::channel(8);
     let cancellation = CancellationToken::new();
@@ -445,14 +448,182 @@ exit 7
     );
 
     wait_for_fixture("descendant process group to be killed and reaped", || {
-        reap_fixture_group(shell_pid).then_some(())
+        reap_fixture_process(-shell_pid).then_some(())
     })
     .await;
     assert!(
         process_is_gone(writer_pid),
         "descendant survived the timeout"
     );
-    cleanup.0 = None;
+    cleanup.shell_pid_path = None;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_or_timed_out_shell_bounds_active_descendant_drain() {
+    if !std::process::Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !in_fixture_subreaper("cancelled_or_timed_out_shell_bounds_active_descendant_drain") {
+        return;
+    }
+
+    for timed_out in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_owned();
+        let mut cleanup = FixtureCleanup::new(cwd.join("shell-pid"));
+        let cancellation = CancellationToken::new();
+        let _cancel_on_failure = cancellation.clone().drop_guard();
+        let (progress, mut receiver) = tokio::sync::mpsc::channel(16);
+        let interval = Duration::from_millis(25);
+        let stop_step = if timed_out { 28 } else { 10 };
+        let stop_after = interval * stop_step;
+        let mut args = json!({"command": r#"
+printf '%s\n' "$$" > shell-pid
+python3 -c '
+import os, time
+
+deadline = time.monotonic() + 60
+
+def wait_for(path):
+    while not os.path.exists(path):
+        if time.monotonic() >= deadline:
+            os._exit(1)
+        time.sleep(.01)
+
+wait_for("detach")
+os.setsid()
+open("detached", "w").close()
+wait_for("emit-0")
+os.write(1, b"0\n")
+sequence = 1
+while True:
+    wait_for(f"emit-{sequence}")
+    os.write(1, f"out{sequence}\n".encode())
+    os.write(2, f"err{sequence}\n".encode())
+    sequence += 1
+' &
+printf '%s\n' "$!" > writer-pid
+while [ ! -f detached ]; do sleep .01; done
+exit 7
+"#});
+        if timed_out {
+            args["timeout"] = json!(stop_after.as_secs_f64());
+        }
+        let started = tokio::time::Instant::now();
+        let stop_at = started + stop_after;
+        let task_cancel = cancellation.clone();
+        let mut task = tokio::spawn(async move {
+            let tool = CodingTool {
+                root: cwd,
+                unrestricted: true,
+                shell: ShellConfig::default(),
+                kind: Kind::Bash,
+            };
+            let mut record = |chunk: &str| {
+                progress.try_send(chunk.as_bytes().to_vec()).unwrap();
+            };
+            tool.shell_stream(&args, &task_cancel, &mut record, false, None)
+                .await
+        });
+
+        let shell_pid =
+            wait_for_fixture("shell PID", || fixture_pid(&root.path().join("shell-pid"))).await;
+        let writer_pid = wait_for_fixture("writer PID", || {
+            fixture_pid(&root.path().join("writer-pid"))
+        })
+        .await;
+        // Record the precise PID before allowing the writer to leave the
+        // shell's process group, so unwinding can always reach the writer.
+        cleanup.detached_writer = Some(writer_pid);
+        std::fs::write(root.path().join("detach"), "").unwrap();
+        wait_for_fixture("the shell to be reaped", || {
+            process_is_gone(shell_pid).then_some(())
+        })
+        .await;
+        assert_ne!(writer_pid, shell_pid);
+        assert_eq!(unsafe { libc::getpgid(writer_pid) }, writer_pid);
+
+        std::fs::write(root.path().join("emit-0"), "").unwrap();
+        receive_lines(&mut receiver, ["0"]).await;
+        assert_eq!(tokio::time::Instant::now(), started);
+        let emit = |sequence| {
+            std::fs::write(root.path().join(format!("emit-{sequence}")), "").unwrap();
+        };
+        for sequence in 1..stop_step {
+            tokio::time::sleep_until(started + interval * sequence).await;
+            emit(sequence);
+            receive_lines(
+                &mut receiver,
+                [&format!("out{sequence}"), &format!("err{sequence}")],
+            )
+            .await;
+        }
+        tokio::time::sleep_until(stop_at).await;
+        assert!(
+            !task.is_finished(),
+            "shell stopped before cancellation or timeout"
+        );
+        if !timed_out {
+            cancellation.cancel();
+        }
+
+        // Continue receiving output after the stop request. At the expected
+        // cutoff the last write is less than one idle period old; a drain
+        // that resets its timer on these reads cannot finish by this bound.
+        for sequence in stop_step..stop_step + 3 {
+            tokio::time::sleep_until(stop_at + interval * (sequence - stop_step + 1)).await;
+            emit(sequence);
+            receive_lines(
+                &mut receiver,
+                [&format!("out{sequence}"), &format!("err{sequence}")],
+            )
+            .await;
+        }
+        let result = tokio::time::timeout_at(stop_at + Duration::from_millis(125), &mut task)
+            .await
+            .expect("active descendant output prolonged the stopped shell's drain")
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.cancelled && result.timed_out == timed_out,
+            "timed_out={timed_out}, reason={}, elapsed={}, output={:?}",
+            result.drain_reason,
+            result.elapsed,
+            result.output.script
+        );
+        assert_eq!(exit_code(result.status), 7);
+        assert_eq!(result.drain_reason, "idle deadline");
+        assert!(
+            result.output.script.starts_with("0\n"),
+            "{:?}",
+            result.output.script
+        );
+        if timed_out {
+            let (status, elapsed) = result
+                .exit_before_timeout
+                .expect("shell exited before timeout");
+            assert_eq!(exit_code(status), 7);
+            assert!(elapsed < stop_after);
+        }
+        assert_eq!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        );
+        assert_eq!(unsafe { libc::getpgid(writer_pid) }, writer_pid);
+        cleanup.shell_pid_path = None;
+        drop(cleanup);
+        wait_for_fixture("detached writer to be reaped", || {
+            reap_fixture_process(writer_pid).then_some(())
+        })
+        .await;
+    }
 }
 
 async fn receive_lines<const N: usize>(
@@ -510,10 +681,11 @@ fn process_is_gone(pid: i32) -> bool {
     found != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-fn reap_fixture_group(group: i32) -> bool {
+// A negative target selects a process group in both waitpid and kill.
+fn reap_fixture_process(target: i32) -> bool {
     #[cfg(target_os = "linux")]
     loop {
-        let waited = unsafe { libc::waitpid(-group, std::ptr::null_mut(), libc::WNOHANG) };
+        let waited = unsafe { libc::waitpid(target, std::ptr::null_mut(), libc::WNOHANG) };
         if waited > 0 {
             continue;
         }
@@ -529,24 +701,44 @@ fn reap_fixture_group(group: i32) -> bool {
         }
         break;
     }
-    process_is_gone(-group)
+    process_is_gone(target)
 }
 
-struct FixtureCleanup(Option<PathBuf>);
+struct FixtureCleanup {
+    shell_pid_path: Option<PathBuf>,
+    detached_writer: Option<i32>,
+}
+
+impl FixtureCleanup {
+    fn new(shell_pid_path: PathBuf) -> Self {
+        Self {
+            shell_pid_path: Some(shell_pid_path),
+            detached_writer: None,
+        }
+    }
+}
 
 impl Drop for FixtureCleanup {
     fn drop(&mut self) {
-        if let Some(group) = self.0.as_deref().and_then(fixture_pid) {
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-            #[cfg(target_os = "linux")]
-            {
-                // The isolated subreaper inherits descendants even when an
-                // assertion interrupts the normal asynchronous cleanup.
-                let limit = std::time::Instant::now() + Duration::from_secs(3);
-                while !reap_fixture_group(group) && std::time::Instant::now() < limit {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
+        let shell_group = self
+            .shell_pid_path
+            .as_deref()
+            .and_then(fixture_pid)
+            .map(|pid| -pid);
+        let targets = [self.detached_writer, shell_group];
+        for target in targets.into_iter().flatten() {
+            unsafe { libc::kill(target, libc::SIGKILL) };
+        }
+        // On Linux the isolated subreaper adopts orphaned writers. On
+        // other Unix hosts, wait for the system reaper to remove them.
+        let limit = std::time::Instant::now() + Duration::from_secs(3);
+        while targets
+            .into_iter()
+            .flatten()
+            .any(|target| !reap_fixture_process(target))
+            && std::time::Instant::now() < limit
+        {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

@@ -3318,7 +3318,10 @@ post-exit drain at two seconds to bound continuously writing descendants.
 Paused-clock tests exercise that cap with ready readers and with output
 backpressure. Gated real-process fixtures check both shell paths across
 three idle windows, including stdout and stderr after exit, explicit
-timeout and process-group cleanup.
+timeout and process-group cleanup. A separate paused-clock fixture verifies
+the cancellation and timeout results after reaping the shell while a writer
+in another process group keeps supplying stdout and stderr. The test
+synchronizes each write and reaps the detached writer during cleanup.
 Unit and CLI fixtures also cover line and byte limits, file recovery and
 Unicode boundaries.
 
