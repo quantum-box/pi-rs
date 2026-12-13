@@ -280,7 +280,7 @@ pub(crate) fn resolve_tool_overrides(
 #[derive(Clone, Default)]
 pub struct ToolRendererRegistry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
-    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
+    pub(crate) tools: Arc<BTreeMap<String, Arc<RegisteredTool>>>,
 }
 
 impl ToolRendererRegistry {
