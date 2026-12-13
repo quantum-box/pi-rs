@@ -674,10 +674,10 @@ deadline. After the deadline the worker cannot start a new attempt. An admitted
 request can still persist a rotated credential after timeout or cancellation. Live Kimi acceptance remains
 open.
 
-On terminals without OSC 8 support, Markdown links use the reference's text
-fallback: link text is underlined and destinations appear in parentheses only
-when they differ from the visible URL or email address. Supported terminals use
-OSC 8 hyperlinks, as described in the terminal capabilities checkpoint below.
+On terminals without OSC 8 support, openable Markdown links retain the
+underlined label and print the target when it differs from the displayed text.
+Unresolved links display the label without link styling and print the target
+under the same rule.
 
 MiniMax and MiniMax CN use their separate Pi v1.5.0 Messages endpoints and
 `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY` credentials. Their bundled catalogs
@@ -760,6 +760,9 @@ RPC validates images before command dispatch. An idle command that triggers a
 model turn reports `handled` before that turn completes, as in Pi. Commands
 submitted while a turn is active cannot yet execute immediately. A normal model turn returns
 `started` before completion. Wait for `agent_settled` to know the run is idle.
+RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
+wait and clears it when the run settles. Manual compaction reports
+`isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start`. Each `agent_end` carries the messages
@@ -1424,9 +1427,10 @@ On hyperlink-capable terminals, destinations beyond Pi's 8,192 UTF-16 unit
 limit retain their visible link text without OSC 8. Wrapping therefore cannot
 repeat a very long destination on every line.
 [Pinned Pi hyperlink limit](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/tui/src/terminal-image.ts#L795-L815)
-Bare HTTP, HTTPS and FTP URLs, `www.` links and email addresses receive link
-styling and the same terminal-dependent behavior. Bare URLs stop before CJK
-punctuation while explicit links retain it in their destination. Markdown
+Bare HTTP and HTTPS URLs, `www.` links and email addresses use the same
+terminal-dependent behavior. FTP URLs and other unsupported schemes render as
+ordinary text. Bare URLs stop before CJK punctuation while explicit links
+retain it in their destination. Markdown
 delimiters inside bare links are treated as URL text before inline formatting,
 while explicit links and code spans retain their normal interpretation.
 Bare email links support ASCII dot-atom and quoted local parts, including
@@ -6664,6 +6668,31 @@ existing Rust SDK methods and submissions in a session's callback scope use
 [Pi prompt input](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2281-L2298) ·
 [Pi steering and follow-ups](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2412-L2471)
 
+### Extension user input
+
+An extension command can return `ExtensionCommandAction::SendUserMessage` to
+start a model turn from text or text-and-image blocks. The command path is
+available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
+RPC. The host normalizes text blocks with newlines, runs input hooks with
+`InputSource::Extension`, and journals the result as a user message.
+A handled input does not start a turn. An idle command can submit one initial
+user message.
+
+A Workbench extension can opt specific commands into execution during an
+agent run through `command_accepts_active_input`. These commands read a
+snapshot of extension state and return user input effects with explicit
+`steer` or `followUp` delivery. The worker acknowledges them after the
+session owner records the queue entries. The same delivery modes are
+available to model-invoked tools through `ToolHost::send_user_message` on
+the native agent. The executable protocol advertises `active_input_commands`
+and negotiates the tool host call with `has_user_messages`. The browser SDK
+does not load native executable extensions.
+
+Extension input is literal. Pi also provides opt-in prompt-template,
+skill, and slash-command expansion, and supports user-input sends from
+additional lifecycle callbacks. Those surfaces remain open in Rust.
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+
 ### Active-run native custom messages
 
 A native tool or supported extension callback can call `ToolHost::send_message`
@@ -7841,6 +7870,44 @@ Both transcript modes redraw Markdown links after `/reload`. Returning from
 a boolean hyperlink override to automatic mode refreshes detection, including
 the tmux client capability probe. Subsequent draws reuse the detected result.
 
+In both transcript modes, Markdown accepts `http:`, `https:`, `mailto:` and
+`file:` destinations. Relative and absolute paths that exist resolve to
+`file://` URLs against the session's working directory. A trailing line or
+column reference such as `:12:3` or `#L12-L14` is removed from the opened URL.
+Missing paths and unsupported schemes keep the label's surrounding Markdown
+style and display the original target in `mdLinkUrl` when it differs from the
+label. Openable links use the theme's link styling. Displayed targets inherit
+surrounding bold, italic, and strikethrough formatting. The
+`markdown.showLinkUrls` boolean defaults to `false`. Turning on **Show link
+URLs** in `/settings` redraws existing messages and prints the original
+target after clickable labels when the label does not already show it.
+A trusted project setting takes precedence over the user preference, as in Pi.
+When a trusted project defines `markdown.showLinkUrls`, pi-rs labels the
+effective value as project-controlled and the picker leaves both settings
+files untouched.
+Full built-in and extension changelogs use this setting and the same
+session-relative link resolver. Relative session directories are resolved
+against the host's current directory before converting paths to absolute file
+URLs. pi-rs gives an existing literal working directory precedence, including
+one whose name starts with a tilde. It resolves parent components in existing
+literal directories through the filesystem, preserving the restored directory
+when a symlink precedes `..`. A later symlink remains literal, so a session
+restored from `../alias` resolves a link to `../notes.md` beside the alias.
+If the literal directory does not exist, pi-rs
+expands saved `~` and `~/...` or resolves `..` lexically in other relative and
+absolute paths, then checks the resulting directory.
+On Windows a drive-relative link on the same drive uses the session directory.
+Angle-bracketed and bare email links preserve the visible address and
+percent-encode characters such as a literal `%` in the opened address.
+The same encoding applies inside strikethrough. Explicit `mailto:`
+destinations retain their existing encoding.
+[Pinned Pi settings merge and persistence](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/settings-manager.ts#L645-L659).
+[Pinned Pi link rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/markdown.ts#L942-L960),
+[Markdown settings](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1591-L1597),
+and [changelog rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2483-L2492).
+[Pinned Pi session cwd normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/session-manager.ts#L1800-L1822)
+and [path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/utils/paths.ts#L118-L146).
+
 ### Terminal color capability
 
 In regular and fullscreen mode, a boolean `terminal.trueColor` takes precedence
@@ -8702,8 +8769,15 @@ Native extensions can cancel new sessions, resumes, and forks through
 are configured, the terminal and RPC start a worker for the first
 transition even before a model request. A veto keeps the active journal and skips creating
 the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the same fork
-hook through `AgentSession::fork_with_hooks`.
+position immediately before it. The owned SDK exposes the fork hook through
+`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+`new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
+`Error::Cancelled` before destination journal I/O. After an accepted switch,
+`session_shutdown` on the source precedes `session_start` on the destination.
+SDK hosts supply the destination builder, including the model and extensions,
+and select the native journal path or in-memory storage for a new session.
+They rebind controls and subscriptions to the new session. The browser
+JavaScript API retains its separate, host-managed storage and session handles.
 
 ### Tool-call argument mutation checkpoint
 
