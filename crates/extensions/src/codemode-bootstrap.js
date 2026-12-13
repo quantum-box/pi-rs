@@ -68,11 +68,12 @@
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
     const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const comparablePath = name => name.split("__").map(comparable).join("__");
     const checkEmbeddedNamespace = (parts, label) => {
         if (!embeddedServers.size || parts.length < 3) return;
         const path = parts.map(comparable).join("__");
         for (const server of embeddedServers) {
-            const owner = server.split("__").map(comparable).join("__");
+            const owner = comparablePath(server);
             if (path === owner || path.startsWith(owner + "__")) {
                 throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
             }
@@ -98,6 +99,8 @@
                     if (prefix) checkMemberPath(prefix, key, label + "." + key);
                     return Reflect.get(object, key, receiver);
                 }
+                // Check the supplied boundary before resolving the parent or normalizing a member.
+                checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
@@ -124,7 +127,7 @@
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
-                if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
+                if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if ((flat || !key.includes("___")) && matches.length === 1 &&
@@ -159,6 +162,9 @@
     // Reserve aliases relative to each real parent. Flattening the entire
     // path could shadow an unrelated server such as docs__v2 vs docsv2.
     const exactOnly = new Set();
+    const embeddedAliases = new Set();
+    const requiresExactName = (prefix, key) => exactOnly.has(prefix + key) ||
+        (embeddedAliases.size > 0 && embeddedAliases.has(comparablePath(prefix) + key));
     const embeddedServers = new Set();
     const identifiers = [];
     const namespaces = new Set();
@@ -174,7 +180,8 @@
                     // A server may also be spelled by a different server's
                     // child path. Reserve the alias at each boundary.
                     for (let i = owner.indexOf("__", 5); i !== -1; i = owner.indexOf("__", i + 2)) {
-                        exactOnly.add(owner.slice(0, i + 2) + comparable(name.slice(i + 2)));
+                        const parent = comparablePath(owner.slice(0, i + 2));
+                        embeddedAliases.add(parent + comparable(name.slice(i + 2)));
                     }
                 }
                 exactOnly.add(comparable(name));
@@ -220,10 +227,10 @@
             candidates = nested.filter(path => path[i] === part);
             if (candidates.length) continue;
             const parent = i ? nested[0].slice(0, i).join("__") + "__" : "";
-            if (exactOnly.has(parent + comparable(part))) {
+            const wanted = comparable(part);
+            if (requiresExactName(parent, wanted)) {
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
             }
-            const wanted = comparable(part);
             candidates = nested.filter(path => comparable(path[i]) === wanted);
             if (!candidates.length) return undefined;
             if (candidates.some(path => path[i] !== candidates[0][i])) {

@@ -1718,7 +1718,9 @@ description takes precedence over initialization instructions. Like Pi, the
 summary skips blank lines and headings ending in a colon when a descriptive
 line follows, and keeps the first heading if there is no descriptive line.
 
-MCP tool names that exceed 64 characters use Pi's eight-digit SHA-256 suffix.
+MCP tool names that exceed 64 characters after sanitization use Pi's
+eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
+the allowed ASCII characters with one underscore.
 The registered script namespace keeps the full normalized server name.
 [Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 

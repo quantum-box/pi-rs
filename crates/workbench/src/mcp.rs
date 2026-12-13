@@ -2456,13 +2456,12 @@ fn wrap_process(process: tokio::process::Command) -> process_wrap::tokio::Comman
 }
 
 fn normalize(name: &str) -> String {
-    name.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character
-            } else {
-                '_'
-            }
+    // Pi replaces each UTF-16 code unit outside [A-Za-z0-9_] with an underscore.
+    name.encode_utf16()
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .unwrap_or('_')
         })
         .collect()
 }
@@ -2530,16 +2529,8 @@ fn mcp_auxiliary_tool_name(
 }
 
 fn shortened_mcp_tool_name(server: &str, tool: &str, is_taken: impl Fn(&str) -> bool) -> String {
-    // Pi replaces each UTF-16 code unit outside [A-Za-z0-9_] with an underscore.
-    let stem: String = format!("mcp__{server}__{tool}")
-        .encode_utf16()
-        .take(MAX_MCP_TOOL_NAME_LENGTH - MCP_TOOL_HASH_LENGTH - 1)
-        .map(|unit| {
-            char::from_u32(u32::from(unit))
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .unwrap_or('_')
-        })
-        .collect();
+    let mut stem = normalize(&format!("mcp__{server}__{tool}"));
+    stem.truncate(MAX_MCP_TOOL_NAME_LENGTH - MCP_TOOL_HASH_LENGTH - 1);
     let hash = Sha256::new()
         .chain_update(server)
         .chain_update(b"\0")
@@ -4109,6 +4100,26 @@ for line in sys.stdin:
         let mut reversed = definitions.clone();
         reversed.reverse();
         assert_eq!(mcp_tool_names(server, prefix, &reversed), names);
+    }
+
+    #[test]
+    fn mcp_tool_name_limit_counts_utf16_units_before_shortening() {
+        let at_limit = format!("{}a", "😀".repeat(26));
+        let over_limit = "😀".repeat(27);
+        let definitions: [rmcp::model::Tool; 2] = [&at_limit, &over_limit].map(|name| {
+            serde_json::from_value(json!({"name": name, "inputSchema": {"type": "object"}}))
+                .unwrap()
+        });
+
+        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        assert_eq!(
+            names[at_limit.as_str()],
+            format!("mcp__docs__{}a", "_".repeat(52))
+        );
+        assert_eq!(
+            names[over_limit.as_str()],
+            format!("mcp__docs__{}_133608df", "_".repeat(44))
+        );
     }
 
     #[test]
