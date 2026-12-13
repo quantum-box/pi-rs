@@ -1,4 +1,6 @@
 //! Owned session API for embedding the agent in long-lived native applications.
+mod session_switch;
+
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
 use std::cell::RefCell;
@@ -605,6 +607,23 @@ pub struct ModelCycleResult {
     pub model: String,
     pub thinking: String,
     pub is_scoped: bool,
+}
+
+/// Read-only picker state for the current session model in a host catalog.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionThinkingOptions {
+    pub provider: String,
+    pub model: String,
+    /// The effective selection on the current branch, even if the catalog changed.
+    pub level: String,
+    /// The catalog's reasoning flag, if supplied.
+    pub supports_thinking: Option<bool>,
+    /// Host order, or Pi defaults when only the reasoning flag is known.
+    /// An empty list disables all choices. None means no information is available.
+    pub levels: Option<Vec<String>>,
+    /// Whether the host supplied an explicit list, including an empty one.
+    pub levels_declared: bool,
 }
 
 /// Host-authorized effective thinking levels for one exact provider and model.
@@ -2889,6 +2908,7 @@ impl SessionBuilder {
         let input = Arc::new(tokio::sync::Mutex::new(input));
         let mut registry = self.registry;
         registry.isolate_mcp_runtime();
+        registry.isolate_tool_runtime();
         let registry = Arc::new(registry);
         let owner = Arc::new(SessionOwner {
             id: Uuid::new_v4(),
@@ -3678,6 +3698,44 @@ impl AgentSession {
         Ok(self
             .registered_model_level(&journal)?
             .unwrap_or_else(|| "off".into()))
+    }
+
+    /// Read the current thinking selection and its display choices together.
+    ///
+    /// Uses the same session checks as [Self::thinking_level]. Returns `None`
+    /// for provider-less history and for identities outside this catalog.
+    /// Defaults describe Pi's picker. Hosts still authorize and bind any change.
+    pub fn thinking_options(
+        &self,
+        catalog: &crate::ModelCatalog,
+    ) -> Result<Option<SessionThinkingOptions>> {
+        let level = self.thinking_level()?;
+        let Some(provider) = self.model_provider.as_deref() else {
+            return Ok(None);
+        };
+        let Some(entry) = catalog.find(provider, &self.model_name) else {
+            return Ok(None);
+        };
+        let supports_thinking = entry.info.and_then(|info| info.reasoning);
+        let declared = catalog.thinking_levels(entry.provider, entry.model);
+        let levels = match (declared, supports_thinking) {
+            (Some(levels), _) => Some(levels.to_vec()),
+            (None, Some(true)) => Some(
+                ["off", "minimal", "low", "medium", "high"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            (None, Some(false)) => Some(vec!["off".into()]),
+            (None, None) => None,
+        };
+        Ok(Some(SessionThinkingOptions {
+            provider: entry.provider.to_owned(),
+            model: entry.model.to_owned(),
+            level,
+            supports_thinking,
+            levels,
+            levels_declared: declared.is_some(),
+        }))
     }
 
     fn registered_model_level(&self, journal: &Session) -> Result<Option<String>> {
@@ -5779,6 +5837,7 @@ impl AgentSession {
         );
         let mut fork_registry = self.registry.as_ref().clone();
         fork_registry.isolate_mcp_runtime();
+        fork_registry.clear_dynamic_tools();
         fork.registry = Arc::new(fork_registry);
         fork.extension_registration_scope = self.extension_registration_scope.clone();
         fork.exclusive_extensions = self.exclusive_extensions;
@@ -6261,7 +6320,7 @@ impl AgentSession {
             system_prompt: &self.system_prompt,
             limits: self.limits.clone(),
         };
-        let trigger = agent.extension_command_with_trigger(
+        let submission = agent.extension_command_with_submission(
             &mut *self
                 .session
                 .try_lock()
@@ -6274,10 +6333,15 @@ impl AgentSession {
                 emit(&events, &event);
             },
         )?;
-        if trigger {
-            self.resume().await.map(Some)
-        } else {
-            Ok(None)
+        match submission {
+            crate::ExtensionCommandSubmission::Handled => Ok(None),
+            crate::ExtensionCommandSubmission::TriggerCustomMessage => {
+                self.resume().await.map(Some)
+            }
+            crate::ExtensionCommandSubmission::UserMessage(input) => self
+                .prompt_with_source(input.text, input.images, input.source)
+                .await
+                .map(Some),
         }
     }
     pub fn compact(&mut self, compaction: Compaction) -> Result<()> {
@@ -6429,107 +6493,12 @@ impl AgentSession {
     pub async fn close(&mut self) -> Result<()> {
         if !self.closed {
             let reload_result = self.finish_reload_shutdown().await;
-            self.closed = true;
-            drop(self.tool_progress.take());
-            drop(self.assistant_content.take());
-            let compaction_events = self.compaction_events.take();
-            drop(self.branch_summary_retry.take());
-            drop(self.model_tool_calls.take());
-            drop(self.thinking_level_changes.take());
-            self.control.owner.closed.cancel();
-            self.control.request_shutdown();
-
-            let registry = std::mem::take(&mut self.registry);
-            let registration_scope = std::mem::take(&mut self.extension_registration_scope);
-            let exclusive_extensions = self.exclusive_extensions;
-            let mut retired = std::mem::take(&mut self.retired_extensions);
-            let control = self.control.clone();
-            let session = self.session.clone();
-            let input = self.input.clone();
-            let events = self.events.take();
-            let timeout = self.limits.tool_timeout;
-            let session_id = self.session_id;
-            let (send, receive) = tokio::sync::oneshot::channel();
-            self.close_shutdown = Some(receive);
-
-            let shutdown = async move {
-                {
-                    let mut input = input.lock().await;
-                    input.close();
-                    while input.try_recv().is_ok() {}
-                }
-                // Active cloned controls hold the input receiver until their
-                // compaction scope has delivered its terminal events.
-                drop(compaction_events);
-                let notification_result = {
-                    // A rename can outlive its journal acknowledgement. Drain
-                    // that callback lane before Quit or connection shutdown.
-                    let _callbacks = control.reload_callbacks.write().await;
-                    *control.input_hooks.lock().expect("SDK input hooks") = InputHooks::default();
-                    // Let cancelled cloned controls leave the final startup cursor.
-                    let mut journal = session.lock().await;
-                    let completed = control
-                        .owner
-                        .pending_start
-                        .lock()
-                        .expect("session startup")
-                        .as_ref()
-                        .map(|startup| startup.completed_hooks.load(Ordering::Relaxed));
-                    let result = if completed != Some(0) && registry.has_session_lifecycle_hooks() {
-                        crate::lifecycle::notify_idle_session_entries(
-                            &registry,
-                            &mut journal,
-                            crate::LifecycleEvent::SessionShutdown {
-                                reason: crate::SessionShutdownReason::Quit,
-                                target_session_file: None,
-                            },
-                            timeout,
-                            &mut |notification| {
-                                if let Some(events) = &events {
-                                    emit(events, &notification);
-                                }
-                            },
-                            completed,
-                            None,
-                        )
-                        .await
-                    } else {
-                        Ok(())
-                    };
-                    // A new owner can reopen the same UUID as soon as the
-                    // journal writer is released, and install new bindings.
-                    registry.remove_session_branch_models(session_id);
-                    journal.close_store();
-                    result
-                };
-                let mut failure = None;
-                if let Some(shutdown) =
-                    ExtensionShutdown::release(&registry, registration_scope, exclusive_extensions)
-                {
-                    for extension in registry.extensions.iter().rev() {
-                        let result = Self::shutdown_extension(extension, timeout, &shutdown).await;
-                        if let Err(error) = crate::extension::hook(extension.as_ref(), result) {
-                            failure.get_or_insert(error);
-                        }
-                    }
-                }
-                Self::dispose_retired_extensions(&mut retired, timeout, events.as_deref()).await;
-                drop(registry);
-                drop(retired);
-                drop(session);
-                if let Some(events) = events {
-                    let _ = events.regular.send(SessionEvent::Closed);
-                }
-                let _ = send.send(
-                    reload_result
-                        .and(notification_result)
-                        .and(failure.map_or(Ok(()), Err)),
-                );
-            };
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            tokio::spawn(shutdown);
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            wasm_bindgen_futures::spawn_local(shutdown);
+            self.close_shutdown = Some(self.begin_close(
+                reload_result,
+                crate::SessionShutdownReason::Quit,
+                None,
+                None,
+            ));
         }
 
         let Some(shutdown) = &mut self.close_shutdown else {
@@ -6538,6 +6507,117 @@ impl AgentSession {
         let result = shutdown.await;
         self.close_shutdown = None;
         result.map_err(|_| Error::Session("session shutdown task did not complete".into()))?
+    }
+
+    fn begin_close(
+        &mut self,
+        reload_result: Result<()>,
+        reason: crate::SessionShutdownReason,
+        target_session_file: Option<PathBuf>,
+        next_order: Option<InputPermit>,
+    ) -> tokio::sync::oneshot::Receiver<Result<()>> {
+        self.closed = true;
+        drop(self.tool_progress.take());
+        drop(self.assistant_content.take());
+        let compaction_events = self.compaction_events.take();
+        drop(self.branch_summary_retry.take());
+        drop(self.model_tool_calls.take());
+        drop(self.thinking_level_changes.take());
+        self.control.owner.closed.cancel();
+        self.control.request_shutdown();
+
+        let registry = std::mem::take(&mut self.registry);
+        let registration_scope = std::mem::take(&mut self.extension_registration_scope);
+        let exclusive_extensions = self.exclusive_extensions;
+        let mut retired = std::mem::take(&mut self.retired_extensions);
+        let control = self.control.clone();
+        let session = self.session.clone();
+        let input = self.input.clone();
+        let events = self.events.take();
+        let timeout = self.limits.tool_timeout;
+        let session_id = self.session_id;
+        let (send, receive) = tokio::sync::oneshot::channel();
+
+        let shutdown = async move {
+            {
+                let mut input = input.lock().await;
+                input.close();
+                while input.try_recv().is_ok() {}
+            }
+            // Active cloned controls hold the input receiver until their
+            // compaction scope has delivered its terminal events.
+            drop(compaction_events);
+            let notification_result = {
+                // A rename can outlive its journal acknowledgement. Drain
+                // that callback lane before lifecycle or connection shutdown.
+                let _callbacks = control.reload_callbacks.write().await;
+                *control.input_hooks.lock().expect("SDK input hooks") = InputHooks::default();
+                // Let cancelled cloned controls leave the final startup cursor.
+                let mut journal = session.lock().await;
+                let completed = control
+                    .owner
+                    .pending_start
+                    .lock()
+                    .expect("session startup")
+                    .as_ref()
+                    .map(|startup| startup.completed_hooks.load(Ordering::Relaxed));
+                let result = if completed != Some(0) && registry.has_session_lifecycle_hooks() {
+                    crate::lifecycle::notify_idle_session_entries(
+                        &registry,
+                        &mut journal,
+                        crate::LifecycleEvent::SessionShutdown {
+                            reason,
+                            target_session_file,
+                        },
+                        timeout,
+                        &mut |notification| {
+                            if let Some(events) = &events {
+                                emit(events, &notification);
+                            }
+                        },
+                        completed,
+                        None,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                };
+                // A new owner can reopen the same UUID as soon as the
+                // journal writer is released, and install new bindings.
+                registry.remove_session_branch_models(session_id);
+                journal.close_store();
+                result
+            };
+            let mut failure = None;
+            if let Some(shutdown) =
+                ExtensionShutdown::release(&registry, registration_scope, exclusive_extensions)
+            {
+                for extension in registry.extensions.iter().rev() {
+                    let result = Self::shutdown_extension(extension, timeout, &shutdown).await;
+                    if let Err(error) = crate::extension::hook(extension.as_ref(), result) {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            Self::dispose_retired_extensions(&mut retired, timeout, events.as_deref()).await;
+            drop(registry);
+            drop(retired);
+            drop(session);
+            if let Some(events) = events {
+                let _ = events.regular.send(SessionEvent::Closed);
+            }
+            drop(next_order);
+            let _ = send.send(
+                reload_result
+                    .and(notification_result)
+                    .and(failure.map_or(Ok(()), Err)),
+            );
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        tokio::spawn(shutdown);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        wasm_bindgen_futures::spawn_local(shutdown);
+        receive
     }
     fn refresh_run_config(&self) {
         *self.control.owner.config.lock().expect("run config") = RunConfig {
@@ -7624,6 +7704,126 @@ mod tests {
             level: level.into(),
             client: Arc::new(WaitingModel),
         }
+    }
+
+    #[tokio::test]
+    async fn sdk_thinking_options_preserve_provider_order_and_effective_branch_selection() {
+        let mut models = crate::ModelCatalogBuilder::new();
+        for provider in ["fixture", "Fixture"] {
+            models
+                .register_with_info(
+                    provider,
+                    "shared",
+                    Arc::new(WaitingModel),
+                    crate::CatalogModelInfo {
+                        reasoning: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        models.set_thinking_levels("Fixture", "shared", []).unwrap();
+        let levels = ["off", "high", "low"];
+        models
+            .set_thinking_levels("fixture", "shared", levels.map(str::to_owned))
+            .unwrap();
+        let catalog = models.build();
+        let mut session = catalog
+            .session_builder("fixture", "shared")
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let before = session.journal().unwrap().head();
+        let initial = session.thinking_options(&catalog).unwrap().unwrap();
+        assert_eq!(initial.level, "off");
+        assert_eq!(initial.levels.as_deref().unwrap(), levels);
+        assert!(initial.levels_declared);
+        assert_eq!(initial.supports_thinking, Some(true));
+        assert_eq!(session.journal().unwrap().head(), before);
+        session
+            .set_thinking_level(
+                thinking_capabilities(&levels),
+                "max",
+                |provider, model, _| Ok(thinking_client(provider, model, "high")),
+            )
+            .await
+            .unwrap();
+        let changed = session.thinking_options(&catalog).unwrap().unwrap();
+        assert_eq!(changed.level, "high");
+        session.checkout(before).unwrap();
+        assert_eq!(
+            session.thinking_options(&catalog).unwrap().unwrap(),
+            initial
+        );
+        let other = catalog
+            .session_builder("Fixture", "shared")
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        let disabled = other.thinking_options(&catalog).unwrap().unwrap();
+        assert!(disabled.levels_declared);
+        assert_eq!(disabled.levels, Some(vec![]));
+        assert!(
+            session
+                .thinking_options(&crate::ModelCatalog::default())
+                .unwrap()
+                .is_none()
+        );
+        let busy = session.journal().unwrap();
+        assert!(session.thinking_options(&catalog).is_err());
+        drop(busy);
+        session.close().await.unwrap();
+        assert!(session.thinking_options(&catalog).is_err());
+    }
+
+    #[test]
+    fn sdk_thinking_options_distinguish_defaults_unknown_and_providerless_models() {
+        let mut models = crate::ModelCatalogBuilder::new();
+        for (name, reasoning) in [
+            ("enabled", Some(true)),
+            ("disabled", Some(false)),
+            ("unknown", None),
+        ] {
+            models
+                .register_with_info(
+                    "fixture",
+                    name,
+                    Arc::new(WaitingModel),
+                    crate::CatalogModelInfo {
+                        reasoning,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let catalog = models.build();
+        for (name, flag, expected) in [
+            (
+                "enabled",
+                Some(true),
+                Some(vec!["off", "minimal", "low", "medium", "high"]),
+            ),
+            ("disabled", Some(false), Some(vec!["off"])),
+            ("unknown", None, None),
+        ] {
+            let session = catalog
+                .session_builder("fixture", name)
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            let options = session.thinking_options(&catalog).unwrap().unwrap();
+            assert_eq!(options.supports_thinking, flag);
+            assert_eq!(
+                options.levels,
+                expected.map(|v| v.into_iter().map(str::to_owned).collect())
+            );
+            assert!(!options.levels_declared);
+            assert!(catalog.thinking_levels("fixture", name).is_none());
+        }
+        let legacy = SessionBuilder::new(Arc::new(WaitingModel), "enabled")
+            .in_memory()
+            .unwrap();
+        assert!(legacy.thinking_options(&catalog).unwrap().is_none());
     }
 
     #[tokio::test]

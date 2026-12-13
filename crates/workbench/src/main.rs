@@ -3359,12 +3359,7 @@ async fn execute(
     }
     let requested_workspace = args.workspace.clone();
     if let Some(cwd) = session.working_directory() {
-        args.workspace = PathBuf::from(cwd);
-        if !args.workspace.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     } else if !matches!(
         command,
         Command::Inspect
@@ -3571,17 +3566,23 @@ async fn execute(
         .discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup)
         .await?;
     run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+        use pi_rs::ExtensionCommandSubmission as Submission;
+        let mut extension_input = None;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
+            let submission = runtime.agent(&args, &session).extension_command_with_submission(
                 &mut session, extension_id, extension_command, arguments,
                 &mut |event| observe(event, args.trace),
             )?;
-            if !trigger { return Ok(()); }
+            match submission {
+                Submission::Handled => return Ok(()),
+                Submission::TriggerCustomMessage => {}
+                Submission::UserMessage(input) => extension_input = Some(input),
+            }
             if !args.model_explicit && args.model_is_literal && !args.model.is_empty() {
                 args.verify_saved_model_route().await?;
             }
@@ -3738,6 +3739,7 @@ async fn execute(
             }
         };
         let mut observer = |event: Notification<'_>| event_observer(pi_rs::AgentEvent::Notification(event));
+        let mut command_input = extension_input.take();
         if let Some(prompt) = &mut input {
             if index == 0 && skip_initial_prompt {
                 continue;
@@ -3748,9 +3750,12 @@ async fn execute(
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            if images.is_empty() && let Some(trigger) = agent.try_extension_command_with_trigger(&mut session, prompt, &mut observer)? {
-                if !trigger { continue; }
-                input = None;
+            if images.is_empty() && let Some(submission) = agent.try_extension_command_with_submission(&mut session, prompt, false, &mut observer).map_err(pi_rs::CommandDispatchError::into_error)? {
+                match submission {
+                    Submission::Handled => continue,
+                    Submission::TriggerCustomMessage => input = None,
+                    Submission::UserMessage(event) => command_input = Some(event),
+                }
             } else {
             if registry.has_input_hooks() {
                 let event = pi_rs::InputEvent {
@@ -3773,6 +3778,13 @@ async fn execute(
                 *prompt = expanded;
             }
             }
+        }
+        if let Some(event) = command_input {
+            let Some(event) = agent.prepare_extension_user_input(&session, event, &cancel).await? else {
+                continue;
+            };
+            input = Some(event.text);
+            images = event.images;
         }
         let run_id = if index == 0 {
             args.run_id.or_else(|| {

@@ -53,6 +53,8 @@ struct Endpoint {
     compaction_overflow_reason_v1: bool,
     text_result_v2: bool,
     structured_text_result: bool,
+    dynamic_tool_registration_v1: bool,
+    tool_host_calls: bool,
 }
 
 impl Endpoint {
@@ -380,6 +382,11 @@ enum ProtocolRequest {
         arguments: String,
         state: Option<ExtensionState>,
     },
+    CommandWithToolRegistrationV1 {
+        name: String,
+        arguments: String,
+        state: Option<ExtensionState>,
+    },
     CommandEffectsClassifiedV1 {
         name: String,
         arguments: String,
@@ -476,6 +483,8 @@ struct Description {
     tool_renderer_overrides: Vec<DescriptionToolRendererOverride>,
     commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    active_input_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     flags: Vec<ExtensionFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     custom_entry_renderers: Vec<String>,
@@ -494,6 +503,10 @@ struct Description {
     command_effects: bool,
     #[serde(default)]
     command_failure_classification_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dynamic_tool_registration_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dynamic_tool_commands_v1: bool,
     #[serde(default)]
     before_agent_start_hook: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -824,7 +837,7 @@ impl From<ToolRendererOverride> for DescriptionToolRendererOverride {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct DescriptionToolRenderers {
     shell: ToolRenderShell,
     call: bool,
@@ -841,7 +854,7 @@ impl From<ToolRenderers> for DescriptionToolRenderers {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct DescriptionTool {
     spec: ToolSpec,
     execution: ToolExecution,
@@ -854,6 +867,19 @@ struct DescriptionTool {
     #[serde(default)]
     prepares_arguments: bool,
 }
+impl DescriptionTool {
+    fn new(tool: &dyn Tool) -> Self {
+        Self {
+            spec: tool.spec(),
+            execution: tool.execution(),
+            renderers: tool.tool_renderers().map(DescriptionToolRenderers::from),
+            can_poll: tool.can_poll(),
+            transactional: true,
+            prepares_arguments: true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct DecisionValue {
     allow: bool,
@@ -927,6 +953,8 @@ impl ExecutableExtension {
             compaction_overflow_reason_v1: false,
             text_result_v2: false,
             structured_text_result: false,
+            dynamic_tool_registration_v1: false,
+            tool_host_calls: false,
         })
     }
 
@@ -958,6 +986,10 @@ impl ExecutableExtension {
             extension.description.compaction_overflow_reason_v1;
         extension.endpoint.text_result_v2 = extension.description.text_result_v2;
         extension.endpoint.structured_text_result = extension.description.structured_text_result;
+        extension.endpoint.dynamic_tool_registration_v1 =
+            extension.description.dynamic_tool_registration_v1
+                || extension.description.dynamic_tool_commands_v1;
+        extension.endpoint.tool_host_calls = extension.description.host_calls;
         extension.apply_flags(&mut BTreeMap::new())?;
         Ok(extension)
     }
@@ -1133,16 +1165,7 @@ impl Extension for ExecutableExtension {
             .tools
             .iter()
             .map(|tool| {
-                Arc::new(ExecutableTool {
-                    endpoint: self.endpoint.clone(),
-                    spec: tool.spec.clone(),
-                    execution: tool.execution,
-                    renderers: tool.renderers,
-                    can_poll: tool.can_poll,
-                    transactional: tool.transactional,
-                    prepares_arguments: tool.prepares_arguments,
-                    host_calls: self.description.host_calls,
-                }) as Arc<dyn Tool>
+                Arc::new(ExecutableTool::from_description(&self.endpoint, tool)) as Arc<dyn Tool>
             })
             .collect()
     }
@@ -2172,8 +2195,60 @@ impl Extension for ExecutableExtension {
             })
         }
     }
+    fn supports_tool_registration_on_start(&self) -> bool {
+        self.description.dynamic_tool_registration_v1 && self.description.lifecycle_host_calls
+    }
+
+    fn supports_dynamic_tool_commands(&self) -> bool {
+        self.description.dynamic_tool_commands_v1
+    }
+
+    fn command_effects_with_tool_registration(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> std::result::Result<pi_rs_core::ExtensionCommandEffects, pi_rs_core::CommandCallbackFailure>
+    {
+        use pi_rs_core::CommandCallbackFailure::Transport;
+        let request = ProtocolRequest::CommandWithToolRegistrationV1 {
+            name: name.into(),
+            arguments: arguments.into(),
+            state: previous.cloned(),
+        };
+        // Commands also have a synchronous SDK entry point and may be called
+        // inside a Tokio runtime. Drive the process on an independent thread.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| Transport(error.to_string()))?;
+                    call_duplex(
+                        &self.endpoint,
+                        request,
+                        host,
+                        &CancellationToken::new(),
+                        runtime.handle(),
+                    )
+                    .map_err(Transport)?
+                })
+                .map_err(|error| Transport(error.to_string()))?
+                .join()
+                .map_err(|_| Transport("native extension command worker panicked".into()))?
+        })
+    }
+
     fn supports_command_effects(&self) -> bool {
         self.description.command_effects
+    }
+    fn command_accepts_active_input(&self, name: &str) -> bool {
+        self.description
+            .active_input_commands
+            .iter()
+            .any(|command| command == name)
     }
     fn command_effects(
         &self,
@@ -2615,6 +2690,19 @@ struct ExecutableTool {
     host_calls: bool,
 }
 impl ExecutableTool {
+    fn from_description(endpoint: &Endpoint, tool: &DescriptionTool) -> Self {
+        Self {
+            endpoint: endpoint.clone(),
+            spec: tool.spec.clone(),
+            execution: tool.execution,
+            renderers: tool.renderers,
+            can_poll: tool.can_poll,
+            transactional: tool.transactional,
+            prepares_arguments: tool.prepares_arguments,
+            host_calls: endpoint.tool_host_calls,
+        }
+    }
+
     async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: ProtocolRequest,
@@ -3003,6 +3091,8 @@ struct DuplexRequest {
     has_progress: bool,
     #[serde(default)]
     has_custom_messages: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_user_messages: bool,
     #[serde(default)]
     has_custom_entries: bool,
     #[serde(default)]
@@ -3013,10 +3103,15 @@ struct DuplexRequest {
     has_prevalidated_calls: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_mcp_registry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_tool_registration: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum DuplexFrame {
+    RegisterTool {
+        tool: DescriptionTool,
+    },
     ListMcpServers,
     RegisterMcpServer {
         server: pi_rs_core::McpServerDeclaration,
@@ -3030,6 +3125,9 @@ enum DuplexFrame {
     },
     AppendEntry {
         entry: pi_rs_core::CustomEntry,
+    },
+    SendUserMessage {
+        message: pi_rs_core::ExtensionUserMessage,
     },
     SendMessage {
         message: pi_rs_core::CustomMessage,
@@ -3490,6 +3588,13 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             ..
         }
     );
+    let deadline = matches!(
+        request,
+        ProtocolRequest::CommandWithToolRegistrationV1 { .. }
+    )
+    .then(|| Instant::now() + Duration::from_secs(30));
+    let has_tool_registration =
+        endpoint.dynamic_tool_registration_v1 && host.supports_tool_registration();
     let command = endpoint.command("--pi-rs-extension-v2");
     if cancellation.is_cancelled() {
         return Err("native extension operation cancelled".into());
@@ -3522,9 +3627,11 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                 Ok(DuplexFrame::ListMcpServers
                     | DuplexFrame::RegisterMcpServer { .. }
                     | DuplexFrame::UnregisterMcpServer { .. }
+                    | DuplexFrame::RegisterTool { .. }
                     | DuplexFrame::Call { .. }
                     | DuplexFrame::CheckedCall { .. }
                     | DuplexFrame::SendMessage { .. }
+                    | DuplexFrame::SendUserMessage { .. }
                     | DuplexFrame::AppendEntry { .. }
                     | DuplexFrame::ListCustomEntries { .. }
                     | DuplexFrame::Ui { .. }
@@ -3540,7 +3647,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             }
         }
     });
-    let send = |value| send_duplex_input(&writer, value, cancellation);
+    let send = |value| send_duplex_input_until(&writer, value, cancellation, deadline);
     send(
         serde_json::to_value(DuplexRequest {
             request,
@@ -3548,11 +3655,13 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             has_ui: host.has_ui(),
             has_progress: host.supports_progress(),
             has_custom_messages: host.supports_custom_messages(),
+            has_user_messages: host.supports_user_messages(),
             has_custom_entries: host.supports_custom_entries(),
             has_custom_entry_read: host.supports_custom_entry_read(),
             has_keyed_messages: host.supports_keyed_messages(),
             has_prevalidated_calls: host.supports_prevalidated_call_accounting(),
             has_mcp_registry: mcp.is_some(),
+            has_tool_registration,
         })
         .map_err(|error| error.to_string())?,
     )?;
@@ -3561,6 +3670,9 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             return Err(
                 "native extension operation cancelled; outcome requires reconciliation".into(),
             );
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("native extension command exceeded 30 seconds".into());
         }
         if let Ok(error) = failed.try_recv() {
             return Err(error);
@@ -3590,6 +3702,14 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
             }
+            Ok(Ok(DuplexFrame::RegisterTool { tool })) => {
+                let response: ExtensionResult<()> = if has_tool_registration {
+                    host.register_tool(Arc::new(ExecutableTool::from_description(endpoint, &tool)))
+                } else {
+                    Err("tool registration is unavailable in this callback".into())
+                };
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
             Ok(Ok(DuplexFrame::ListCustomEntries { custom_type })) => {
                 let response = runtime.block_on(async {
                     tokio::select! {
@@ -3606,6 +3726,19 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                         biased;
                         _ = cancellation.cancelled() => Err("native extension cancelled during entry persistence".to_owned()),
                         result = host.append_entry(entry) => result,
+                    }
+                });
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
+            Ok(Ok(DuplexFrame::SendUserMessage { message })) => {
+                let response = runtime.block_on(async {
+                    if !host.supports_user_messages() {
+                        return Err("user message delivery is unavailable".to_owned());
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Err("native extension cancelled during user message delivery".to_owned()),
+                        result = host.send_user_message(message) => result,
                     }
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
@@ -3690,12 +3823,25 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
     }
 }
 
+#[cfg(test)]
 fn send_duplex_input(
+    writer: &std::sync::mpsc::SyncSender<Value>,
+    value: Value,
+    cancellation: &CancellationToken,
+) -> ExtensionResult<()> {
+    send_duplex_input_until(writer, value, cancellation, None)
+}
+
+fn send_duplex_input_until(
     writer: &std::sync::mpsc::SyncSender<Value>,
     mut value: Value,
     cancellation: &CancellationToken,
+    deadline: Option<Instant>,
 ) -> ExtensionResult<()> {
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("native extension command exceeded 30 seconds".into());
+        }
         if cancellation.is_cancelled() {
             return Err("native extension operation cancelled while writing input".into());
         }
@@ -3713,10 +3859,13 @@ fn send_duplex_input(
 }
 
 struct RemoteHost {
-    tools: Vec<ToolSpec>,
+    tools: std::sync::Mutex<Vec<ToolSpec>>,
+    has_tool_registration: bool,
+    extension: Option<std::sync::Weak<dyn Extension>>,
     has_ui: bool,
     has_progress: bool,
     has_custom_messages: bool,
+    has_user_messages: bool,
     has_custom_entries: bool,
     has_custom_entry_read: bool,
     entry_lifetime: Arc<std::sync::atomic::AtomicBool>,
@@ -3870,10 +4019,78 @@ impl ToolHost for RemoteHost {
         .map_err(|error| error.to_string())?
     }
     fn tools(&self) -> Vec<ToolSpec> {
-        self.tools.clone()
+        self.tools
+            .lock()
+            .expect("native extension tool list")
+            .clone()
+    }
+
+    fn supports_tool_registration(&self) -> bool {
+        self.has_tool_registration
+            && self
+                .entry_lifetime
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn register_tool(&self, tool: Arc<dyn Tool>) -> ExtensionResult<()> {
+        if !self.supports_tool_registration() {
+            return Err("tool registration is unavailable in this callback".into());
+        }
+        let tool = DescriptionTool::new(tool.as_ref());
+        let resolved = self
+            .extension
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|extension| extension.resolve_tool(&tool.spec.name));
+        if resolved
+            .as_ref()
+            .is_none_or(|resolved| DescriptionTool::new(resolved.as_ref()) != tool)
+        {
+            return Err(format!(
+                "resolve_tool must return the registered definition for {:?}",
+                tool.spec.name
+            ));
+        }
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| "native extension connection lock failed")?;
+        if !self.supports_tool_registration() {
+            return Err("tool registration is unavailable in this callback".into());
+        }
+        let spec = tool.spec.clone();
+        duplex_write_line(&mut io.1, &DuplexFrame::RegisterTool { tool })?;
+        duplex_read_line::<ExtensionResult<()>>(&mut io.0)??;
+        let mut tools = self.tools.lock().expect("native extension tool list");
+        match tools.iter_mut().find(|tool| tool.name == spec.name) {
+            Some(tool) => *tool = spec,
+            None => tools.push(spec),
+        }
+        Ok(())
     }
     fn supports_custom_messages(&self) -> bool {
         self.has_custom_messages
+    }
+    fn supports_user_messages(&self) -> bool {
+        self.has_user_messages
+    }
+    async fn send_user_message(
+        &self,
+        message: pi_rs_core::ExtensionUserMessage,
+    ) -> ExtensionResult<()> {
+        if !self.has_user_messages {
+            return Err("user message delivery is unavailable".into());
+        }
+        let io = self.io.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut io = io
+                .lock()
+                .map_err(|_| "native extension connection lock failed")?;
+            duplex_write_line(&mut io.1, &DuplexFrame::SendUserMessage { message })?;
+            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
     async fn send_message(
         &self,
@@ -4019,10 +4236,13 @@ fn serve_duplex(extension: Arc<dyn Extension>) -> Result<()> {
         }
     );
     let host = Arc::new(RemoteHost {
-        tools: request.tools,
+        tools: std::sync::Mutex::new(request.tools),
+        has_tool_registration: request.has_tool_registration,
+        extension: Some(Arc::downgrade(&extension)),
         has_ui: request.has_ui,
         has_progress: request.has_progress,
         has_custom_messages: request.has_custom_messages,
+        has_user_messages: request.has_user_messages,
         has_custom_entries: request.has_custom_entries,
         has_custom_entry_read: request.has_custom_entry_read,
         entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -4477,6 +4697,12 @@ async fn dispatch_inner(
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            active_input_commands: extension
+                .command_names()
+                .into_iter()
+                .filter(|name| extension.command_accepts_active_input(name))
+                .map(str::to_owned)
+                .collect(),
             tool_renderer_overrides: extension
                 .tool_renderer_overrides()
                 .into_iter()
@@ -4500,6 +4726,8 @@ async fn dispatch_inner(
             command_entries: extension.supports_command_entries(),
             command_effects: extension.supports_command_effects(),
             command_failure_classification_v1: true,
+            dynamic_tool_registration_v1: extension.supports_tool_registration_on_start(),
+            dynamic_tool_commands_v1: extension.supports_dynamic_tool_commands(),
             before_agent_start_hook: extension.handles_before_agent_start(),
             before_agent_start_prompt_options_v1: extension.handles_before_agent_start()
                 && extension.supports_before_agent_start_prompt_options(),
@@ -4558,22 +4786,13 @@ async fn dispatch_inner(
             tools: extension
                 .tools()
                 .into_iter()
-                .map(|tool| DescriptionTool {
-                    spec: tool.spec(),
-                    execution: tool.execution(),
-                    renderers: tool.tool_renderers().map(DescriptionToolRenderers::from),
-                    can_poll: tool.can_poll(),
-                    transactional: true,
-                    prepares_arguments: true,
-                })
+                .map(|tool| DescriptionTool::new(tool.as_ref()))
                 .collect(),
         })),
         ProtocolRequest::Migrate { state } => encode(extension.migrate(state.as_ref())),
         ProtocolRequest::PrepareArguments { name, arguments } => {
             let tool = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == name)
+                .resolve_tool(&name)
                 .ok_or_else(|| "unknown extension tool".to_owned())?;
             encode(tool.prepare_arguments(arguments).await)
         }
@@ -4717,6 +4936,7 @@ async fn dispatch_inner(
                 || host.supports_custom_messages()
                 || host.supports_custom_entries()
                 || host.supports_custom_entry_read()
+                || host.supports_tool_registration()
             {
                 let result = extension
                     .lifecycle_with_host(&event, state.as_ref(), host.clone())
@@ -4818,9 +5038,7 @@ async fn dispatch_inner(
         }
         ProtocolRequest::RenderToolSection { section, context } => {
             let renderers = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == context.tool_name)
+                .resolve_tool(&context.tool_name)
                 .and_then(|tool| tool.tool_renderers());
             let renderer = renderers.and_then(|renderers| match section {
                 ToolSection::Call => renderers.call,
@@ -5104,6 +5322,25 @@ async fn dispatch_inner(
             }
             encode(extension.command_effects(&name, &arguments, state.as_ref()))
         }
+        ProtocolRequest::CommandWithToolRegistrationV1 {
+            name,
+            arguments,
+            state,
+        } => {
+            if !extension.supports_dynamic_tool_commands()
+                || !extension.command_names().contains(&name.as_str())
+            {
+                return Err("unknown or disabled dynamic extension command".into());
+            }
+            let result = extension.command_effects_with_tool_registration(
+                &name,
+                &arguments,
+                state.as_ref(),
+                host.clone(),
+            );
+            host.close_custom_entry_scope();
+            encode(Ok(result))
+        }
         ProtocolRequest::CommandEffectsClassifiedV1 {
             name,
             arguments,
@@ -5163,9 +5400,7 @@ async fn dispatch_inner(
             programmatic,
         } => {
             let tool = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == name)
+                .resolve_tool(&name)
                 .ok_or_else(|| "unknown extension tool".to_owned())?;
             if transaction {
                 let context = context(&operation_id)?;
@@ -5189,9 +5424,8 @@ async fn dispatch_inner(
             operation_id,
         } => {
             let tool = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == name && tool.can_poll())
+                .resolve_tool(&name)
+                .filter(|tool| tool.can_poll())
                 .ok_or_else(|| "unknown polling tool".to_owned())?;
             encode(Ok(tool.poll(&reference, context(&operation_id)?).await))
         }
@@ -5307,6 +5541,14 @@ fn encode<T: Serialize>(value: ExtensionResult<T>) -> ExtensionResult<Value> {
     serde_json::to_value(value?).map_err(|error| error.to_string())
 }
 
+#[cfg(all(test, unix))]
+#[path = "process/dynamic_tool_tests.rs"]
+mod dynamic_tool_tests;
+
+#[cfg(all(test, unix))]
+#[path = "process_user_input_tests.rs"]
+mod user_input_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5330,6 +5572,8 @@ mod tests {
             compaction_overflow_reason_v1: false,
             text_result_v2: false,
             structured_text_result: false,
+            dynamic_tool_registration_v1: false,
+            tool_host_calls: false,
         };
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -5856,6 +6100,8 @@ mod tests {
                 compaction_overflow_reason_v1: false,
                 text_result_v2: false,
                 structured_text_result: false,
+                dynamic_tool_registration_v1: false,
+                tool_host_calls: false,
             },
         };
         let preparation = pi_rs_core::CompactionPreparation {
@@ -7471,10 +7717,13 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
 
         // The actual duplex proxy still fails closed before writing a frame.
         let remote = RemoteHost {
-            tools: vec![],
+            tools: std::sync::Mutex::new(vec![]),
+            has_tool_registration: false,
+            extension: None,
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -9846,10 +10095,13 @@ else:
     #[tokio::test]
     async fn old_duplex_peer_fails_mixed_prevalidated_batch_closed() {
         let mut host = RemoteHost {
-            tools: vec![],
+            tools: std::sync::Mutex::new(vec![]),
+            has_tool_registration: false,
+            extension: None,
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -9893,10 +10145,13 @@ else:
     async fn executable_entry_waiting_for_transport_is_rejected_after_callback() {
         let (waiting, seen_waiting) = std::sync::mpsc::channel();
         let host = Arc::new(RemoteHost {
-            tools: vec![],
+            tools: std::sync::Mutex::new(vec![]),
+            has_tool_registration: false,
+            extension: None,
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: true,
             has_custom_entry_read: true,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),

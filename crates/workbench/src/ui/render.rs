@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::io::Write;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use crossterm::{
@@ -506,6 +507,8 @@ pub struct TranscriptOptions<'a> {
     pub mermaid: super::mermaid::Mermaid,
     pub code_block_indent: Option<&'a str>,
     pub hyperlinks: bool,
+    pub link_cwd: Option<&'a Path>,
+    pub show_link_urls: bool,
     pub hidden_thinking_label: Option<&'a str>,
     pub expand_key: Option<crossterm::event::KeyEvent>,
 }
@@ -645,15 +648,7 @@ impl Entry {
                         title.bold = true;
                         lines.extend(wrap(&[title], inner));
                         lines.push(Line::default());
-                        lines.extend(markdown_at_depth(
-                            body,
-                            theme,
-                            inner,
-                            0,
-                            options.mermaid,
-                            options.hyperlinks,
-                            false,
-                        ));
+                        lines.extend(transcript_markdown(body, theme, inner, options, false));
                         lines.push(Line::default());
                     }
                     crate::changelog::Notice::ExtensionsCondensed(updates) => {
@@ -1977,7 +1972,7 @@ fn user_lines(
     for line in &mut lines {
         line.background = Some(theme.color("userMessageBg"));
         for span in &mut line.spans {
-            if span.color == theme.color("text") && !span.dim {
+            if span.base_text {
                 span.color = theme.color("userMessageText");
                 span.dim = theme.is_dim("userMessageText");
             }
@@ -2002,6 +1997,100 @@ fn markdown(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
 
 fn safe_hyperlink(url: &str) -> bool {
     !url.is_empty() && !url.chars().any(char::is_control)
+}
+
+fn openable_markdown_url(href: &str) -> bool {
+    safe_hyperlink(href)
+        && href.split_once(':').is_some_and(|(scheme, _)| {
+            ["http", "https", "mailto", "file"]
+                .iter()
+                .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn markdown_file_path(cwd: &Path, file: &str) -> Option<std::path::PathBuf> {
+    let path = pi_rs_workbench::normalize_path(file).ok()?;
+    // The session has already resolved its working directory. A relative
+    // directory here is a filesystem path, including any literal tilde.
+    let root: Cow<'_, Path> = if cwd.is_absolute() {
+        Cow::Borrowed(cwd)
+    } else {
+        Cow::Owned(std::path::absolute(cwd).ok()?)
+    };
+    #[cfg(windows)]
+    let path = {
+        use std::path::{Component, Prefix};
+
+        let mut parts = path.components();
+        // A drive-relative target on the session's drive uses that session's
+        // directory, even if the host process has a different current directory.
+        if !path.has_root()
+            && let Some(Component::Prefix(prefix)) = parts.next()
+            && let Prefix::Disk(drive) = prefix.kind()
+        {
+            if let Some(Component::Prefix(base)) = root.components().next()
+                && matches!(
+                    base.kind(),
+                    Prefix::Disk(base_drive) | Prefix::VerbatimDisk(base_drive)
+                        if drive.eq_ignore_ascii_case(&base_drive)
+                )
+            {
+                parts.as_path().to_owned()
+            } else {
+                std::path::absolute(&path).ok()?
+            }
+        } else {
+            path
+        }
+    };
+    Some(pi_rs_workbench::resolve_local_path(&root, &path))
+}
+
+fn resolve_markdown_link<'a>(href: &'a str, cwd: Option<&Path>) -> Option<Cow<'a, str>> {
+    if openable_markdown_url(href) {
+        return Some(Cow::Borrowed(href));
+    }
+    let cwd = cwd?;
+    if !safe_hyperlink(href) {
+        return None;
+    }
+    static LINE_SUFFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?::[0-9]+(?::[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)\z")
+            .expect("Markdown link line suffix")
+    });
+    let file = LINE_SUFFIX.replace(href, "");
+    if file.is_empty() {
+        return None;
+    }
+    let path = markdown_file_path(cwd, &file)?;
+    if !path.exists() {
+        return None;
+    }
+    let url = reqwest::Url::from_file_path(path).ok()?;
+    Some(Cow::Owned(url.to_string()))
+}
+
+struct MarkdownLink {
+    href: String,
+    label: String,
+    raw_label: Option<String>,
+    openable: bool,
+    email_autolink: bool,
+    hyperlink: Option<Arc<str>>,
+}
+
+fn link_target(label: &str, href: &str, show: bool) -> Option<String> {
+    if !show || label == href {
+        return None;
+    }
+    if let Some(address) = href.strip_prefix("mailto:")
+        && (address == label || bare_links(label).iter().any(|(range, destination)| {
+            *range == (0..label.len()) && destination.as_deref() == Some(href)
+        }))
+    {
+        return None;
+    }
+    Some(format!(" ({href})"))
 }
 
 fn osc8_destination(enabled: bool, url: &str) -> Option<Arc<str>> {
@@ -2219,17 +2308,7 @@ pub(super) fn bare_links(text: &str) -> Vec<(Range<usize>, Option<String>)> {
         if end > start {
             let label = &text[start..end];
             let href = if email {
-                let (local, domain) = label.rsplit_once('@').expect("email candidate");
-                let mut encoded = String::new();
-                for b in local.bytes() {
-                    if b.is_ascii_alphanumeric() || b"-._~!$'()*+;".contains(&b) {
-                        encoded.push(char::from(b));
-                    } else {
-                        use std::fmt::Write as _;
-                        write!(encoded, "%{b:02X}").expect("write to String");
-                    }
-                }
-                format!("mailto:{encoded}@{domain}")
+                email_href(label)
             } else if label.starts_with("www.") {
                 format!("http://{label}")
             } else {
@@ -2240,6 +2319,23 @@ pub(super) fn bare_links(text: &str) -> Vec<(Range<usize>, Option<String>)> {
         offset = end.max(start + 1);
     }
     links
+}
+
+fn email_href(address: &str) -> String {
+    use std::fmt::Write as _;
+
+    let (local, domain) = address.rsplit_once('@').expect("email candidate");
+    let mut href = String::from("mailto:");
+    for b in local.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$'()*+;".contains(&b) {
+            href.push(char::from(b));
+        } else {
+            write!(href, "%{b:02X}").expect("write to String");
+        }
+    }
+    href.push('@');
+    href.push_str(domain);
+    href
 }
 
 // Marked identifies bare links before parsing inline formatting. Protect the
@@ -2441,6 +2537,8 @@ fn blank_list_separator(line: &str, quote_depth: usize) -> bool {
 struct MarkdownOptions<'a> {
     mermaid: super::mermaid::Mermaid,
     hyperlinks: bool,
+    link_cwd: Option<&'a Path>,
+    show_link_urls: bool,
     preserve_source: bool,
     code_block_indent: &'a str,
     terminal_block: bool,
@@ -2488,6 +2586,8 @@ fn transcript_markdown_cached(
         MarkdownOptions {
             mermaid: options.mermaid,
             hyperlinks: options.hyperlinks,
+            link_cwd: options.link_cwd,
+            show_link_urls: options.show_link_urls,
             preserve_source,
             code_block_indent: options
                 .code_block_indent
@@ -2498,6 +2598,7 @@ fn transcript_markdown_cached(
     )
 }
 
+#[cfg(test)]
 fn markdown_at_depth(
     text: &str,
     theme: &Theme,
@@ -2515,6 +2616,8 @@ fn markdown_at_depth(
         MarkdownOptions {
             mermaid,
             hyperlinks,
+            link_cwd: None,
+            show_link_urls: false,
             preserve_source,
             code_block_indent: crate::config::DEFAULT_CODE_BLOCK_INDENT,
             terminal_block: true,
@@ -3281,6 +3384,8 @@ fn markdown_plain_at_depth(
     let MarkdownOptions {
         mermaid,
         hyperlinks,
+        link_cwd,
+        show_link_urls,
         preserve_source,
         code_block_indent,
         terminal_block,
@@ -3504,7 +3609,14 @@ fn markdown_plain_at_depth(
                     lines.extend(table.render(theme, width));
                 }
             }
-            Event::Start(Tag::Link { dest_url, id, .. }) => {
+            Event::Start(Tag::Link { link_type, dest_url, id, .. }) => {
+                // Pulldown gives us the mailbox itself for angle-bracketed email.
+                let email_autolink = link_type == pulldown_cmark::LinkType::Email;
+                let dest_url = if email_autolink {
+                    email_href(&dest_url).into()
+                } else {
+                    dest_url
+                };
                 let raw_label = id.strip_prefix("\0pi-marked-label:").map(|label| {
                     if restore_comment_spaces {
                         label.replace(comment_prefix, " ")
@@ -3512,27 +3624,32 @@ fn markdown_plain_at_depth(
                         label.to_owned()
                     }
                 });
-                links.push((dest_url.into_string(), String::new(), raw_label));
+                let url = resolve_markdown_link(&dest_url, link_cwd);
+                let openable = url.is_some();
+                let hyperlink = url.and_then(|url| osc8_destination(hyperlinks, &url));
+                links.push(MarkdownLink {
+                    href: dest_url.into_string(),
+                    label: String::new(),
+                    raw_label,
+                    openable,
+                    email_autolink,
+                    hyperlink,
+                });
             }
             Event::End(TagEnd::Link) => {
-                if let Some((url, label, raw_label)) = links.pop() {
-                    let label = raw_label.as_deref().unwrap_or(&label);
-                    let comparable_url = url.strip_prefix("mailto:").unwrap_or(&url);
-                    let is_bare_mail = url.starts_with("mailto:")
-                        && bare_links(label).iter().any(|(range, destination)| {
-                            range.start == 0
-                                && range.end == label.len()
-                                && destination.as_deref() == Some(url.as_str())
-                        });
-                    if (!hyperlinks || !safe_hyperlink(&url))
-                        && label != url
-                        && label != comparable_url
-                        && !is_bare_mail
-                    {
-                        let mut suffix = Span::themed(format!(" ({url})"), theme, "mdLinkUrl");
-                        suffix.strikethrough = strikethrough > 0;
-                        spans.push(suffix);
-                    }
+                if let Some(link) = links.pop()
+                    && !link.email_autolink
+                    && let Some(target) = link_target(
+                        link.raw_label.as_deref().unwrap_or(&link.label),
+                        &link.href,
+                        show_link_urls || !hyperlinks || !link.openable,
+                    )
+                {
+                    let mut suffix = Span::themed(target, theme, "mdLinkUrl");
+                    suffix.bold = bold > 0;
+                    suffix.italic = italic > 0;
+                    suffix.strikethrough = strikethrough > 0;
+                    spans.push(suffix);
                 }
             }
             Event::Start(Tag::Strikethrough) => strikethrough += 1,
@@ -3941,27 +4058,28 @@ fn markdown_plain_at_depth(
                     } else {
                         merged.as_str()
                     };
-                    if let Some((_, label, _)) = links.last_mut() {
-                        label.push_str(displayed);
+                    if let Some(link) = links.last_mut() {
+                        link.label.push_str(displayed);
                     }
+                    let openable = links.last().is_some_and(|link| link.openable);
                     let mut span = Span::themed(
                         displayed,
                         theme,
                         if heading > 0 {
                             "mdHeading"
-                        } else if !links.is_empty() {
+                        } else if openable {
                             "mdLink"
                         } else {
                             "text"
                         },
                     );
                     span.bold = bold > 0 || heading > 0;
-                    span.underline = heading == 1 || !links.is_empty();
+                    span.underline = heading == 1 || openable;
                     span.hyperlink = links
                         .last()
-                        .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                        .and_then(|link| link.hyperlink.clone());
                     span.italic = italic > 0;
-                    span.thinking_link = heading == 0 && !links.is_empty();
+                    span.thinking_link = heading == 0 && openable;
                     span.strikethrough = strikethrough > 0;
                     if is_text
                         && links.is_empty()
@@ -4000,18 +4118,29 @@ fn markdown_plain_at_depth(
                             };
                             let mut link = span.clone();
                             link.set_source(&label);
-                            link.color = theme.color("mdLink");
-                            link.base_text = false;
-                            link.thinking_link = heading == 0;
-                            link.dim = theme.is_dim("mdLink");
-                            link.underline = true;
-                            link.hyperlink = osc8_destination(hyperlinks, &url);
+                            let resolved = resolve_markdown_link(&url, link_cwd);
+                            let openable = resolved.is_some();
+                            if let Some(resolved) = resolved {
+                                link.color = theme.color("mdLink");
+                                link.base_text = false;
+                                link.thinking_link = heading == 0;
+                                link.dim = theme.is_dim("mdLink");
+                                link.underline = true;
+                                link.hyperlink = osc8_destination(hyperlinks, &resolved);
+                            }
                             spans.push(link);
-                            if (!hyperlinks || !safe_hyperlink(&url))
-                                && label != url
-                                && !url.starts_with("mailto:")
+                            if !url.starts_with("mailto:")
+                                && let Some(target) = link_target(
+                                    &label,
+                                    &url,
+                                    show_link_urls || !hyperlinks || !openable,
+                                )
                             {
-                                spans.push(Span::themed(format!(" ({url})"), theme, "mdLinkUrl"));
+                                let mut suffix = Span::themed(target, theme, "mdLinkUrl");
+                                suffix.bold = bold > 0;
+                                suffix.italic = italic > 0;
+                                suffix.strikethrough = strikethrough > 0;
+                                spans.push(suffix);
                             }
                             cursor = link_range.end;
                         }
@@ -4029,27 +4158,28 @@ fn markdown_plain_at_depth(
                     .filter(|token| !token.pending && token.raw_len == raw.len())
                     .and_then(|token| super::math_parser::render(&raw[token.text], false))
                     .unwrap_or_else(|| raw.to_string());
-                if let Some((_, label, _)) = links.last_mut() {
-                    label.push_str(&raw);
+                if let Some(link) = links.last_mut() {
+                    link.label.push_str(&raw);
                 }
+                let openable = links.last().is_some_and(|link| link.openable);
                 let mut span = Span::themed(
                     rendered,
                     theme,
                     if heading > 0 {
                         "mdHeading"
-                    } else if !links.is_empty() {
+                    } else if openable {
                         "mdLink"
                     } else {
                         "text"
                     },
                 );
                 span.bold = bold > 0 || heading > 0;
-                span.underline = heading == 1 || !links.is_empty();
+                span.underline = heading == 1 || openable;
                 span.hyperlink = links
                     .last()
-                    .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                    .and_then(|link| link.hyperlink.clone());
                 span.italic = italic > 0;
-                span.thinking_link = heading == 0 && !links.is_empty();
+                span.thinking_link = heading == 0 && openable;
                 span.strikethrough = strikethrough > 0;
                 spans.push(span);
             }
@@ -4106,14 +4236,14 @@ fn markdown_plain_at_depth(
                 } else {
                     text
                 };
-                if let Some((_, label, _)) = links.last_mut() {
-                    label.push_str(&text);
+                if let Some(link) = links.last_mut() {
+                    link.label.push_str(&text);
                 }
                 let mut span = Span::themed(text, theme, "mdCode");
-                span.underline = heading == 1 || !links.is_empty();
+                span.underline = heading == 1 || links.last().is_some_and(|link| link.openable);
                 span.hyperlink = links
                     .last()
-                    .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                    .and_then(|link| link.hyperlink.clone());
                 span.bold = bold > 0 || heading > 0;
                 span.italic = italic > 0;
                 span.strikethrough = strikethrough > 0;
@@ -4145,13 +4275,13 @@ fn markdown_plain_at_depth(
                     continuation.push_str(&" ".repeat(spaces));
                 }
                 if !continuation.is_empty() {
-                    if soft && let Some((_, label, _)) = links.last_mut() {
-                        label.push_str(&continuation);
+                    if soft && let Some(link) = links.last_mut() {
+                        link.label.push_str(&continuation);
                     }
                     let mut span = Span::themed(continuation, theme, "text");
                     span.hyperlink = links
                         .last()
-                        .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                        .and_then(|link| link.hyperlink.clone());
                     spans.push(span);
                 }
             }
@@ -7284,10 +7414,11 @@ mod tests {
     #[test]
     fn completed_numbered_edits_keep_the_pi_panel_layout_when_tools_collapse() {
         let theme = Theme::system();
-        let output = (1..=14)
+        let mut output = (1..=14)
             .map(|number| format!("+{number:>2} content-{number}"))
             .collect::<Vec<_>>()
             .join("\n");
+        output.push_str("\n-15     foo\n+15     bar foo");
         let entry = Entry::Tool {
             id: "edit-14".into(),
             call_id: None,
@@ -7331,11 +7462,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(text[..4], ["", " edit sample.txt", "", " + 1 content-1"]);
-        assert_eq!(text[16..], [" +14 content-14", "", ""]);
+        assert_eq!(
+            text[16..],
+            [
+                " +14 content-14",
+                " -15     foo",
+                " +15     bar foo",
+                "",
+                ""
+            ]
+        );
         assert!(collapsed[1].spans[1].bold);
         assert_eq!(collapsed[1].spans[2].color, theme.color("accent"));
-        assert_eq!(collapsed[17].background, Some(theme.color("toolSuccessBg")));
-        assert!(collapsed[18].background.is_none());
+        assert!(collapsed[17].spans.iter().all(|span| !span.inverse));
+        assert!(
+            collapsed[18]
+                .spans
+                .iter()
+                .any(|span| span.inverse && span.text == "bar ")
+        );
+        assert_eq!(collapsed[19].background, Some(theme.color("toolSuccessBg")));
+        assert!(collapsed[20].background.is_none());
     }
 
     #[test]
@@ -8084,6 +8231,342 @@ mod tests {
                 expected
             );
             assert!(spans[0].underline, "{source}");
+        }
+    }
+
+    #[test]
+    fn markdown_links_encode_angle_bracket_email_local_parts() {
+        let theme = Theme::system();
+        for (address, destination, struck) in [
+            (
+                "dev%2Bops@example.com",
+                "mailto:dev%252Bops@example.com",
+                false,
+            ),
+            (
+                "dev%2Bops@example.com",
+                "mailto:dev%252Bops@example.com",
+                true,
+            ),
+            ("dev#ops@example.com", "mailto:dev%23ops@example.com", false),
+            ("dev?ops@local", "mailto:dev%3Fops@local", false),
+            ("foo/bar@example.com", "mailto:foo%2Fbar@example.com", false),
+        ] {
+            let source = if struck {
+                format!("~~<{address}>~~")
+            } else {
+                format!("<{address}>")
+            };
+            let entry = Entry::Assistant(source.into());
+            for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                let rows = entry.render(
+                    &theme,
+                    100,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        hyperlinks,
+                        show_link_urls,
+                        ..Default::default()
+                    },
+                );
+                let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+                assert_eq!(
+                    spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>(),
+                    address
+                );
+                assert!(
+                    spans.iter().all(|span| {
+                        span.underline
+                            && span.color == theme.color("mdLink")
+                            && span.strikethrough == struck
+                            && span.hyperlink.as_deref() == hyperlinks.then_some(destination)
+                    }),
+                    "{address}: {spans:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_links_preserve_explicit_mailto_destinations() {
+        let href = "mailto:dev%2Bops@example.com";
+        for (source, label) in [
+            (format!("[Contact]({href})"), "Contact"),
+            (format!("~~[Contact]({href})~~"), "Contact"),
+            (format!("~~<{href}>~~"), href),
+        ] {
+            let rows = Entry::Assistant(source.into()).render(
+                &Theme::system(),
+                100,
+                false,
+                true,
+                TranscriptOptions {
+                    hyperlinks: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                rows.iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| { span.text == label && span.hyperlink.as_deref() == Some(href) })
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_link_resolution_uses_the_session_directory_and_strips_line_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let file = cwd.join("@source #1.md");
+        std::fs::write(&file, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(&file).unwrap().to_string();
+        assert!(file_url.ends_with("/@source%20%231.md"), "{file_url}");
+        for href in [
+            "@source #1.md",
+            "./@source #1.md:12",
+            "not-created/../@source #1.md:12",
+            "@source #1.md:12:3",
+            "@source #1.md#L12",
+            "@source #1.md#L12-L14",
+            "@source #1.md#L12-14",
+            file.to_str().unwrap(),
+        ] {
+            assert_eq!(
+                resolve_markdown_link(href, Some(&cwd)).as_deref(),
+                Some(file_url.as_str()),
+                "{href:?}"
+            );
+        }
+        for href in ["HTTPS://pi.dev/", "mailto:a@b.c", "file:///elsewhere"] {
+            assert_eq!(resolve_markdown_link(href, Some(&cwd)).as_deref(), Some(href));
+        }
+        for href in ["", "#L12", "#section", "missing.md", "vscode://file/notes.md",
+            "ftp://example.test/x", "https://example.test/\x1b]0;bad"]
+        {
+            assert!(resolve_markdown_link(href, Some(&cwd)).is_none(), "{href:?}");
+        }
+        assert!(resolve_markdown_link("@source #1.md", None).is_none());
+    }
+
+    #[test]
+    fn markdown_links_resolve_relative_session_directories_before_opening() {
+        let file = std::env::current_dir().unwrap().join("Cargo.toml");
+        let url = reqwest::Url::from_file_path(file).unwrap().to_string();
+        for dir in [".", "missing/.."] {
+            assert_eq!(
+                resolve_markdown_link("Cargo.toml:4", Some(Path::new(dir))).as_deref(),
+                Some(url.as_str()),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn markdown_links_resolve_drive_relative_targets_against_the_session() {
+        let root = Path::new(r"C:\session\work");
+        for path in ["c:notes.md", "C:notes.md"] {
+            assert_eq!(markdown_file_path(root, path).unwrap(), root.join("notes.md"));
+        }
+    }
+
+    #[test]
+    fn markdown_links_style_openable_labels_and_show_original_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let file = cwd.join("AGENTS.md");
+        std::fs::write(&file, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(&file).unwrap().to_string();
+        let entry = Entry::Assistant(
+            "[Source](AGENTS.md:12:3) [*Missing*](missing.md) [Web](https://pi.dev/) <mail@example.com> foo/bar@example.com ftp://example.com/pub".into(),
+        );
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                let options = TranscriptOptions {
+                    hyperlinks,
+                    link_cwd: Some(&cwd),
+                    show_link_urls,
+                    ..Default::default()
+                };
+                let rows = entry.render(&theme, 150, false, true, options);
+                let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+                let find = |text: &str| {
+                    spans.iter().copied().find(|span| span.text == text).unwrap_or_else(|| {
+                        panic!("missing {text:?} in {spans:?}");
+                    })
+                };
+                for (label, url) in [
+                    ("Source", file_url.as_str()),
+                    ("Web", "https://pi.dev/"),
+                    ("mail@example.com", "mailto:mail@example.com"),
+                    ("foo/bar@example.com", "mailto:foo%2Fbar@example.com"),
+                ] {
+                    let span = find(label);
+                    assert_eq!(span.color, theme.color("mdLink"));
+                    assert!(span.underline);
+                    assert_eq!(span.hyperlink.as_deref(), hyperlinks.then_some(url));
+                }
+                let missing = find("Missing");
+                assert_eq!(missing.color, theme.color("text"));
+                assert!(missing.italic && !missing.underline && missing.hyperlink.is_none());
+                assert_eq!(find(" (missing.md)").color, theme.color("mdLinkUrl"));
+                let ftp = find("ftp://example.com/pub");
+                assert_eq!(ftp.color, theme.color("text"));
+                assert!(!ftp.underline && ftp.hyperlink.is_none());
+
+                let mut output = Vec::new();
+                for row in &rows {
+                    row.draw(&mut output, 150, ColorMode::TrueColor).unwrap();
+                }
+                let output = String::from_utf8(output).unwrap();
+                assert_eq!(output.contains(&format!("\x1b]8;;{file_url}\x1b\\")), hyperlinks);
+                assert_eq!(output.contains(" (AGENTS.md:12:3)"), !hyperlinks || show_link_urls);
+                assert_eq!(output.contains(" (https://pi.dev/)"), !hyperlinks || show_link_urls);
+                assert!(!output.contains(" (mailto:mail@example.com)"));
+                assert!(!output.contains(" (mailto:foo%2Fbar@example.com)"));
+                assert!(!output.contains("\x1b]8;;missing.md"));
+            }
+
+            let mut custom: serde_json::Value = serde_json::from_str(source).unwrap();
+            custom["colors"]["mdLinkUrl"] = custom["vars"]["text"].clone();
+            custom["colors"]["userMessageText"] = serde_json::json!("#ff0000");
+            let theme = Theme::parse(&custom.to_string(), None).unwrap();
+            let rows = Entry::user("[Missing](missing.md)".into()).render(
+                &theme, 80, false, true, TranscriptOptions { hyperlinks: true, ..Default::default() },
+            );
+            let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+            assert!(spans.iter().any(|span| span.text == "Missing"
+                && span.color == theme.color("userMessageText") && !span.underline));
+            assert!(spans.iter().any(|span| span.text == " (missing.md)"
+                && span.color == theme.color("mdLinkUrl") && span.hyperlink.is_none()));
+        }
+    }
+
+    #[test]
+    fn markdown_link_targets_inherit_surrounding_emphasis() {
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for (markdown, target, expected_style) in [
+                (
+                    "**[Bold](https://example.com)**",
+                    " (https://example.com)",
+                    (true, false, false),
+                ),
+                (
+                    "*[Italic](https://example.com)*",
+                    " (https://example.com)",
+                    (false, true, false),
+                ),
+                (
+                    "~~**[Struck](https://example.com)**~~",
+                    " (https://example.com)",
+                    (true, false, true),
+                ),
+                (
+                    "*www.example.com*",
+                    " (http://www.example.com)",
+                    (false, true, false),
+                ),
+            ] {
+                let rows = Entry::Assistant(markdown.into()).render(
+                    &theme,
+                    100,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        hyperlinks: true,
+                        show_link_urls: true,
+                        ..Default::default()
+                    },
+                );
+                let suffix = rows
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.text == target)
+                    .unwrap_or_else(|| panic!("missing target in {markdown}"));
+                assert_eq!(
+                    (suffix.bold, suffix.italic, suffix.strikethrough),
+                    expected_style,
+                    "{markdown}",
+                );
+                assert_eq!(suffix.color, theme.color("mdLinkUrl"));
+                assert!(!suffix.underline && suffix.hyperlink.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn changelog_markdown_uses_transcript_link_options_in_both_themes() {
+        use crate::changelog::Notice;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let source = cwd.join("source.md");
+        std::fs::write(&source, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(source).unwrap();
+        let notes = "[Release](https://pi.dev/changelog)\n\n[Source](source.md#L12-L14)";
+        let entries = [
+            Entry::Changelog(Notice::Full(notes.into())),
+            Entry::Changelog(Notice::ExtensionsFull(notes.into())),
+        ];
+
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for entry in &entries {
+                for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                    let options = TranscriptOptions {
+                        hyperlinks,
+                        link_cwd: Some(&cwd),
+                        show_link_urls,
+                        ..Default::default()
+                    };
+                    let rows = entry.render(&theme, 100, false, true, options);
+                    for (label, href, destination) in [
+                        (
+                            "Release",
+                            "https://pi.dev/changelog",
+                            "https://pi.dev/changelog",
+                        ),
+                        ("Source", "source.md#L12-L14", file_url.as_str()),
+                    ] {
+                        let label = rows
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text == label)
+                            .expect("changelog link label");
+                        assert_eq!(label.color, theme.color("mdLink"));
+                        assert!(label.underline);
+                        assert_eq!(
+                            label.hyperlink.as_deref(),
+                            hyperlinks.then_some(destination)
+                        );
+
+                        let target = format!(" ({href})");
+                        let suffix = rows
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text == target);
+                        assert_eq!(
+                            suffix.map(|span| (span.color, span.hyperlink.as_deref())),
+                            (!hyperlinks || show_link_urls)
+                                .then_some((theme.color("mdLinkUrl"), None)),
+                        );
+                    }
+                }
+            }
         }
     }
 

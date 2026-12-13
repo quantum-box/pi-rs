@@ -1,5 +1,6 @@
 //! Terminal presentation over the same journaled CLI used by automation.
 mod autocomplete;
+mod llama;
 mod radius_intro;
 
 use std::cell::{Cell, RefCell};
@@ -105,6 +106,14 @@ pub(super) fn session_path(
         .join(format!("{}.jsonl", uuid::Uuid::new_v4()))
 }
 
+fn session_workspace_matches(session: &Session, workspace: &Path) -> bool {
+    session
+        .working_directory()
+        .and_then(|cwd| pi_rs_workbench::resolve_session_workspace(cwd).ok())
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .is_some_and(|cwd| cwd == workspace)
+}
+
 pub(super) fn latest_session(
     example: &std::path::Path,
     workspace: &std::path::Path,
@@ -123,12 +132,7 @@ pub(super) fn latest_session(
         })
         .filter(|entry| {
             Session::snapshot(entry.path()).is_ok_and(|session| {
-                session.host_binding().is_none()
-                    && session.working_directory().is_some_and(|cwd| {
-                        std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace)
-                    })
+                session.host_binding().is_none() && session_workspace_matches(&session, &workspace)
             })
         })
         .filter_map(|entry| {
@@ -699,6 +703,7 @@ struct RegularLayout {
     hide_thinking: bool,
     output: TranscriptOptions<'static>,
     code_block_indent: String,
+    link_cwd: PathBuf,
 }
 
 struct RegularOverlay {
@@ -735,6 +740,7 @@ impl RegularState {
 }
 
 enum LocalEditor {
+    LlamaHubInput { search: bool },
     Setting(String),
     BranchSummary(u64),
     ProviderKey(super::Provider),
@@ -1712,6 +1718,7 @@ struct View {
     session_name: Option<String>,
     resources: super::resources::Resources,
     model_list: Option<ModelDiscovery>,
+    llama: llama::Manager,
     remote_task: Option<RemoteTask>,
     pending_share: Option<PendingShare>,
     available_models: Vec<String>,
@@ -1761,6 +1768,7 @@ struct View {
     durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
+    durable_queue: durable::InputQueue,
 }
 fn append_indexed(
     items: &mut std::collections::BTreeMap<u64, String>,
@@ -5410,6 +5418,15 @@ render_call_id: None,
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             above.truncate(widget_space - below.len());
+            if !modal && !searching {
+                self.durable_queue.append(
+                    &mut above,
+                    theme,
+                    self.durable_queue.dequeue_binding(self, args, keys),
+                    width,
+                    widget_space - below.len(),
+                );
+            }
             (above, below)
         };
         let output = self.transcript_options(args, false);
@@ -5707,6 +5724,7 @@ render_call_id: None,
         TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, streaming)
         }
     }
@@ -5726,6 +5744,8 @@ render_call_id: None,
             hidden_thinking_label: None,
             code_block_indent: None,
             hyperlinks,
+            link_cwd: None,
+            show_link_urls: args.settings.show_link_urls(),
             notices: args.settings.notices(),
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
@@ -5882,6 +5902,7 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, false)
         };
         let (width, height) = terminal::size()?;
@@ -5902,6 +5923,7 @@ render_call_id: None,
 
     fn regular_overlay(
         &self,
+        args: &Cli,
         theme: &Theme,
         width: usize,
         dialog_height: usize,
@@ -5919,6 +5941,15 @@ render_call_id: None,
         let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
         let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
         widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        if self.picker.is_none() {
+            self.durable_queue.append(
+                &mut widgets,
+                theme,
+                self.durable_queue.dequeue_binding(self, args, keys),
+                width,
+                dialog_height.saturating_sub(1),
+            );
+        }
         let keep = dialog_height - widgets.len();
         let (rows, cursor) = if let Some(picker) = &self.picker {
             let picker_height = if minimum_rows > 0 {
@@ -5969,6 +6000,7 @@ render_call_id: None,
             hide_thinking: self.hide_thinking,
             output: base_output,
             code_block_indent: args.settings.code_block_indent().to_owned(),
+            link_cwd: args.workspace.clone(),
         };
         // An image setting can change without affecting any rows in the
         // restored transcript. Keep scrollback in that case.
@@ -6015,6 +6047,7 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..base_output
         };
         let render_entry = |entry: &Entry| {
@@ -6050,7 +6083,7 @@ render_call_id: None,
             widgets,
             rows: overlay,
             cursor: modal_cursor,
-        } = self.regular_overlay(theme, width, dialog_height, height, keys);
+        } = self.regular_overlay(args, theme, width, dialog_height, height, keys);
         let keep = dialog_height - widgets.len();
         let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
@@ -6320,7 +6353,7 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
     outcome.tool_content()
 }
 
-const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
+const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
 fn slash(
@@ -6632,6 +6665,7 @@ fn slash(
                 }
             }
         }
+        "/llama" => view.llama.open(args, &mut view.picker),
         "/scoped-models" => {
             view.reload_model_profiles(args)?;
             if let Some(warning) = args.model_profiles.warning() {
@@ -7017,9 +7051,7 @@ fn slash(
                             .collect::<Vec<_>>()
                             .join(" ");
                         let cwd = session.working_directory().unwrap_or_default();
-                        let local = std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace);
+                        let local = session_workspace_matches(&session, &workspace);
                         let mut document = super::ui::session_search::Document::from_session(
                             &session,
                             cwd.into(),
@@ -7835,6 +7867,7 @@ pub(super) async fn run(
                 }
             }
         }
+        dirty |= view.llama.poll(&mut view.picker);
         if (view.picker.is_none()
             || view
                 .picker
@@ -8968,6 +9001,9 @@ pub(super) async fn run(
                     match dialog.input(key, &keys) {
                         Some(pi_rs::UiResponse::Text(text)) => {
                             let result = match &mut editor {
+                                LocalEditor::LlamaHubInput { search } => {
+                                    view.llama.submit_input(&args, &mut view.picker, &text, *search)
+                                }
                                 LocalEditor::Setting(name) => serde_json::from_str(&text)
                                     .map_err(Error::from)
                                     .and_then(|value| {
@@ -9138,6 +9174,9 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Cancel => {
+                            if llama::cancel(&mut view, &picker) {
+                                continue;
+                            }
                             if picker.title == BUG_REPORT_PICKER_TITLE {
                                 view.append("Bug report cancelled");
                                 continue;
@@ -9272,6 +9311,36 @@ pub(super) async fn run(
                         }
                         Input::Select(selection) => {
                             view.tree_confirmation = None;
+                            match selection {
+                                Selection::LlamaDownloadInput | Selection::LlamaSearch => {
+                                    view.picker = Some(picker);
+                                    llama::edit(
+                                        &mut view,
+                                        matches!(selection, Selection::LlamaSearch),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                Selection::LlamaSearchResult(id) => {
+                                    view.picker = Some(picker);
+                                    llama::edit(&mut view, false, Some(id));
+                                    continue;
+                                }
+                                Selection::LlamaStopDownload => {
+                                    view.llama.confirm_stop(&mut view.picker, picker);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            if let Selection::LlamaStatus {
+                                id,
+                                action: Some(action),
+                                ..
+                            } = selection
+                            {
+                                view.llama.confirm(&mut view.picker, picker, action, id);
+                                continue;
+                            }
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
                             let submits_command = if picker.is_extension_completion() {
@@ -9886,7 +9955,7 @@ pub(super) async fn run(
                             || (input.starts_with('/')
                                 && matches!(
                                     input.split_whitespace().next(),
-                                    Some("/model" | "/thinking")
+                                    Some("/model" | "/thinking" | "/llama")
                                 )
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
@@ -11684,6 +11753,15 @@ fn settings_wheel_lines(value: &Value) -> Option<u64> {
         .map(|value| value.clamp(1.0, 100.0).floor() as u64)
 }
 
+fn project_sets_show_link_urls(args: &Cli) -> bool {
+    args.trusted
+        && args
+            .settings
+            .stored_layer(&args.workspace.join(".pi"))
+            .and_then(|layer| layer["markdown"]["showLinkUrls"].as_bool())
+            .is_some()
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -11929,6 +12007,21 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         },
         Item {
             label: format!(
+                "Show link URLs · {}{}",
+                args.settings.show_link_urls(),
+                if project_sets_show_link_urls(args) {
+                    " (project)"
+                } else {
+                    ""
+                },
+            ),
+            selection: Selection::Setting(
+                "markdown.showLinkUrls".into(),
+                json!(!args.settings.show_link_urls()),
+            ),
+        },
+        Item {
+            label: format!(
                 "Collapse changelog · {}",
                 args.settings.boolean("collapseChangelog").unwrap_or(false)
             ),
@@ -12170,6 +12263,27 @@ fn select(
             }
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
+        Selection::LlamaStatus {
+            id, status, source, ..
+        } => {
+            let mut description = format!("{id} · {status}");
+            if let Some(source) = source {
+                description.push_str(" · ");
+                description.push_str(&source);
+            }
+            view.append(&description);
+        }
+        Selection::RefreshLlamaStatus => view.llama.start(args, &mut view.picker, None),
+        Selection::ConfirmLlamaChange { action, id } => {
+            view.llama.start(args, &mut view.picker, Some((action, id)));
+        }
+        Selection::CancelLlamaChange => view.llama.back(&mut view.picker),
+        Selection::ConfirmLlamaDownload(id) => view.llama.download(args, &mut view.picker, id),
+        Selection::ConfirmLlamaStopDownload => view.llama.stop_download(&mut view.picker),
+        Selection::LlamaDownloadInput
+        | Selection::LlamaSearch
+        | Selection::LlamaSearchResult(_)
+        | Selection::LlamaStopDownload => {}
         Selection::RenameSession(path, name) => {
             let path = args.canonical_resume_path(path);
             let mut session = open_picker_session(args, &path)?;
@@ -12459,6 +12573,11 @@ fn select(
                 args.settings
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
+                if member == "showLinkUrls" && project_sets_show_link_urls(args) {
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
+                }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("warnings.") {
@@ -12767,13 +12886,7 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
     } else if let Some(cwd) = session.working_directory() {
-        let path = PathBuf::from(cwd);
-        if !path.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
-        args.workspace = path;
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     }
     let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
@@ -13344,6 +13457,7 @@ fn builtin_candidates(
             ("/resume", "Resume another session"),
             ("/reload", "Reload keybindings, resources, and extensions"),
             ("/quit", "Exit pi-rs"),
+            ("/llama", "Manage llama.cpp router models"),
             ("/help", "Show common commands and controls"),
             ("/checkout", "Switch to a session entry"),
             ("/extensions", "List loaded extensions"),
@@ -18789,7 +18903,9 @@ exit {exit}
     #[test]
     fn regular_resume_picker_reserves_rows_before_widgets() {
         use super::*;
+        use clap::Parser;
 
+        let args = Cli::parse_from(["pi"]);
         let theme = Theme::system();
         let keys = Keys::default();
         let directory = tempfile::tempdir().unwrap();
@@ -18842,7 +18958,7 @@ exit {exit}
                 widgets,
                 mut rows,
                 cursor,
-            } = view.regular_overlay(&theme, 16, height, 7, &keys);
+            } = view.regular_overlay(&args, &theme, 16, height, 7, &keys);
             assert_eq!(widgets.len(), height - 2);
             assert_eq!(rows.len(), 2);
             assert_eq!(cursor, Some((0, 3)));
@@ -18874,7 +18990,7 @@ exit {exit}
             widgets,
             rows,
             cursor,
-        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
         assert_eq!(widgets.len(), 1);
         assert!(cursor.is_none());
         assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
@@ -18896,7 +19012,7 @@ exit {exit}
             widgets,
             rows,
             cursor,
-        } = view.regular_overlay(&theme, 16, 3, 7, &keys);
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
         assert_eq!(widgets.len(), 1);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].spans[0].text, "Rename session");

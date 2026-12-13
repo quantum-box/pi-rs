@@ -150,6 +150,11 @@ enum Request {
         command: String,
         arguments: String,
     },
+    ActiveInputCommand {
+        content: String,
+        fallback: Option<pi_rs::QueuedMessage>,
+        id: Option<serde_json::Value>,
+    },
     Compact {
         summary: Option<String>,
         keep_turns: usize,
@@ -308,6 +313,7 @@ struct ReaderControls {
     resources_ready: tokio::sync::watch::Receiver<bool>,
     share_ready: tokio::sync::watch::Receiver<bool>,
     registry: pi_rs::Registry,
+    render_registry: Arc<Mutex<pi_rs::Registry>>,
     lifecycle_timeout: std::time::Duration,
     rpc_selection_hooks: Option<RpcSelectionHooks>,
     rpc_phase: Option<Arc<super::process::RpcPhase>>,
@@ -356,6 +362,8 @@ impl LiveModelRun {
 struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
+    operation_generation: u64,
+    agent_active: bool,
     queued: usize,
     pending_cancel: bool,
     pending_rpc_cancels: std::collections::HashSet<u64>,
@@ -1130,6 +1138,7 @@ async fn run_worker(
     )?));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
+    let render_registry = Arc::new(Mutex::new(runtime.registry.clone()));
     let (resources_ready, ready_receiver) = tokio::sync::watch::channel(!discover_resources);
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
@@ -1152,6 +1161,7 @@ async fn run_worker(
             resources_ready: ready_receiver,
             share_ready: share_receiver,
             registry: runtime.registry.clone(),
+            render_registry: render_registry.clone(),
             lifecycle_timeout: args.tool_timeout(),
             rpc_selection_hooks: rpc_selection_hooks.cloned(),
             rpc_phase: rpc_phase.clone(),
@@ -1208,6 +1218,7 @@ async fn run_worker(
             },
         )
         .await?;
+    *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
     let refreshed = {
         let mut snapshot = snapshot.lock().expect("session snapshot");
         let entries = snapshot.refresh(&session);
@@ -1281,6 +1292,11 @@ async fn run_worker(
                             let mut starts_run = false;
                             for input in std::iter::once(input).chain(pending) {
                                 match input {
+                                    AgentInput::EnqueueAndContinue { message, reply } => {
+                                        let result = AgentInput::from(message).apply(&mut session, &mut observer);
+                                        starts_run |= result.is_ok();
+                                        replies.push((reply, result));
+                                    }
                                     AgentInput::Enqueue { message, reply } => {
                                         let result = AgentInput::from(message).apply(&mut session, &mut observer);
                                         replies.push((reply, result));
@@ -1502,6 +1518,7 @@ async fn run_worker(
             model_reports_thinking = reported_thinking;
             refresh_snapshot(&snapshot, &args.open_session()?);
             if switched {
+                runtime.registry.clear_dynamic_tools();
                 ui.refresh_themes(&base_theme_paths);
                 notify_session_lifecycle(
                     &args,
@@ -1523,6 +1540,7 @@ async fn run_worker(
                         pi_rs::ResourceDiscoveryReason::Startup,
                     )
                     .await?;
+                *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
                 refresh_snapshot(&snapshot, &session);
                 pending_discovery_trigger = pending_worker_run(&session);
                 drop(session);
@@ -1600,6 +1618,8 @@ async fn run_worker(
         let (live_model, rpc_operation) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
+            state.operation_generation = state.operation_generation.wrapping_add(1);
+            state.agent_active = false;
             let reserved = request.rpc_operation();
             state.rpc_operation = rpc_phase.as_ref().map(|phase| {
                 if let Some(operation) = reserved {
@@ -1655,6 +1675,10 @@ async fn run_worker(
             matches!(&request, Request::Prompt { .. }),
             cache.clone(),
         );
+        let extension_input_enabled = matches!(
+            &request,
+            Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
+        );
         let operation = async {
             if !rpc_agent
                 && matches!(
@@ -1704,6 +1728,7 @@ async fn run_worker(
                 snapshot.lock().expect("session snapshot").share_base =
                     Some(Arc::new(runtime.share_base()));
             }
+            *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -1776,46 +1801,47 @@ async fn run_worker(
                     {
                         return Ok(());
                     }
-                    let command = if let Some(input) = content.as_deref() {
-                        if rpc {
-                            match agent.try_extension_command_rpc(session, input, &mut observer) {
-                                Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
-                                    let name = input
-                                        .split_once(char::is_whitespace)
-                                        .map_or(input, |(name, _)| name)
-                                        .strip_prefix('/')
-                                        .unwrap_or(input);
-                                    output(
-                                        json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}),
-                                    );
+                    use pi_rs::ExtensionCommandSubmission as Submission;
+                    let mut extension_input = false;
+                    if let Some(input) = content.as_deref() {
+                        match agent.try_extension_command_with_submission(session, input, rpc, &mut observer) {
+                            Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
+                                let name = input.split_whitespace().next().unwrap_or(input).trim_start_matches('/');
+                                output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}));
+                                return Ok(());
+                            }
+                            Err(pi_rs::CommandDispatchError::Other(error)) => return Err(error),
+                            Ok(Some(submission)) => {
+                                let starts_run = match submission {
+                                    Submission::Handled => false,
+                                    Submission::TriggerCustomMessage => {
+                                        content = None;
+                                        images.clear();
+                                        true
+                                    }
+                                    Submission::UserMessage(input) => {
+                                        if let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
+                                            content = Some(input.text);
+                                            images = input.images;
+                                            extension_input = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                };
+                                if let Some(id) = prompt_response.take() {
+                                    control_response("prompt", id, Ok(json!({"disposition":"handled"})));
+                                }
+                                if !starts_run {
                                     return Ok(());
                                 }
-                                Err(pi_rs::CommandDispatchError::Other(error)) => {
-                                    return Err(error);
-                                }
-                                Ok(result) => result,
                             }
-                        } else {
-                            agent.try_extension_command_with_trigger(
-                                session,
-                                input,
-                                &mut observer,
-                            )?
+                            Ok(None) => {}
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(trigger) = command {
-                        if !trigger {
-                            return Ok(());
-                        }
-                        if let Some(id) = prompt_response.take() {
-                            control_response("prompt", id, Ok(json!({"disposition":"handled"})));
-                        }
-                        content = None;
-                        images.clear();
                     }
-                    if runtime.registry.has_input_hooks()
+                    if !extension_input
+                        && runtime.registry.has_input_hooks()
                         && (content.is_some() || !images.is_empty())
                     {
                         let event = pi_rs::InputEvent {
@@ -1842,6 +1868,7 @@ async fn run_worker(
                     }
                     let mut content = content
                         .map(|input| {
+                            if extension_input { return Ok(input); }
                             let expanded = runtime.resources.expand(&input);
                             if require_command && expanded.is_none() {
                                 return Err(Error::Config("Unknown command. Use /help.".into()));
@@ -1915,13 +1942,11 @@ async fn run_worker(
                     command,
                     arguments,
                 } => {
-                    if agent.extension_command_with_trigger(
-                        session,
-                        &extension_id,
-                        &command,
-                        &arguments,
-                        &mut observer,
-                    )? {
+                    use pi_rs::ExtensionCommandSubmission as Submission;
+                    let submission = agent.extension_command_with_submission(
+                        session, &extension_id, &command, &arguments, &mut observer,
+                    )?;
+                    if !matches!(submission, Submission::Handled) {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
@@ -1930,11 +1955,26 @@ async fn run_worker(
                                 runtime.refresh_mcp(&args).await
                             } => result?,
                         }
+                        *render_registry.lock().expect("tool renderer registry") =
+                            runtime.registry.clone();
                         let agent = runtime.agent(&args, session);
+                        let run_id = Uuid::new_v4();
+                        let mut text = None;
+                        if let Submission::UserMessage(input) = submission {
+                            let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
+                                return Ok(());
+                            };
+                            if input.images.is_empty() {
+                                text = Some(input.text);
+                            } else {
+                                agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
+                                observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
+                            }
+                        }
                         let answer = Box::pin(agent.run_correlated_with_events(
                             session,
-                            Uuid::new_v4(),
-                            None,
+                            run_id,
+                            text,
                             &mut queued,
                             &cancel,
                             &mut |event| match event {
@@ -2113,8 +2153,10 @@ async fn run_worker(
             Ok::<(), Error>(())
         };
         let operation_phase = rpc_phase.clone();
+        let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
+                operation_control.lock().expect("worker control").agent_active = extension_input_enabled && active;
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
                     phase.set_phase(operation, if active { 1 } else { 2 });
                 }
@@ -2149,6 +2191,7 @@ async fn run_worker(
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.agent_active = false;
             state.rpc_operation = None;
             if compact_response.is_none()
                 && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
@@ -2679,6 +2722,7 @@ fn read_requests(
         resources_ready,
         share_ready,
         registry,
+        render_registry,
         lifecycle_timeout,
         rpc_selection_hooks,
         rpc_phase,
@@ -2691,11 +2735,12 @@ fn read_requests(
     let runtime = tokio::runtime::Handle::current();
     let message_renderers = registry.custom_message_renderers();
     let entry_renderers = registry.custom_entry_renderers();
-    let tool_renderers = registry.tool_renderers();
     let tool_cwd = shell.cwd.clone();
     let markdown_transformers = registry.markdown_transformers();
     let prepare_in_background =
-        registry.has_input_hooks() || registry.has_resource_discovery_hooks();
+        registry.has_input_hooks()
+            || registry.has_resource_discovery_hooks()
+            || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
         commands: commands.clone(),
         inputs,
@@ -2786,7 +2831,10 @@ fn read_requests(
                             .expect("session snapshot")
                             .tool_render_records(records);
                         let cwd = tool_cwd.clone();
-                        let renderers = tool_renderers.clone();
+                        let renderers = render_registry
+                            .lock()
+                            .expect("tool renderer registry")
+                            .tool_renderers();
                         runtime.spawn(async move {
                             let missing = records.started.is_some() && source[1].is_none()
                                 || records.result.is_some() && source[2].is_none();
@@ -2826,7 +2874,10 @@ fn read_requests(
                         options.apply(&mut context);
                         runtime.spawn(render_tool_response(
                             id,
-                            tool_renderers.clone(),
+                            render_registry
+                                .lock()
+                                .expect("tool renderer registry")
+                                .tool_renderers(),
                             Some(context),
                             slot,
                         ));
@@ -3180,6 +3231,7 @@ fn read_requests(
                 request @ (Request::Steer { .. }
                 | Request::Followup { .. }
                 | Request::QueueInput { .. }
+                | Request::ActiveInputCommand { .. }
                 | Request::ClearQueue { .. }
                 | Request::SetSessionName { .. }
                 | Request::SetSessionLabel { .. }
