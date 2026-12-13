@@ -1119,9 +1119,10 @@ summary lets the active prompt proceed within its remaining limits. Aborting
 overflow recovery ends that recovery attempt. If the provider already produced
 a successful answer, the answer stays available. If an observer cancels after
 the summary model reports an error or a truncated answer, the SDK records
-the skipped recovery and
-returns that answer once usage settlement succeeds. Journal, settlement and
-hard budget errors still propagate. Branch summaries use separate cancellation.
+the skipped recovery and returns that answer once usage settlement succeeds.
+A failed retention checkpoint reports the original journal error, even if the
+host requests cancellation during the write. Settlement failures and hard
+budget errors still propagate. Branch summaries use separate cancellation.
 [Pi compaction cancellation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L3157-L3170)
 
 The native SDK exposes live manual, threshold, and overflow compaction on
