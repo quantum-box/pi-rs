@@ -904,6 +904,12 @@ pub enum DurableWait {
     /// Wait for a child result or for the original deadline saved at Code Mode
     /// startup. A timeout completes the tool without another VM invocation.
     CodeMode(Vec<AsyncTaskCall>),
+    /// Resume for a child or a change to the registry catalog the script used.
+    CodeModeRegistry {
+        calls: Vec<AsyncTaskCall>,
+        observed: uuid::Uuid,
+        until_millis: i64,
+    },
     /// Park a replay-safe tool until a registry publication, a scheduler reopen,
     /// or the persisted absolute Unix millisecond deadline.
     RegistryChange {
@@ -1087,6 +1093,11 @@ pub trait DurableTaskHost: Send + Sync {
         Err("immediate checkpointable child admission is unavailable".into())
     }
 
+    #[doc(hidden)]
+    fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, String> {
+        Ok(Vec::new())
+    }
+
     fn supports_code_mode_start(&self) -> bool {
         false
     }
@@ -1113,6 +1124,15 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String>;
+
+    #[doc(hidden)]
+    async fn code_mode_child_result(
+        &self,
+        _call_key: &str,
+        child: &AsyncTaskCall,
+    ) -> Result<Option<AsyncTaskResult>, String> {
+        self.child_result(child).await
+    }
 
     /// Read which committed direct children have settled in one snapshot.
     /// Supply calls in call-ID order to break ties within one commit. Read
@@ -1323,6 +1343,7 @@ struct CheckpointableToolHost {
     has_foreground_subagent: bool,
     code_mode_start: bool,
     code_mode_rounds: bool,
+    code_mode_namespaces: Vec<pi_rs_core::CodeModeNamespace>,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1380,6 +1401,10 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
 
     fn supports_code_mode_rounds(&self) -> bool {
         self.code_mode_rounds
+    }
+
+    fn code_mode_namespaces(&self) -> &[pi_rs_core::CodeModeNamespace] {
+        &self.code_mode_namespaces
     }
 
     async fn advance_code_mode(
@@ -1535,13 +1560,13 @@ impl DurableAsyncTool for CheckpointableTool {
 
 struct OrdinaryResult {
     reply: pi_rs_core::ToolReply,
-    park: Option<Vec<AsyncTaskCall>>,
+    park: Option<DurableWait>,
 }
 
-fn code_mode_park(calls: Vec<AsyncTaskCall>) -> DurableToolStep {
+fn code_mode_park(wait: DurableWait) -> DurableToolStep {
     DurableToolStep::Park {
         checkpoint: serde_json::json!({"codeMode": 1}),
-        wait: DurableWait::CodeMode(calls),
+        wait,
     }
 }
 
@@ -1575,6 +1600,11 @@ impl CheckpointableTool {
         let code_mode_start = host.supports_code_mode_start();
         let code_mode_rounds =
             code_mode_start && self.child_timeout.is_some() && !has_foreground_subagent;
+        let code_mode_namespaces = if code_mode_rounds {
+            host.code_mode_namespaces()?
+        } else {
+            Vec::new()
+        };
         let mut script_start = None;
         let mut dispatch = None;
         let mut park = None;
@@ -1586,6 +1616,7 @@ impl CheckpointableTool {
             has_foreground_subagent,
             code_mode_start,
             code_mode_rounds,
+            code_mode_namespaces,
             next_call: std::sync::atomic::AtomicUsize::new(0),
         });
         let invocation = async {
@@ -3235,6 +3266,7 @@ mod tests {
             has_foreground_subagent: false,
             code_mode_start: false,
             code_mode_rounds: false,
+            code_mode_namespaces: Vec::new(),
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();

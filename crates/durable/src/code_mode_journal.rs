@@ -2,7 +2,10 @@
 use crate::{async_task_tool::AsyncTaskCall, document::TaskDocument};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::NonZeroU32,
+};
 
 pub(crate) const KEY: &str = "delivery";
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
@@ -33,6 +36,20 @@ pub(crate) fn validate_start(start: &pi_rs_core::CodeModeStart) -> Result<(), St
     {
         return Err("invalid Code Mode startup snapshot".into());
     }
+    let mut namespaces = HashSet::new();
+    for namespace in &start.namespaces {
+        let prefix = format!("{}__", namespace.name);
+        let mut members = HashSet::new();
+        if namespace.name.is_empty()
+            || !namespaces.insert(&namespace.name)
+            || namespace.tools.iter().any(|tool| {
+                tool.name.strip_prefix(&prefix).is_none_or(str::is_empty)
+                    || !members.insert(&tool.name)
+            })
+        {
+            return Err("invalid Code Mode namespace snapshot".into());
+        }
+    }
     start.deadline_millis()?;
     if serde_json::to_vec(start)
         .map_err(|error| error.to_string())?
@@ -60,6 +77,8 @@ pub struct CodeModeJournal {
     entries: Vec<CodeModeJournalEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     call_fingerprints: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    namespace_deadlines: BTreeMap<u32, i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,6 +101,9 @@ pub struct CodeModeDelivery {
 pub enum CodeModeDeliveryResult {
     /// Keep the owned child handle and reread its authenticated outcome.
     Tool(AsyncTaskCall),
+    /// No task was admitted for an unavailable namespace member. The script
+    /// still observes a recorded result at this delivery position.
+    NamespaceUnavailable(String),
     /// Globals lack child tasks, so retain their exact call and result.
     Global {
         name: String,
@@ -105,6 +127,7 @@ pub struct CodeModeJournalBatch {
     pub deliveries: Vec<CodeModeDelivery>,
     /// Identities of newly acknowledged calls, starting after the saved prefix.
     pub call_fingerprints: Vec<String>,
+    pub namespace_deadlines: Vec<(u32, i64)>,
 }
 
 impl CodeModeJournal {
@@ -131,6 +154,10 @@ impl CodeModeJournal {
 
     pub(crate) fn call_fingerprints(&self) -> &[String] {
         &self.call_fingerprints
+    }
+
+    pub(crate) fn namespace_deadline(&self, id: u32) -> Option<i64> {
+        self.namespace_deadlines.get(&id).copied()
     }
 
     pub(crate) fn updated(&self, batch: &CodeModeJournalBatch) -> Result<Self, String> {
@@ -175,6 +202,20 @@ impl CodeModeJournal {
                 || (self.call_fingerprints.is_empty() && self.authorized_through() != 0))
         {
             return Err("Code Mode acknowledged calls without matching identities".into());
+        }
+
+        for &(id, deadline) in &batch.namespace_deadlines {
+            if id == 0
+                || id > issued
+                || deadline < 0
+                || next
+                    .namespace_deadlines
+                    .get(&id)
+                    .is_some_and(|old| *old != deadline)
+            {
+                return Err("invalid or changed Code Mode namespace deadline".into());
+            }
+            next.namespace_deadlines.insert(id, deadline);
         }
 
         let mut seen = HashSet::new();
@@ -310,6 +351,7 @@ mod tests {
                 timeout_millis: Some(150),
                 max_output_tokens: 100,
                 tools: vec![],
+                namespaces: Vec::new(),
                 output_schemas: Default::default(),
                 store: json!({"initial":"store"}),
             };
@@ -504,6 +546,7 @@ mod tests {
                 timeout_millis: Some(self.timeout_millis),
                 max_output_tokens: 100,
                 tools: vec![],
+                namespaces: Vec::new(),
                 output_schemas: Default::default(),
                 store: json!({}),
             })
@@ -705,6 +748,7 @@ mod tests {
                 timeout_millis: None,
                 max_output_tokens: 100,
                 tools: host.tools(),
+                namespaces: Vec::new(),
                 output_schemas: Default::default(),
                 store: json!({}),
             })
@@ -941,6 +985,284 @@ mod tests {
         }
     }
 
+    struct NamespaceRoundTool;
+
+    #[async_trait::async_trait]
+    impl Tool for NamespaceRoundTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "namespace_vm".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the fixture uses the ordinary checkpointable host")
+        }
+
+        async fn invoke_with_host(
+            &self,
+            input: Value,
+            _: ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            host: Arc<dyn pi_rs_core::ToolHost>,
+        ) -> Outcome {
+            use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound};
+            let start = host
+                .code_mode_start(pi_rs_core::CodeModeStart {
+                    fingerprint: "namespace-round".into(),
+                    started_at_millis: input["started"].as_i64().unwrap(),
+                    random_seed: 1,
+                    timeout_millis: input["timeout"].as_u64(),
+                    max_output_tokens: 100,
+                    tools: host.tools(),
+                    namespaces: host.code_mode_namespaces().to_vec(),
+                    output_schemas: Default::default(),
+                    store: json!({}),
+                })
+                .await
+                .unwrap();
+            assert!(
+                start
+                    .namespaces
+                    .iter()
+                    .any(|ns| ns.name == "mcp__files" && ns.pending)
+            );
+            let mut calls = vec![CodeModeCall {
+                name: "mcp__files__search_files".into(),
+                arguments: json!({}),
+            }];
+            if input["mixed"] == true {
+                calls.push(CodeModeCall {
+                    name: "fast_child".into(),
+                    arguments: json!({}),
+                });
+            }
+            let issued = calls.len();
+            let mut received = Vec::new();
+            loop {
+                let next = host
+                    .advance_code_mode(CodeModeRound {
+                        delivered: received.len(),
+                        calls: std::mem::take(&mut calls),
+                        finished: received.len() == issued,
+                    })
+                    .await;
+                match next {
+                    Ok(CodeModeNext::Running) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                    }
+                    Ok(CodeModeNext::Deliver { id, outcome, .. }) => received.push((id, outcome)),
+                    Ok(CodeModeNext::Parked) => return Outcome::Skipped("VM has stopped".into()),
+                    Ok(CodeModeNext::Finished) => {
+                        return Outcome::Structured {
+                            data: serde_json::to_value(received).unwrap(),
+                            attachments: vec![],
+                        };
+                    }
+                    Err(error) => return Outcome::Failed(error),
+                }
+            }
+        }
+    }
+
+    struct PublishedNamespaceTool;
+
+    #[async_trait::async_trait]
+    impl Tool for PublishedNamespaceTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "mcp__files__Search-Files".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("published tool".into())
+        }
+    }
+
+    #[test]
+    fn code_mode_waits_for_children_and_namespace_publication_or_expiry_after_reopen() {
+        use crate::{async_task_tool::checkpointable_tool, task::WaitFor, task_store::TaskStore};
+
+        fn drive(scheduler: &mut Scheduler, now: i64) {
+            for _ in 0..32 {
+                if !scheduler.tick(now).unwrap() {
+                    return;
+                }
+            }
+            panic!("namespace fixture did not reach a durable boundary");
+        }
+
+        // Each covers a different reason to wake the combined wait: a child,
+        // a registry update, expiry of the lookup, or the full script timeout.
+        for (mixed, publish, timeout) in [
+            (true, true, None),
+            (false, false, Some(120_000)),
+            (false, false, Some(10_000)),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("tasks.sqlite");
+            let mut host = StandaloneNoHooksHost::open(
+                &path,
+                Registry::default(),
+                UnhookedAuthorization::standalone_only(),
+            )
+            .unwrap();
+            let leaf = host
+                .register_replay_safe_durable_tool(
+                    Arc::new(DeadlineFixture {
+                        name: "fast_child",
+                        child: None,
+                        timeout_millis: 100,
+                        invocations: Default::default(),
+                    }),
+                    "namespace-vm-fast-child",
+                    1,
+                    vec![],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let late = host
+                .register_replay_safe_durable_tool(
+                    checkpointable_leaf(Arc::new(PublishedNamespaceTool)),
+                    "namespace-vm-publication",
+                    1,
+                    vec![],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let parent = host
+                .register_replay_safe_durable_tool(
+                    checkpointable_tool(
+                        Arc::new(NamespaceRoundTool),
+                        std::time::Duration::from_secs(2),
+                    ),
+                    "namespace-vm-parent",
+                    1,
+                    vec![leaf],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let mut registry = host.registry_snapshot();
+            registry
+                .set_child_namespace(&parent, "mcp__files", true, vec![])
+                .unwrap();
+            host.replace_registry(registry.clone()).unwrap();
+            let started = crate::runtime::wall_time_millis();
+            let root = host
+                .start_replay_safe_root(
+                    &parent,
+                    json!({"started":started,"timeout":timeout,"mixed":mixed}),
+                    4,
+                )
+                .unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+            drive(&mut scheduler, 0);
+            let task = scheduler.get(root).unwrap().unwrap();
+            let TaskState::Waiting(WaitFor::TasksAnyOrRegistry {
+                children,
+                registry_until_millis,
+                until_millis,
+                ..
+            }) = task.state()
+            else {
+                panic!("expected a combined wait: {:?}", task.state());
+            };
+            let registry_deadline = *registry_until_millis;
+            assert_eq!(children.len(), usize::from(mixed));
+            assert_eq!(*until_millis, timeout.map(|ms| started + ms));
+            if mixed {
+                drive(&mut scheduler, 100);
+                let parked = scheduler.get(root).unwrap().unwrap();
+                assert!(
+                    matches!(parked.state(), TaskState::Waiting(WaitFor::TasksAnyOrRegistry { children, registry_until_millis, .. })
+                    if children.is_empty() && *registry_until_millis == registry_deadline)
+                );
+                let owner = scheduler.owner();
+                let doc = Documents::new(owner.store())
+                    .get(&definition().address(root, KEY))
+                    .unwrap()
+                    .unwrap();
+                let journal = CodeModeJournal::deserialize(Value::Object(doc.value)).unwrap();
+                assert_eq!(journal.entries()[0].delivery.call_id, 2);
+            }
+
+            let registry_at_park = scheduler.registry_snapshot();
+            drop(scheduler);
+            let mut scheduler = Scheduler::open(&path, registry_at_park).unwrap();
+            drive(&mut scheduler, 100);
+            assert!(
+                matches!(scheduler.get(root).unwrap().unwrap().state(), TaskState::Waiting(WaitFor::TasksAnyOrRegistry { registry_until_millis, .. })
+                if *registry_until_millis == registry_deadline)
+            );
+            if publish {
+                registry
+                    .set_child_namespace(&parent, "mcp__files", false, vec![late])
+                    .unwrap();
+                scheduler.replace_registry(registry).unwrap();
+                drive(&mut scheduler, 100);
+            } else {
+                let owner = scheduler.owner();
+                let tasks = TaskStore::new(owner.store());
+                let saved = tasks.load(root).unwrap().unwrap();
+                let expiry = (started + timeout.unwrap()).min(registry_deadline);
+                tasks.poll_wait(&saved, expiry).unwrap();
+                let woken = tasks.load(root).unwrap().unwrap();
+                assert_eq!(
+                    woken.task.child_wait_timed_out(),
+                    expiry < registry_deadline
+                );
+                if expiry == registry_deadline {
+                    assert_eq!(
+                        woken.task.registry_wake(),
+                        Some(crate::task::RegistryWake::Deadline)
+                    );
+                }
+                // Wall clock backing the resolver is still before expiry.
+                // The previously committed wake must carry the chosen reason.
+                drive(&mut scheduler, 100);
+            }
+            let task = scheduler.get(root).unwrap().unwrap();
+            let TaskState::Succeeded(value) = task.state() else {
+                panic!("script did not settle: {:?}", task.state());
+            };
+            let result: Outcome = serde_json::from_value(value.clone()).unwrap();
+            if timeout == Some(10_000) {
+                assert_eq!(
+                    result,
+                    Outcome::Failed("Script timed out: Execution timed out after 10000 ms".into())
+                );
+            } else {
+                let Outcome::Structured { data, .. } = result else {
+                    panic!("{result:?}")
+                };
+                let values: Vec<(u32, Outcome)> = serde_json::from_value(data).unwrap();
+                if mixed {
+                    assert_eq!(
+                        values,
+                        vec![
+                            (
+                                2,
+                                Outcome::Failed(
+                                    "Script timed out: Execution timed out after 100 ms".into()
+                                )
+                            ),
+                            (1, Outcome::Succeeded("published tool".into())),
+                        ]
+                    );
+                } else {
+                    assert_eq!(values, vec![(1, Outcome::Failed(
+                        "Tool mcp__files__search_files is not available: mcp__files is still connecting after a minute".into(),
+                    ))]);
+                }
+            }
+        }
+    }
+
     struct StartupBridgeTool;
 
     #[async_trait::async_trait]
@@ -972,6 +1294,7 @@ mod tests {
                 timeout_millis: Some(25),
                 max_output_tokens: 100,
                 tools: host.tools(),
+                namespaces: Vec::new(),
                 output_schemas: Default::default(),
                 store: json!({}),
             };

@@ -1,6 +1,9 @@
-(() => {
+((pendingJson) => {
     const allowed = new Set(__catalog.map(tool => tool.name));
     const hasTool = allowed.has.bind(allowed);
+    const pendingPrefixes = JSON.parse(pendingJson).map(name => name + "__");
+    const matchesPending = pendingPrefixes.some.bind(pendingPrefixes);
+    const startsWith = Function.call.bind(String.prototype.startsWith);
     const pending = new Map();
     const get = pending.get.bind(pending);
     const set = pending.set.bind(pending);
@@ -13,7 +16,8 @@
     let issued = 0;
 
     const call = (name, argumentsJson) => {
-        if (!hasTool(name) || typeof argumentsJson !== "string")
+        if (typeof name !== "string" || typeof argumentsJson !== "string"
+            || (!hasTool(name) && !matchesPending(prefix => startsWith(name, prefix) && name.length > prefix.length)))
             return '{"ok":false,"error":"This tool or its arguments are not callable from a script"}';
         if (outstanding >= 256)
             return '{"ok":false,"error":"Code Mode has more than 256 outstanding calls"}';
@@ -38,4 +42,4 @@
             resolve(value);
         },
     };
-})();
+});

@@ -8765,9 +8765,39 @@ impl AdmissionHandle<'_> {
         self.admit_child(tool, ChildAdmission::Ordinary, key, input)
     }
 
+    pub(crate) fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, Error> {
+        let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;
+        let parent = definitions
+            .registry
+            .entries
+            .get(self.running.task.kind().ok_or(Error::Registration)?)
+            .filter(|entry| {
+                entry.cancellable_durable_async
+                    && entry.replay_safe
+                    && entry.version == self.running.task.definition_version()
+            })
+            .ok_or(Error::Registration)?;
+        let mut namespaces: Vec<_> = parent
+            .child_namespaces
+            .iter()
+            .map(|(name, namespace)| pi_rs_core::CodeModeNamespace {
+                name: name.clone(),
+                pending: namespace.pending,
+                tools: namespace
+                    .tools
+                    .iter()
+                    .map(|tool| tool.spec_ref().clone())
+                    .collect(),
+            })
+            .collect();
+        namespaces.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        Ok(namespaces)
+    }
+
     pub(crate) fn resolve_namespaced_child(
         &self,
         request: &crate::async_task_tool::NamespacedChildRequest,
+        observed_deadline: Option<i64>,
     ) -> Result<NamespacedToolResolution, Error> {
         const PENDING_WAIT_MILLIS: i64 = 60_000;
         if self.abort
@@ -8833,7 +8863,7 @@ impl AdmissionHandle<'_> {
 
         let unavailable = format!("Tool {} is not available", request.name);
         if namespace.pending {
-            let now = crate::runtime::wall_time_millis();
+            let now = crate::runtime::wall_time_millis().max(observed_deadline.unwrap_or_default());
             let until_millis = request
                 .until_millis
                 .unwrap_or_else(|| now.saturating_add(PENDING_WAIT_MILLIS));
@@ -9341,6 +9371,7 @@ impl DetachedInvocation {
                 WaitFor::Tasks(ids)
                 | WaitFor::TasksAny(ids)
                 | WaitFor::TasksAnyUntil { children: ids, .. }
+                | WaitFor::TasksAnyOrRegistry { children: ids, .. }
                 | WaitFor::TasksFailFast(ids),
             ) => parent.task.attempt_id().is_none() && ids.contains(&self.running.task.id()),
             _ => false,
@@ -10340,18 +10371,26 @@ impl WakeReader {
                     result.active = true;
                 }
                 TaskState::Waiting(wait) => {
-                    let deadline = match wait {
-                        WaitFor::DeadlineMillis(at)
-                        | WaitFor::RegistryChange {
-                            until_millis: at, ..
-                        }
-                        | WaitFor::TasksAnyUntil {
-                            until_millis: at, ..
-                        } => Some(*at),
-                        WaitFor::Sleep { until_millis, .. }
-                        | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
-                        _ => None,
-                    };
+                    let deadline =
+                        match wait {
+                            WaitFor::DeadlineMillis(at)
+                            | WaitFor::RegistryChange {
+                                until_millis: at, ..
+                            }
+                            | WaitFor::TasksAnyUntil {
+                                until_millis: at, ..
+                            } => Some(*at),
+                            WaitFor::TasksAnyOrRegistry {
+                                registry_until_millis,
+                                until_millis,
+                                ..
+                            } => Some(until_millis.map_or(*registry_until_millis, |at| {
+                                at.min(*registry_until_millis)
+                            })),
+                            WaitFor::Sleep { until_millis, .. }
+                            | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
+                            _ => None,
+                        };
                     let ready = ts.wait_ready(item, now_millis)?
                         || stale_hook_gate(task, &definitions.registry, generation);
                     if ready
@@ -17584,6 +17623,7 @@ impl Scheduler {
                     WaitFor::Tasks(ids)
                     | WaitFor::TasksAny(ids)
                     | WaitFor::TasksAnyUntil { children: ids, .. }
+                    | WaitFor::TasksAnyOrRegistry { children: ids, .. }
                     | WaitFor::TasksFailFast(ids),
                 ) = snapshot.task.state()
                 {
@@ -18531,6 +18571,10 @@ impl Scheduler {
                     children: ref waiting,
                     ..
                 }
+                | WaitFor::TasksAnyOrRegistry {
+                    children: ref waiting,
+                    ..
+                }
                 | WaitFor::TasksFailFast(ref waiting) = condition
                 {
                     wait_graph_fence = true;
@@ -18557,8 +18601,10 @@ impl Scheduler {
                                     deferred,
                                 );
                             };
-                            if matches!(condition, WaitFor::TasksFailFast(_))
-                                && child.task.owner() != &TaskOwner::Task(next.task.id())
+                            if matches!(
+                                condition,
+                                WaitFor::TasksFailFast(_) | WaitFor::TasksAnyOrRegistry { .. }
+                            ) && child.task.owner() != &TaskOwner::Task(next.task.id())
                             {
                                 return self.reject_invalid_wait(
                                     &running,
@@ -18664,6 +18710,7 @@ impl Scheduler {
                 WaitFor::Tasks(ids)
                 | WaitFor::TasksAny(ids)
                 | WaitFor::TasksAnyUntil { children: ids, .. }
+                | WaitFor::TasksAnyOrRegistry { children: ids, .. }
                 | WaitFor::TasksFailFast(ids),
             ) => ids.clone(),
             _ => Vec::new(),
@@ -20094,6 +20141,7 @@ pub(crate) fn validate_wait_graph(
                 WaitFor::Tasks(on)
                 | WaitFor::TasksAny(on)
                 | WaitFor::TasksAnyUntil { children: on, .. }
+                | WaitFor::TasksAnyOrRegistry { children: on, .. }
                 | WaitFor::TasksFailFast(on),
             ) = task.state()
         {

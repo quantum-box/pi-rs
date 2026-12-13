@@ -1247,7 +1247,12 @@ impl DurableTaskHost for Host<'_, '_> {
         self.check_immediate_child_key(&docs, &request.key)?;
         match self
             .admission
-            .resolve_namespaced_child(&request)
+            .resolve_namespaced_child(
+                &request,
+                self.task.registry_wait_deadline().filter(|_| {
+                    self.task.registry_wake() == Some(crate::task::RegistryWake::Deadline)
+                }),
+            )
             .map_err(|error| error.to_string())?
         {
             NamespacedToolResolution::Registered(tool) => {
@@ -1360,6 +1365,12 @@ impl DurableTaskHost for Host<'_, '_> {
         self.record_immediate_child(id)
     }
 
+    fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, String> {
+        self.admission
+            .code_mode_namespaces()
+            .map_err(|error| error.to_string())
+    }
+
     fn supports_code_mode_start(&self) -> bool {
         self.task.replay_safe()
     }
@@ -1406,6 +1417,35 @@ impl DurableTaskHost for Host<'_, '_> {
             .map_err(|error| error.to_string())?
             .cancel_children_on_completion = true;
         Ok(())
+    }
+
+    async fn code_mode_child_result(
+        &self,
+        call_key: &str,
+        child: &AsyncTaskCall,
+    ) -> Result<Option<AsyncTaskResult>, String> {
+        let identity = self
+            .docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .code_mode_child_identity(call_key, child.task_id())?;
+        if identity.is_checkpointable() {
+            return self.child_result(child).await;
+        }
+        let mut docs = self.docs.lock().map_err(|error| error.to_string())?;
+        Ok(match child.0.result(&self.task, &mut docs)? {
+            Some(NestedTaskResult::Succeeded(value)) => {
+                Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string()),
+                )))
+            }
+            Some(NestedTaskResult::Failed(reason)) => Some(AsyncTaskResult::Failed(reason)),
+            Some(NestedTaskResult::Cancelled) => Some(AsyncTaskResult::Cancelled),
+            None => None,
+        })
     }
 
     async fn code_mode_child_wait_snapshot(
@@ -1624,20 +1664,32 @@ impl Host<'_, '_> {
         )))
     }
 
-    fn code_mode_wait(&self, calls: &[AsyncTaskCall]) -> Result<WaitFor, String> {
+    fn code_mode_wait(
+        &self,
+        calls: &[AsyncTaskCall],
+        registry: Option<(uuid::Uuid, i64)>,
+    ) -> Result<WaitFor, String> {
         let start = self.admission.code_mode_start(self.cancellation, None)?;
-        if let Some(until_millis) = start.deadline_millis()? {
-            let children = if calls.is_empty() {
-                Vec::new()
-            } else {
-                self.validate_wait(calls)?
-            };
+        let deadline = start.deadline_millis()?;
+        let children = if calls.is_empty() && (registry.is_some() || deadline.is_some()) {
+            Vec::new()
+        } else {
+            self.validate_wait(calls)?
+        };
+        if let Some((observed, registry_until_millis)) = registry {
+            Ok(WaitFor::TasksAnyOrRegistry {
+                children,
+                observed,
+                registry_until_millis,
+                until_millis: deadline,
+            })
+        } else if let Some(until_millis) = deadline {
             Ok(WaitFor::TasksAnyUntil {
                 children,
                 until_millis,
             })
         } else {
-            Ok(WaitFor::TasksAny(self.validate_wait(calls)?))
+            Ok(WaitFor::TasksAny(children))
         }
     }
 
@@ -3977,7 +4029,12 @@ impl Handler for Executor {
                 let condition = match wait {
                     DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
                     DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
-                    DurableWait::CodeMode(calls) => host.code_mode_wait(calls)?,
+                    DurableWait::CodeMode(calls) => host.code_mode_wait(calls, None)?,
+                    DurableWait::CodeModeRegistry {
+                        calls,
+                        observed,
+                        until_millis,
+                    } => host.code_mode_wait(calls, Some((*observed, *until_millis)))?,
                     DurableWait::RegistryChange {
                         observed,
                         until_millis,

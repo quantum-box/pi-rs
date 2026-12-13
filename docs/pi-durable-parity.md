@@ -533,8 +533,8 @@ cancels unfinished owned children. Hosts with foreground conversation or native
 model-operation capabilities continue through their ordinary invocation path.
 A macOS standalone-host exercise killed the process after the first result was
 journalled, reopened the same SQLite store, and verified the result order and
-clock in QuickJS. Pending namespace admission and the production conversation
-entry point still need coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+clock in QuickJS. The production conversation entry point still needs
+coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
 cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
@@ -554,8 +554,17 @@ If a catalog is pending, the first lookup returns a one-minute deadline.
 Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
 attempt. The keyed child transaction records both the request spelling and
 the resolved definition, so later catalog changes do not redirect the call.
-Native Code Mode still needs to route namespace declarations through this
-catalog and resume its script from a durable call journal.
+Native Code Mode saves the authorized namespace catalog in its startup
+snapshot. A script can call a declared member by its flat name or through
+its namespace object. An undeclared member of a connecting namespace is
+resolved through that namespace's catalog when it publishes. The journal
+keeps the first lookup deadline even across another registry update or a
+process restart. The parent can wait on both registered children and the
+catalog in one durable wait. When the script's own deadline passes, it
+takes precedence over either wake. If the namespace closes with no matching
+tool, or is still connecting at the lookup deadline, the resulting script
+error is recorded before delivery. Readers need the new combined wait
+variant to open a database that has used this path.
 
 ### Parallel parked nested calls: compatibility boundary
 

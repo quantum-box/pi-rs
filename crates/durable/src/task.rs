@@ -45,6 +45,7 @@ impl Task {
             delivered_signal: None,
             typed_wake: None,
             registry_wake: None,
+            registry_wait_deadline_millis: None,
             ended_children: None,
             wake_children: None,
             child_wait_deadline_millis: None,
@@ -162,6 +163,7 @@ impl Task {
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()
             && self.registry_wake.is_none()
+            && self.registry_wait_deadline_millis.is_none()
             && self.ended_children.is_none()
             && self.wake_children.is_none()
             && self.child_wait_deadline_millis.is_none()
@@ -179,6 +181,7 @@ impl Task {
         }
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -237,6 +240,14 @@ impl Task {
         self.registry_wake = Some(wake);
     }
 
+    pub(crate) fn set_registry_wait_deadline(&mut self, deadline: i64) {
+        self.registry_wait_deadline_millis = Some(deadline);
+    }
+
+    pub(crate) fn registry_wait_deadline(&self) -> Option<i64> {
+        self.registry_wait_deadline_millis
+    }
+
     /// Terminal direct-child IDs frozen at reservation after a child wait.
     /// The same snapshot is retained if this invocation is replayed after a crash.
     pub fn ended_children(&self) -> Option<&[Uuid]> {
@@ -246,6 +257,13 @@ impl Task {
     pub(crate) fn set_child_wake(&mut self, on: Vec<Uuid>, ended: Vec<Uuid>) {
         self.wake_children = Some(on);
         self.ended_children = Some(ended);
+    }
+
+    /// A registry wake can legitimately occur with zero ended children. Keep
+    /// that distinct from an empty snapshot recording a script timeout.
+    pub(crate) fn set_mixed_child_wake(&mut self, on: Vec<Uuid>, ended: Vec<Uuid>) {
+        self.wake_children = Some(on);
+        self.ended_children = (!ended.is_empty()).then_some(ended);
     }
 
     pub(crate) fn set_child_wait_deadline(&mut self, until_millis: i64) {
@@ -269,6 +287,11 @@ impl Task {
     pub(crate) fn refresh_ended_children(&mut self, ended: Vec<Uuid>) {
         self.ended_children = Some(ended);
         // The first reservation freezes the wake for deterministic replay.
+        self.wake_children = None;
+    }
+
+    pub(crate) fn refresh_mixed_child_wake(&mut self, ended: Vec<Uuid>) {
+        self.ended_children = (!ended.is_empty()).then_some(ended);
         self.wake_children = None;
     }
 
@@ -365,6 +388,7 @@ impl Task {
         self.restarts = 0;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -398,6 +422,18 @@ impl Task {
         {
             return Err(TransitionError::InvalidWait);
         }
+        if let WaitFor::TasksAnyOrRegistry {
+            observed,
+            registry_until_millis,
+            until_millis,
+            ..
+        } = &condition
+            && (observed.is_nil()
+                || *registry_until_millis < 0
+                || until_millis.is_some_and(|time| time < 0))
+        {
+            return Err(TransitionError::InvalidWait);
+        }
         if let WaitFor::TypedSleep {
             until_millis,
             signals,
@@ -414,6 +450,7 @@ impl Task {
         self.delivered_signal = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -446,6 +483,7 @@ impl Task {
         self.attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -605,6 +643,7 @@ impl Task {
         self.retired_attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -647,6 +686,7 @@ impl Task {
         self.attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -660,6 +700,7 @@ impl Task {
         self.state = TaskState::Failed("abort restart limit".into());
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;
@@ -695,6 +736,7 @@ impl Task {
         self.retired_attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
         self.child_wait_deadline_millis = None;

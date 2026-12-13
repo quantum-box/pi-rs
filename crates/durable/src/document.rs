@@ -3790,6 +3790,15 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn code_mode_child_identity(
+        &self,
+        key: &str,
+        child: uuid::Uuid,
+    ) -> Result<crate::task_tool::Identity, String> {
+        crate::keyed_child::tool_identity_for_child(self.store, self.task.id(), key, child)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn child_wait_snapshot(
         &self,
         children: &[uuid::Uuid],
