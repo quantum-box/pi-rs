@@ -3826,9 +3826,10 @@ preview even if its rows match rows already in scrollback. During normal
 fullscreen transcript display, the frame shifts to an awaiting preview if
 later planned calls would otherwise push it out of view. The frame reserves
 transcript rows for the authorized heading and diff, an error diagnostic, or an
-omission notice. If the diff exceeds the space beneath its heading, the live
-frame shows a numbered excerpt including both additions and deletions when
-present. The 50 KiB preview limit also retains both kinds of changes when
+omission notice. If the full heading would leave too few rows for the diff,
+the live frame shows the end of the authorized path after an ellipsis.
+If the diff exceeds the space beneath its heading, the live frame shows a
+numbered excerpt including both additions and deletions when present. The 50 KiB preview limit also retains both kinds of changes when
 present. The user's scroll position is preserved. A picker,
 dialog, or active fullscreen transcript search lets a covered edit proceed
 after the frontend draws the current view. Fresh scrollback rows can still show
@@ -3840,8 +3841,10 @@ drawing do not consume the parent script's deadline. Upstream Pi shows nested
 calls in their parent's row. Successful edits supply the definitive diff.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
-or a result-only renderer. When a structured error repeats the preview text,
-the standard rows show it once and retain the image attachments. Directory
+or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),
+the comparison joins all text blocks with newlines. The standard rows show
+an exact match once, keep the full result when it adds detail and preserve
+the image attachments. Directory
 edits and invalid UTF-8 use the same diagnostic before and after dispatch,
 so the standard rows show it once.
 A rendered final result replaces the preview diagnostic. The standard rows keep the diagnostic

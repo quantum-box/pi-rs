@@ -1000,8 +1000,32 @@ impl Entry {
                             })
                             .unwrap_or(detail);
                         let path = Span::themed(format!(" {path}"), theme, "accent");
+                        let mut heading = [tool, path];
+                        let mut heading_rows = wrap(&heading, inner);
+                        if !*finished
+                            && let Some((_, false, false, Some(_))) = preview
+                            && let Some(height) = options.edit_preview_height
+                            && heading_rows.len() > height.saturating_sub(2).max(1)
+                        {
+                            // Leave room for the diff and keep the end of the authorized path.
+                            let [tool, path] = &mut heading;
+                            let mut remaining = inner.saturating_sub(text_width(&tool.text) + 2);
+                            let mut start = path.text.len();
+                            for (index, glyph) in path.text.grapheme_indices(true).rev() {
+                                let cells = grapheme_width(glyph);
+                                if glyph == "\n" || cells > remaining {
+                                    break;
+                                }
+                                remaining -= cells;
+                                start = index;
+                            }
+                            if start < path.text.len() {
+                                path.set_source(&format!(" …{}", &path.text[start..]));
+                                heading_rows = wrap(&heading, inner);
+                            }
+                        }
                         let mut lines = vec![Line::default()];
-                        lines.extend(wrap(&[tool, path], inner));
+                        lines.extend(heading_rows);
                         lines.push(Line::default());
                         lines
                     }

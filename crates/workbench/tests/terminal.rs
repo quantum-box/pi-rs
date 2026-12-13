@@ -12847,13 +12847,19 @@ fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
 }
 
 fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
+    assert_redirected_edit_preview_in_seven_row_fullscreen(140, "b.txt");
+    let redirect = format!("{}/b.txt", "d".repeat(90));
+    assert_redirected_edit_preview_in_seven_row_fullscreen(80, &redirect);
+}
+
+fn assert_redirected_edit_preview_in_seven_row_fullscreen(width: u16, redirect: &str) {
     use serde_json::json;
 
-    const WIDTH: u16 = 140;
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
     let original = workspace.join("a.txt");
-    let target = workspace.join("b.txt");
+    let target = workspace.join(redirect);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     std::fs::write(&original, "old\n").unwrap();
     std::fs::write(&target, "old\n").unwrap();
 
@@ -12869,10 +12875,10 @@ fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
     );
     let mut command = edit_preview_command(&workspace, &endpoint);
     command
-        .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+        .env("PI_RS_TEST_EDIT_REDIRECT", redirect)
         .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
         .arg(edit_preview_extension(&workspace));
-    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, WIDTH, 7);
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, width, 7);
     output_until(&mut master, |text| {
         completed_frame(text, |frame| frame.contains("pi v"))
     });
@@ -12900,8 +12906,13 @@ fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
         |text| {
             completed_frame(text, |frame| {
                 let plain = completion_terminal_text(frame);
+                let has_heading = if redirect.contains('/') {
+                    plain.contains("edit …") && plain.contains("/b.txt")
+                } else {
+                    plain.contains("edit b.txt")
+                };
                 has_draft(&plain)
-                    && plain.contains("edit b.txt")
+                    && has_heading
                     && plain.contains("-1 old")
                     && plain.contains("+1 new")
                     && !plain.contains("edit a.txt")
@@ -12918,7 +12929,7 @@ fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
         |_| server.is_finished(),
         String::new,
     );
-    resize_widget_terminal(&master, &process, 32, WIDTH);
+    resize_widget_terminal(&master, &process, 32, width);
     output_until(&mut master, |text| {
         completed_frame(text, |frame| {
             let plain = completion_terminal_text(frame);
@@ -12926,7 +12937,9 @@ fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
                 return false;
             }
             assert!(!plain.contains("Edit preview omitted:"), "{plain}");
-            assert!(plain.contains("edit b.txt"), "{plain}");
+            let prefix: String = redirect.chars().take(16).collect();
+            assert!(plain.contains(&format!("edit {prefix}")), "{plain}");
+            assert!(plain.contains("b.txt"), "{plain}");
             assert!(has_draft(&plain), "{plain}");
             true
         })

@@ -17980,6 +17980,43 @@ exit {exit}
     }
 
     #[test]
+    fn structured_edit_error_compares_the_joined_text_like_pi() {
+        use super::*;
+
+        for (preview, repeats) in [("no match\ntry again", 1), ("no match", 2)] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"edit-call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":"edit-op",
+                "text":preview,"isError":true,
+            }));
+            view.finish_tool(
+                "edit-op",
+                &pi_rs::Outcome::Structured {
+                    data: json!({"isError":true,"content":[
+                        {"type":"text","text":"no match"},
+                        {"type":"text","text":"try again"},
+                    ]}),
+                    attachments: Vec::new(),
+                },
+                None,
+            );
+            let rows = view.lines[0].render(&Theme::system(), 80, true, true, Default::default());
+            let text: String = rows
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(text.matches("no match").count(), repeats, "{text}");
+            assert_eq!(text.matches("try again").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn omitted_edit_preview_survives_custom_renderer_and_completion() {
         use super::*;
 
