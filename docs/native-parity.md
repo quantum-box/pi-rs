@@ -6091,9 +6091,10 @@ including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
-data. Local and API key routes retain live discovery. Loopback tests exercised
-all three providers in one session and a PTY verified provider toggling,
-reordering, and persistence.
+data and retain models discovered at startup. GitHub Copilot uses the latest
+locally saved availability list. Local and API key routes retain live discovery.
+Loopback tests exercised all three providers in one session and a PTY verified
+provider toggling, reordering, and persistence.
 
 User-level `models.json` supports `providers.ollama`, `providers.anthropic`, and `providers.google`
 connection profiles with `baseUrl`, `api`, and `apiKey`. Profile keys can be

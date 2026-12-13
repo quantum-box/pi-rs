@@ -589,16 +589,20 @@ async fn catalog_with_client(
             Err(_) => {}
         }
     }
+    if !allow_live {
+        // Retain the models already discovered for this provider at startup.
+        let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
+        models.extend(
+            args.discovered_models
+                .iter()
+                .filter(|(id, model)| id == provider.id() && seen.insert(model.clone()))
+                .map(|(_, model)| model.clone()),
+        );
+    }
     if matches!(credential, Some(Credential::Copilot)) {
-        let current;
-        let keys = if listing {
-            &args.model_keys
-        } else {
-            // The worker may have refreshed the shared subscription since these arguments were cloned.
-            current = super::model_auth::Keys::load_async().await?;
-            &current
-        };
-        if let Some(available) = keys.available_model_ids(&provider, endpoint) {
+        // Another process may have updated the saved list. Reading it does not resolve OAuth.
+        let current = super::model_auth::Keys::load_async().await?;
+        if let Some(available) = current.available_model_ids(&provider, endpoint) {
             models.retain(|model| available.contains(model));
         }
     }
@@ -1740,6 +1744,41 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.models, ["routed"]);
         assert!(catalog.client.is_none());
+        assert!(catalog.advertised_models.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_listing_retains_startup_models() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        let provider = super::Provider::Anthropic;
+        args.provider = provider.clone();
+        args.endpoint = provider.default_endpoint().into();
+        args.model_keys = crate::model_auth::Keys::parse(&json!({
+            "anthropic": {
+                "type": "oauth", "access": "sk-ant-oat-access", "refresh": "fixture-refresh",
+                "expires": 0
+            }
+        }));
+        args.discovered_models = vec![
+            ("anthropic".into(), "claude-opus-4-6".into()),
+            ("anthropic".into(), "fixture-account-model".into()),
+            ("ollama".into(), "fixture-other-provider".into()),
+        ];
+
+        let catalog = super::listing_catalog(&args, provider, false).await.unwrap();
+        for id in ["claude-opus-4-6", "fixture-account-model"] {
+            let count = catalog.models.iter().filter(|model| *model == id).count();
+            assert_eq!(count, 1, "{id}");
+        }
+        assert!(
+            !catalog
+                .models
+                .iter()
+                .any(|model| model == "fixture-other-provider")
+        );
         assert!(catalog.advertised_models.is_none());
     }
 

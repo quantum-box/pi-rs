@@ -10671,17 +10671,20 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
     let auth = root.path().join("auth.json");
-    let saved = json!({
+    let mut saved = json!({
         "anthropic": {
             "type": "oauth", "access": "sk-ant-oat-access", "refresh": "refresh", "expires": 0
         },
         "radius": {
             "type": "oauth", "gateway": "https://radius.pi.dev/",
             "access": "old-token", "refresh": "fixture-refresh", "expires": 0
+        },
+        "github-copilot": {
+            "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+            "expires": 1, "availableModelIds": ["gpt-6.2-sol"]
         }
-    })
-    .to_string();
-    std::fs::write(&auth, &saved).unwrap();
+    });
+    std::fs::write(&auth, saved.to_string()).unwrap();
     std::fs::write(
         root.path().join("settings.json"),
         json!({"httpProxy": format!("http://{proxy_addr}")}).to_string(),
@@ -10745,13 +10748,42 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"id\":\"models\",\"type\":\"get_available_models\"}\n")
-        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let event = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+            if sender.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut request_models = |id| {
+        let request = json!({"id":id,"type":"get_available_models"});
+        writeln!(input, "{request}").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let response = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("RPC model list timed out: {error}");
+                });
+            if response["id"] == id {
+                return response;
+            }
+        }
+    };
+    let before = request_models("before");
+    saved["github-copilot"]["availableModelIds"] = json!(["gemini-4-neon"]);
+    let saved = saved.to_string();
+    std::fs::write(&auth, &saved).unwrap();
+    let after = request_models("after");
+    drop(input);
     let rpc = child.wait_with_output().unwrap();
+    reader.join().unwrap();
 
     TcpStream::connect(proxy_addr)
         .unwrap()
@@ -10766,25 +10798,39 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
         "unexpected account request: {requests:?}"
     );
     assert_eq!(std::fs::read_to_string(auth).unwrap(), saved);
-    for (output, models) in [
-        (anthropic, &["claude-opus-4-6"][..]),
-        (radius, &["balanced"][..]),
-        (unscoped, &["claude-opus-4-6", "balanced"][..]),
+    let anthropic_row = ("anthropic", "claude-opus-4-6");
+    let radius_row = ("radius", "balanced");
+    let copilot_row = ("github-copilot", "gpt-6.2-sol");
+    for (output, expected) in [
+        (anthropic, &[anthropic_row][..]),
+        (radius, &[radius_row][..]),
+        (unscoped, &[anthropic_row, radius_row, copilot_row][..]),
     ] {
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        for &model in models {
-            assert!(stdout.contains(model), "missing fixture model {model}");
+        for &(provider, model) in expected {
+            assert!(
+                stdout.lines().any(|line| {
+                    let mut columns = line.split_whitespace();
+                    columns.next() == Some(provider) && columns.next() == Some(model)
+                }),
+                "missing fixture model {provider}/{model}: {stdout}"
+            );
         }
     }
     assert!(rpc.status.success(), "{rpc:?}");
-    let response = BufReader::new(rpc.stdout.as_slice())
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
-        .find(|response| response["id"] == "models")
-        .unwrap();
-    assert_eq!(response["success"], true, "{response}");
-    let models = response["data"]["models"].as_array().unwrap();
+    for (response, expected) in [(&before, "gpt-6.2-sol"), (&after, "gemini-4-neon")] {
+        assert_eq!(response["success"], true, "{response}");
+        let copilot: Vec<_> = response["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|model| model["provider"] == "github-copilot")
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(copilot, [expected]);
+    }
+    let models = after["data"]["models"].as_array().unwrap();
     for (provider, id) in [("anthropic", "claude-opus-4-6"), ("radius", "balanced")] {
         assert!(
             models
