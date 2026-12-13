@@ -221,6 +221,9 @@ impl CodeModeDispatch {
         }
         let outcome = match delivery.result {
             CodeModeDeliveryResult::Tool(child) => {
+                // Older journals can authenticate the child by the original round ID
+                // even if their saved handle does not carry the admission key.
+                let child = child.with_admission_key(format!("code-mode-{id}"));
                 let outcome = host
                     .child_result(&child)
                     .await?

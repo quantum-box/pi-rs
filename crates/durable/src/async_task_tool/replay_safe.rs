@@ -1263,7 +1263,7 @@ impl DurableTaskHost for Host<'_, '_> {
                     )
                     .map_err(|error| error.to_string())?;
                 let call = self.record_immediate_child(id)?;
-                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
+                let call = call.with_admission_key(request.key);
                 Ok(NamespacedChild::Started { name, call })
             }
             NamespacedToolResolution::Pending {
@@ -1358,7 +1358,9 @@ impl DurableTaskHost for Host<'_, '_> {
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.record_immediate_child(id)
+        Ok(self
+            .record_immediate_child(id)?
+            .with_admission_key(key.into()))
     }
 
     fn supports_code_mode_start(&self) -> bool {

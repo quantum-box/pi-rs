@@ -554,6 +554,10 @@ pub enum AsyncTaskResult {
     Cancelled,
 }
 impl AsyncTaskCall {
+    pub(crate) fn with_admission_key(self, key: String) -> Self {
+        Self(self.0.with_admission_key(key))
+    }
+
     pub(crate) fn belongs_to(&self, parent: uuid::Uuid) -> bool {
         self.0.belongs_to(parent)
     }
