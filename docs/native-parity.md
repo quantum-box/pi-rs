@@ -2458,9 +2458,11 @@ model selection and settle that request on the recorded physical client. With
 router extensions registered, reuse requires the recorded router extension
 configuration and a journal that was interrupted before post-summary
 compaction hooks started. Forks that could still resume the saved summary
-must retain its hook-start marker. A new user turn supersedes the summary
-and can be forked without replaying those hooks. Other
-registered extension configurations remain subject to reconciliation.
+must retain its hook-start marker on the selected path. A fork after a new user
+turn carries the marker for a retained summary even if the hooks started on
+another branch. The marker still guards recovery if a later checkout or fork
+selects the summary again. Other registered extension configurations remain
+subject to reconciliation.
 
 A virtual declaration contains display metadata and a Rust router. The route
 names an exact physical model from the host's `ModelCatalog`; a host can

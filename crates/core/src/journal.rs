@@ -3901,8 +3901,8 @@ impl Session {
                 },
             });
         }
+        self.preserve_fork_compaction_hooks(&mut records)?;
         validated_head(&records)?;
-        self.validate_fork_compaction_hooks(&records)?;
         Ok(records)
     }
 
@@ -3914,35 +3914,65 @@ impl Session {
         Self::from_records_with_metadata(records, metadata)
     }
 
-    fn validate_fork_compaction_hooks(&self, branch: &[Record]) -> Result<()> {
-        // The source-wide marker guards against replay even when its branch is absent.
-        let mut omitted: BTreeSet<_> = self
+    fn preserve_fork_compaction_hooks(&self, branch: &mut Vec<Record>) -> Result<()> {
+        let mut omitted: BTreeMap<_, _> = self
             .records
             .iter()
-            .filter_map(Record::overflow_compaction_hooks_request)
+            .filter_map(|record| {
+                record
+                    .overflow_compaction_hooks_request()
+                    .map(|request| (request, record))
+            })
             .collect();
-        if omitted.is_empty() {
-            return Ok(());
-        }
         for request in branch
             .iter()
-            .filter_map(|record| record.overflow_compaction_hooks_request())
+            .filter_map(Record::overflow_compaction_hooks_request)
         {
             omitted.remove(&request);
         }
-        // Check the exported branch, after checkout markers have been removed.
-        // A superseded summary can no longer replay its hooks.
-        if branch.iter().rev().take_while(|record| !record.supersedes_overflow_summary()).any(|record| {
-            matches!(
-                (&record.event, record.run_id),
-                (Event::ModelFinished { request_id, failure: None, reply: None, .. }, Some(run_id))
-                    if omitted.contains(&(run_id, *request_id))
-            )
-        }) {
-            return Err(Error::Session(
-                "fork target omits the overflow compaction hooks marker for a retained summary"
-                    .into(),
-            ));
+        if omitted.is_empty() {
+            return Ok(());
+        }
+
+        // Use the exported path, where checkout records have already been removed.
+        let mut superseded = false;
+        let mut retained = Vec::new();
+        for record in branch.iter().rev() {
+            superseded |= record.supersedes_overflow_summary();
+            let (
+                Event::ModelFinished {
+                    request_id,
+                    failure: None,
+                    reply: None,
+                    ..
+                },
+                Some(run_id),
+            ) = (&record.event, record.run_id)
+            else {
+                continue;
+            };
+            let Some(marker) = omitted.remove(&(run_id, *request_id)) else {
+                continue;
+            };
+            if !superseded {
+                return Err(Error::Session(
+                    "fork target omits the overflow compaction hooks marker for a retained summary"
+                        .into(),
+                ));
+            }
+            retained.push(marker);
+        }
+
+        // A later checkout or fork can expose a superseded summary again.
+        // Carry its marker without copying the branch that ran the hooks.
+        for marker in retained.into_iter().rev() {
+            let tip = branch.last().expect("fork contains a creation record");
+            branch.push(Record {
+                id: tip.id + 1,
+                parent: Some(tip.id),
+                version: tip.version.max(marker.version),
+                ..marker.clone()
+            });
         }
         Ok(())
     }

@@ -989,10 +989,38 @@ async fn routed_overflow_summary_recovery_respects_the_compaction_hook_boundary(
         branched
             .append_user_with_images("new turn".into(), Vec::new(), None)
             .unwrap();
-        let fork = branched.fork_session(branched.head()).unwrap();
+        let mut fork = branched.fork_session(branched.head()).unwrap();
+        assert!(matches!(
+            fork.conversation_at(fork.head()).unwrap().last(),
+            Some(Message::User { content }) if content == "new turn"
+        ));
+        let fork_finished = fork
+            .records()
+            .iter()
+            .find(|record| {
+                matches!(&record.event, Event::ModelFinished { request_id, .. }
+                    if *request_id == summary_id)
+            })
+            .unwrap()
+            .id;
         assert!(
-            matches!(&fork.records().last().unwrap().event, Event::User { content, .. }
-            if content == "new turn")
+            matches!(fork.fork_session(fork_finished), Err(Error::Session(message))
+                if message.contains("fork target omits the overflow compaction hooks marker"))
+        );
+
+        // Checkout exposes the stored summary, but recovery must still see the
+        // marker after reopening the exported fork.
+        fork.checkout(fork_finished).unwrap();
+        let fork_path = dir.path().join("fork-checkout.jsonl");
+        fork.export_jsonl(&fork_path).unwrap();
+        let mut checked_out = h.builder().open(&fork_path).unwrap();
+        assert!(
+            matches!(checked_out.resume().await, Err(Error::Session(message))
+                if message.contains("requires reconciliation"))
+        );
+        assert_eq!(
+            *h.router.compaction_hooks.lock().unwrap(),
+            ["previous context"]
         );
 
         // Reopen the exact prefixes before and after the first callback could run.
@@ -1012,7 +1040,7 @@ async fn routed_overflow_summary_recovery_respects_the_compaction_hook_boundary(
         );
         assert_eq!(
             *h.summary.summary_settlements.lock().unwrap(),
-            [summary_id, summary_id],
+            [summary_id, summary_id, summary_id],
         );
 
         let previous_calls = h.seen.lock().unwrap().len();
@@ -1036,7 +1064,7 @@ async fn routed_overflow_summary_recovery_respects_the_compaction_hook_boundary(
         );
         assert_eq!(
             *h.summary.summary_settlements.lock().unwrap(),
-            [summary_id, summary_id, summary_id],
+            [summary_id, summary_id, summary_id, summary_id],
         );
         let seen = h.seen.lock().unwrap();
         let expected: &[&str] = if silent { &[] } else { &["plan"] };
