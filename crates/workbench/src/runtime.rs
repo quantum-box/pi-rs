@@ -947,23 +947,26 @@ impl Runtime {
             return Err(pi_rs::Error::Cancelled);
         }
         let disconnect = self.prepare_mcp_disconnect(&catalog, name)?;
-        pi_rs_workbench::mcp_auth::logout(name, url).await?;
         catalog.stop_startup(name);
         self.mcp_sign_in.retain(|pending| pending != name);
-        self.mcp_auth_required
-            .entry(name.into())
-            .or_insert_with(|| mcp_config::PendingSignIn {
-                name: name.into(),
-                config: config.clone(),
-                challenge: None,
-            });
+        let pending = self.mcp_auth_required.remove(name);
         if let Some(mut disconnect) = disconnect {
             let server = disconnect.old.take();
             self.apply_mcp_disconnect(&catalog, disconnect);
             if let Some(server) = server {
+                // HTTP session deletion can still need the stored OAuth token.
                 server.close().await;
             }
         }
+        pi_rs_workbench::mcp_auth::logout(name, url).await?;
+        self.mcp_auth_required.insert(
+            name.into(),
+            pending.unwrap_or_else(|| mcp_config::PendingSignIn {
+                name: name.into(),
+                config: config.clone(),
+                challenge: None,
+            }),
+        );
         Ok(())
     }
 

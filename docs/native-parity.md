@@ -1810,8 +1810,10 @@ and their extension controls their enabled state and exposure. The manager offer
 and Sign out for a live OAuth connection. Sign-in opens the browser, checks
 the applied configuration before saving credentials, and reconnects the
 server. Sign-in can validate a read-only trusted project without creating
-a project lock file there. Sign-out clears the selected server's stored credentials and removes
-its live tools. The sign-in panel shows the authorization URL and can accept
+a project lock file there. Sign-out cancels pending tool discovery, removes the
+server's live tools, and closes its connection before clearing its stored OAuth
+credentials. A credential-store error leaves the server disconnected.
+The sign-in panel shows the authorization URL and can accept
 a pasted redirect URL if the browser cannot reach the loopback callback.
 Both routes validate the callback origin, path and OAuth state. Loopback
 tests covered nonstandard metadata discovery, browser and pasted callbacks,

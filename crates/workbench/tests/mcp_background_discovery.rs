@@ -97,8 +97,13 @@ fn mcp_published_tool_call_completes_during_a_stalled_catalog_recheck() {
 }
 
 #[test]
-fn mcp_sign_out_closes_a_stalled_catalog_recheck() {
+fn mcp_sign_out_closes_the_session_before_removing_credentials() {
     run_fixture("stalled-recheck-sign-out");
+}
+
+#[test]
+fn mcp_sign_out_with_a_credential_store_error_leaves_the_server_disconnected() {
+    run_fixture("stalled-recheck-sign-out-failure");
 }
 
 #[test]
