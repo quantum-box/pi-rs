@@ -1428,6 +1428,16 @@ impl DurableTaskHost for Host<'_, '_> {
             .filter(|_| self.task.child_wait_timed_out())
     }
 
+    fn admitted_code_mode_child(&self, key: &str) -> Result<Option<AsyncTaskCall>, String> {
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        docs.admitted_tool_child(key)?
+            .map(|id| {
+                self.record_immediate_child(id)
+                    .map(|call| call.with_admission_key(key.into()))
+            })
+            .transpose()
+    }
+
     async fn code_mode_child_wait_snapshot(
         &self,
         calls: &[AsyncTaskCall],

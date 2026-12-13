@@ -26,7 +26,7 @@ pub(crate) struct CodeModeDispatch {
     active: BTreeMap<u32, AsyncTaskCall>,
     rejected: BTreeMap<u32, CodeModeDeliveryResult>,
     child_timeout: i64,
-    wake_deadline: Option<i64>,
+    expired_children: HashSet<u32>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
@@ -45,6 +45,11 @@ impl CodeModeDispatch {
         if journal.call_fingerprints().len() != journal.authorized_through() as usize {
             return Err("Code Mode journal is missing call identities".into());
         }
+        let expired_children = host
+            .code_mode_child_deadline_reached()
+            .into_iter()
+            .flat_map(|cutoff| journal.child_deadlines_reached(cutoff))
+            .collect();
         Ok(Self {
             journal,
             sequence: 0,
@@ -54,7 +59,7 @@ impl CodeModeDispatch {
             active: BTreeMap::new(),
             rejected: BTreeMap::new(),
             child_timeout: i64::try_from(child_timeout.as_millis()).unwrap_or(i64::MAX),
-            wake_deadline: host.code_mode_child_deadline_reached(),
+            expired_children,
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
             finished: false,
@@ -169,10 +174,14 @@ impl CodeModeDispatch {
             let key = format!("code-mode-{id}");
             if self.journal.child_deadline(id).is_some_and(|at| {
                 let now = crate::runtime::wall_time_millis().max(self.last_clock);
-                now >= at || self.wake_deadline.is_some_and(|cutoff| cutoff >= at)
+                now >= at || self.expired_children.contains(&id)
             }) {
-                self.rejected
-                    .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                if let Some(child) = host.admitted_code_mode_child(&key)? {
+                    self.active.insert(id, child);
+                } else {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                }
                 continue;
             }
             let Some(namespace) = self.namespace_for(&call.name) else {
@@ -251,7 +260,7 @@ impl CodeModeDispatch {
                 .keys()
                 .filter_map(|&id| {
                     let at = self.journal.child_deadline(id)?;
-                    (now >= at).then_some((at, id))
+                    (now >= at || self.expired_children.contains(&id)).then_some((at, id))
                 })
                 .min()
                 .map(|(_, id)| (id, CodeModeDeliveryResult::ChildTimedOut))

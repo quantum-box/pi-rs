@@ -3789,6 +3789,11 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn admitted_tool_child(&self, key: &str) -> Result<Option<uuid::Uuid>, String> {
+        crate::keyed_child::admitted_tool_child(self.store, self.task.id(), key)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn code_mode_child_identity(
         &self,
         key: &str,

@@ -229,6 +229,22 @@ pub(crate) fn bound_tool_identity(
     Ok(Some(serde_json::from_str(&record.identity.tool)?))
 }
 
+/// Look up an already admitted child without launching or resolving a tool.
+pub(crate) fn admitted_tool_child(
+    store: &Store,
+    parent: Uuid,
+    key: &str,
+) -> Result<Option<Uuid>, Error> {
+    let Some(entry) = store.get(&record_key(parent, key))? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_slice(&entry.value)?;
+    if !record.identity.task_tool {
+        return Err(Error::InvalidStoredChild);
+    }
+    Ok(Some(record.child))
+}
+
 /// The admitted tool's result format, read by the exact parent, key, and child.
 pub(crate) fn tool_identity_for_child(
     store: &Store,
