@@ -118,9 +118,7 @@ impl Extension for InputExtension {
             if args == "oversize" {
                 record.note = Some("\0".repeat(3 * 1024 * 1024));
             }
-            actions.push(ExtensionCommandAction::Usage {
-                record: Box::new(record),
-            });
+            actions.push(ExtensionCommandAction::Usage { record });
         }
         actions.push(ExtensionCommandAction::SendUserMessage { message });
         Ok(ExtensionCommandEffects {
@@ -219,7 +217,7 @@ fn assert_fixture_usage(session: &pi_rs_core::Session, note: &str) {
         .records()
         .iter()
         .filter_map(|entry| match &entry.event {
-            Event::UsageRecorded { record } => Some(record.as_ref()),
+            Event::UsageRecorded { record } => Some(record),
             _ => None,
         })
         .collect::<Vec<_>>();
