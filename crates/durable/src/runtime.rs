@@ -1011,16 +1011,33 @@ enum Phase {
     CompactionReady {
         preparation: Box<crate::compact::Preparation>,
         restarts: u32,
+        #[serde(default, skip_serializing_if = "ConversationModelRetry::is_default")]
+        retry: ConversationModelRetry,
     },
     CompactionRunning {
         preparation: Box<crate::compact::Preparation>,
         request_id: Uuid,
         restarts: u32,
+        #[serde(default, skip_serializing_if = "ConversationModelRetry::is_default")]
+        retry: ConversationModelRetry,
     },
     CompactionAbandoned {
         preparation: Box<crate::compact::Preparation>,
         request_id: Uuid,
         restarts: u32,
+        #[serde(default, skip_serializing_if = "ConversationModelRetry::is_default")]
+        retry: ConversationModelRetry,
+    },
+    CompactionRetryAccounting {
+        preparation: Box<crate::compact::Preparation>,
+        request_id: Uuid,
+        restarts: u32,
+        retry: ConversationModelRetry,
+    },
+    CompactionRetryWait {
+        preparation: Box<crate::compact::Preparation>,
+        restarts: u32,
+        retry: ConversationModelRetry,
     },
     CompactionAccounting {
         result: Box<crate::compact::CompactionResult>,
@@ -2363,6 +2380,10 @@ pub fn conversation_wake(
             Some(at) if at <= i64::MAX as u64 => deadline(at as i64),
             _ => Unknown,
         },
+        Phase::CompactionRetryWait { retry, .. } => match retry.state.deadline_ms {
+            Some(at) if at <= i64::MAX as u64 => deadline(at as i64),
+            _ => Unknown,
+        },
         Phase::ToolGateSleeping {
             until_millis,
             signals,
@@ -2426,6 +2447,7 @@ pub fn conversation_wake(
         | Phase::CompactionHook { .. }
         | Phase::CompactionReady { .. }
         | Phase::CompactionAbandoned { .. }
+        | Phase::CompactionRetryAccounting { .. }
         | Phase::CompactionAccounting { .. }
         | Phase::CompactionPlacement { .. }
         | Phase::Accounting { .. }
@@ -2657,6 +2679,23 @@ impl Conversation {
             .any(|s| s.status == Status::Queued && !self.held_inputs.contains(&s.id))
     }
 
+    /// Ordinary prompts still waiting for delivery, including held prompts.
+    /// Keep admission order within each mode. A legacy input without a saved
+    /// mode is a follow-up, just as it is when withdrawing the queue.
+    pub fn queued_inputs(&self) -> impl Iterator<Item = (InputMode, &Submission)> {
+        self.submissions
+            .iter()
+            .filter(|input| input.status == Status::Queued && input.kind == SubmissionKind::Input)
+            .map(|input| {
+                let mode = self
+                    .input_modes
+                    .get(&input.id)
+                    .copied()
+                    .unwrap_or(InputMode::FollowUp);
+                (mode, input)
+            })
+    }
+
     /// The primary input for the current run, including while recovering it.
     pub fn running_submission(&self) -> Option<&Submission> {
         let active = self.active?;
@@ -2691,6 +2730,33 @@ impl Conversation {
             return None;
         }
         self.retry_state.backoff()
+    }
+
+    /// Observe the scheduled retry window for an opted-in manual compaction.
+    pub fn compaction_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        match &self.phase {
+            Phase::CompactionRetryWait { retry, .. } => retry.backoff(),
+            _ => None,
+        }
+    }
+
+    /// Active manual compaction admitted with the persisted retry opt-in.
+    pub fn retryable_manual_compaction(&self) -> Option<Uuid> {
+        let id = self.active_manual_compaction?;
+        let retryable = match &self.phase {
+            Phase::CompactionHook { preparation, .. }
+            | Phase::CompactionReady { preparation, .. }
+            | Phase::CompactionRunning { preparation, .. }
+            | Phase::CompactionAbandoned { preparation, .. }
+            | Phase::CompactionRetryAccounting { preparation, .. }
+            | Phase::CompactionRetryWait { preparation, .. } => {
+                preparation.retries_provider_errors()
+            }
+            Phase::CompactionAccounting { result, .. }
+            | Phase::CompactionPlacement { result, .. } => result.retries_provider_errors(),
+            _ => false,
+        };
+        retryable.then_some(id)
     }
 
     /// Current model request identity for a submission placed in this run.
@@ -3028,6 +3094,10 @@ pub struct SessionMessageCursor {
     observation: u64,
     consumed: usize,
     cutoff: Option<Uuid>,
+    // A continuation counts entries within a commit. Preserve that count's
+    // projection when deserializing cursors captured before custom entries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_custom_entries: bool,
 }
 
 /// One original message, including messages replaced in active model context.
@@ -3067,6 +3137,12 @@ pub struct SessionLabelEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionEntry {
     Message(SessionMessageEntry),
+    /// A placed, display-only application entry. It never enters model context.
+    Custom {
+        entry: ApplicationWrite,
+        origin: Uuid,
+        observation: crate::observer::Cursor,
+    },
     SessionInfo {
         entry: SessionInfoEntry,
         origin: Uuid,
@@ -3083,6 +3159,7 @@ impl SessionEntry {
     pub fn id(&self) -> Uuid {
         match self {
             Self::Message(entry) => entry.history.id,
+            Self::Custom { entry, .. } => entry.id,
             Self::SessionInfo { entry, .. } => entry.id,
             Self::Label { entry, .. } => entry.id,
         }
@@ -11163,6 +11240,7 @@ impl Harness {
             observation,
             consumed: 0,
             cutoff: None,
+            include_custom_entries: false,
         })
     }
 
@@ -11177,21 +11255,30 @@ impl Harness {
             cursor,
             limit,
             false,
-            |source, observation, skip_messages| {
-                if skip_messages {
-                    Ok(Vec::new())
+            |source, observation, skip_messages, cutoff| {
+                let mut entries = if skip_messages {
+                    Vec::new()
                 } else {
-                    self.session_messages_in_observation(source, observation)
+                    self.session_messages_in_observation(source, observation)?
+                };
+                if let Some(cutoff) = cutoff {
+                    let index = entries
+                        .iter()
+                        .position(|entry| entry.history.id == cutoff)
+                        .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                    entries.truncate(index + 1);
                 }
+                Ok(entries)
             },
-            |entry| entry.history.id,
         )?;
         Ok(SessionMessagePage { entries, older })
     }
 
-    /// Capture the committed session entries, including session-info changes.
+    /// Capture the committed session entries, including metadata and placed custom entries.
     pub fn session_entries_start(&self, id: Uuid) -> Result<SessionEntryCursor, Error> {
-        self.session_messages_start(id).map(SessionEntryCursor)
+        let mut cursor = self.session_messages_start(id)?;
+        cursor.include_custom_entries = true;
+        Ok(SessionEntryCursor(cursor))
     }
 
     /// Page original session entries in reverse commit order across fork cuts.
@@ -11204,10 +11291,15 @@ impl Harness {
             &cursor.0,
             limit,
             true,
-            |source, observation, skip_messages| {
-                self.session_entries_in_observation(source, observation, skip_messages)
+            |source, observation, skip_seed_entries, cutoff| {
+                self.session_entries_in_observation(
+                    source,
+                    observation,
+                    skip_seed_entries,
+                    cursor.0.include_custom_entries,
+                    cutoff,
+                )
             },
-            SessionEntry::id,
         )?;
         Ok(SessionEntryPage {
             entries,
@@ -11284,10 +11376,11 @@ impl Harness {
                 source: cut.source,
                 observation: cut.source_observation,
                 consumed: 0,
+                include_custom_entries: true,
                 cutoff: match cut.boundary {
-                    ForkBoundary::Message { entry_id } | ForkBoundary::Label { entry_id } => {
-                        Some(entry_id)
-                    }
+                    ForkBoundary::Message { entry_id }
+                    | ForkBoundary::Label { entry_id }
+                    | ForkBoundary::Display { entry_id } => Some(entry_id),
                     _ => None,
                 },
             }),
@@ -11323,9 +11416,8 @@ impl Harness {
         &self,
         cursor: &SessionMessageCursor,
         limit: std::num::NonZeroUsize,
-        include_labels: bool,
-        read_entries: impl Fn(Uuid, u64, bool) -> Result<Vec<E>, Error>,
-        entry_id: impl Fn(&E) -> Uuid,
+        include_metadata: bool,
+        read_entries: impl Fn(Uuid, u64, bool, Option<Uuid>) -> Result<Vec<E>, Error>,
     ) -> Result<(Vec<E>, Option<SessionMessageCursor>), Error> {
         if limit.get() > 256 {
             return Err(Error::Invalid(
@@ -11351,23 +11443,25 @@ impl Harness {
                 position.observation = parent.source_observation;
                 position.cutoff = match parent.boundary {
                     ForkBoundary::Message { entry_id } => Some(entry_id),
-                    ForkBoundary::Label { entry_id } if include_labels => Some(entry_id),
+                    ForkBoundary::Label { entry_id } if include_metadata => Some(entry_id),
+                    ForkBoundary::Display { entry_id }
+                        if include_metadata && position.include_custom_entries =>
+                    {
+                        Some(entry_id)
+                    }
                     _ => None,
                 };
             }
-            // A fork's initial record can be a copied context with new
-            // local IDs. Its source supplies the original occurrences.
-            let skip_seed_messages =
+            // A fork's initial record can copy messages and display writes.
+            // Its source supplies the original occurrences.
+            let skip_seed_entries =
                 position.observation == 1 && self.fork_parent(position.source)?.is_some();
-            let mut messages =
-                read_entries(position.source, position.observation, skip_seed_messages)?;
-            if let Some(cutoff) = position.cutoff {
-                let index = messages
-                    .iter()
-                    .position(|entry| entry_id(entry) == cutoff)
-                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
-                messages.truncate(index + 1);
-            }
+            let mut messages = read_entries(
+                position.source,
+                position.observation,
+                skip_seed_entries,
+                position.cutoff,
+            )?;
             let remaining = messages
                 .len()
                 .checked_sub(position.consumed)
@@ -11478,16 +11572,21 @@ impl Harness {
         &self,
         source: Uuid,
         observation: u64,
-        skip_seed_messages: bool,
+        skip_seed_entries: bool,
+        include_custom_entries: bool,
+        cutoff: Option<Uuid>,
     ) -> Result<Vec<SessionEntry>, Error> {
         let record = self.session_observation(source, observation)?;
         let mut entries = Vec::new();
-        if !skip_seed_messages {
+        if !skip_seed_entries {
             entries.extend(
                 self.session_messages_from_record(source, &record)?
                     .into_iter()
                     .map(SessionEntry::Message),
             );
+            if include_custom_entries {
+                entries.extend(self.session_custom_entries(source, &record)?);
+            }
         }
         if let Some(info) = record.value.get("session_info") {
             self.authenticate_fork_anchor(source, observation)?;
@@ -11505,6 +11604,93 @@ impl Harness {
                 origin: source,
                 observation: record.cursor,
             }));
+        }
+        if let Some(cutoff) = cutoff {
+            let index = entries
+                .iter()
+                .position(|entry| entry.id() == cutoff)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let mut tail = entries.split_off(index + 1);
+            if let SessionEntry::Message(message) = &entries[index] {
+                tail.retain(|entry| matches!(entry, SessionEntry::Custom { .. }));
+                self.retain_message_cut_writes(source, &record, message, &mut tail)?;
+                entries.extend(tail);
+            }
+        }
+        Ok(entries)
+    }
+
+    // A reset can place custom writes in the same observation as several
+    // message boundaries. Keep the writes from the exact authenticated cut.
+    fn retain_message_cut_writes(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+        message: &SessionMessageEntry,
+        writes: &mut Vec<SessionEntry>,
+    ) -> Result<(), Error> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let _scope = ResetProofScope::enter();
+        let position = self.original_occurrence_position(&message.history, &message.message)?;
+        let anchor: Option<crate::transcript::Cursor> =
+            serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?;
+        if anchor.as_ref() != Some(&position.cursor) {
+            let (state, _, _) =
+                self.prove_failure_reset_cut(source, &position.cursor, record.cursor.0)?;
+            let retained: HashSet<_> = state
+                .application_writes
+                .into_iter()
+                .filter(|write| write.placed && !write.withdrawn)
+                .map(|write| write.id)
+                .collect();
+            writes.retain(|entry| retained.contains(&entry.id()));
+        }
+        Ok(())
+    }
+
+    fn session_custom_entries(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+    ) -> Result<Vec<SessionEntry>, Error> {
+        let Some(writes) = record.value.get("application_writes") else {
+            return Ok(Vec::new());
+        };
+        if writes.as_array().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let previous = if let Some(observation) = record.cursor.0.checked_sub(1).filter(|n| *n > 0)
+        {
+            let previous = self.session_observation(source, observation)?;
+            let Some(previous) = previous.value.get("application_writes") else {
+                return Err(crate::fork::Error::InvalidSnapshot.into());
+            };
+            if previous == writes {
+                return Ok(Vec::new());
+            }
+            serde_json::from_value::<Vec<ApplicationWrite>>(previous.clone())?
+        } else {
+            Vec::new()
+        };
+        let mut previously_visible: HashSet<_> = previous
+            .into_iter()
+            .filter(|entry| entry.placed && !entry.withdrawn)
+            .map(|entry| entry.id)
+            .collect();
+        let writes: Vec<ApplicationWrite> = serde_json::from_value(writes.clone())?;
+        let entries: Vec<_> = writes
+            .into_iter()
+            .filter(|entry| entry.placed && !entry.withdrawn && previously_visible.insert(entry.id))
+            .map(|entry| SessionEntry::Custom {
+                entry,
+                origin: source,
+                observation: record.cursor,
+            })
+            .collect();
+        if !entries.is_empty() {
+            self.authenticate_fork_anchor(source, record.cursor.0)?;
         }
         Ok(entries)
     }
@@ -11608,7 +11794,7 @@ impl Harness {
         Ok(batches.into_iter().rev().flatten().collect())
     }
 
-    /// Fork at a bookmark change, session-info entry or original message occurrence.
+    /// Fork at a bookmark change, session-info entry, placed custom entry or original message.
     /// Interior messages require a proven safe append. Inherited entries must
     /// be visible in the shared chain or recorded session ancestry and have a
     /// verified origin snapshot. Local observations are scanned across resets.
@@ -11879,6 +12065,7 @@ impl Harness {
                             &membership,
                         )
                     }
+                    SessionEntry::Custom { .. } => self.fork_by_display_entry_id(id, entry_id),
                     SessionEntry::SessionInfo {
                         origin,
                         observation,
@@ -17210,6 +17397,27 @@ impl Harness {
         keep_recent_tokens: usize,
         instructions: Option<&str>,
     ) -> Result<Option<Uuid>, Error> {
+        self.request_manual_compaction_impl(id, keep_recent_tokens, instructions, false)
+    }
+    /// Admit a manual compaction whose transient provider errors are retried.
+    /// This policy is persisted with the preparation and survives reopening.
+    /// Before opening the store with a version without this policy, settle the
+    /// operation or restore a backup from before admission.
+    pub fn request_manual_compaction_with_provider_retry(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+    ) -> Result<Option<Uuid>, Error> {
+        self.request_manual_compaction_impl(id, keep_recent_tokens, instructions, true)
+    }
+    fn request_manual_compaction_impl(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+        retry: bool,
+    ) -> Result<Option<Uuid>, Error> {
         let (mut c, version) = self.load(id)?;
         if !c.content_blocks.is_empty()
             && (!c.occurrence_epoch_proven
@@ -17249,6 +17457,11 @@ impl Harness {
             } else {
                 preparation
             }
+        } else {
+            preparation
+        };
+        let preparation = if retry {
+            preparation.with_provider_retry()
         } else {
             preparation
         };
@@ -18702,7 +18915,9 @@ impl Harness {
                     Phase::CompactionHook { preparation, .. }
                     | Phase::CompactionReady { preparation, .. }
                     | Phase::CompactionRunning { preparation, .. }
-                    | Phase::CompactionAbandoned { preparation, .. } => preparation.matches_blocks(
+                    | Phase::CompactionAbandoned { preparation, .. }
+                    | Phase::CompactionRetryAccounting { preparation, .. }
+                    | Phase::CompactionRetryWait { preparation, .. } => preparation.matches_blocks(
                         &c.messages,
                         &c.content_blocks,
                         c.context_generation,
@@ -18750,11 +18965,13 @@ impl Harness {
                     preparation,
                     request_id,
                     restarts,
+                    retry,
                 } => {
                     c.phase = Phase::CompactionAbandoned {
                         preparation,
                         request_id,
                         restarts: restarts.saturating_add(1),
+                        retry,
                     };
                 }
                 Phase::ToolRunning {
@@ -20037,7 +20254,8 @@ impl Harness {
                     Some((*request_id, UsageReport::Unconfirmed, None))
                 }
                 Phase::CompactionRunning { request_id, .. }
-                | Phase::CompactionAbandoned { request_id, .. } => {
+                | Phase::CompactionAbandoned { request_id, .. }
+                | Phase::CompactionRetryAccounting { request_id, .. } => {
                     Some((*request_id, UsageReport::Unconfirmed, None))
                 }
                 Phase::Accounting {
@@ -21030,6 +21248,7 @@ impl Harness {
                             c.phase = Phase::CompactionReady {
                                 preparation,
                                 restarts: 0,
+                                retry: ConversationModelRetry::default(),
                             }
                         }
                         crate::extension::BeforeCompact::Decline => {
@@ -21059,21 +21278,24 @@ impl Harness {
                 Phase::CompactionReady {
                     preparation,
                     restarts,
+                    retry,
                 } => {
                     c.phase = Phase::CompactionRunning {
                         preparation,
                         request_id: Uuid::new_v4(),
                         restarts,
+                        retry,
                     };
                     self.save(&c, Expected::Version(version))?;
                 }
                 Phase::CompactionRunning {
                     preparation,
                     request_id,
-                    ..
+                    restarts,
+                    mut retry,
                 } => {
-                    let result = match fenced_poll(
-                        (*preparation).summarize(
+                    let generation = match fenced_poll(
+                        preparation.collect_summary(
                             self.options.model.as_ref(),
                             request_id,
                             id,
@@ -21086,6 +21308,39 @@ impl Harness {
                     .ok_or(Error::Interrupted)?
                     {
                         Ok(value) => value,
+                        Err(error) => {
+                            if !preparation.retries_provider_errors() {
+                                self.failed = true;
+                                return Err(error.into());
+                            }
+                            if cancel.is_cancelled()
+                                || matches!(error, pi_rs_core::Error::Cancelled)
+                            {
+                                self.failed = true;
+                                return Err(Error::Interrupted);
+                            }
+                            let decision = Failure::from_error(&error)
+                                .map_or(Decision::Stop, |failure| {
+                                    retry.failed(RetryPolicy::default(), failure, unix_ms())
+                                });
+                            if preparation.retries_provider_errors()
+                                && matches!(decision, Decision::WaitUntil(_))
+                            {
+                                c.phase = Phase::CompactionRetryAccounting {
+                                    preparation,
+                                    request_id,
+                                    restarts,
+                                    retry,
+                                };
+                                self.save(&c, Expected::Version(version))?;
+                                continue;
+                            }
+                            self.failed = true;
+                            return Err(error.into());
+                        }
+                    };
+                    let result = match preparation.finish(generation) {
+                        Ok(result) => result,
                         Err(error) => {
                             self.failed = true;
                             return Err(error.into());
@@ -21101,6 +21356,7 @@ impl Harness {
                     preparation,
                     request_id,
                     restarts,
+                    retry,
                 } => {
                     let settlement = self
                         .options
@@ -21123,7 +21379,61 @@ impl Harness {
                         c.phase = Phase::CompactionReady {
                             preparation,
                             restarts,
+                            retry,
                         };
+                    }
+                    self.save(&c, Expected::Version(version))?;
+                }
+                Phase::CompactionRetryAccounting {
+                    preparation,
+                    request_id,
+                    restarts,
+                    retry,
+                } => {
+                    let settlement = self
+                        .options
+                        .model
+                        .record_usage(request_id, &UsageReport::Unconfirmed);
+                    tokio::select! { biased;
+                        _ = cancel.cancelled() => { self.failed = true; return Err(Error::Interrupted); },
+                        result = tokio::time::timeout(Duration::from_secs(120), settlement) => match result {
+                            Ok(Ok(())) => (), Ok(Err(error)) => { self.failed = true; return Err(error.into()); },
+                            Err(_) => { self.failed = true; return Err(Error::Interrupted); }
+                        }
+                    }
+                    c.phase = Phase::CompactionRetryWait {
+                        preparation,
+                        restarts,
+                        retry,
+                    };
+                    self.save(&c, Expected::Version(version))?;
+                }
+                Phase::CompactionRetryWait {
+                    preparation,
+                    restarts,
+                    mut retry,
+                } => {
+                    match retry.poll(unix_ms()) {
+                        Decision::WaitUntil(deadline) => {
+                            if self.execution_gate.is_some() {
+                                return Ok(());
+                            }
+                            tokio::select! { biased;
+                                _ = cancel.cancelled() => { self.failed = true; return Err(Error::Interrupted); },
+                                _ = tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(unix_ms()))) => (),
+                            }
+                            continue;
+                        }
+                        Decision::Ready => {
+                            c.phase = Phase::CompactionReady {
+                                preparation,
+                                restarts,
+                                retry,
+                            }
+                        }
+                        _ => {
+                            return Err(Error::Invalid("compaction retry deadline missing".into()));
+                        }
                     }
                     self.save(&c, Expected::Version(version))?;
                 }
@@ -26510,6 +26820,98 @@ impl Scheduler {
         Ok(operation)
     }
 
+    /// Admit and schedule a manual compaction with persisted provider retry opt-in.
+    /// Before opening the store with a version without this policy, settle the
+    /// operation or restore a backup from before admission.
+    pub fn request_manual_compaction_with_provider_retry(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+    ) -> Result<Option<Uuid>, Error> {
+        let operation = self.harness.request_manual_compaction_with_provider_retry(
+            id,
+            keep_recent_tokens,
+            instructions,
+        )?;
+        if operation.is_some() {
+            self.schedule(id);
+        }
+        Ok(operation)
+    }
+
+    /// Cancel only a retry-enabled standalone manual compaction at its durable
+    /// retry wait. At this boundary no provider future remains live and the
+    /// failed request's usage has already been settled. An operation that has
+    /// progressed beyond the wait is never cancelled by an old request.
+    pub async fn cancel_waiting_manual_compaction(
+        &mut self,
+        id: Uuid,
+        operation: Uuid,
+    ) -> Result<bool, Error> {
+        let snapshot = self.harness.conversation(id)?;
+        if snapshot.active_manual_compaction != Some(operation) {
+            return Ok(false);
+        }
+        if !matches!(snapshot.phase, Phase::CompactionRetryWait { .. }) {
+            return Err(Error::Invalid(
+                "compaction can only be cancelled while waiting to retry".into(),
+            ));
+        }
+        let control = self.harness.owner.conversation_controls().get(id);
+        let _worker = tokio::time::timeout(Duration::from_millis(250), control.worker.lock())
+            .await
+            .map_err(|_| Error::Invalid("compaction is advancing; try cancelling again".into()))?;
+        for _ in 0..8 {
+            let (mut state, version) = self.harness.load(id)?;
+            if state.active_manual_compaction != Some(operation) {
+                return Ok(false);
+            }
+            if state.active.is_some()
+                || state.compaction_return_turns.is_some()
+                || state.abort_requested
+            {
+                return Err(Error::Invalid(
+                    "standalone compaction is not cancellable at this boundary".into(),
+                ));
+            }
+            match &state.phase {
+                Phase::CompactionRetryWait {
+                    preparation, retry, ..
+                } if preparation.retries_provider_errors() && retry.state.deadline_ms.is_some() => {
+                }
+                _ => {
+                    return Err(Error::Invalid(
+                        "compaction can only be cancelled while waiting to retry".into(),
+                    ));
+                }
+            }
+            finish_manual_compaction(&mut state, ManualCompactionStatus::Aborted)?;
+            state.phase = Phase::Idle;
+            let merge = self.harness.merge_admissions;
+            self.harness.merge_admissions = false;
+            let saved = self.harness.save(&state, Expected::Version(version));
+            self.harness.merge_admissions = merge;
+            match saved {
+                Ok(()) => {
+                    // Each parked driver registers its waiter while holding
+                    // this same worker lock, so no notification can be lost.
+                    self.harness
+                        .owner
+                        .conversation_controls()
+                        .retry_wait_wake(id)
+                        .notify_waiters();
+                    return Ok(true);
+                }
+                Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Invalid(
+            "compaction cancellation conflicted repeatedly".into(),
+        ))
+    }
+
     /// Start an independent compaction of an idle conversation with a caller-
     /// supplied unique operation ID. Returns false if there is nothing to compact.
     /// Retain the ID: a storage error can leave admission outcome unknown, and
@@ -28808,7 +29210,8 @@ pub(crate) async fn drive_scheduled<'a>(
     activity: crate::worker_activity::Guard,
 ) -> Result<(), Error> {
     activity.set(crate::worker_activity::WorkerPhase::Running);
-    let next_poll = worker.owner.conversation_controls().get(id).next_poll;
+    let owner = worker.owner.clone();
+    let next_poll = owner.conversation_controls().get(id).next_poll;
     if cancel.is_cancelled() {
         return Ok(());
     }
@@ -28948,6 +29351,7 @@ pub(crate) async fn drive_scheduled<'a>(
                     .unwrap_or(false),
                 Phase::TaskPending { .. }
                 | Phase::RetryWait { .. }
+                | Phase::CompactionRetryWait { .. }
                 | Phase::ToolGateSleeping { .. }
                 | Phase::HookTasksWaiting { .. }
                 | Phase::YieldTasksWaiting { .. }
@@ -28974,8 +29378,24 @@ pub(crate) async fn drive_scheduled<'a>(
                     .ok_or_else(|| Error::Invalid("retry deadline missing".into()))?
                     .saturating_sub(unix_ms()),
             ),
+            Phase::CompactionRetryWait { ref retry, .. } => Duration::from_millis(
+                retry
+                    .state
+                    .deadline_ms
+                    .ok_or_else(|| Error::Invalid("compaction retry deadline missing".into()))?
+                    .saturating_sub(unix_ms()),
+            ),
             _ => Duration::from_secs(1),
         };
+        // A driver parked for a manual retry belongs to that operation only.
+        // Once it is settled or replaced, the old deadline must not drive
+        // unrelated later work when it wakes.
+        let parked_manual_compaction = match state.phase {
+            Phase::CompactionRetryWait { .. } => state.active_manual_compaction,
+            _ => None,
+        };
+        let retry_wait_wake =
+            parked_manual_compaction.map(|_| owner.conversation_controls().retry_wait_wake(id));
         let deadline = now
             .checked_add(interval)
             .unwrap_or_else(|| now + Duration::from_secs(1));
@@ -28985,11 +29405,24 @@ pub(crate) async fn drive_scheduled<'a>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .expect("deadline set while holding worker lock");
+            // Register before releasing the worker lock, which the scoped
+            // canceller also holds while committing and notifying.
+            let wake = retry_wait_wake.as_ref().map(|wake| wake.notified());
+            tokio::pin!(wake);
+            if let Some(waiter) = wake.as_mut().as_pin_mut() {
+                waiter.enable();
+            }
             // No dispatch future remains live at this persisted wait boundary.
             drop(guard.take());
             activity.set(crate::worker_activity::WorkerPhase::Waiting);
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
+                _ = async {
+                    match wake.as_mut().as_pin_mut() {
+                        Some(waiter) => waiter.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => (),
                 _ = tokio::time::sleep_until(deadline) => (),
             }
             *guard = Some(tokio::select! {
@@ -28999,6 +29432,11 @@ pub(crate) async fn drive_scheduled<'a>(
             });
             activity.set(crate::worker_activity::WorkerPhase::Running);
             if cancel.is_cancelled() {
+                return Ok(());
+            }
+            if let Some(operation) = parked_manual_compaction
+                && worker.conversation(id)?.active_manual_compaction != Some(operation)
+            {
                 return Ok(());
             }
             let deadline = next_poll
@@ -30595,6 +31033,102 @@ mod scheduler_tests {
             system_prompt: "".into(),
             max_output_tokens: 10,
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_manual_retry_cancel_fences_id_and_preserves_held_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler =
+            Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
+        let id = scheduler.create_conversation(config()).unwrap();
+        let (mut initial, version) = scheduler.harness.load(id).unwrap();
+        initial.messages = vec![
+            Message::User {
+                content: "old".into(),
+            },
+            Message::User {
+                content: "new".into(),
+            },
+        ];
+        scheduler
+            .harness
+            .save(&initial, Expected::Version(version))
+            .unwrap();
+        let operation = scheduler
+            .harness
+            .request_manual_compaction_with_provider_retry(id, 0, None)
+            .unwrap()
+            .unwrap();
+        let (mut state, version) = scheduler.harness.load(id).unwrap();
+        let Phase::CompactionHook { preparation, .. } = state.phase else {
+            panic!("expected hook")
+        };
+        state.phase = Phase::CompactionRetryWait { preparation, restarts: 0,
+            retry: serde_json::from_value(serde_json::json!({"retries_scheduled":1,"deadline_ms":4102444800000_u64,"started_at_ms":4102444798000_u64})).unwrap() };
+        scheduler
+            .harness
+            .save(&state, Expected::Version(version))
+            .unwrap();
+        let held = scheduler
+            .stage_input(id, "held".into(), InputMode::FollowUp)
+            .unwrap();
+        let before = scheduler.conversation(id).unwrap();
+        let control = scheduler.harness.owner.conversation_controls().get(id);
+        let guard = control.worker.lock().await;
+        assert!(
+            scheduler
+                .cancel_waiting_manual_compaction(id, operation)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert!(
+            !scheduler
+                .cancel_waiting_manual_compaction(id, Uuid::new_v4())
+                .await
+                .unwrap()
+        );
+        scheduler.schedule(id);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if scheduler.worker_activity().snapshot().iter().any(|worker| {
+                    worker.id == id && worker.phase == crate::worker_activity::WorkerPhase::Waiting
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker did not park");
+        assert!(
+            scheduler
+                .cancel_waiting_manual_compaction(id, operation)
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(2), scheduler.wait(id))
+            .await
+            .expect("cancelled worker did not wake")
+            .unwrap();
+        let after = scheduler.conversation(id).unwrap();
+        assert_eq!(
+            after.manual_compactions[0].status,
+            ManualCompactionStatus::Aborted
+        );
+        assert_eq!(
+            serde_json::to_value(&before.submissions).unwrap(),
+            serde_json::to_value(&after.submissions).unwrap()
+        );
+        assert_eq!(before.held_inputs, after.held_inputs);
+        assert!(after.held_inputs.contains(&held));
+        assert!(
+            !scheduler
+                .cancel_waiting_manual_compaction(id, operation)
+                .await
+                .unwrap()
+        );
+        scheduler.shutdown().await.unwrap();
     }
 
     #[test]
@@ -35648,6 +36182,7 @@ mod scheduler_tests {
                     preparation,
                     request_id: Uuid::new_v4(),
                     restarts: 0,
+                    retry: ConversationModelRetry::default(),
                 };
                 h.save(&c, Expected::Version(version)).unwrap();
                 if abort {
