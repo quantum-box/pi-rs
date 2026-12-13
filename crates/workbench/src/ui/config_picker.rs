@@ -129,7 +129,7 @@ impl Picker {
         }
     }
 
-    fn compact_selection_is_distinct(&self, item: &Item, width: usize) -> bool {
+    fn selection_is_distinct(&self, item: &Item, width: usize) -> bool {
         let label_width = width.saturating_sub(RESOURCE_LABEL_COLUMN);
         let label = clip_completion(&resource_label(item, true), label_width);
         !label.trim().is_empty() && self.rows.iter().enumerate().all(|(row_index, row)| {
@@ -370,7 +370,7 @@ impl Picker {
                 };
                 let dimmed = item.inherited && item.project_override == Override::Inherit;
                 let mut name = Span::themed(
-                    format!(" {}", resource_label(item, compact)),
+                    format!(" {}", resource_label(item, compact || selected)),
                     theme,
                     if dimmed { "dim" } else { "text" },
                 );
@@ -389,8 +389,8 @@ impl Picker {
     }
 }
 
-fn resource_label(item: &Item, compact: bool) -> String {
-    if compact {
+fn resource_label(item: &Item, with_context: bool) -> String {
+    if with_context {
         clean(&format!(
             "{} · {} · {} · {}",
             item.name,
@@ -549,9 +549,7 @@ pub(crate) fn run(
                     if rendered_size == Some((width, height))
                         && let Some(item) = picker.selected_item()
                     {
-                        if Layout::new(width, height).compact
-                            && !picker.compact_selection_is_distinct(item, usize::from(width))
-                        {
+                        if !picker.selection_is_distinct(item, usize::from(width)) {
                             picker.feedback = Some("Resize or filter to identify the resource".into());
                         } else {
                             let result = update(scope, Some(item));

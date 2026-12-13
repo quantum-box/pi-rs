@@ -5762,14 +5762,17 @@ When packages share a resource path, the picker shows the declaration that wins
 at startup. The picker uses the configured theme and selection keys. Space or
 Enter writes an individual package filter immediately. Escape or Ctrl+C closes
 the picker. Upstream uses a fixed minimum list height. The native compact view
-puts the package on each resource row and asks for a resize or a narrower
-search when clipped labels would make an edit ambiguous.
+puts the package on each resource row. The selected row carries its package
+context at every height. The picker asks for a resize or a narrower search
+when clipped labels would make an edit ambiguous.
 
 With project trust, Tab switches scope and `pi config --local` starts in
 project scope. Project overrides cycle through inherited, load, and unload.
-Returning to inherited removes the individual override and any empty
-override-only project entry. An empty allowlist is the inherited baseline for
-individual resources in that project declaration. Returning to it leaves all
+When a project delta yields to global settings, the cycle uses the winning
+global declaration for that resource path. Returning to inherited removes the
+individual override and any empty override-only project entry. An empty
+allowlist is the inherited baseline for individual resources in that project
+declaration. Returning to it leaves all
 siblings and future resources disabled, including when removing the last exact
 override. Upstream can remove the filter property in that case, which enables
 the other resources. `--approve` and `--no-approve` apply to this invocation

@@ -1406,6 +1406,53 @@ fn package_config_picker_edits_the_winning_package_for_a_shared_path() {
     wait_package_config_exit(process, true);
 }
 
+fn package_config_picker_inherits_global_winner_for_a_shared_path() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let themes = root.path().join("outer/inner/themes");
+    std::fs::create_dir_all(&themes).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(themes.join("shared.json"), "{}").unwrap();
+    std::fs::write(
+        root.path().join("outer/package.json"),
+        r#"{"pi":{"themes":["inner/themes/shared.json"]}}"#,
+    )
+    .unwrap();
+    let user_path = agent.join("settings.json");
+    let global =
+        r#"{"packages":["../outer",{"source":"../outer/inner","themes":["-themes/shared.json"]}]}"#;
+    std::fs::write(&user_path, global).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    std::fs::write(
+        &project_path,
+        r#"{"packages":[{"source":"../../outer/inner","autoload":false,"themes":["+themes/shared.json"]}]}"#,
+    )
+    .unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    command.args(["--local", "--approve"]);
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |frame| {
+        ansi.replace_all(frame, "")
+            .contains(">     [+] shared.json · ../outer/inner (user)")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| {
+        ansi.replace_all(frame, "")
+            .contains(">     [x] shared.json · ../outer (user)")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project_path).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"packages": []}));
+    assert_eq!(std::fs::read_to_string(user_path).unwrap(), global);
+}
+
 fn package_config_picker_inherits_a_project_empty_allowlist() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
@@ -1506,6 +1553,67 @@ fn package_config_picker_identifies_same_names_on_short_terminals() {
             "source": "../package-b",
             "themes": ["-themes/dark.json"]
         }]})
+    );
+}
+
+fn package_config_picker_identifies_selection_without_group_headings() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let package_a = "package-with-a-long-common-prefix-a";
+    let package_b = "package-with-a-long-common-prefix-b";
+    for package in [package_a, package_b] {
+        let themes = root.path().join(package).join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("dark.json"), "{}").unwrap();
+    }
+    let settings = agent.join("settings.json");
+    let first = format!("../{package_a}");
+    let second = format!("../{package_b}");
+    let original = serde_json::json!({"packages": [&first, &second]});
+    let saved = serde_json::json!({"packages": [&first, {
+        "source": &second,
+        "themes": ["-themes/dark.json"]
+    }]});
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let shows = |frame: &str, checkbox: &str, package: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {checkbox} dark.json · {package} (user)"))
+    };
+    let mut command = package_config_command(&workspace, &agent);
+
+    // Across viewport sizes, the selected row identifies its own package.
+    for height in [13, 16, 32] {
+        std::fs::write(&settings, original.to_string()).unwrap();
+        let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, height, 110);
+        output_until(&mut master, |frame| shows(frame, "[x]", &first));
+        master.write_all(b"\x1b[B").unwrap();
+        output_until(&mut master, |frame| shows(frame, "[x]", &second));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |frame| shows(frame, "[ ]", &second));
+        master.write_all(b"\x03").unwrap();
+        wait_package_config_exit(process, true);
+
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(document, saved);
+    }
+
+    // At the same height, clipped labels can be ambiguous in the grouped view.
+    std::fs::write(&settings, original.to_string()).unwrap();
+    let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 13, 48);
+    output_until(&mut master, |frame| {
+        ansi.replace_all(frame, "").contains(">     [x] dark.json")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |frame| frame.contains("Resize or filter"));
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+    assert_eq!(
+        std::fs::read_to_string(settings).unwrap(),
+        original.to_string()
     );
 }
 
@@ -12218,8 +12326,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         package_config_picker_saves_only_the_selected_scope,
         package_config_picker_saves_only_with_a_visible_selection,
         package_config_picker_edits_the_winning_package_for_a_shared_path,
+        package_config_picker_inherits_global_winner_for_a_shared_path,
         package_config_picker_inherits_a_project_empty_allowlist,
         package_config_picker_identifies_same_names_on_short_terminals,
+        package_config_picker_identifies_selection_without_group_headings,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,

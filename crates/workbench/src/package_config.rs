@@ -172,6 +172,15 @@ pub(crate) fn run(mut args: Cli, local: bool) -> Result<()> {
 }
 
 fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
+    let global_items = if scope == Scope::Project {
+        discover(args, Scope::User)?
+    } else {
+        Vec::new()
+    };
+    let global_states: BTreeMap<_, _> = global_items
+        .iter()
+        .map(|item| ((item.kind, item.path.as_path()), item.enabled))
+        .collect();
     let installed = index()?;
     let excluded = BTreeSet::new();
     let plan = configured_resource_declarations(args, scope == Scope::Project, &excluded)?;
@@ -282,6 +291,8 @@ fn discover(args: &Cli, scope: Scope) -> Result<Vec<Item>> {
                             baseline
                                 .first()
                                 .map(|(_, enabled)| *enabled)
+                                // A project delta can win over a different global package.
+                                .or_else(|| global_states.get(&(kind, path.as_path())).copied())
                                 .or(if inherited { states[index] } else { None })
                                 .unwrap_or(false)
                         };
