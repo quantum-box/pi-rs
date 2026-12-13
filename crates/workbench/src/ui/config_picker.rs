@@ -21,6 +21,7 @@ use super::render::{Line, Span, clean};
 use super::theme::{Theme, ThemeWatcher};
 use crate::config::Settings;
 use crate::packages::package_config::{Item, Override, Scope};
+use crate::resource_paths;
 
 // Full layout includes the scroll indicator and a row for save errors.
 const FULL_CHROME_ROWS: usize = 12;
@@ -148,8 +149,10 @@ impl Picker {
             Ok(items) => {
                 let selected = if self.scope == scope {
                     self.selected_item().and_then(|previous| {
+                        let path_key = resource_paths::path_key(&previous.path);
                         items.iter().position(|item| {
-                            item.kind == previous.kind && item.path == previous.path
+                            item.kind == previous.kind
+                                && resource_paths::path_key(&item.path) == path_key
                         })
                     })
                 } else {

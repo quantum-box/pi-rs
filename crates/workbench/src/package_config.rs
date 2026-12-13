@@ -13,7 +13,7 @@ use super::{
     ResourceSelections, ResourceVote, Result, cargo_binary_name, collect_package_resources,
     collect_package_themes, config, configured_resource_declarations, display_source,
     has_resource_fields, index, key, local_startup_manifest, manifest_pi, matches_source, remote,
-    revalidate_cached_package, source_field, source_identity,
+    revalidate_cached_package, source_field, source_identity, startup_themes,
 };
 use crate::resource_paths;
 use crate::ui::{config_picker, keys::Keys, theme::Theme};
@@ -122,21 +122,10 @@ pub(crate) fn run(mut args: Cli, local: bool) -> Result<()> {
     }
     let scope = if local { Scope::Project } else { Scope::User };
     let items = discover(&args, scope)?;
-    let theme_items = (args.trusted && scope == Scope::User)
-        .then(|| discover(&args, Scope::Project))
-        .transpose()?;
-    let paths: Vec<_> = theme_items
-        .as_deref()
-        .unwrap_or(&items)
-        .iter()
-        .filter(|item| item.kind == Kind::Themes && item.enabled)
-        .map(|item| item.path.clone())
-        .collect();
-    let paths = resource_paths::resolve(
+    let paths = resource_paths::resolve_themes(
         &args,
-        resource_paths::Kind::Theme,
-        &paths,
-        &[],
+        &startup_themes(&args, false)?,
+        startup_themes(&args, true)?,
         &mut Vec::new(),
     )?;
     let theme = crate::interactive::load_resolved_theme(
@@ -607,6 +596,7 @@ fn edit_settings(
         Scope::User => matching.next(),
         Scope::Project => matching.next_back(),
     };
+    let shadows_project_declaration = scope == Scope::Project && matching.next_back().is_some();
     if position.and_then(|(_, value)| source_field(value)) != item.settings_source.as_deref() {
         return Err(Error::Config(
             "Package source changed while selecting resources. Switch scope or reopen pi config."
@@ -638,9 +628,15 @@ fn edit_settings(
     let object = entry.as_object_mut().expect("package object");
     if patterns.is_empty() {
         object.remove(kind);
+        // An empty delta can still shadow an earlier project declaration.
+        // Removing it in that case could change unrelated resources.
         if object.len() == 1 {
             *entry = object["source"].clone();
-        } else if item.inherited && object.len() == 2 && object["autoload"] == false {
+        } else if item.inherited
+            && object.len() == 2
+            && object["autoload"] == false
+            && !shadows_project_declaration
+        {
             packages.remove(index);
         }
     } else {

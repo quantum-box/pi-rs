@@ -324,6 +324,7 @@ fn resources_for(args: &Cli, transient: bool) -> Result<PackageResources> {
 #[derive(Clone)]
 struct ResourceVote {
     path: PathBuf,
+    path_key: PathBuf,
     enabled: bool,
     identity: String,
     location: ResourceLocation,
@@ -333,6 +334,7 @@ impl ResourceVote {
     fn new(path: &Path, enabled: bool, identity: &str, root: &Path, extension: bool) -> Self {
         Self {
             path: path.to_path_buf(),
+            path_key: super::resource_paths::path_key(path),
             enabled,
             identity: identity.to_owned(),
             location: ResourceLocation::from_path(path, path.strip_prefix(root).ok(), extension),
@@ -340,7 +342,7 @@ impl ResourceVote {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.path == other.path
+        self.path_key == other.path_key
             || (self.identity == other.identity && self.location == other.location)
     }
 }

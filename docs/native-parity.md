@@ -5758,8 +5758,9 @@ fixture verified folding, label editing, checkout and terminal restoration.
 `pi config` opens the terminal picker for configured package resources in the
 active agent profile. It groups resources by package and kind, including
 disabled resources. Typing filters the list by name, package, kind, or path.
-When packages share a resource path, the picker shows the declaration that wins
-at startup. The picker uses the configured theme and selection keys. Space or
+When packages share a resource file, including through symbolic links, the picker
+shows the declaration that wins at startup. The picker uses the configured theme
+in startup resource order and the configured selection keys. Space or
 Enter writes an individual package filter immediately. Escape or Ctrl+C closes
 the picker. Upstream uses a fixed minimum list height. The native compact view
 puts the package on each resource row. The selected row carries its package
@@ -5771,15 +5772,16 @@ project scope. Project overrides cycle through inherited, load, and unload.
 The cycle uses the first remaining declaration in startup order after removing
 the individual override. This includes other project packages and directly
 registered global extensions. The selected resource keeps focus by kind and
-path when its winning package changes and it still matches the search. A project
+resolved path when its winning package changes and it still matches the search. A project
 delta uses the last matching pattern, including a glob after an exact selector.
 The picker shows the resulting load state and identifies when a project filter
 applies to the package as a whole. Upstream also loads resources using the last
 match in a delta, while its picker derives the override marker from exact
 entries. Autoloading declarations use
 the include, exclude, force-include, and force-exclude stages in both hosts.
-Returning to inherited removes the individual override and any empty
-override-only project entry. An empty allowlist remains the inherited baseline
+Returning to inherited removes the individual override. An empty override-only
+project entry is removed unless it shadows an earlier declaration of the same
+source. An empty allowlist remains the inherited baseline
 for individual resources in that declaration, keeping siblings and future
 resources disabled when the last exact override is removed. Upstream can remove
 the filter property in that case, enabling the other resources. `--approve` and

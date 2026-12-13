@@ -1544,6 +1544,200 @@ fn package_config_picker_inherits_direct_extension_in_declaration_order() {
     }
 }
 
+fn package_config_picker_clears_override_without_reactivating_duplicate_source() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let themes = root.path().join("package/themes");
+    for directory in [&agent, &workspace.join(".pi"), &themes] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for name in ["a.json", "b.json"] {
+        std::fs::write(themes.join(name), "{}").unwrap();
+    }
+    let user_settings = r#"{"packages":["../package"]}"#;
+    let user_path = agent.join("settings.json");
+    std::fs::write(&user_path, user_settings).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    let shadowed = serde_json::json!({
+        "source": "../.././package",
+        "themes": ["-themes/b.json"]
+    });
+    let project = serde_json::json!({"packages": [&shadowed, {
+        "source": "../../package",
+        "autoload": false,
+        "themes": ["+themes/a.json"]
+    }]});
+    std::fs::write(&project_path, project.to_string()).unwrap();
+    let read_project = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project_path).unwrap()).unwrap()
+    };
+
+    let mut command = package_config_command(&workspace, &agent);
+    let (mut master, _slave, process) =
+        spawn_child_pty_with_initial_settings(command.args(["--local", "--approve"]));
+    let shows = |frame: &str, selected: &str| {
+        let frame = strip_sgr(frame);
+        frame.contains(&format!(">     {selected} a.json")) && frame.contains("[x] b.json")
+    };
+    output_until(&mut master, |frame| shows(frame, "[+]"));
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| shows(frame, "[x]"));
+    assert_eq!(
+        read_project(),
+        serde_json::json!({"packages": [&shadowed, {
+            "source": "../../package",
+            "autoload": false
+        }]})
+    );
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| shows(frame, "[-]"));
+    assert_eq!(
+        read_project(),
+        serde_json::json!({"packages": [&shadowed, {
+            "source": "../../package",
+            "autoload": false,
+            "themes": ["-themes/a.json"]
+        }]})
+    );
+    assert_eq!(std::fs::read_to_string(user_path).unwrap(), user_settings);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_resolves_symlinked_resources_by_real_path() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let project_themes = workspace.join("project-package/themes");
+    let alias_themes = root.path().join("z-alias/themes");
+    let fallback_themes = root.path().join("a-fallback/themes");
+    for directory in [
+        &agent,
+        &workspace.join(".pi"),
+        &project_themes,
+        &alias_themes,
+        &fallback_themes,
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let shared = project_themes.join("shared.json");
+    write_package_config_theme(&shared, "shared-fixture", "#19324b");
+    write_package_config_theme(
+        &fallback_themes.join("spare.json"),
+        "shared-fixture",
+        "#385470",
+    );
+    std::os::unix::fs::symlink(&shared, alias_themes.join("alias.json")).unwrap();
+    std::fs::write(
+        root.path().join("z-alias/package.json"),
+        r#"{"pi":{"themes":["themes/alias.json"]}}"#,
+    )
+    .unwrap();
+    let user_path = agent.join("settings.json");
+    let user_settings = r#"{"theme":"shared-fixture","terminal":{"trueColor":true},"packages":["../z-alias","../a-fallback"]}"#;
+    std::fs::write(&user_path, user_settings).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    let project_settings = |themes: Option<&str>| {
+        let mut package = serde_json::json!({"source":"../project-package","autoload":false});
+        if let Some(pattern) = themes {
+            package["themes"] = serde_json::json!([pattern]);
+        }
+        serde_json::json!({"packages":[package]})
+    };
+    let read_project = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project_path).unwrap()).unwrap()
+    };
+    std::fs::write(
+        &project_path,
+        project_settings(Some("-themes/shared.json")).to_string(),
+    )
+    .unwrap();
+    let mut command = package_config_command(&workspace, &agent);
+    command.args(["--local", "--approve"]);
+
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] spare.json")
+            && plain.contains("[-] shared.json")
+            && !plain.contains("alias.json")
+            && frame.contains("\x1b[38;2;56;84;112m")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    output_until(&mut master, |frame| {
+        strip_sgr(frame).contains(">     [-] shared.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| {
+        strip_sgr(frame).contains(">     [+] shared.json")
+    });
+    assert_eq!(
+        read_project(),
+        project_settings(Some("+themes/shared.json"))
+    );
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |frame| {
+        strip_sgr(frame).contains(">     [x] spare.json") && frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    output_until(&mut master, |frame| {
+        strip_sgr(frame).contains(">     [+] shared.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(&mut master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] alias.json · ../z-alias (user)") && !plain.contains("shared.json")
+    });
+    assert_eq!(read_project(), project_settings(None));
+    assert_eq!(std::fs::read_to_string(user_path).unwrap(), user_settings);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_uses_startup_order_for_same_named_themes() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    for (package, file, color) in [
+        ("z-package", "first.json", "#19324b"),
+        ("a-package", "second.json", "#385470"),
+    ] {
+        let themes = root.path().join(package).join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        write_package_config_theme(&themes.join(file), "ordered-fixture", color);
+    }
+    let settings = agent.join("settings.json");
+    let original = r#"{"theme":"ordered-fixture","terminal":{"trueColor":true},"packages":["../z-package","../a-package"]}"#;
+    std::fs::write(&settings, original).unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let (mut master, _slave, process) = spawn_child_pty_with_initial_settings(&mut command);
+    output_until(&mut master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] second.json")
+            && plain.contains("[x] first.json")
+            && frame.contains("\x1b[38;2;25;50;75m")
+            && !frame.contains("\x1b[38;2;56;84;112m")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), original);
+}
+
+fn write_package_config_theme(path: &std::path::Path, name: &str, text_color: &str) {
+    let mut theme: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+    theme["name"] = name.into();
+    theme["colors"]["text"] = text_color.into();
+    std::fs::write(path, serde_json::to_vec(&theme).unwrap()).unwrap();
+}
+
 fn package_config_picker_shows_winning_project_pattern() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
@@ -12480,6 +12674,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         package_config_picker_edits_the_winning_package_for_a_shared_path,
         package_config_picker_inherits_global_winner_for_a_shared_path,
         package_config_picker_inherits_direct_extension_in_declaration_order,
+        package_config_picker_clears_override_without_reactivating_duplicate_source,
+        package_config_picker_resolves_symlinked_resources_by_real_path,
+        package_config_picker_uses_startup_order_for_same_named_themes,
         package_config_picker_shows_winning_project_pattern,
         package_config_picker_inherits_a_project_empty_allowlist,
         package_config_picker_identifies_same_names_on_short_terminals,

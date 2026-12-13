@@ -330,6 +330,17 @@ pub fn resolve(
     append(&mut paths, additional_prompts);
     Ok(paths)
 }
+
+pub(super) fn resolve_themes(
+    args: &Cli,
+    packaged: &[PathBuf],
+    transient: Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<PathBuf>> {
+    let explicit: Vec<_> = args.themes.iter().cloned().chain(transient).collect();
+    resolve(args, Kind::Theme, packaged, &explicit, warnings)
+}
+
 pub(super) fn project_agent_skills(workspace: &Path) -> Vec<(PathBuf, PathBuf)> {
     let user_agents = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -403,14 +414,15 @@ fn auto_resources(root: &Path, kind: Kind, warnings: &mut Vec<String>) -> Result
 }
 fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
     for path in additions {
-        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if !paths
-            .iter()
-            .any(|existing| existing.canonicalize().unwrap_or_else(|_| existing.clone()) == key)
-        {
+        let key = path_key(&path);
+        if !paths.iter().any(|existing| path_key(existing) == key) {
             paths.push(path);
         }
     }
+}
+
+pub(super) fn path_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 fn absolute(base: &Path, value: &str) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
