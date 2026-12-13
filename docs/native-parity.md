@@ -3277,6 +3277,10 @@ A complete flag occupies two cells even when Markdown styling splits it over
 multiple spans. Mermaid and display math use the same cell widths for their
 internal layout and the terminal fit check.
 
+Upstream Pi #13078 enlarges its non-ASCII width cache. Native drawing gets the
+cell count directly from styled rows of printable ASCII and common Japanese
+characters that fit the terminal width. Other rows use grapheme-based clipping.
+
 ### Regular-mode redraw checkpoint
 
 Regular mode replays committed entries when visibility settings, theme colors

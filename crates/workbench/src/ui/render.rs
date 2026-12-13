@@ -264,16 +264,18 @@ impl Line {
             SetAttribute(Attribute::Reset),
             SetBackgroundColor(background)
         )?;
-        let mut used = 0;
-        let mut end = 0;
-        for (bytes, cells) in DisplayGraphemes::new(&self.spans) {
-            if used + cells > width {
-                break;
+        let (mut remaining, used) = simple_draw_extent(&self.spans, width).unwrap_or_else(|| {
+            let mut used = 0;
+            let mut end = 0;
+            for (bytes, cells) in DisplayGraphemes::new(&self.spans) {
+                if used + cells > width {
+                    break;
+                }
+                used += cells;
+                end = bytes.end;
             }
-            used += cells;
-            end = bytes.end;
-        }
-        let mut remaining = end;
+            (end, used)
+        });
         let mut active_link: Option<(&Arc<str>, Option<&Arc<Osc8>>)> = None;
         for span in &self.spans {
             if remaining == 0 && !span.text.is_empty() {
@@ -1266,6 +1268,33 @@ fn display_text(spans: &[Span]) -> Cow<'_, str> {
         [span] => Cow::Borrowed(&span.text),
         _ => Cow::Owned(spans.iter().map(|span| span.text.as_str()).collect()),
     }
+}
+
+// Printable ASCII and these common Japanese ranges are standalone graphemes
+// of known width when the entire row uses them. Check the current contents of
+// every span before bypassing the cross-span clipper.
+fn simple_draw_extent(spans: &[Span], width: usize) -> Option<(usize, usize)> {
+    let mut bytes = 0;
+    let mut used = 0;
+    for span in spans {
+        for ch in span.text.chars() {
+            let cells = match ch {
+                ' '..='~' => 1,
+                '\u{3000}'..='\u{3002}'
+                | '\u{3041}'..='\u{3096}'
+                | '\u{30a1}'..='\u{30ff}'
+                | '\u{4e00}'..='\u{9fff}'
+                | '\u{ff01}'..='\u{ff60}' => 2,
+                _ => return None,
+            };
+            if cells > width - used {
+                return None;
+            }
+            used += cells;
+        }
+        bytes += span.text.len();
+    }
+    Some((bytes, used))
 }
 
 /// Segment a contiguous prefix, extending it only when its last grapheme needs
@@ -8703,6 +8732,55 @@ mod tests {
     }
 
     #[test]
+    fn long_japanese_message_draw_skips_grapheme_clipping() {
+        let theme = Theme::system();
+        let entry = Entry::Assistant(
+            format!(
+                "**日本語の履歴**。[参照](https://example.test/) {}",
+                "全角の文章を繰り返します。ＡＢＣカナ".repeat(256)
+            )
+            .into(),
+        );
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..TranscriptOptions::default()
+        };
+        for (width, mode) in [(81, ColorMode::TrueColor), (41, ColorMode::Indexed)] {
+            let rows = entry.render(&theme, width, false, false, options);
+            let mut wide_rows = 0;
+            for (index, row) in rows.iter().enumerate() {
+                let mut text = display_text(&row.spans).into_owned();
+                let cells: usize = DisplayGraphemes::new(&row.spans)
+                    .map(|(_, cells)| cells)
+                    .sum();
+                assert_eq!(
+                    simple_draw_extent(&row.spans, width),
+                    Some((text.len(), cells))
+                );
+                wide_rows += usize::from(text.len() > width);
+
+                let mut output = Vec::new();
+                row.draw(&mut output, width, mode).unwrap();
+                let output = String::from_utf8(output).unwrap();
+                if index == 0 {
+                    assert!(row.spans.iter().any(|span| span.bold));
+                    assert!(output.contains("\x1b]8;;https://example.test/\x1b\\"));
+                    assert!(output.contains("\x1b]8;;\x1b\\"));
+                }
+                text.push_str(&" ".repeat(width - cells));
+                assert_eq!(strip_shell_ansi(&output), text);
+            }
+            assert!(wide_rows > 64);
+
+            let first = &rows[0];
+            assert_eq!(simple_draw_extent(&first.spans, 1), None);
+            let mut clipped = Vec::new();
+            first.draw(&mut clipped, 1, mode).unwrap();
+            assert_eq!(strip_shell_ansi(&String::from_utf8(clipped).unwrap()), " ");
+        }
+    }
+
+    #[test]
     fn display_prefix_keeps_full_grapheme_context_without_copying_unread_text() {
         for text in ["🇯🇵🇺🇸🇯\u{301}B", "e\u{301}👩🏽‍💻", "क्\u{200d}ष", "\r\nلا"]
         {
@@ -8736,6 +8814,7 @@ mod tests {
                     ..Span::new("", Color::Reset)
                 })
                 .collect();
+            assert_eq!(simple_draw_extent(&spans, 80), None);
             assert_eq!(
                 DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
                 expected,
