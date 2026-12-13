@@ -1,4 +1,5 @@
 //! Persistent native frontend worker. Journal locks are held only during a run.
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::{
@@ -144,6 +145,8 @@ enum Request {
         id: Option<serde_json::Value>,
         #[serde(default, rename = "_rpc_operation")]
         rpc_operation: Option<u64>,
+        #[serde(skip)]
+        preflight: Option<Arc<RpcPromptPreflight>>,
     },
     Extension {
         extension_id: String,
@@ -188,6 +191,10 @@ enum Request {
         message: QueuedMessage,
         command: String,
         id: Option<serde_json::Value>,
+        #[serde(rename = "_rpc_prompt_operation")]
+        prompt_operation: Option<u64>,
+        #[serde(skip)]
+        preflight: Option<Arc<RpcPromptPreflight>>,
     },
     Review {
         child: PathBuf,
@@ -267,6 +274,19 @@ enum Request {
     },
 }
 impl Request {
+    fn queued_prompt() -> Self {
+        Self::Prompt {
+            content: None,
+            queued_only: true,
+            require_command: false,
+            images: Vec::new(),
+            rpc: false,
+            id: None,
+            rpc_operation: None,
+            preflight: None,
+        }
+    }
+
     fn rpc_operation(&self) -> Option<u64> {
         match self {
             Self::Prompt { rpc_operation, .. } | Self::Compact { rpc_operation, .. } => {
@@ -365,11 +385,18 @@ impl LiveModelRun {
     }
 }
 
+struct RpcPromptPreflight {
+    operation: Option<u64>,
+    handled: AtomicBool,
+}
+
 #[derive(Default)]
 struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
     rpc_prompt_preparing: bool,
+    // Kept until the journal owner takes or acknowledges the matching Enqueue.
+    rpc_queue_preflights: HashMap<Uuid, Arc<RpcPromptPreflight>>,
     agent_input_scope: Option<CancellationToken>,
     queued: usize,
     pending_cancel: bool,
@@ -1427,17 +1454,11 @@ async fn run_worker(
     } else {
         output(json!({"type":"backend_ready"}));
     }
-    let mut continue_queue = false;
-    let mut resume_after_handled_prompt = false;
+    let mut resume_inputs = HashSet::new();
+    let mut post_run_inputs = Vec::new();
     let mut pending_discovery_trigger = None;
-    // The regression test lets the idle worker clear the queue before it
-    // selects the already scheduled continuation.
     #[cfg(debug_assertions)]
     let queue_resume_gate = std::env::var_os("PI_RS_TEST_RPC_QUEUE_RESUME_GATE").map(PathBuf::from);
-    #[cfg(debug_assertions)]
-    let mut wait_for_clear_queue = queue_resume_gate.is_some();
-    #[cfg(not(debug_assertions))]
-    let wait_for_clear_queue = false;
     let cache = super::cache_warming::Controller::default();
     while !stopping.load(Ordering::SeqCst) {
         // Shutdown drains the startup trigger before any reserved RPC request.
@@ -1470,21 +1491,39 @@ async fn run_worker(
                         let inputs = std::iter::once(input).chain(pending).inspect(|input| {
                             cache.observe_idle_input(&args.session, input);
                         });
-                        let result = apply_idle_inputs(&args, &snapshot, inputs, resume_after_handled_prompt);
-                        match result {
+                        match apply_idle_inputs(&args, &snapshot, &active, inputs, &mut resume_inputs) {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) if resume_after_handled_prompt => {
-                                continue_queue = true;
-                                continue;
-                            }
-                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                            Ok((true, None)) => (Request::queued_prompt(), false),
                             Ok((false, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue && !wait_for_clear_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                _ = async {
+                    #[cfg(debug_assertions)]
+                    if let Some(path) = &queue_resume_gate {
+                        let release = path.join("release-queue-resume");
+                        while !release.exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
+                }, if !resume_inputs.is_empty() || !post_run_inputs.is_empty() => {
+                    // A clear or an intervening turn can consume the inputs
+                    // that requested this continuation before we select it.
+                    let mut scheduled = std::mem::take(&mut resume_inputs);
+                    scheduled.extend(post_run_inputs.drain(..));
+                    if !args.open_session().is_ok_and(|session| {
+                        session.queued_inputs().iter().any(|message| scheduled.contains(&message.input.id))
+                    }) {
+                        #[cfg(debug_assertions)]
+                        if let Some(path) = &queue_resume_gate {
+                            let _ = std::fs::write(path.join("queue-resume-settled"), "");
+                        }
+                        continue;
+                    }
+                    (Request::queued_prompt(), false)
+                },
             }
         };
         cache.clear(&args.session, "conversation context changed");
@@ -1608,11 +1647,8 @@ async fn run_worker(
                                 Some(input) = queued.recv() => {
                                     let capacity = queued.max_capacity();
                                     let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                                    match apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending), resume_after_handled_prompt) {
-                                        Ok((starts_run, trigger)) => {
-                                            continue_queue |= starts_run;
-                                            pending_discovery_trigger = trigger;
-                                        }
+                                    match apply_idle_inputs(&args, &snapshot, &active, std::iter::once(input).chain(pending), &mut resume_inputs) {
+                                        Ok((_, trigger)) => pending_discovery_trigger = trigger,
                                         Err(error) => output(json!({"type":"error","message":error.to_string()})),
                                     }
                                 }
@@ -1647,6 +1683,8 @@ async fn run_worker(
             let previous_session = args.session.clone();
             let switched = previous_session != session;
             if switched {
+                resume_inputs.clear();
+                post_run_inputs.clear();
                 ui.clear_chrome_renderers().await;
                 share_ready.send_replace(false);
                 if runtime.registry.has_resource_discovery_hooks() {
@@ -1733,13 +1771,16 @@ async fn run_worker(
                 message,
                 command,
                 id,
+                preflight,
+                ..
             } => {
+                let input_id = message.input.id;
                 let result = apply_idle_queue(&args, &snapshot, AgentInput::from(message))
                     .map(|()| json!({"disposition":"queued"}));
-                // A prompt's queued input hook can finish after the worker
-                // has returned to idle, so its enqueue takes this path.
-                if resume_after_handled_prompt && command == "prompt" && result.is_ok() {
-                    continue_queue = true;
+                if result.is_ok()
+                    && preflight.is_some_and(|preflight| preflight.handled.load(Ordering::Acquire))
+                {
+                    resume_inputs.insert(input_id);
                 }
                 control_response(&command, id, result);
                 continue;
@@ -1754,15 +1795,11 @@ async fn run_worker(
                     })
                     .map(queue::clear_payload);
                 control_response("clear_queue", id, result);
-                #[cfg(debug_assertions)]
-                {
-                    wait_for_clear_queue = false;
-                }
                 continue;
             }
             request => request,
         };
-        continue_queue = false;
+        post_run_inputs.clear();
         let idle_callback_operation = matches!(
             &request,
             Request::BranchSummary { .. } | Request::Compact { .. }
@@ -1786,9 +1823,14 @@ async fn run_worker(
             _ => None,
         };
         let queued_prompt = matches!(&request, Request::Prompt { queued_only: true, .. });
-        if !queued_prompt {
-            resume_after_handled_prompt = false;
+        if queued_prompt {
+            resume_inputs.clear();
         }
+        let preflight = match &request {
+            Request::Prompt { preflight, .. } => preflight.clone(),
+            _ => None,
+        };
+        let mut input_handled = false;
         let rpc_agent = prompt_response.is_some()
             || (args.mode == Some(super::OutputMode::Rpc)
                 && (queued_prompt || matches!(&request, Request::TriggerCustom { .. })));
@@ -2149,9 +2191,7 @@ async fn run_worker(
                         };
                         let Some(prepared) = prepared else {
                             pending_discovery_trigger = session.pending_custom_trigger();
-                            // Inputs sent to this busy prompt still need a turn
-                            // even though the hook handled the initial input.
-                            resume_after_handled_prompt = rpc;
+                            input_handled = true;
                             return Ok(());
                         };
                         content = Some(prepared.text);
@@ -2577,14 +2617,25 @@ async fn run_worker(
             pending_discovery_trigger = run_session.as_ref().and_then(pending_worker_run);
         }
         drop(run_session);
-        if result.is_err() || cancel.is_cancelled() || shutdown_prompt.is_cancelled() {
-            resume_after_handled_prompt = false;
-        }
-        if started && resume_queued && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
+        if input_handled
+            && result.is_ok()
+            && !cancel.is_cancelled()
+            && !shutdown_prompt.is_cancelled()
+            && let Some(preflight) = preflight
         {
-            continue_queue = args
-                .open_session()
-                .is_ok_and(|session| !session.queued_inputs().is_empty());
+            preflight.handled.store(true, Ordering::Release);
+        }
+        if started && rpc_agent {
+            resume_inputs.clear();
+        }
+        if started
+            && resume_queued
+            && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
+            && let Ok(session) = args.open_session()
+        {
+            post_run_inputs.extend(
+                session.queued_inputs().into_iter().map(|message| message.input.id),
+            );
         }
         if let Some(id) = prompt_response {
             control_response(
@@ -2717,7 +2768,7 @@ async fn finish_with_usage(
                 // Drop unread command inputs to release their journal waiters.
                 // Selection callbacks still need their usage writes acknowledged.
                 if matches!(input, AgentInput::AppendUsage { .. })
-                    && let Err(error) = apply_idle_inputs(args, snapshot, std::iter::once(input), false)
+                    && let Err(error) = apply_idle_queue(args, snapshot, input)
                 {
                     output(json!({"type":"error","message":error.to_string()}));
                 }
@@ -2729,8 +2780,9 @@ async fn finish_with_usage(
 fn apply_idle_inputs(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
+    active: &Mutex<ControlState>,
     inputs: impl IntoIterator<Item = AgentInput>,
-    resume_enqueued: bool,
+    resume_inputs: &mut HashSet<Uuid>,
 ) -> Result<(bool, Option<Uuid>)> {
     let mut replies = Vec::new();
     let result = args.open_session().and_then(|mut session| {
@@ -2739,21 +2791,36 @@ fn apply_idle_inputs(
         }
         refresh_snapshot(snapshot, &session);
         let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
-        let mut starts_run = false;
+        let mut immediate_inputs = HashSet::new();
         for input in inputs {
             match input {
                 AgentInput::Enqueue { message, reply } => {
+                    let id = message.input.id;
+                    let preflight = active
+                        .lock()
+                        .expect("worker control")
+                        .rpc_queue_preflights
+                        .remove(&id);
                     let result = AgentInput::from(message).apply(&mut session, &mut observer);
-                    starts_run |= resume_enqueued && result.is_ok();
+                    if result.is_ok()
+                        && preflight.is_some_and(|preflight| preflight.handled.load(Ordering::Acquire))
+                    {
+                        resume_inputs.insert(id);
+                    }
                     replies.push((reply, result));
                 }
                 input => {
-                    starts_run |= matches!(input, AgentInput::Message(_));
+                    if let AgentInput::Message(message) = &input {
+                        immediate_inputs.insert(message.input.id);
+                    }
                     input.apply(&mut session, &mut observer)?;
                 }
             }
         }
-        Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
+        let starts_run = !immediate_inputs.is_empty()
+            && session.queued_inputs().iter().any(|message| immediate_inputs.contains(&message.input.id));
+        resume_inputs.extend(immediate_inputs);
+        Ok((starts_run, pending_worker_run(&session)))
     });
     for (reply, result) in replies {
         let _ = reply.send(result);
@@ -3240,6 +3307,9 @@ fn read_requests(
     };
     std::thread::spawn(move || {
         let mut autocomplete: Option<AutocompleteTask> = None;
+        // Worker requests arrive in submission order. Keep the most recently
+        // submitted prompt available for controls still in transit at settlement.
+        let mut last_prompt_preflight: Option<Arc<RpcPromptPreflight>> = None;
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -3711,6 +3781,20 @@ fn read_requests(
                 | Request::SetSessionName { .. }
                 | Request::SetSessionLabel { .. }
                 | Request::SetQueueMode { .. }) => {
+                    let mut request = request;
+                    if let Request::QueueInput {
+                        command,
+                        prompt_operation,
+                        preflight,
+                        ..
+                    } = &mut request
+                        && command.as_str() == "prompt"
+                    {
+                        *preflight = last_prompt_preflight
+                            .as_ref()
+                            .filter(|origin| origin.operation == *prompt_operation)
+                            .cloned();
+                    }
                     if prepare_in_background {
                         let active_input = processor.admit_interactive_command(&request);
                         if let Err(error) = queue_requests.try_send((request, active_input)) {
@@ -3754,7 +3838,7 @@ fn read_requests(
                     state.shutdown = reason.map(|reason| (reason, target_session_file));
                     break;
                 }
-                request => {
+                mut request => {
                     let counted = !matches!(
                         request,
                         Request::Configure { .. }
@@ -3766,6 +3850,22 @@ fn read_requests(
                             | Request::SelectionChanged { .. }
                     );
                     let rpc_operation = request.rpc_operation();
+                    let admitted_preflight = match &mut request {
+                        Request::Prompt {
+                            rpc: true,
+                            queued_only: false,
+                            preflight,
+                            ..
+                        } if processor.registry.has_input_hooks() => {
+                            let origin = Arc::new(RpcPromptPreflight {
+                                operation: rpc_operation,
+                                handled: AtomicBool::new(false),
+                            });
+                            *preflight = Some(origin.clone());
+                            Some(origin)
+                        }
+                        _ => None,
+                    };
                     if counted {
                         let mut state = active.lock().expect("worker control");
                         state.queued += 1;
@@ -3788,6 +3888,8 @@ fn read_requests(
                         } else {
                             output(json!({"type":"input_rejected","reason":message}));
                         }
+                    } else if admitted_preflight.is_some() {
+                        last_prompt_preflight = admitted_preflight;
                     }
                 }
             }

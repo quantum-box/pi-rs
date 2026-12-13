@@ -850,7 +850,9 @@ queue accepts prompts with `streamingBehavior` during a turn, expands prompt
 templates and skills, and emits `queue_update` as inputs are saved or consumed.
 A concurrent prompt accepted as `queued` during an RPC input hook can start a
 turn automatically if the hook handles the original prompt without starting
-the model.
+the model, including when the concurrent hook finishes after the worker returns
+to idle. Clearing the inputs that scheduled a continuation cancels that
+continuation.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode

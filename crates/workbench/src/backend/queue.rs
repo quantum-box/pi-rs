@@ -16,8 +16,8 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::{
-    ActiveModelRun, ControlState, Request, RpcSelectionHooks, SessionSnapshot, control_response,
-    output,
+    ActiveModelRun, ControlState, Request, RpcPromptPreflight, RpcSelectionHooks, SessionSnapshot,
+    control_response, output,
 };
 use crate::process::RpcModelRun;
 
@@ -132,9 +132,10 @@ impl Processor {
                 message,
                 command,
                 id,
+                preflight,
                 ..
             } => match self.prepare(message, InputSource::Rpc).await {
-                Ok(Some(message)) => self.queue_rpc(message, command, id),
+                Ok(Some(message)) => self.queue_rpc(message, command, id, preflight),
                 Ok(None) => control_response(&command, id, Ok(json!({"disposition":"handled"}))),
                 Err(error) => control_response(&command, id, Err(error)),
             },
@@ -536,14 +537,27 @@ impl Processor {
         Ok(Some(message))
     }
 
-    fn queue_rpc(&self, message: QueuedMessage, command: String, id: Option<Value>) {
+    fn queue_rpc(
+        &self,
+        message: QueuedMessage,
+        command: String,
+        id: Option<Value>,
+        preflight: Option<Arc<RpcPromptPreflight>>,
+    ) {
+        let input_id = message.input.id;
         let delivery = {
-            let state = self.active.lock().expect("worker control");
+            let mut state = self.active.lock().expect("worker control");
             if state.token.is_some() || state.queued > 0 {
                 let (reply, receiver) = oneshot::channel();
                 self.inputs
                     .try_send(AgentInput::Enqueue { message, reply })
-                    .map(|()| Some(receiver))
+                    .map(|()| {
+                        let tracked = preflight.is_some();
+                        if let Some(preflight) = preflight {
+                            state.rpc_queue_preflights.insert(input_id, preflight);
+                        }
+                        Some((receiver, tracked))
+                    })
                     .map_err(|_| queue_full())
             } else {
                 self.commands
@@ -551,19 +565,29 @@ impl Processor {
                         message,
                         command: command.clone(),
                         id: id.clone(),
+                        prompt_operation: None,
+                        preflight,
                     })
                     .map(|()| None)
                     .map_err(|_| queue_full())
             }
         };
         match delivery {
-            Ok(Some(receiver)) => {
+            Ok(Some((receiver, tracked))) => {
+                let active = self.active.clone();
                 tokio::spawn(async move {
                     let result = receiver
                         .await
                         .map_err(|_| channel_closed())
                         .and_then(|result| result)
                         .map(|()| json!({"disposition":"queued"}));
+                    if tracked {
+                        active
+                            .lock()
+                            .expect("worker control")
+                            .rpc_queue_preflights
+                            .remove(&input_id);
+                    }
                     control_response(&command, id, result);
                 });
             }

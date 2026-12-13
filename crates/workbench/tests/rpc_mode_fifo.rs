@@ -1660,6 +1660,7 @@ fn loopback_model_with_input(root: &std::path::Path, input: &[&str]) -> std::net
 fn command_boundary_fixture(
     root: &std::path::Path,
     hook: &str,
+    gate_queue_resume: bool,
 ) -> (Rpc, mpsc::Receiver<Value>, std::thread::JoinHandle<()>) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1707,7 +1708,7 @@ elif r["type"] == "input":
                 calls.write("called\n")
         if text in ("first", "follow-up"):
             wait_for_release(text)
-        result = {"action":"continue" if text == "follow-up" else "handled"}
+        result = {"action":"continue" if text in ("follow-up", "probe", "after clear") else "handled"}
     elif r["event"]["text"] == "hold shutdown grace":
         wait_for_release("steer")
         result = {"action":"handled"}
@@ -1752,8 +1753,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         send_request.send(request).unwrap();
     });
     let journal = root.join("session.jsonl");
-    let rpc = Rpc::start_inner(
+    let rpc = Rpc::start_with_gate(
         root,
+        false,
         false,
         &[
             "--offline",
@@ -1767,6 +1769,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             "--extension",
             extension.to_str().unwrap(),
         ],
+        gate_queue_resume.then_some(("PI_RS_TEST_RPC_QUEUE_RESUME_GATE", root)),
     );
     (rpc, requests, server)
 }
@@ -1776,10 +1779,12 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 fn rpc_resumes_follow_up_after_input_hook_handles_initial_prompt() {
     use pi_rs::{Event, RunState};
 
-    for follow_up_prepared_first in [true, false] {
+    for (follow_up_prepared_first, run_ordinary_command) in
+        [(true, false), (false, false), (false, true)]
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt");
+        let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", false);
         rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
         wait_for_callback_file(
             root,
@@ -1805,6 +1810,16 @@ fn rpc_resumes_follow_up_after_input_hook_handles_initial_prompt() {
         }
         std::fs::write(root.join("release-first"), "").unwrap();
         assert_eq!(rpc.response("first")["data"]["disposition"], "handled");
+        if run_ordinary_command {
+            while rpc.next()["type"] != "agent_settled" {}
+            rpc.send(json!({"type":"prompt","id":"ordinary","message":"/ordinary"}));
+            assert_eq!(rpc.response("ordinary")["data"]["disposition"], "handled");
+            while rpc.next()["type"] != "agent_settled" {}
+            assert_eq!(
+                std::fs::read_to_string(root.join("ordinary-called")).unwrap(),
+                "called\n"
+            );
+        }
         if !follow_up_prepared_first {
             std::fs::write(root.join("release-follow-up"), "").unwrap();
         }
@@ -1872,12 +1887,152 @@ fn rpc_resumes_follow_up_after_input_hook_handles_initial_prompt() {
 
 #[cfg(unix)]
 #[test]
+fn explicit_queued_input_does_not_resume_a_handled_prompt() {
+    for (command, queue) in [("steer", "steering"), ("follow_up", "followUp")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", false);
+
+        rpc.send(json!({"type":command,"id":"explicit","message":"follow-up"}));
+        wait_for_callback_file(root, command, "follow-up-started", Duration::from_secs(20));
+        rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+        wait_for_callback_file(
+            root,
+            "first input",
+            "first-started",
+            Duration::from_secs(20),
+        );
+
+        std::fs::write(root.join("release-follow-up"), "").unwrap();
+        rpc.send(json!({"type":"steer","id":"barrier","message":"barrier"}));
+        assert_eq!(rpc.response("barrier")["data"]["disposition"], "handled");
+        std::fs::write(root.join("release-first"), "").unwrap();
+        // These two acknowledgements can arrive in either order.
+        let mut first_handled = false;
+        let mut explicit_queued = false;
+        while !first_handled || !explicit_queued {
+            let event = rpc.next();
+            assert_ne!(event["type"], "agent_start", "{event}");
+            if event["type"] == "response" && event["id"] == "first" {
+                assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                assert!(!first_handled, "{event}");
+                first_handled = true;
+            }
+            if event["type"] == "response" && event["id"] == "explicit" {
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                assert!(!explicit_queued, "{event}");
+                explicit_queued = true;
+            }
+        }
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+
+        rpc.send(json!({"type":"clear_queue","id":"clear"}));
+        assert_eq!(rpc.response("clear")["data"][queue], json!(["follow-up"]));
+        rpc.send(json!({"type":"prompt","id":"probe","message":"probe"}));
+        assert_eq!(rpc.response("probe")["data"]["disposition"], "started");
+        let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            request["messages"].to_string().contains("probe"),
+            "{request}"
+        );
+        assert!(
+            !request["messages"].to_string().contains("follow-up"),
+            "{request}"
+        );
+        while rpc.next()["type"] != "agent_settled" {}
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("follow-up-calls")).unwrap(),
+            "called\n"
+        );
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn clearing_a_concurrent_prompt_does_not_start_a_new_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", true);
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    wait_for_callback_file(
+        root,
+        "first input",
+        "first-started",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({
+        "type":"prompt","id":"concurrent","message":"follow-up","streamingBehavior":"followUp"
+    }));
+    wait_for_callback_file(
+        root,
+        "concurrent input",
+        "follow-up-started",
+        Duration::from_secs(20),
+    );
+    std::fs::write(root.join("release-first"), "").unwrap();
+    assert_eq!(rpc.response("first")["data"]["disposition"], "handled");
+    while rpc.next()["type"] != "agent_settled" {}
+    std::fs::write(root.join("release-follow-up"), "").unwrap();
+    assert_eq!(rpc.response("concurrent")["data"]["disposition"], "queued");
+
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    assert_eq!(
+        rpc.response("clear")["data"]["followUp"],
+        json!(["follow-up"])
+    );
+    rpc.send(json!({"type":"follow_up","id":"fresh","message":"after clear"}));
+    assert_eq!(rpc.response("fresh")["data"]["disposition"], "queued");
+    std::fs::write(root.join("release-queue-resume"), "").unwrap();
+    wait_for_callback_file(
+        root,
+        "queued resume",
+        "queue-resume-settled",
+        Duration::from_secs(20),
+    );
+
+    rpc.send(json!({"type":"clear_queue","id":"inspect"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "inspect" {
+            assert_eq!(event["data"]["followUp"], json!(["after clear"]), "{event}");
+            break;
+        }
+    }
+    rpc.send(json!({"type":"prompt","id":"probe","message":"probe"}));
+    assert_eq!(rpc.response("probe")["data"]["disposition"], "started");
+    let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(
+        request["messages"].to_string().contains("probe"),
+        "{request}"
+    );
+    while rpc.next()["type"] != "agent_settled" {}
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("follow-up-calls")).unwrap(),
+        "called\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
     use pi_rs::{Event, InputKind, RunState};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "before_agent_start");
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "before_agent_start", false);
     rpc.send(json!({"type":"prompt","id":"start","message":"initial prompt"}));
     wait_for_callback_file(
         root,
@@ -1969,7 +2124,7 @@ fn rpc_active_command_does_not_execute_during_terminal_agent_end() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "agent_end");
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "agent_end", false);
     rpc.send(json!({"type":"prompt","id":"start","message":"finish the model turn"}));
     assert_eq!(rpc.response("start")["data"]["disposition"], "started");
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -2011,7 +2166,7 @@ fn shutdown_keeps_a_trigger_from_agent_end_pending() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "shutdown_trigger");
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "shutdown_trigger", false);
     rpc.send(json!({"type":"prompt","id":"start","message":"finish the model turn"}));
     assert_eq!(rpc.response("start")["data"]["disposition"], "started");
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -2384,7 +2539,11 @@ fn clear_queue_before_automatic_resume_does_not_emit_agent_settled() {
         }
     }
 
-    // Let the stale resume attempt finish before shutdown can suppress it.
+    // Journal a fresh explicit input before allowing the worker to select
+    // the continuation that was scheduled for the input just cleared.
+    rpc.send(json!({"type":"follow_up","id":"fresh","message":"after clear"}));
+    assert_eq!(rpc.response("fresh")["data"]["disposition"], "queued");
+    std::fs::write(dir.path().join("release-queue-resume"), "").unwrap();
     wait_for_callback_file(
         dir.path(),
         "queued resume",
@@ -2402,6 +2561,13 @@ fn clear_queue_before_automatic_resume_does_not_emit_agent_settled() {
         }
     }
     assert!(rpc.child.wait().unwrap().success());
+    let session = pi_rs::Session::snapshot(dir.path().join("session.jsonl")).unwrap();
+    let queued: Vec<_> = session
+        .queued_inputs()
+        .into_iter()
+        .map(|message| message.input.content)
+        .collect();
+    assert_eq!(queued, ["after clear"]);
     let model = server.join().unwrap();
     model.set_nonblocking(true).unwrap();
     assert_eq!(

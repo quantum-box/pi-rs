@@ -1181,6 +1181,17 @@ fn submit_prompt(
         _ => None,
     };
     if let Some(kind) = queue_kind {
+        // A submitted prompt can still be settling when its phase turns idle.
+        // A different active operation must keep its own queue behavior.
+        let prompt_operation = if name == "prompt" {
+            worker.as_ref().and_then(|worker| {
+                let pending = worker.rpc_pending_submission()?;
+                let (operation, phase) = worker.rpc_phase();
+                (phase == 0 || operation == pending).then_some(pending)
+            })
+        } else {
+            None
+        };
         let queued = QueuedMessage {
             input: QueuedInput {
                 id: uuid::Uuid::new_v4(),
@@ -1193,7 +1204,8 @@ fn submit_prompt(
             worker,
             args,
             json!({
-                "type":"queue_input","message":queued,"command":name,"id":pending.worker_id
+                "type":"queue_input","message":queued,"command":name,"id":pending.worker_id,
+                "_rpc_prompt_operation":prompt_operation
             }),
         )
     } else {
