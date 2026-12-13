@@ -2458,6 +2458,17 @@ if '--pi-rs-extension-v2' in sys.argv:
     frame = json.loads(sys.stdin.readline())
     event = frame['request']['event']
     resume_cases = ('describe', 'lifecycle', 'swap_before_append', 'swap_in_discovery', 'unsettled')
+    if event['type'] == 'session_start' and event['reason'] == 'startup' and stage in ('export_usage', 'describe'):
+        assert frame['has_usage_records']
+        usage = {'input':37,'output':2,'cacheRead':0,'cacheWrite':0,'totalTokens':39,
+                 'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+        record = {'kind':'lifecycle','provider':'fixture','model':'startup','note':'export fixture','usage':usage}
+        if stage == 'export_usage':
+            wait_for_release()
+        else:
+            record['note'] = 'restarted source'
+        print(json.dumps({'type':'append_usage','record':record}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
     if event['type'] == 'session_start' and (
         (event['reason'] == 'resume' and stage in resume_cases)
         or (event['reason'] == 'fork' and stage == 'describe')
@@ -2493,6 +2504,75 @@ else:
 "#).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     extension
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_first_html_export_waits_for_startup_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jsonl");
+    let output = root.path().join("transcript.html");
+    let mut session = pi_rs::Session::open(&source).unwrap();
+    session.set_working_directory(root.path()).unwrap();
+    session
+        .append_user_with_images("export this conversation".into(), vec![], None)
+        .unwrap();
+    drop(session);
+
+    let extension = startup_gate_extension(root.path());
+    std::fs::write(root.path().join("hold"), "export_usage").unwrap();
+    let mut rpc = Rpc::start_inner(
+        root.path(),
+        false,
+        &[
+            "--offline",
+            "--session",
+            source.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    wait_for_callback_file(
+        root.path(),
+        "export_usage",
+        "waiting",
+        Duration::from_secs(30),
+    );
+    rpc.send(json!({"type":"export_html","id":"export","outputPath":output}));
+    // The barrier can overtake a deferred export while the callback is blocked.
+    rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["id"], "export", "{event}");
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert!(!output.exists());
+
+    std::fs::write(root.path().join("release"), "").unwrap();
+    let mut usage_appended = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "extension_error", "{event}");
+        if event["type"] == "entry_appended" && event["entry"]["type"] == "usage" {
+            assert_eq!(event["entry"]["note"], "export fixture", "{event}");
+            usage_appended = true;
+        }
+        if event["id"] == "export" {
+            assert_eq!(event["success"], true, "{event}");
+            assert!(usage_appended, "{event}");
+            break;
+        }
+    }
+    let html = std::fs::read_to_string(&output).unwrap();
+    assert!(html.contains("<b>Branch usage</b> · Input: 37 · Output: 2"));
+    assert!(html.contains("export this conversation"));
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
 }
 
 #[cfg(unix)]
@@ -2950,6 +3030,26 @@ fn rpc_worker_start_orders_reads_aborts_and_failed_replacements() {
                     assert_eq!(event["data"]["entries"], initial_entries);
                     break;
                 }
+            }
+            if case == "swapped_in_describe" {
+                // Only a request requiring a new worker starts the source again.
+                for id in ["commands-after-failure", "commands-again"] {
+                    rpc.send(json!({"type":"get_commands", "id":id}));
+                    loop {
+                        let event = rpc.next();
+                        if event["id"] == id {
+                            assert_eq!(event["success"], true, "{event}");
+                            break;
+                        }
+                    }
+                }
+                let source_log = std::fs::read_to_string(&source).unwrap();
+                assert_eq!(source_log.matches("restarted source").count(), 1);
+                assert!(
+                    !std::fs::read_to_string(&target)
+                        .unwrap()
+                        .contains("restarted source")
+                );
             }
         }
         rpc.send(json!({"type":"get_state","id":"current","includeNative":true}));

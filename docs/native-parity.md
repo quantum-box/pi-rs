@@ -968,7 +968,9 @@ RPC `export_html` defaults to `pi-session-<session-basename>.html` in the
 invocation directory. An explicit output path selects the destination
 independently of its extension and can replace a previous export. The
 destination is written atomically, and the active session file is protected
-from being replaced by its own export. The export uses the native renderer.
+from being replaced by its own export. RPC waits for worker startup to
+complete before taking the session snapshot, so the native renderer includes
+usage recorded by startup hooks.
 
 Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
@@ -7025,6 +7027,11 @@ next session read.
 If asynchronous replacement preparation or worker startup fails, RPC keeps
 or restores the previous selection, suppresses destination events and rejects
 destination requests accepted through the failure boundary.
+As in Pi, shutdown of the source precedes activation of the destination.
+If the source worker has already shut down, the next request that needs
+a worker starts a fresh one on the restored session. Its startup hooks
+run once for that worker. A new usage report from a hook counts as new
+work. Reading the restored journal alone does not replay hooks or writes.
 Aborting during startup cancels accepted prompts and compactions waiting for
 dispatch, including those still in the stdin queue at readiness.
 `abort_bash` also cancels earlier `bash` requests buffered during startup or

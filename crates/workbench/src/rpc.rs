@@ -976,7 +976,10 @@ impl PendingStart {
         // During initial discovery keep reserving operations in the worker so
         // active prompts and compactions can be aborted before discovery ends.
         let name = request["type"].as_str().unwrap_or_default();
-        matches!(self, Self::Replacement { .. }) || snapshot_command(name) || requires_idle(name)
+        matches!(self, Self::Replacement { .. })
+            || name == "export_html"
+            || snapshot_command(name)
+            || requires_idle(name)
     }
 
     fn complete(
@@ -2236,7 +2239,7 @@ fn command_cancellable(
             } else {
                 interactive::session_path(&args.workspace, args.session_dir.as_deref())
             };
-            sessions::fork(
+            let session_id = sessions::fork(
                 &session,
                 &args.session,
                 target,
@@ -2246,9 +2249,9 @@ fn command_cancellable(
             drop(session);
             let retry_discovery = args.selection_discovery_pending;
             args.selection_discovery_pending = false;
-            let switched = switch_session(args, &destination);
+            let switched = switch_session_with_id(args, &destination, Some(session_id));
             args.selection_discovery_pending = retry_discovery;
-            let session_id = switched?;
+            switched?;
             let mut data = json!({"cancelled":false});
             if let Some(text) = text {
                 data["text"] = json!(text);
@@ -3077,21 +3080,37 @@ fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<uuid::Uuid
 }
 
 fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<uuid::Uuid> {
+    switch_session_with_id(args, path, None)
+}
+
+fn switch_session_with_id(
+    args: &mut Cli,
+    path: &std::path::Path,
+    expected_id: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid> {
     if !path.is_file() {
         return Err(Error::Config("session file not found".into()));
     }
-    let session = Session::open(path)?;
+    let session = if expected_id.is_some() {
+        Session::open_existing_with_id(path, expected_id)?
+    } else {
+        Session::open(path)?
+    };
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
         ));
     }
     let session_id = session.session_id();
-    drop(session);
     let mut next = args.clone();
     next.settings.fork_worker_history();
     next.session = path.to_path_buf();
-    interactive::restore_workspace(&mut next)?;
+    if expected_id.is_some() {
+        interactive::restore_workspace_from_session(&mut next, session)?;
+    } else {
+        drop(session);
+        interactive::restore_workspace(&mut next)?;
+    }
     for warning in next.settings.diagnostics() {
         eprintln!("{warning}");
     }
@@ -5205,6 +5224,47 @@ mod tests {
         assert!(matches!(error, Error::Config(message)
             if message == "Cannot clone session: no current entry selected"));
         assert_eq!(args.session, original);
+    }
+
+    #[test]
+    fn fork_destination_replaced_before_first_reopen_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.jsonl");
+        let destination = root.path().join("fork.jsonl");
+        let moved = root.path().join("moved.jsonl");
+        let replacement_path = root.path().join("replacement.jsonl");
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+        args.workspace = root.path().to_path_buf();
+        args.session = source.clone();
+
+        let mut session = Session::open(&source).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        session
+            .append_user_with_images("fixture".into(), vec![], None)
+            .unwrap();
+        let created_id = sessions::fork(
+            &session,
+            &source,
+            session.head(),
+            &destination,
+            root.path(),
+        )
+        .unwrap();
+        drop(session);
+
+        let replacement = Session::open(&replacement_path).unwrap();
+        assert_ne!(replacement.session_id(), created_id);
+        drop(replacement);
+        let replacement_bytes = std::fs::read(&replacement_path).unwrap();
+        // Swap after publication, before any session open of the fork destination.
+        std::fs::rename(&destination, &moved).unwrap();
+        std::fs::rename(&replacement_path, &destination).unwrap();
+
+        let error = switch_session_with_id(&mut args, &destination, Some(created_id)).unwrap_err();
+        assert!(matches!(error, Error::Session(message) if message == "journal session ID changed"));
+        assert_eq!(args.session, source);
+        assert_eq!(std::fs::read(&destination).unwrap(), replacement_bytes);
+        assert_eq!(Session::snapshot(&moved).unwrap().session_id(), created_id);
     }
 
     #[test]
