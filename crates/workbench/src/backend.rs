@@ -11,6 +11,7 @@ use pi_rs::{
     QueuedMessage, Result, Session, SessionShutdownReason, SessionStartReason,
 };
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
+use pi_rs_workbench::image_profile::{ImageResizeProfile, normalize_content};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -365,6 +366,7 @@ struct ControlState {
     token: Option<CancellationToken>,
     operation_generation: u64,
     agent_active: bool,
+    input_image_profile: Option<ImageResizeProfile>,
     queued: usize,
     pending_cancel: bool,
     pending_rpc_cancels: std::collections::HashSet<u64>,
@@ -387,6 +389,26 @@ impl ControlState {
             self.pending_rpc_cancels.insert(operation);
         }
     }
+}
+
+pub(super) async fn resize_extension_images(
+    input: &mut pi_rs::InputEvent,
+    profile: Option<ImageResizeProfile>,
+) -> Result<()> {
+    if let Some(profile) = profile
+        && !input.images.is_empty()
+    {
+        let images = std::mem::take(&mut input.images);
+        input.images = tokio::task::spawn_blocking(move || {
+            images
+                .into_iter()
+                .map(|image| normalize_content(image, profile))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|error| Error::Config(format!("image preparation failed: {error}")))??;
+    }
+    Ok(())
 }
 
 struct SessionSnapshot {
@@ -1616,6 +1638,7 @@ async fn run_worker(
             state.token = Some(cancel.clone());
             state.operation_generation = state.operation_generation.wrapping_add(1);
             state.agent_active = false;
+            state.input_image_profile = args.model_image_resize();
             let reserved = request.rpc_operation();
             state.rpc_operation = rpc_phase.as_ref().map(|phase| {
                 if let Some(operation) = reserved {
@@ -1731,6 +1754,17 @@ async fn run_worker(
                 .map(|_| runtime.live_tool_model_context(&args, session));
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
+                if let pi_rs::Notification::Committed(record) = &event
+                    && let pi_rs::Event::ModelSelected { provider, model, .. } = &record.event
+                {
+                    let provider = provider
+                        .as_deref()
+                        .unwrap_or(super::providers::Provider::Ollama.id());
+                    active.lock().expect("worker control").input_image_profile =
+                        args.model_profiles.provider(provider).and_then(|provider| {
+                            args.model_image_resize_for(&provider, model)
+                        });
+                }
                 if let Some(update) = tool_model_context.as_mut()
                     && let pi_rs::Notification::Committed(record) = &event
                 {
@@ -1819,7 +1853,8 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
+                                        if let Some(mut input) = agent.prepare_extension_user_input(session, input, &cancel).await? {
+                                            resize_extension_images(&mut input, args.model_image_resize()).await?;
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
@@ -1964,9 +1999,10 @@ async fn run_worker(
                         let run_id = Uuid::new_v4();
                         let mut text = None;
                         if let Submission::UserMessage(input) = submission {
-                            let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
+                            let Some(mut input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
                                 return Ok(());
                             };
+                            resize_extension_images(&mut input, args.model_image_resize()).await?;
                             if input.images.is_empty() {
                                 text = Some(input.text);
                             } else {

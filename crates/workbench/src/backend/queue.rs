@@ -56,9 +56,9 @@ impl Processor {
                     images,
                 };
                 let result = async {
-                    if message.images.is_empty()
-                        && self.active_input_command(&message.input.content).await?
-                    {
+                    // Keep the original draft for the queue when command lookup misses.
+                    let command = message.input.content.trim_matches(crate::resources::is_prompt_space);
+                    if message.images.is_empty() && self.active_input_command(command).await? {
                         return Ok(());
                     }
                     if let Some(message) = self.prepare(message, InputSource::Interactive).await? {
@@ -153,7 +153,13 @@ impl Processor {
                 result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
                     .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
             };
-            if let Some(input) = prepared {
+            if let Some(mut input) = prepared {
+                let profile = self.active.lock().expect("worker control").input_image_profile;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                    result = super::resize_extension_images(&mut input, profile) => result?,
+                }
                 let message = QueuedMessage {
                     input: QueuedInput { id: Uuid::new_v4(), kind, content: input.text },
                     images: input.images,

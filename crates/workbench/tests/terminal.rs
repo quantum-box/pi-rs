@@ -5955,6 +5955,204 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
 }
 
+fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
+    use base64::Engine;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("models.json"),
+            br#"{"providers":{"ollama":{"models":[{"id":"fixture","input":["text","image"],"contextWindow":8192,"inputLimits":{"images":{"resize":{"maxWidth":16}}}}]}}}"#,
+        )
+        .unwrap();
+        image::RgbImage::new(40, 20)
+            .save(root.path().join("fixture.png"))
+            .unwrap();
+        let extension = write_ui_extension_script(
+            root.path(),
+            r#"#!/usr/bin/env python3
+import base64, json, sys
+from pathlib import Path
+r = json.load(sys.stdin)
+if r["type"] == "describe":
+    result = {"id":"terminal-input","dependencies":[],"tools":[],"commands":["ops/show","ops/followup"],
+              "command_effects":True,"input_hook":True,"active_input_commands":["ops/followup"]}
+elif r["type"] == "command_effects":
+    message = {"content":r["arguments"]}
+    if r["name"] == "ops/followup":
+        message["deliverAs"] = "followUp"
+    result = {"actions":[{"type":"send_user_message","message":message}]}
+elif r["type"] == "input":
+    event = r["event"]
+    result = {"action":"continue"}
+    if event["source"] == "extension":
+        text = "Caption after input hook" if event["text"] == "raw-caption" else event["text"]
+        result = {"action":"transform","text":text,
+                  "images":[{"mimeType":"image/png","data":base64.b64encode(
+                      Path(__file__).with_name("fixture.png").read_bytes()).decode()}]}
+elif r["type"] in ("context", "before_request"):
+    result = r["request"]
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        listener.set_nonblocking(true).unwrap();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if matches!(
+                            gate.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected)
+                        ) {
+                            return;
+                        }
+                        assert!(Instant::now() < deadline, "model request did not arrive");
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("model fixture accept failed: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(&socket);
+                let mut method = String::new();
+                reader.read_line(&mut method).unwrap();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                if method.starts_with("GET ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Extension input stream marker\"}}]}\n\n").unwrap();
+                let _ = gate.recv_timeout(Duration::from_secs(20));
+                return;
+            }
+        });
+        let mut command = terminal_fixture_command(root.path(), "success");
+        command
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--offline", "--no-trust", "--no-mcp", "--model", "fixture"])
+            .args(["--tui-mode", mode, "--endpoint", &endpoint])
+            .arg("--session")
+            .arg(&journal)
+            .arg("--extension")
+            .arg(extension);
+        let (mut master, slave, mut process) = spawn_child_pty(&mut command);
+        send_primary_device_attributes(&mut master, &slave, || {
+            assert!(process.0.try_wait().unwrap().is_none());
+        });
+
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        master
+            .write_all(b"\x1b[200~ /ops/show raw-caption \x1b[201~\r")
+            .unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "committed extension caption and model response",
+            |text| {
+                let text = completion_terminal_text(text);
+                text.contains("Caption after input hook")
+                    && text.contains("Extension input stream marker")
+            },
+            String::new,
+        );
+        let snapshot = pi_rs::Session::snapshot(&journal).unwrap();
+        let users: Vec<_> = snapshot
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                pi_rs::Event::User { content, .. } => Some((content.as_str(), &[][..])),
+                pi_rs::Event::UserWithImages {
+                    content, images, ..
+                } => Some((content.as_str(), images.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let [(caption, images)] = users.as_slice() else {
+            panic!("expected exactly one user message");
+        };
+        let [image] = *images else {
+            panic!("expected exactly one user message with one image");
+        };
+        assert_eq!(*caption, "Caption after input hook");
+        let assert_resized = |image: &pi_rs::ImageContent| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&image.data)
+                .unwrap();
+            assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 16);
+        };
+        assert_resized(image);
+
+        let path = "  /tmp/a  b.txt  ";
+        let prose = "  indented  text  ";
+        for draft in [" \u{feff}/ops/followup keep  two spaces  ", path, prose] {
+            write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
+        }
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "active extension command and literal drafts queued",
+            |_| {
+                let Ok(session) = pi_rs::Session::snapshot(&journal) else {
+                    return false;
+                };
+                let messages = session.queued_inputs();
+                let expected = [
+                    (pi_rs::InputKind::FollowUp, "keep  two spaces"),
+                    (pi_rs::InputKind::Steer, path),
+                    (pi_rs::InputKind::Steer, prose),
+                ];
+                if !messages
+                    .iter()
+                    .map(|message| (message.input.kind, message.input.content.as_str()))
+                    .eq(expected)
+                {
+                    return false;
+                }
+                let [image] = messages[0].images.as_slice() else {
+                    panic!("expected one image queued by the extension");
+                };
+                assert_resized(image);
+                assert!(
+                    messages[1..]
+                        .iter()
+                        .all(|message| message.images.is_empty())
+                );
+                true
+            },
+            || "stream is held open by the model fixture".into(),
+        );
+        drop(process);
+        drop(release);
+        server.join().unwrap();
+    }
+}
+
 fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         for draft in [
@@ -12143,6 +12341,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
         submitted_multi_component_extension_commands_reach_the_worker_in_both_modes,
+        extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
         padded_absolute_path_prompt_preserves_the_draft_in_both_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
