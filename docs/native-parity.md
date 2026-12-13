@@ -7804,10 +7804,18 @@ target after clickable labels when the label does not already show it.
 Full built-in and extension changelogs use this setting and the same
 session-relative link resolver. Relative session directories are resolved
 against the host's current directory before converting paths to absolute file
-URLs. On Windows a drive-relative link on the same drive uses the session
-directory. Angle-bracketed email links use a single mailto destination.
-[Pinned Pi link rendering and setting](https://github.com/earendil-works/pi/commit/119d5c9e15f699bd17629f4d6e9dd666fffbd7b5)
+URLs. pi-rs gives an existing literal working directory precedence, including
+one whose name starts with a tilde. Otherwise it expands saved `~` and `~/...`
+working directories before checking whether the expanded directory exists.
+On Windows a drive-relative link on the same drive uses the session directory.
+Angle-bracketed and bare email links preserve the visible address and
+percent-encode characters such as a literal `%` in the opened address.
+Explicit `mailto:` destinations retain their existing encoding.
+[Pinned Pi link rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/markdown.ts#L942-L960),
+[Markdown settings](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1591-L1597),
 and [changelog rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2483-L2492).
+[Pinned Pi session cwd normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/session-manager.ts#L1800-L1822)
+and [path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/utils/paths.ts#L118-L146).
 
 ### Terminal color capability
 

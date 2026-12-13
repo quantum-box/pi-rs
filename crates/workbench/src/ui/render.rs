@@ -2010,11 +2010,11 @@ fn openable_markdown_url(href: &str) -> bool {
 
 fn markdown_file_path(cwd: &Path, file: &str) -> Option<std::path::PathBuf> {
     let path = pi_rs_workbench::normalize_path(file).ok()?;
-    // Imported sessions can retain "." or a home-relative working directory.
+    // The session has already resolved its working directory. A relative
+    // directory here is a filesystem path, including any literal tilde.
     let root: Cow<'_, Path> = if cwd.is_absolute() {
         Cow::Borrowed(cwd)
     } else {
-        let cwd = pi_rs_workbench::normalize_path(cwd.to_str()?).ok()?;
         Cow::Owned(std::path::absolute(cwd).ok()?)
     };
     #[cfg(windows)]
@@ -2075,6 +2075,7 @@ struct MarkdownLink {
     label: String,
     raw_label: Option<String>,
     openable: bool,
+    email_autolink: bool,
     hyperlink: Option<Arc<str>>,
 }
 
@@ -2307,17 +2308,7 @@ pub(super) fn bare_links(text: &str) -> Vec<(Range<usize>, Option<String>)> {
         if end > start {
             let label = &text[start..end];
             let href = if email {
-                let (local, domain) = label.rsplit_once('@').expect("email candidate");
-                let mut encoded = String::new();
-                for b in local.bytes() {
-                    if b.is_ascii_alphanumeric() || b"-._~!$'()*+;".contains(&b) {
-                        encoded.push(char::from(b));
-                    } else {
-                        use std::fmt::Write as _;
-                        write!(encoded, "%{b:02X}").expect("write to String");
-                    }
-                }
-                format!("mailto:{encoded}@{domain}")
+                email_href(label)
             } else if label.starts_with("www.") {
                 format!("http://{label}")
             } else {
@@ -2328,6 +2319,23 @@ pub(super) fn bare_links(text: &str) -> Vec<(Range<usize>, Option<String>)> {
         offset = end.max(start + 1);
     }
     links
+}
+
+fn email_href(address: &str) -> String {
+    use std::fmt::Write as _;
+
+    let (local, domain) = address.rsplit_once('@').expect("email candidate");
+    let mut href = String::from("mailto:");
+    for b in local.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$'()*+;".contains(&b) {
+            href.push(char::from(b));
+        } else {
+            write!(href, "%{b:02X}").expect("write to String");
+        }
+    }
+    href.push('@');
+    href.push_str(domain);
+    href
 }
 
 // Marked identifies bare links before parsing inline formatting. Protect the
@@ -3602,9 +3610,10 @@ fn markdown_plain_at_depth(
                 }
             }
             Event::Start(Tag::Link { link_type, dest_url, id, .. }) => {
-                // pulldown-cmark omits the scheme for an angle-bracketed email.
-                let dest_url = if link_type == pulldown_cmark::LinkType::Email {
-                    format!("mailto:{dest_url}").into()
+                // Pulldown gives us the mailbox itself for angle-bracketed email.
+                let email_autolink = link_type == pulldown_cmark::LinkType::Email;
+                let dest_url = if email_autolink {
+                    email_href(&dest_url).into()
                 } else {
                     dest_url
                 };
@@ -3623,11 +3632,13 @@ fn markdown_plain_at_depth(
                     label: String::new(),
                     raw_label,
                     openable,
+                    email_autolink,
                     hyperlink,
                 });
             }
             Event::End(TagEnd::Link) => {
                 if let Some(link) = links.pop()
+                    && !link.email_autolink
                     && let Some(target) = link_target(
                         link.raw_label.as_deref().unwrap_or(&link.label),
                         &link.href,
@@ -8198,6 +8209,69 @@ mod tests {
             );
             assert!(spans[0].underline, "{source}");
         }
+    }
+
+    #[test]
+    fn markdown_links_encode_angle_bracket_email_local_parts() {
+        let theme = Theme::system();
+        for (address, destination) in [
+            ("dev%2Bops@example.com", "mailto:dev%252Bops@example.com"),
+            ("dev#ops@example.com", "mailto:dev%23ops@example.com"),
+            ("dev?ops@local", "mailto:dev%3Fops@local"),
+            ("foo/bar@example.com", "mailto:foo%2Fbar@example.com"),
+        ] {
+            let entry = Entry::Assistant(format!("<{address}>"));
+            for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                let rows = entry.render(
+                    &theme,
+                    100,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        hyperlinks,
+                        show_link_urls,
+                        ..Default::default()
+                    },
+                );
+                let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+                assert_eq!(
+                    spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>(),
+                    address
+                );
+                assert!(
+                    spans
+                        .iter()
+                        .all(|span| span.underline && span.color == theme.color("mdLink"))
+                );
+                assert!(spans.iter().all(|span| {
+                    span.hyperlink.as_deref() == hyperlinks.then_some(destination)
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_links_preserve_explicit_mailto_destinations() {
+        let href = "mailto:dev%2Bops@example.com";
+        let entry = Entry::Assistant(format!("[Contact]({href})"));
+        let rows = entry.render(
+            &Theme::system(),
+            100,
+            false,
+            true,
+            TranscriptOptions {
+                hyperlinks: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            rows.iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| { span.text == "Contact" && span.hyperlink.as_deref() == Some(href) })
+        );
     }
 
     #[test]

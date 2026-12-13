@@ -3232,6 +3232,100 @@ fn markdown_show_link_urls_redraws_saved_messages_in_both_modes() {
     }
 }
 
+fn markdown_links_follow_restored_imported_session_workspaces() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let launch = root.join("launch");
+    let home = root.join("user-home");
+    let agent = root.join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        br#"{"terminal":{"hyperlinks":true}}"#,
+    )
+    .unwrap();
+    let absolute = root.join("absolute");
+    let cases = [
+        ("~/project", home.join("project")),
+        ("~/missing/../project", home.join("project")),
+        ("~/literal", launch.join("~/literal")),
+        ("~literal", launch.join("~literal")),
+        (".", launch.clone()),
+        ("relative", launch.join("relative")),
+        (absolute.to_str().unwrap(), absolute.clone()),
+    ];
+    std::fs::create_dir_all(home.join("literal")).unwrap();
+    for (index, (stored_cwd, expected_cwd)) in cases.into_iter().enumerate() {
+        std::fs::create_dir_all(&expected_cwd).unwrap();
+        let file = expected_cwd.join("source.md");
+        std::fs::write(&file, "").unwrap();
+        let url = reqwest::Url::from_file_path(file).unwrap();
+        let osc_link = format!("\x1b]8;;{url}\x1b\\");
+        let header = json!({"type":"session","version":3,"cwd":stored_cwd});
+        let message = json!({
+            "type":"message", "id":"user", "parentId":null,
+            "message":{"role":"user","content":"[Restored source](source.md:23)"},
+        });
+        let source = root.join(format!("upstream-{index}.jsonl"));
+        let directory = root.join(format!("sessions-{index}"));
+        std::fs::create_dir(&directory).unwrap();
+        let session = directory.join("imported.jsonl");
+        std::fs::write(&source, format!("{header}\n{message}\n")).unwrap();
+        super::sessions::import(&source, &session).unwrap();
+        assert_eq!(
+            pi_rs::Session::snapshot(&session)
+                .unwrap()
+                .working_directory(),
+            Some(stored_cwd)
+        );
+
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            command
+                .current_dir(&launch)
+                .env("HOME", &home)
+                .env("PI_RS_HOME", &agent)
+                .env("TERM", "xterm-256color")
+                .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"]);
+            command
+        };
+        if stored_cwd == "~/project" {
+            let inspected = |command: &mut Command| {
+                let output = command.arg("inspect").output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(String::from_utf8_lossy(&output.stdout).contains(stored_cwd));
+            };
+            inspected(command().arg("--session").arg(&session));
+            inspected(
+                command()
+                    .current_dir(&expected_cwd)
+                    .arg("--session-dir")
+                    .arg(&directory)
+                    .arg("--continue"),
+            );
+        }
+        let (mut master, _process) = spawn_capability_test_terminal(
+            command()
+                .args(["--tui-mode", "regular", "--session"])
+                .arg(&session),
+        );
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains("Restored source");
+            if ready {
+                assert!(text.contains(&osc_link), "{stored_cwd}: {text}");
+                assert!(!text.contains(" (source.md:23)"), "{stored_cwd}: {text}");
+            }
+            ready
+        });
+    }
+}
+
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -11900,6 +11994,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,
+        markdown_links_follow_restored_imported_session_workspaces,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
         terminal_resume_prompts_again_for_a_shared_workspace,
         terminal_resume_prompts_again_for_shared_project_configuration,

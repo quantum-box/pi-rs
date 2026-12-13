@@ -64,6 +64,23 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+/// Find a saved session's working directory, keeping existing literal paths.
+pub fn resolve_session_workspace(value: &str) -> Result<PathBuf> {
+    let literal = Path::new(value);
+    if literal.is_dir() {
+        return Ok(literal.to_owned());
+    }
+    if is_home_relative(value) {
+        let expanded = normalize_session_directory(value)?;
+        if expanded.is_dir() {
+            return Ok(expanded);
+        }
+    }
+    Err(Error::Config(
+        "session working directory no longer exists".into(),
+    ))
+}
+
 fn is_home_relative(value: &str) -> bool {
     value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\"))
 }

@@ -105,6 +105,14 @@ pub(super) fn session_path(
         .join(format!("{}.jsonl", uuid::Uuid::new_v4()))
 }
 
+fn session_workspace_matches(session: &Session, workspace: &Path) -> bool {
+    session
+        .working_directory()
+        .and_then(|cwd| pi_rs_workbench::resolve_session_workspace(cwd).ok())
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .is_some_and(|cwd| cwd == workspace)
+}
+
 pub(super) fn latest_session(
     example: &std::path::Path,
     workspace: &std::path::Path,
@@ -123,12 +131,7 @@ pub(super) fn latest_session(
         })
         .filter(|entry| {
             Session::snapshot(entry.path()).is_ok_and(|session| {
-                session.host_binding().is_none()
-                    && session.working_directory().is_some_and(|cwd| {
-                        std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace)
-                    })
+                session.host_binding().is_none() && session_workspace_matches(&session, &workspace)
             })
         })
         .filter_map(|entry| {
@@ -7024,9 +7027,7 @@ fn slash(
                             .collect::<Vec<_>>()
                             .join(" ");
                         let cwd = session.working_directory().unwrap_or_default();
-                        let local = std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace);
+                        let local = session_workspace_matches(&session, &workspace);
                         let mut document = super::ui::session_search::Document::from_session(
                             &session,
                             cwd.into(),
@@ -12781,13 +12782,7 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
     } else if let Some(cwd) = session.working_directory() {
-        let path = PathBuf::from(cwd);
-        if !path.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
-        args.workspace = path;
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     }
     let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
