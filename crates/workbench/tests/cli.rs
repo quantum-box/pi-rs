@@ -10765,7 +10765,7 @@ fn model_listings_do_not_refresh_expired_sign_ins() {
             }
         }
     });
-    let mut request_models = |id, timeout| {
+    let mut request_models = |id: &str, timeout: Duration| {
         let request = json!({"id":id,"type":"get_available_models"});
         writeln!(input, "{request}").unwrap();
         let deadline = Instant::now() + timeout;
