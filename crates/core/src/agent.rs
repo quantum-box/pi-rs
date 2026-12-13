@@ -6912,18 +6912,6 @@ impl Agent<'_> {
         if matches!(result, Ok(None)) {
             return Ok(SummaryOutcome::Skipped);
         }
-        // An observer can abort after ModelFinished is recorded but before
-        // usage is settled. Only replace a recoverable summary error once
-        // settlement succeeded. Checkpoint and budget failures still win.
-        if cancellation.is_cancelled()
-            && !parent.is_cancelled()
-            && matches!(progress.failure, SummaryFailure::Optional)
-            && result
-                .as_ref()
-                .is_err_and(|error| !matches!(error, Error::Budget))
-        {
-            result = Err(Error::Cancelled);
-        }
         // Only optional summary failures may fall back to the prompt. A
         // checkpoint, settlement, or allowance failure must stop the run.
         let mut targeted_abort = !matches!(progress.failure, SummaryFailure::Checkpoint)
@@ -7295,7 +7283,7 @@ impl Agent<'_> {
                             entry: serde_json::json!({"boundary":retention.boundary,"keepTurns":retention.keep_turns,"splitTurn":retention.split_turn}),
                         },
                         observer,
-                    )?;
+                    ).inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
                 }
                 let allowance = attempt.request.max_output_tokens;
                 let reply = active
@@ -7303,6 +7291,14 @@ impl Agent<'_> {
                     .await
                     .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?
                     .outcome;
+                // An observer can abort at ModelFinished, before settlement.
+                // Only the settled provider outcome may yield to that abort.
+                // Keep journal, usage and hard allowance failures intact.
+                if cancel.is_cancelled()
+                    && matches!(&reply, Err(error) if !matches!(error, Error::Budget))
+                {
+                    return Err(Error::Cancelled);
+                }
                 let settings = retry_control.settings();
                 let Err(Error::RetryableModel(message)) = &reply else {
                     break reply.map(|reply| (reply, allowance));
@@ -12287,6 +12283,89 @@ mod tree_tests {
                         && entry["summaryRequestId"] == serde_json::json!(failed_request)
             )));
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_overflow_retention_preserves_the_journal_error() {
+        struct FailingRetention {
+            status: CompactionStatus,
+            store: crate::MemoryStore,
+        }
+        impl crate::SessionStore for FailingRetention {
+            fn load(&mut self) -> Result<Vec<Record>> {
+                crate::SessionStore::load(&mut self.store)
+            }
+
+            fn append(&mut self, record: &Record) -> Result<()> {
+                if matches!(&record.event, Event::SourceEntry { format, .. }
+                    if format == "pi-rs:overflow-retention-v1")
+                {
+                    self.status.abort_compaction();
+                    return Err(std::io::Error::other("retention write failed").into());
+                }
+                crate::SessionStore::append(&mut self.store, record)
+            }
+        }
+        let status = CompactionStatus::default();
+        let mut session = Session::with_store(FailingRetention {
+            status: status.clone(),
+            store: crate::MemoryStore::default(),
+        })
+        .unwrap();
+        session.compaction_status = status.clone();
+        seed_compaction_history(&mut session);
+        let model = SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None);
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(1000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(0),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let mut failures = Vec::new();
+        let answer = agent
+            .run_with_events(
+                &mut session,
+                Some("new".into()),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| {
+                    if let AgentEvent::AutoCompaction {
+                        reason: crate::CompactionTrigger::Overflow,
+                        update:
+                            AutoCompactionUpdate::Failed {
+                                aborted,
+                                error_message,
+                            },
+                    } = event
+                    {
+                        failures.push((*aborted, error_message.clone()));
+                    }
+                },
+            )
+            .await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!failures[0].0);
+        assert!(
+            failures[0]
+                .1
+                .as_deref()
+                .is_some_and(|s| s.contains("retention write failed")),
+            "{failures:?}"
+        );
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        assert!(!status.is_compacting());
     }
 
     #[tokio::test]
