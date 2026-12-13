@@ -94,7 +94,7 @@ pub(super) fn reference_gap_blank_rows(
 ) -> Option<usize> {
     let source_gap = source.get(gap.clone())?;
     let start = source_gap.trim_start_matches([' ', '\t', '\n']);
-    if !start.starts_with('[') && !(start.starts_with("<!--") && start.contains('[')) {
+    if !(start.starts_with('[') || start.starts_with("<!--") && start.contains('[')) {
         return None;
     }
     let first = definitions.partition_point(|definition| definition.start < gap.start);
@@ -271,25 +271,34 @@ pub(super) fn include_line_indent(source: &str, start: usize) -> usize {
 pub(super) const INLINE_COMMENT_PREFIX: char = '\u{1}';
 
 // Pulldown lets an indented comment interrupt a paragraph. Marked treats it
-// as inline HTML. Give the continuation a text prefix in the parser input
-// while retaining source offsets for indentation and rendered spans.
+// as inline HTML. Give the continuation a text prefix while retaining source
+// offsets for indentation and rendered spans. Normalize before both rendering
+// paths so a deadline cannot change the interpretation of the same source.
 pub(super) fn inline_indented_comments(source: &str) -> Cow<'_, str> {
-    if source.len() > 256 * 1024
-        || source.contains(INLINE_COMMENT_PREFIX)
-        || !source.contains("<!--")
-        || !source.contains("\n ")
-    {
+    if source.len() > 256 * 1024 || source.contains(INLINE_COMMENT_PREFIX) {
         return Cow::Borrowed(source);
     }
+    // Skip the parser unless a line can open an indented top-level comment.
+    // Work backwards once so the event scan can stop after the last candidate.
+    let Some(last_candidate) = source.rmatch_indices("\n ").find_map(|(newline, _)| {
+        let start = newline + 1;
+        let indent = source.as_bytes()[start..]
+            .iter()
+            .take(4)
+            .take_while(|&&byte| byte == b' ')
+            .count();
+        let opener = start + indent;
+        (indent < 4 && source[opener..].starts_with("<!--")).then_some(opener)
+    }) else {
+        return Cow::Borrowed(source);
+    };
     let mut rewritten = None;
     let mut depth = 0;
     let mut paragraph_end = None;
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        if super::strike::frame_expired() {
-            return Cow::Borrowed(source);
-        }
         match event {
+            Event::Start(_) if depth == 0 && range.start > last_candidate => break,
             Event::Start(tag) => {
                 if depth == 0
                     && let Some(end) = paragraph_end.take()
@@ -413,10 +422,9 @@ pub(super) fn unclosed_fence(source: &str) -> bool {
     })
 }
 
-/// Build a bounded top-level block/gap inventory. This is not yet connected to
-/// rendering: its token boundaries must first match the pinned oracle.
+/// Build a bounded inventory of top-level Markdown blocks and the gaps between them.
 pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
-    if source.len() > 256 * 1024 || source.contains('\r') {
+    if super::strike::frame_expired() || source.len() > 256 * 1024 || source.contains('\r') {
         return None;
     }
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;

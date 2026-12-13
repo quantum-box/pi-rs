@@ -4456,6 +4456,43 @@ mod tests {
     }
 
     #[test]
+    fn assistant_adjacent_indented_comment_preserves_reference_spacing_after_deadline() {
+        let theme = Theme::system();
+        for source in [
+            "before\n  <!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+            "before\n   <!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+        ] {
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+            let normal = render();
+            let expired = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+
+            let text = normal
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                text.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
+                ["before", "", "", "", "after", ""],
+                "{source:?}"
+            );
+            assert_eq!(
+                expired.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                normal.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
     fn long_assistant_reference_rows_match_live_and_settled_across_frame_budget() {
         use crate::ui::mermaid::Mermaid;
 
