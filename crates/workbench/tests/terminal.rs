@@ -1127,6 +1127,122 @@ esac
     }
 }
 
+fn startup_git_package_notice_uses_cached_user_fallback_and_https_proxy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    let git = bin.join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+case "$1" in
+  config)
+    IFS= read -r origin < "$4" || exit 10
+    printf '%s\n' "$origin"
+    ;;
+  --git-dir)
+    printf '1111111111111111111111111111111111111111\n'
+    ;;
+  -c)
+    test "$3" = ls-remote && test "$6" = 'https://example.invalid/team/repo.git' || exit 11
+    test "$GIT_ALLOW_PROTOCOL" = https && test "$GIT_TERMINAL_PROMPT" = 0 || exit 12
+    test "$https_proxy" = 'http://proxy.invalid:8080' || exit 13
+    test "$NO_PROXY" = 'bypass.invalid' || exit 14
+    test -z "${GIT_ASKPASS+x}${GIT_CONFIG_COUNT+x}${GH_TOKEN+x}" || exit 15
+    printf '2222222222222222222222222222222222222222\tHEAD\n'
+    ;;
+  *) exit 16 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let origin = "https://example.invalid/team/repo.git";
+    let source = format!("git:{origin}");
+    let pinned = format!("{source}#v1");
+    let checkout = |source: &str| {
+        home.join("packages")
+            .join(pi_rs_workbench::package_install::cli::key(source))
+            .join("install-fixture/source")
+    };
+    let available = checkout(&source);
+    std::fs::create_dir_all(available.join(".git/objects")).unwrap();
+    std::fs::write(available.join(".git/config"), format!("{origin}\n")).unwrap();
+    std::fs::write(
+        available.join(".git/HEAD"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+    std::fs::write(available.join("pi-package.json"), "{}").unwrap();
+
+    // Keep the pin indexed after its checkout is gone. The project delta
+    // resolves against the later user declaration with a usable checkout.
+    let mut index = serde_json::Map::new();
+    for (source, checkout) in [(&pinned, checkout(&pinned)), (&source, available)] {
+        index.insert(
+            pi_rs_workbench::package_install::cli::key(source),
+            serde_json::json!({"source": source, "root": checkout, "resources": {}}),
+        );
+    }
+    std::fs::write(
+        home.join("packages/index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"packages": [pinned, source], "theme": "dark"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".pi/settings.json"),
+        serde_json::json!({
+            "packages": [{"source": format!("{source}#project"), "autoload": false}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(&workspace)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("PATH", &bin)
+        .env("TERM", "xterm-256color")
+        .env("https_proxy", "http://proxy.invalid:8080")
+        .env("NO_PROXY", "bypass.invalid")
+        .env("GIT_ASKPASS", "fixture-askpass")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GH_TOKEN", "fixture-token")
+        .args([
+            "--tui-mode",
+            "regular",
+            "--trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| {
+        let text = strip_sgr(text);
+        text.contains("Package Updates Available")
+            && text.contains("pi update --extensions")
+            && text.contains("- example.invalid/team/repo")
+    });
+}
+
 fn radius_intro_pty_command(home: &std::path::Path, mode: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
@@ -12328,6 +12444,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
         startup_git_package_notices_are_noninteractive_and_honor_offline,
+        startup_git_package_notice_uses_cached_user_fallback_and_https_proxy,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
         radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider,
         radius_intro_yields_to_a_draft_typed_during_startup,

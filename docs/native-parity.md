@@ -4349,13 +4349,15 @@ startup and displays the upstream warning and `pi update --extensions` hint.
 [Upstream's non-interactive SSH fix](https://github.com/earendil-works/pi/commit/f083a529f37e3db148c1a38d1a7b6bcf97ceedad)
 applies to its package availability check. The native check compares the
 cached commit with the declared remote's `HEAD`, matching native installs.
-It uses the user and trusted project settings after the startup trust decision,
-honors package precedence and offline mode, and skips transient, local, Cargo,
+It uses the user and trusted project settings after the startup trust decision.
+Project package deltas follow resource resolution to the first usable matching
+user checkout. The check honors offline mode and skips transient, local, Cargo,
 pinned and invalid cache entries. Git probes use a ten-second
 overall deadline, at most four concurrent checks, and non-interactive Git and
 SSH. They require a matching cached origin and use the declared transport
-without Git configuration rewrites or HTTP redirects. Private remotes that
-require Git credential helpers or custom SSH configuration may be skipped.
+without Git configuration rewrites or HTTP redirects. HTTP(S) probes inherit
+the standard proxy environment variables. Private remotes that require Git
+credential helpers or custom SSH configuration may be skipped.
 The notification shows repository names. Probe failures are silent. Session
 switches, trust changes, reload and exit cancel pending checks. The explicit
 update command, SDK and RPC retain their existing behavior.

@@ -1028,6 +1028,14 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             .filter(|entry| entry.transient)
             .collect());
     }
+    configured_resource_declarations(args, &index()?, &args.extensions)
+}
+
+fn configured_resource_declarations(
+    args: &Cli,
+    cached: &serde_json::Map<String, Value>,
+    extensions: &[String],
+) -> Result<Vec<Declaration>> {
     let agent = config::agent_dir();
     let project = args.workspace.join(".pi");
     let read = |base: &Path| -> Result<Vec<Declaration>> {
@@ -1055,11 +1063,12 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             })
             .collect()
     };
-    let transient_identities: std::collections::BTreeSet<_> = declarations(args)?
-        .into_iter()
-        .filter(|entry| entry.transient)
-        .map(|entry| source_identity(&entry.source))
-        .collect();
+    let transient_identities: std::collections::BTreeSet<_> =
+        declarations_with_extensions(args, extensions)?
+            .into_iter()
+            .filter(|entry| entry.transient)
+            .map(|entry| source_identity(&entry.source))
+            .collect();
     let users: Vec<_> = read(&agent)?
         .into_iter()
         .filter(|entry| !transient_identities.contains(&source_identity(&entry.source)))
@@ -1072,7 +1081,6 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
     } else {
         Vec::new()
     };
-    let cached = index()?;
     let mut plan: Vec<Declaration> = Vec::new();
     let mut projects_by_identity = BTreeMap::new();
     for mut entry in projects {
@@ -1925,7 +1933,8 @@ mod tests {
         assert_eq!(launch.len(), 1);
         assert!(launch[0].transient);
         assert_eq!(launch[0].source, args.extensions[0]);
-        let updates = declarations_with_extensions(&args, &[]).unwrap();
+        let updates =
+            configured_resource_declarations(&args, &serde_json::Map::new(), &[]).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].source, source);
         assert!(!updates[0].transient);

@@ -1,6 +1,6 @@
 //! Read-only Git package notices for native interactive startup.
 use super::{
-    Cli, Installed, config, declarations_with_extensions, git_reference, index, key, normalize, source_field,
+    Cli, Installed, config, configured_resource_declarations, git_reference, index, key,
     source_identity,
 };
 use futures_util::{StreamExt, stream};
@@ -102,9 +102,11 @@ fn candidates(
     {
         return Vec::new();
     }
-    // A transient -e can shadow a configured revision of the same repo.
-    // Exclude temporary packages before de-duplicating configured entries.
-    let (Ok(installed), Ok(declarations)) = (index(), declarations_with_extensions(args, &[])) else {
+    let Ok(installed) = index() else {
+        return Vec::new();
+    };
+    // Temporary -e sources do not shadow configured packages in the notice.
+    let Ok(declarations) = configured_resource_declarations(args, &installed, &[]) else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
@@ -112,12 +114,9 @@ fn candidates(
         .into_iter()
         .take_while(|_| !cancel.is_cancelled() && std::time::Instant::now() < deadline)
         .filter_map(|entry| {
-            let source = match entry.inherited {
-                Some(value) => normalize(source_field(&value)?, &agent).ok()?,
-                None => entry.source,
-            };
-            let candidate = candidate(&source, &cache, &installed)?;
-            seen.insert(source_identity(&source)).then_some(candidate)
+            let candidate = candidate(&entry.source, &cache, &installed)?;
+            seen.insert(source_identity(&entry.source))
+                .then_some(candidate)
         })
         .collect()
 }
@@ -281,6 +280,22 @@ async fn available_update(candidate: &Candidate, directory: &Path, children: &Ch
 
     // Fresh native installs reconcile against the remote default HEAD.
     let mut remote = git(directory);
+    if matches!(candidate.transport.as_str(), "http" | "https") {
+        for key in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                remote.env(key, value);
+            }
+        }
+    }
     remote
         .env("GIT_ALLOW_PROTOCOL", &candidate.transport)
         .args([
