@@ -112,6 +112,7 @@ impl Drop for Companion {
 struct Conversation {
     session_id: Option<String>,
     active: bool,
+    abort_restores_queue: bool,
     compaction_capability: Option<bool>,
     compaction_cancel_waiting: bool,
     compaction_request: Option<Uuid>,
@@ -394,6 +395,7 @@ impl Conversation {
                 match event["command"].as_str() {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
+                        self.abort_restores_queue = event["data"]["durableAbortRestore"] == 1;
                         self.compaction_capability =
                             Some(event["data"]["durableCompaction"]["version"] == 1);
                         self.compaction_cancel_waiting = self.compaction_capability == Some(true)
@@ -508,7 +510,7 @@ impl Conversation {
                     Some("durable_cancel_compaction") if event["data"]["cancelled"] == false => {
                         view.append("That compaction is no longer active.");
                     }
-                    Some("clear_queue") => restore_queue(view, &event["data"]),
+                    Some("clear_queue" | "abort") => restore_queue(view, &event["data"]),
                     _ => {}
                 }
             }
@@ -692,8 +694,11 @@ impl Conversation {
             }
             return send(json!({"type":"durable_cancel_compaction", "operationId":operation}));
         }
-        send(json!({"type":"clear_queue", "includeContent":true}))?;
-        send(json!({"type":"abort"}))
+        if !self.abort_restores_queue {
+            send(json!({"type":"clear_queue","includeContent":true}))?;
+            return send(json!({"type":"abort"}));
+        }
+        send(json!({"type":"abort","restoreQueue":true}))
     }
 
     fn submit(
@@ -1078,12 +1083,40 @@ fn message_images(message: &Value) -> Vec<pi_rs::ImageContent> {
         .collect()
 }
 
+// Older companions returned the two text queues and an untagged block list
+// in admission order. Only use a complete, one-to-one match. Equal texts
+// have no other identity on the wire, so keep their blocks in arrival order.
+fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a Value>> {
+    let steering = data["steering"].as_array()?;
+    let follow_up = data["followUp"].as_array()?;
+    if steering.is_empty()
+        || follow_up.is_empty()
+        || steering.len().checked_add(follow_up.len())? != inputs.len()
+        || inputs.iter().any(|input| input.get("inputMode").is_some())
+    {
+        return None;
+    }
+    let mut by_text = BTreeMap::<_, VecDeque<_>>::new();
+    for input in inputs {
+        let text = input["content"][0]["text"].as_str().unwrap_or_default();
+        by_text.entry(text).or_default().push_back(input);
+    }
+    steering
+        .iter()
+        .chain(follow_up)
+        .map(|text| by_text.get_mut(text.as_str()?)?.pop_front())
+        .collect()
+}
+
 fn restore_queue(view: &mut View, data: &Value) {
     let mut draft = view.draft_message("");
     draft.images.clear();
     let text = if let Some(inputs) = data["inputs"].as_array() {
-        let mut inputs: Vec<_> = inputs.iter().collect();
-        inputs.sort_by_key(|input| input["inputMode"] == "followUp");
+        let inputs = legacy_queue_order(data, inputs).unwrap_or_else(|| {
+            let mut inputs: Vec<_> = inputs.iter().collect();
+            inputs.sort_by_key(|input| input["inputMode"] == "followUp");
+            inputs
+        });
         draft.images = inputs
             .iter()
             .flat_map(|input| message_images(input))
@@ -1975,6 +2008,122 @@ for line in sys.stdin:
         assert!(!resumed.busy());
         assert_eq!(view.editor.text, "later unsent draft");
         assert_eq!(view.durable_retry_deadline_ms, None);
+    }
+
+    #[test]
+    fn graph_interrupt_restores_the_queue_in_the_abort_request() {
+        let mut view = View::default();
+        view.editor.replace("unsent".into());
+        let mut sent = None;
+        let mut c = Conversation::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"isStreaming":true,"durableAbortRestore":1}}));
+        c.interrupt(&mut view, |request| {
+            sent = Some(request);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent, Some(json!({"type":"abort","restoreQueue":true})));
+        assert_eq!(view.editor.text, "unsent");
+    }
+
+    #[test]
+    fn graph_interrupt_uses_the_advertised_queue_protocol() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        for (data, modern) in [
+            (json!({"isStreaming":true, "durableAbortRestore":1}), true),
+            (json!({"isStreaming":true}), false),
+            (json!({"isStreaming":true, "durableAbortRestore":2}), false),
+        ] {
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"get_state","success":true,"data":data}),
+            );
+            assert!(c.busy());
+            view.editor.replace("draft".into());
+            let mut sent = Vec::new();
+            c.interrupt(&mut view, |request| {
+                sent.push(request);
+                Ok(())
+            })
+            .unwrap();
+            let command = if modern {
+                assert_eq!(sent, [json!({"type":"abort","restoreQueue":true})]);
+                "abort"
+            } else {
+                assert_eq!(
+                    sent,
+                    [
+                        json!({"type":"clear_queue","includeContent":true}),
+                        json!({"type":"abort"}),
+                    ]
+                );
+                "clear_queue"
+            };
+            assert_eq!(view.editor.text, "draft");
+            c.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"response", "command":command, "success":true,
+                    "data":{"inputs":[
+                        {"inputMode":"followUp","content":[{"type":"text","text":"later"}]},
+                        {"inputMode":"steer","content":[{"type":"text","text":"first"},
+                            {"type":"image","mimeType":"image/png","data":"YWJj"}]}
+                    ]}
+                }),
+            );
+            if !modern {
+                c.event(
+                    &mut view,
+                    &mut args,
+                    json!({"type":"response","command":"abort","success":true}),
+                );
+            }
+            assert_eq!(view.editor.text, "first\n\nlater\n\ndraft");
+            assert_eq!(view.draft_images.len(), 1);
+            assert_eq!(view.draft_images[0].data, "YWJj");
+            view.draft_images.clear();
+        }
+    }
+
+    #[test]
+    fn restores_untagged_inputs_by_queue_without_losing_repeated_text_or_images() {
+        let input = |text, image| {
+            json!({"content":[
+                {"type":"text","text":text},
+                {"type":"image","mimeType":"image/png","data":image}
+            ]})
+        };
+        let mut view = View::default();
+        view.editor.replace("draft".into());
+        let mut data = json!({
+            "steering":["first", "", "same"],
+            "followUp":["later", "same"],
+            "inputs":[
+                input("later","MQ=="), input("first","Mg=="), input("","Mw=="),
+                input("same","NA=="), input("same","NQ==")
+            ]
+        });
+        restore_queue(&mut view, &data);
+        assert_eq!(view.editor.text, "first\n\nsame\n\nlater\n\nsame\n\ndraft");
+        let images = |v: &View| {
+            v.draft_images
+                .iter()
+                .map(|image| image.data.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(images(&view), ["Mg==", "Mw==", "NA==", "MQ==", "NQ=="]);
+
+        // An incomplete match must not discard any original payload.
+        data["steering"][2] = json!("unknown");
+        let mut view = View::default();
+        restore_queue(&mut view, &data);
+        assert_eq!(view.editor.text, "later\n\nfirst\n\nsame\n\nsame");
+        assert_eq!(images(&view), ["MQ==", "Mg==", "Mw==", "NA==", "NQ=="]);
     }
 
     #[test]
