@@ -36,6 +36,7 @@ async-stream = "0.3"
 aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
 aws-smithy-runtime-api = "1"
 base64 = "0.22"
+cap-std = "4"
 eventsource-stream = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 futures-util = "0.3"
@@ -95,6 +96,9 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "process
 uuid = { version = "1", features = ["serde"] }
 filetime = "0.2.29"
 zip = { version = "9.8.2", default-features = false }
+
+[build-dependencies]
+serde_json = "1"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["socks"] }

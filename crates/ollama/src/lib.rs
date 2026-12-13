@@ -7,7 +7,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -16,6 +16,16 @@ mod compatibility;
 mod mistral;
 mod reasoning_details;
 pub use compatibility::ChatCompatibility;
+
+/// Thinking controls confirmed for a llama.cpp router's exact chat model.
+#[derive(Clone, Serialize)]
+pub enum LlamaTemplateThinking {
+    Binary(bool),
+    Effort {
+        enabled: bool,
+        effort: Option<String>,
+    },
+}
 
 use pi_rs_core::{
     CacheRetention, Error, Message, Model, ModelApi, ModelEvent, ModelMetadata, ModelRequest,
@@ -39,6 +49,8 @@ pub struct Ollama {
     session_cache_key: Option<String>,
     reasoning_effort: Option<String>,
     template_reasoning_effort: Option<String>,
+    llama_template_thinking: Option<Arc<BTreeMap<String, LlamaTemplateThinking>>>,
+    llama_template_model: Option<Arc<str>>,
     thinking_budget_level: Option<String>,
     thinking_budgets: Option<Value>,
     compatibility: Arc<ChatCompatibility>,
@@ -49,6 +61,7 @@ pub struct Ollama {
     sampling: BTreeMap<String, Value>,
     deployments: Arc<BTreeMap<String, String>>,
     native_probes: bool,
+    bound_context_window: Option<(Arc<str>, u32)>,
     mistral: Option<mistral::Options>,
     progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
     reasoning: Option<ReasoningObserver>,
@@ -155,6 +168,7 @@ impl Ollama {
         request: ModelRequest,
         declarations: &[pi_rs_core::ToolDeclaration],
     ) -> Result<PreparedChatRequest> {
+        self.check_request_model(&request.model)?;
         let (wire_tools, effective_tools) = resolved_constrained_tools(
             &request,
             declarations,
@@ -210,6 +224,22 @@ impl Ollama {
 
     /// Accept a loopback HTTP service or a TLS-protected relay, without redirects or proxy discovery.
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_cache_preference(endpoint, token, || {
+            std::env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long")
+        })
+    }
+
+    /// Construct an explicit-route client with the default prompt cache retention
+    /// and no environment configuration.
+    pub fn new_without_environment(endpoint: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_cache_preference(endpoint, token, || false)
+    }
+
+    fn new_with_cache_preference(
+        endpoint: &str,
+        token: Option<String>,
+        long_prompt_cache: impl FnOnce() -> bool,
+    ) -> Result<Self> {
         let openai_endpoint = endpoint.contains("api.openai.com");
         let endpoint =
             Url::parse(endpoint).map_err(|_| Error::Config("invalid model endpoint".into()))?;
@@ -242,11 +272,12 @@ impl Ollama {
             headers: HeaderMap::new(),
             cache_retention: CacheRetention::None,
             prompt_cache_key_enabled: openai_endpoint,
-            prompt_cache_long: openai_endpoint
-                && std::env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long"),
+            prompt_cache_long: openai_endpoint && long_prompt_cache(),
             session_cache_key: None,
             reasoning_effort: None,
             template_reasoning_effort: None,
+            llama_template_thinking: None,
+            llama_template_model: None,
             thinking_budget_level: None,
             thinking_budgets: None,
             compatibility: Arc::default(),
@@ -257,6 +288,7 @@ impl Ollama {
             tool_transcript: None,
             deployments: Arc::default(),
             native_probes: true,
+            bound_context_window: None,
             mistral: None,
             progress: None,
             reasoning: None,
@@ -364,6 +396,12 @@ impl Ollama {
         request.headers(self.headers.clone())
     }
 
+    /// Use a route-discovered context window for this model and fit its output allowance.
+    pub fn with_bound_context_window(mut self, model: &str, window: u32) -> Self {
+        self.bound_context_window = (window > 0).then(|| (Arc::from(model), window));
+        self
+    }
+
     /// Enable or suppress auxiliary native endpoint probes.
     pub fn with_native_probes(mut self, enabled: bool) -> Self {
         self.native_probes = enabled;
@@ -399,6 +437,57 @@ impl Ollama {
         self.template_reasoning_effort = effort.map(str::to_owned);
         self.reasoning_effort = effort.map(str::to_owned);
         self
+    }
+
+    /// Supply router capabilities scoped to model IDs before binding the connection.
+    pub fn with_llama_template_thinking(
+        mut self,
+        thinking: BTreeMap<String, LlamaTemplateThinking>,
+    ) -> Self {
+        if self.llama_template_model.is_none() {
+            self.llama_template_thinking = (!thinking.is_empty()).then(|| Arc::new(thinking));
+        }
+        self
+    }
+
+    /// Select the final model's discovered settings after context hooks run.
+    /// With router capabilities configured, the first binding fixes this
+    /// client to that model for all subsequent requests.
+    pub fn for_request_model(mut self, model: &str) -> Self {
+        let Some(models) = self.llama_template_thinking.take() else {
+            return self;
+        };
+        self.llama_template_model = Some(Arc::from(model));
+        let Some(thinking) = models.get(model) else {
+            return self;
+        };
+        let compatibility = self.compatibility.as_ref().clone();
+        self.supports_reasoning = Some(true);
+        match thinking {
+            LlamaTemplateThinking::Binary(enabled) => {
+                self.compatibility = Arc::new(compatibility.with_qwen_chat_template());
+                self.reasoning_enabled = *enabled;
+            }
+            LlamaTemplateThinking::Effort { enabled, effort } => {
+                self.compatibility = Arc::new(compatibility.with_llama_template_effort());
+                self.reasoning_enabled = *enabled;
+                self.template_reasoning_effort.clone_from(effort);
+            }
+        }
+        self
+    }
+
+    fn check_request_model(&self, model: &str) -> Result<()> {
+        if self
+            .llama_template_model
+            .as_deref()
+            .is_some_and(|bound| bound != model)
+        {
+            return Err(Error::Config(
+                "prepared llama.cpp thinking is bound to a different request model".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn chat_reasoning_effort(&self) -> Option<&str> {
@@ -1091,6 +1180,19 @@ impl Model for Ollama {
             &self.sampling,
             self.cache_retention.anthropic_control(),
         ));
+        let base = if let Some(model) = &self.llama_template_model {
+            base.and_then(|base| {
+                pi_rs_core::protected_model_fingerprint(&(
+                    "llama-template-model-v1",
+                    base,
+                    model.as_ref(),
+                ))
+            })
+        } else if let Some(thinking) = &self.llama_template_thinking {
+            pi_rs_core::protected_model_fingerprint(&(base, thinking.as_ref()))
+        } else {
+            base
+        };
         let base = if self.mistral.is_some() {
             base.and_then(|base| {
                 pi_rs_core::protected_model_fingerprint(&(base, format!("{:?}", self.mistral)))
@@ -1252,7 +1354,18 @@ impl Model for Ollama {
         )
     }
 
+    fn fit_output_to_context(&self, model: &str) -> bool {
+        self.bound_context_window
+            .as_ref()
+            .is_some_and(|(bound, _)| bound.as_ref() == model)
+    }
+
     async fn context_window(&self, model: &str) -> Option<u32> {
+        if let Some((bound, window)) = &self.bound_context_window
+            && bound.as_ref() == model
+        {
+            return Some(*window);
+        }
         let value = self.running_models().await?;
         running_context_window(&value, model)
     }
@@ -1418,6 +1531,23 @@ impl Ollama {
     }
 
     async fn stream_with_wire_tools(
+        &self,
+        request: ModelRequest,
+        wire_tools: Option<ChatWireTools>,
+    ) -> Result<ModelStream> {
+        self.check_request_model(&request.model)?;
+        let resolved = self
+            .llama_template_thinking
+            .as_ref()
+            .map(|_| self.clone().for_request_model(&request.model));
+        resolved
+            .as_ref()
+            .unwrap_or(self)
+            .stream_request(request, wire_tools)
+            .await
+    }
+
+    async fn stream_request(
         &self,
         request: ModelRequest,
         wire_tools: Option<ChatWireTools>,
@@ -3023,6 +3153,17 @@ mod content_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn explicit_chat_constructor_keeps_default_openai_cache_retention() {
+        let client = Ollama::new_without_environment(
+            "https://fixture.invalid/api.openai.com/v1/chat/completions",
+            None,
+        )
+        .unwrap();
+        assert!(client.prompt_cache_key_enabled);
+        assert!(!client.prompt_cache_long);
+    }
 
     #[test]
     fn chat_prompt_cache_policy_is_part_of_recovery_identity() {

@@ -11,6 +11,7 @@ use std::time::Duration;
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
+use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, SubmissionKind,
@@ -39,6 +40,7 @@ struct Turn {
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
     foreground_subagents: Vec<Uuid>,
+    retry_backoff: Option<ModelRetryBackoff>,
 }
 
 impl Turn {
@@ -54,6 +56,7 @@ impl Turn {
             assistant_open: false,
             emitted_failures: HashSet::new(),
             foreground_subagents: Vec::new(),
+            retry_backoff: None,
         };
         turn.emit_user(input)?;
         Ok(turn)
@@ -204,6 +207,17 @@ impl Turn {
         Ok(())
     }
 
+    fn update_retry_backoff(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+        if self.retry_backoff != backoff {
+            emit(&json!({
+                "type": "durable_model_retry",
+                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+            }))?;
+            self.retry_backoff = backoff;
+        }
+        Ok(())
+    }
+
     fn end(&mut self, text: &str, failure: Option<&str>) -> io::Result<()> {
         if !self.assistant_open || !text.starts_with(&self.partial) {
             self.begin_attempt(None)?;
@@ -225,6 +239,7 @@ impl Turn {
         failure: Option<String>,
     ) -> io::Result<()> {
         self.update_foreground_subagents(Vec::new())?;
+        self.update_retry_backoff(None)?;
         self.emit_retried_attempts(state)?;
         let status = state
             .submissions
@@ -313,6 +328,66 @@ fn answer_occurrence_id(
         .flatten())
 }
 
+struct ActiveCompaction {
+    operation: Uuid,
+    backoff: Option<ModelRetryBackoff>,
+}
+
+impl ActiveCompaction {
+    fn new(operation: Uuid) -> Self {
+        Self {
+            operation,
+            backoff: None,
+        }
+    }
+
+    fn publish_retry(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
+        if self.backoff != backoff {
+            emit(&json!({
+                "type": "durable_compaction_retry",
+                "operationId": self.operation,
+                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
+            }))?;
+            self.backoff = backoff;
+        }
+        Ok(())
+    }
+}
+
+fn publish_compaction_end(
+    compaction: &mut Option<ActiveCompaction>,
+    state: &Conversation,
+    worker_stopped: bool,
+    failure: Option<&str>,
+    output: impl FnOnce(&Value) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(tracked) = compaction else {
+        return Ok(());
+    };
+    let operation = tracked.operation;
+    let status = state
+        .manual_compactions
+        .iter()
+        .find(|item| item.id == operation)
+        .map(|item| &item.status);
+    let settled = status.is_some_and(|status| {
+        !matches!(
+            status,
+            pi_rs_durable::runtime::ManualCompactionStatus::Running
+        )
+    });
+    if !settled && !worker_stopped {
+        return Ok(());
+    }
+    let error = failure.or((!settled).then_some("compaction worker stopped before settlement"));
+    output(
+        &json!({"type":"durable_compaction_end", "operationId":operation,
+        "status":status, "error":error}),
+    )?;
+    *compaction = None;
+    Ok(())
+}
+
 pub(super) async fn run(
     scheduler: &mut Scheduler,
     mut id: Uuid,
@@ -330,7 +405,9 @@ pub(super) async fn run(
         .running_submission()
         .map(|input| {
             seen.insert(input.id);
-            Turn::start(input)
+            let mut turn = Turn::start(input)?;
+            turn.update_retry_backoff(state.model_retry_backoff())?;
+            Ok::<_, io::Error>(turn)
         })
         .transpose()?;
     let mut tools = if model.has_coding_tools {
@@ -338,7 +415,10 @@ pub(super) async fn run(
     } else {
         None
     };
-    let mut watching = state.has_runnable_input();
+    let mut compaction = state
+        .retryable_manual_compaction()
+        .map(ActiveCompaction::new);
+    let mut watching = state.has_runnable_input() || compaction.is_some();
     if watching {
         scheduler.schedule(id);
     }
@@ -355,6 +435,12 @@ pub(super) async fn run(
                 return Err("interrupted".into());
             }
             received = input.recv(), if input_open => {
+                if let Some(Ok(request)) = &received
+                    && request["type"] == "get_tree"
+                {
+                    reply_tree(scheduler, id, request)?;
+                    continue;
+                }
                 match received {
                     Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry")) => {
                         let result = switch_session_entry(scheduler, model, id, watching, &request)
@@ -377,13 +463,13 @@ pub(super) async fn run(
                         reply(&request, result)?;
                     }
                     Some(request) => {
-                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, request).await?;
+                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
                     }
                     None => input_open = false,
                 }
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools).await?;
+                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
             }
         }
     }
@@ -477,35 +563,25 @@ async fn respond(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
+    compaction: &mut Option<ActiveCompaction>,
     request: Result<Value, String>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<bool> {
     let request = match request {
         Ok(request) if request.is_object() => request,
         Ok(_) => {
-            return reply(&Value::Null, Err("RPC request must be an object".into())).map(|_| false);
+            output(&response(
+                &Value::Null,
+                Err("RPC request must be an object".into()),
+            ))?;
+            return Ok(false);
         }
-        Err(error) => return reply(&Value::Null, Err(error)).map(|_| false),
+        Err(error) => {
+            output(&response(&Value::Null, Err(error)))?;
+            return Ok(false);
+        }
     };
     let command = request["type"].as_str().unwrap_or_default();
-    if command == "get_tree" {
-        let result = session_history::snapshot(scheduler, id).and_then(|tree| tree.nested());
-        return match result {
-            Ok(data) => {
-                #[derive(serde::Serialize)]
-                struct TreeResponse<'a> {
-                    #[serde(flatten)]
-                    response: Value,
-                    data: &'a serde_json::value::RawValue,
-                }
-                emit(&TreeResponse {
-                    response: response_envelope(&request, true),
-                    data: &data,
-                })
-            }
-            Err(error) => reply(&request, Err(error)),
-        }
-        .map(|_| false);
-    }
     let mut admitted = false;
     let mut staged_run_start = None;
     let result = match command {
@@ -538,18 +614,65 @@ async fn respond(
                 Some(json!({"disposition": if started { "started" } else { "queued" }}))
             })
         },
+        "durable_compact_with_retry" => {
+            let parsed = (|| -> Result<(usize, Option<&str>), String> {
+                let keep = match request.get("keepRecentTokens") {
+                    None => 0,
+                    Some(value) => value.as_u64().and_then(|value| usize::try_from(value).ok())
+                        .ok_or("keepRecentTokens must be a nonnegative integer")?,
+                };
+                let instructions = match request.get("customInstructions") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return Err("customInstructions must be text".into()),
+                };
+                Ok((keep, instructions))
+            })();
+            match parsed {
+                Err(error) => Err(error),
+                Ok((keep, instructions)) => {
+                    let state = scheduler.conversation(id).map_err(io::Error::other)?;
+                    publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
+                    match scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions) {
+                        Ok(operation) => {
+                            if compaction.is_some() {
+                                // Admission (including a no-op) required idle. Re-read the
+                                // old outcome in case it settled during admission.
+                                let settled = scheduler.conversation(id).map_err(io::Error::other)?;
+                                publish_compaction_end(compaction, &settled, true, None, &mut output)?;
+                            }
+                            *compaction = operation.map(ActiveCompaction::new);
+                            admitted = operation.is_some();
+                            Ok(Some(json!({"operationId":operation})))
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+            }
+        },
+        "durable_cancel_compaction" => {
+            let operation = request["operationId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+            match operation {
+                Some(operation) => scheduler.cancel_waiting_manual_compaction(id, operation).await
+                    .map(|cancelled| Some(json!({"cancelled":cancelled})))
+                    .map_err(|error| error.to_string()),
+                None => Err("operationId must be a UUID".into()),
+            }
+        },
         "clear_queue" => scheduler.clear_input_queue(id).map(|withdrawn| {
             let (mut steering, mut follow_up) = (Vec::new(), Vec::new());
             let mut inputs = Vec::new();
             let include_content = request["includeContent"] == true;
             for input in withdrawn {
                 seen.insert(input.submission.id);
-                let queue = match input.mode {
-                    InputMode::Steer => &mut steering,
-                    InputMode::FollowUp => &mut follow_up,
+                let (queue, mode) = match input.mode {
+                    InputMode::Steer => (&mut steering, "steer"),
+                    InputMode::FollowUp => (&mut follow_up, "followUp"),
                 };
                 if include_content {
-                    inputs.push(submission_message(&input.submission));
+                    let mut message = submission_message(&input.submission);
+                    message["inputMode"] = json!(mode);
+                    inputs.push(message);
                 }
                 let text = input.submission.input_blocks.as_ref()
                     .and_then(|value| value.blocks.first())
@@ -591,18 +714,45 @@ async fn respond(
                 "sessionId": id,
                 "model": {"id": model, "provider":"openai", "api":"openai-responses"},
                 "isStreaming": state.input_run_active(),
-                "isCompacting": false,
+                "isCompacting": state.retryable_manual_compaction().is_some(),
+                "durableCompaction": {"version": 1, "operationId": state.retryable_manual_compaction(), "cancelWaiting": true},
                 "steeringMode": state.queue_modes.steering_mode,
                 "followUpMode": state.queue_modes.follow_up_mode,
+                "durablePendingInputs": 1,
                 "messageCount": messages(&state).len(),
                 "pendingMessageCount": state.submissions.iter().filter(|s| matches!(s.status, Status::Queued)).count()
             });
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
             }
+            if let Some(backoff) = state.model_retry_backoff() {
+                data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            }
+            if let Some(backoff) = state.compaction_retry_backoff() {
+                data["durableCompactionRetry"] =
+                    json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            }
             Some(data)
         }).map_err(|error| error.to_string()),
+        "durable_get_pending_inputs" => scheduler.conversation(id)
+            .map(|state| Some(pending_inputs::snapshot(&state)))
+            .map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
+        "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
+            // The last partial was already emitted on this RPC stream. Check that
+            // its request still owns the active attempt before returning it.
+            let live = active.as_ref()
+                .filter(|turn| turn.assistant_open && turn.attempt.is_some()
+                    && state.copyable_model_request_id(turn.submission) == turn.attempt)
+                .map(|turn| pi_rs_core::trim_ecmascript_whitespace(&turn.partial))
+                .filter(|text| !text.is_empty());
+            Some(live.or_else(|| state.latest_proven_interrupted_text())
+                .or_else(|| last_assistant_text(&state.messages))
+                .map_or_else(|| json!({}), |text| json!({"text": text})))
+        }).map_err(|error| error.to_string()),
+        "get_entries" => session_history::snapshot(scheduler, id)
+            .and_then(|tree| tree.entries_after(request.get("since")))
+            .map(Some),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
             let ids = scheduler.message_render_ids(&state)?;
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
@@ -617,9 +767,6 @@ async fn respond(
             }
             Ok(Some(data))
         }).map_err(|error| error.to_string()),
-        "get_entries" => session_history::snapshot(scheduler, id)
-            .and_then(|tree| tree.entries_after(request.get("since")))
-            .map(Some),
         "set_session_label" => (|| {
             let target = request["target"].as_str().and_then(|id| Uuid::parse_str(id).ok())
                 .ok_or("Invalid entry ID for labeling")?;
@@ -635,7 +782,7 @@ async fn respond(
         })(),
         _ => Err("unsupported durable RPC command".into()),
     };
-    reply(&request, result)?;
+    output(&response(&request, result))?;
     if let Some(submission) = staged_run_start {
         // Idle staged inputs precede the new prompt in admission order, but the
         // prompt plays first. Open its event stream before polling both results.
@@ -659,7 +806,11 @@ fn prepare_input_adapter(
     has_image_adapter: bool,
 ) -> Result<Conversation, Error> {
     let state = scheduler.conversation(id)?;
-    if has_image_adapter && state.provider_adapter.is_none() && !state.input_run_active() {
+    if has_image_adapter
+        && state.provider_adapter.is_none()
+        && !state.input_run_active()
+        && state.retryable_manual_compaction().is_none()
+    {
         scheduler.select_provider_adapter(id, true)?;
         return scheduler.conversation(id);
     }
@@ -769,6 +920,8 @@ fn set_queue_mode(
     Ok(None)
 }
 
+mod pending_inputs;
+
 fn foreground_subagent_view(
     scheduler: &Scheduler,
     parent: Uuid,
@@ -790,25 +943,20 @@ fn foreground_subagent_view(
     }))
 }
 
-fn response_envelope(request: &Value, success: bool) -> Value {
-    let mut reply = json!({"type":"response","success":success});
+fn response(request: &Value, result: Result<Option<Value>, String>) -> Value {
+    let mut reply = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         reply["command"] = command.clone();
     }
     if let Some(id) = request.get("id") {
         reply["id"] = id.clone();
     }
-    reply
-}
-
-fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
-    let mut reply = response_envelope(request, result.is_ok());
     match result {
         Ok(Some(data)) => reply["data"] = data,
         Err(error) => reply["error"] = json!(error),
         Ok(None) => {}
     }
-    emit(&reply)
+    reply
 }
 
 async fn advance(
@@ -817,6 +965,8 @@ async fn advance(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
+    compaction: &mut Option<ActiveCompaction>,
+    output: impl FnOnce(&Value) -> io::Result<()>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let running = scheduler
         .worker_activity()
@@ -852,6 +1002,10 @@ async fn advance(
     } else {
         view.state.clone()
     };
+    publish_compaction_end(compaction, &state, !running, failure.as_deref(), output)?;
+    if let Some(tracked) = compaction {
+        tracked.publish_retry(state.compaction_retry_backoff())?;
+    }
     publish_turns(
         scheduler,
         &state,
@@ -860,7 +1014,7 @@ async fn advance(
         tools,
         Some(&view),
         running,
-        failure,
+        failure.clone(),
     )?;
     if let Some(tools) = tools {
         tools.publish_progress(&state, tool_attempt, view.tool_progress.as_ref())?;
@@ -921,6 +1075,7 @@ fn publish_turns(
                 turn.update_foreground_subagents(view.foreground_subagents.clone())?;
             }
             turn.emit_retried_attempts(state)?;
+            turn.update_retry_backoff(state.model_retry_backoff())?;
             if let Some(request_id) = state.model_request_id(turn.submission)
                 && let Some(progress::State::Running(partial)) =
                     view.and_then(|view| view.live.as_ref())
@@ -936,6 +1091,29 @@ fn publish_turns(
         turn.settle(scheduler, state, failure.clone())?;
         *active = None;
     }
+}
+
+// A deeply nested tree must stay encoded throughout the response. Passing it
+// through the ordinary Value output would reconstruct a recursive tree.
+fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct TreeResponse<'a> {
+        #[serde(flatten)]
+        response: Value,
+        data: &'a serde_json::value::RawValue,
+    }
+
+    match session_history::snapshot(scheduler, id).and_then(|tree| tree.nested()) {
+        Ok(data) => emit(&TreeResponse {
+            response: response(request, Ok(None)),
+            data: &data,
+        }),
+        Err(error) => reply(request, Err(error)),
+    }
+}
+
+fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
+    emit(&response(request, result))
 }
 
 fn message_update(message: Value, mut event: Value) -> io::Result<()> {
@@ -1218,6 +1396,19 @@ fn projected_call_id(
     Uuid::from_bytes(bytes[..16].try_into().expect("SHA-256 has 16 bytes"))
 }
 
+fn last_assistant_text(messages: &[Message]) -> Option<&str> {
+    let content = messages.iter().rev().find_map(|message| match message {
+        Message::Assistant { content, calls, .. }
+            if calls.is_empty() || !pi_rs_core::trim_ecmascript_whitespace(content).is_empty() =>
+        {
+            Some(content.as_str())
+        }
+        _ => None,
+    })?;
+    let text = pi_rs_core::trim_ecmascript_whitespace(content);
+    (!text.is_empty()).then_some(text)
+}
+
 fn messages(state: &Conversation) -> Vec<Value> {
     messages_at(state, state.context_generation(), &[])
 }
@@ -1384,6 +1575,184 @@ fn text_message(role: &str, text: &str) -> Value {
 }
 
 #[cfg(test)]
+mod compaction_publication_tests {
+    use super::*;
+    use futures_util::{StreamExt, stream};
+    use pi_rs_core::{Model, ModelEvent, ModelRequest, ModelStream};
+    use pi_rs_durable::{
+        recovery::UncertainPolicy,
+        runtime::{Config, Options},
+    };
+
+    struct ModelStub;
+
+    #[async_trait::async_trait]
+    impl Model for ModelStub {
+        async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+            Ok(stream::iter([
+                Ok(ModelEvent::Text("fixture response".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_publishes_previous_compaction_end_before_next_admission_reply() {
+        assert_end_before_next_reply(0, true).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_publishes_previous_compaction_end_before_noop_reply() {
+        assert_end_before_next_reply(usize::MAX, false).await;
+    }
+
+    async fn assert_end_before_next_reply(keep_recent_tokens: usize, expect_operation: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = Scheduler::open_paused(
+            dir.path().join("db"),
+            Options {
+                model: Arc::new(ModelStub),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let mut active = None;
+        let mut seen = HashSet::new();
+        let mut tools = None;
+        let mut compaction = None;
+        for prompt in ["first turn", "second turn"] {
+            seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+            scheduler.wait(id).await.unwrap();
+        }
+
+        let (first_operation, watching, frames) = {
+            let mut call = async |scheduler: &mut Scheduler, seen: &mut HashSet<Uuid>, request| {
+                let mut frames = Vec::new();
+                let watching = respond(
+                    scheduler,
+                    id,
+                    "fixture",
+                    false,
+                    &mut active,
+                    seen,
+                    &mut tools,
+                    &mut compaction,
+                    Ok(request),
+                    |frame| {
+                        frames.push(frame.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                (watching, frames)
+            };
+
+            let (watching, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"durable_compact_with_retry","id":"first"}),
+            )
+            .await;
+            assert!(watching);
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["success"], true);
+            let first_operation =
+                serde_json::from_value::<Uuid>(frames[0]["data"]["operationId"].clone()).unwrap();
+
+            // Settle the worker explicitly. Only the final checks call advance,
+            // so no polling can consume the first tracker's terminal event.
+            scheduler.wait(id).await.unwrap();
+            if expect_operation {
+                for prompt in ["third turn", "fourth turn"] {
+                    seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+                    scheduler.wait(id).await.unwrap();
+                }
+            }
+            let (_, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"get_state","id":"idle"}),
+            )
+            .await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["data"]["isCompacting"], false);
+            assert_eq!(
+                frames[0]["data"]["durableCompaction"]["operationId"],
+                Value::Null
+            );
+
+            let (watching, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"durable_compact_with_retry","id":"next","keepRecentTokens":keep_recent_tokens}),
+            )
+            .await;
+            (first_operation, watching, frames)
+        };
+        assert_eq!(watching, expect_operation);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(
+            frames[0],
+            json!({"type":"durable_compaction_end","operationId":first_operation,"status":"Applied","error":null})
+        );
+        assert_eq!(frames[1]["id"], "next");
+        assert_eq!(frames[1]["success"], true);
+        let next_operation = serde_json::from_value::<Option<Uuid>>(
+            frames[1]["data"].get("operationId").unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(next_operation.is_some(), expect_operation);
+        assert_ne!(next_operation, Some(first_operation));
+        assert_eq!(
+            compaction.as_ref().map(|active| active.operation),
+            next_operation
+        );
+
+        scheduler.wait(id).await.unwrap();
+        let mut ends = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                !advance(
+                    &mut scheduler,
+                    id,
+                    &mut active,
+                    &mut seen,
+                    &mut tools,
+                    &mut compaction,
+                    |frame| {
+                        ends.push(frame.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let expected: Vec<_> = next_operation
+            .into_iter()
+            .map(|operation| json!({"type":"durable_compaction_end","operationId":operation,"status":"Applied","error":null}))
+            .collect();
+        assert_eq!(ends, expected);
+        assert!(compaction.is_none());
+    }
+}
+
+#[cfg(test)]
 mod occurrence_tests {
     use super::*;
 
@@ -1534,5 +1903,57 @@ mod occurrence_tests {
         assert_eq!(before, after);
         assert_ne!(before, projected_call_id(Some(occurrence), None, 2, 1));
         assert_ne!(before, projected_call_id(Some(Uuid::new_v4()), None, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod last_assistant_text_tests {
+    use super::*;
+
+    fn assistant(content: &str, with_call: bool) -> Message {
+        Message::Assistant {
+            content: content.into(),
+            calls: if with_call {
+                vec![ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+            replay: None,
+        }
+    }
+
+    #[test]
+    fn skips_textless_tool_calls_but_not_empty_final_replies() {
+        assert_eq!(last_assistant_text(&[]), None);
+        let prior = assistant("  earlier answer \n", false);
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant(" next ", true)]),
+            Some("next")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("  ", false)]),
+            None
+        );
+        assert_eq!(last_assistant_text(&[assistant("\u{feff}", false)]), None);
+        assert_eq!(
+            last_assistant_text(&[assistant("\u{0085}", false)]),
+            Some("\u{0085}")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior.clone(), assistant("\u{feff}", true)]),
+            Some("earlier answer")
+        );
+        assert_eq!(
+            last_assistant_text(&[prior, assistant("\u{0085}", true)]),
+            Some("\u{0085}")
+        );
     }
 }
