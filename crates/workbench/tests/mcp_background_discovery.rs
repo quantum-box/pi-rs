@@ -108,3 +108,13 @@ fn mcp_manager_shows_failure_details_without_transport_secrets() {
 fn mcp_failed_reconnect_replaces_diagnostic_and_preserves_discovery_tool() {
     run_fixture("manager-reconnect-failure");
 }
+
+#[test]
+fn mcp_reconnect_applies_exposure_saved_while_connecting() {
+    run_fixture("manager-reconnect-exposure");
+}
+
+#[test]
+fn mcp_reconnect_discards_changed_transport_after_exposure_edit() {
+    run_fixture("manager-reconnect-stale-transport");
+}

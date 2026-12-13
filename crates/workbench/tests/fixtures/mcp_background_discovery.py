@@ -31,21 +31,23 @@ def stdio(root, mode):
         "list": "tools/list",
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
+        "reconnect-success": "tools/list",
         "ordered-search": "tools/list",
     }.get(mode, "initialize")
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
         if method == "initialize":
-            if mode == "reconnect-error" and (root / "gated").exists():
+            if mode in ("reconnect-error", "reconnect-success") and (root / "gated").exists():
                 (root / "reconnect-initialized").touch()
                 wait_for(root / "release-reconnect", 30)
-                print(json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": request["id"],
-                    "error": {"code": -32000, "message": RECONNECT_CANARY},
-                }), flush=True)
-                return
+                if mode == "reconnect-error":
+                    print(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": {"code": -32000, "message": RECONNECT_CANARY},
+                    }), flush=True)
+                    return
             (root / "pid").write_text(str(os.getpid()))
             result = {
                 "protocolVersion": request["params"]["protocolVersion"],
@@ -84,7 +86,8 @@ def stdio(root, mode):
             continue
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
         if method == "tools/list":
-            (root / "listed").touch()
+            marker = "reconnect-listed" if (root / "reconnect-initialized").exists() else "listed"
+            (root / marker).touch()
 
 
 def tool_calls(calls):
@@ -547,17 +550,60 @@ def assert_failure_detail(detail, after_reconnect=False):
     assert FAILURE_CANARY not in screen and RECONNECT_CANARY not in screen, detail
 
 
+def check_reconnect(worker, root, title, detail, reconnect_failure, stale_transport):
+    assert any(action["value"] == "reconnect" for action in detail["actions"])
+    worker.reply(detail, "reconnect")
+    detail = worker.dialog(title)
+    assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+    wait_for(root / "reconnect-initialized", 4)
+    if not reconnect_failure:
+        worker.reply(detail, "exposure")
+        exposure = worker.dialog("Exposure of slow")
+        direct = next(item for item in exposure["options"] if item.startswith("direct ·"))
+        worker.reply(exposure, direct)
+        detail = worker.dialog(title)
+        screen = json.dumps(detail, ensure_ascii=False)
+        assert "Status · connecting" in screen and "Exposure · direct" in screen, detail
+        if stale_transport:
+            config = root / "mcp.json"
+            value = json.loads(config.read_text())
+            value["mcpServers"]["slow"]["args"][-1] = "ready"
+            config.write_text(json.dumps(value))
+    (root / "release-reconnect").touch()
+    detail = worker.dialog(title, previous=detail)
+    if reconnect_failure:
+        assert_failure_detail(detail, after_reconnect=True)
+    else:
+        wait_for(root / "reconnect-listed", 4)
+        screen = json.dumps(detail, ensure_ascii=False)
+        if stale_transport:
+            assert "Status · failed" in screen and "Tools · 0" in screen, detail
+            assert_stopped(int((root / "pid").read_text()), time.monotonic() + 3)
+        else:
+            assert "Status · connected" in screen, detail
+            assert "Exposure · direct" in screen and "Tools · 1" in screen, detail
+    return detail
+
+
 def check_manager(cli, scenario):
     direct = scenario == "manager-direct"
-    reconnect = scenario == "manager-reconnect-failure"
-    failure = reconnect or scenario == "manager-failure"
+    reconnect = scenario.startswith("manager-reconnect-")
+    reconnect_failure = scenario == "manager-reconnect-failure"
+    stale_transport = scenario == "manager-reconnect-stale-transport"
+    failure = reconnect_failure or scenario == "manager-failure"
+    mode = {
+        "manager-failure": "list-error",
+        "manager-reconnect-failure": "reconnect-error",
+        "manager-reconnect-exposure": "reconnect-success",
+        "manager-reconnect-stale-transport": "reconnect-success",
+    }.get(scenario, "ok")
     disable = scenario in ("disable", "manager-direct")
     submenu = {"manager-tools": ("tools", "MCP tools · ready"),
                "manager-exposure": ("exposure", "Exposure of ready")}.get(scenario)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         configure(root, exposure="direct" if direct else "deferred" if reconnect else "codemode",
-                  mode="reconnect-error" if reconnect else "list-error" if failure else "ok",
+                  mode=mode,
                   extra_servers=[("ready", "ready")] if submenu else ())
         with model_fixture(root) as (endpoint, requests, _, _, _), (root / "stderr").open("w+") as log:
             args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
@@ -583,7 +629,7 @@ def check_manager(cli, scenario):
                     worker.reply(listing, name)
                     title = "MCP server · " + name
                     detail = worker.dialog(title)
-                    if scenario == "manager-detail" or failure:
+                    if scenario == "manager-detail" or failure or reconnect:
                         assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
                         (root / "release").touch()
                         detail = worker.dialog(title, previous=detail)
@@ -595,18 +641,11 @@ def check_manager(cli, scenario):
                         assert_stopped(int((root / "pid").read_text()), time.monotonic() + 3)
                     elif failure:
                         assert_failure_detail(detail)
-                        if reconnect:
-                            assert any(action["value"] == "reconnect" for action in detail["actions"])
-                            worker.reply(detail, "reconnect")
-                            detail = worker.dialog(title)
-                            assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
-                            wait_for(root / "reconnect-initialized", 4)
-                            (root / "release-reconnect").touch()
-                            detail = worker.dialog(title, previous=detail)
-                            assert_failure_detail(detail, after_reconnect=True)
                     else:
                         assert "Status · connected" in json.dumps(detail, ensure_ascii=False), detail
                         assert any(action["value"] == "tools" for action in detail["actions"]), detail
+                    if reconnect:
+                        detail = check_reconnect(worker, root, title, detail, reconnect_failure, stale_transport)
                     if submenu:
                         action, submenu_title = submenu
                         worker.reply(detail, action)
@@ -631,12 +670,17 @@ def check_manager(cli, scenario):
                         request = requests[0][1]
                         messages = json.dumps(request["messages"])
                         assert "slow: connecting" not in messages, request
-                        assert "mcp__slow__hello" not in offered(request), request
-                        if reconnect:
+                        if scenario == "manager-reconnect-exposure":
+                            assert "mcp__slow__hello" in offered(request), request
+                        else:
+                            assert "mcp__slow__hello" not in offered(request), request
+                        if reconnect_failure:
                             assert "slow: failed" in messages, request
                             assert "tool_search" in offered(request), request
                             assert FAILURE_CANARY not in messages and RECONNECT_CANARY not in messages, request
-                        else:
+                        elif stale_transport:
+                            assert "slow: failed" in messages, request
+                        elif disable:
                             assert "codemode" not in offered(request), request
                     process.stdin.close()
                     assert process.wait(timeout=5) == 0

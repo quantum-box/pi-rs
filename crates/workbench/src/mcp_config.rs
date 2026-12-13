@@ -584,6 +584,7 @@ pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Er
 pub(super) struct BackgroundDiscovery {
     pub namespace: pi_rs::PendingToolNamespace,
     pub config: ServerConfig,
+    pub(super) reconnecting: bool,
     exposure_override: Option<String>,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -592,7 +593,7 @@ pub(super) struct BackgroundDiscovery {
 impl BackgroundDiscovery {
     fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
         let task_config = config.clone();
-        Self::spawn(name.clone(), config, async move {
+        Self::spawn(name.clone(), config, false, async move {
             let result = connect(&args, &name, &task_config).await;
             if let Err(error) = &result
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
@@ -603,33 +604,17 @@ impl BackgroundDiscovery {
         })
     }
 
-    pub(super) fn reconnect(
-        args: Cli,
-        name: String,
-        config: ServerConfig,
-        registry: pi_rs::Registry,
-    ) -> Self {
+    pub(super) fn reconnect(args: Cli, name: String, config: ServerConfig) -> Self {
         let task_config = config.clone();
-        Self::spawn(name.clone(), config, async move {
-            let result = connect(&args, &name, &task_config).await;
-            if let Err(error) = check_manager_connection(
-                &args,
-                &registry.registered_mcp_servers(),
-                &name,
-                &task_config,
-            ) {
-                if let Ok(server) = result {
-                    server.close().await;
-                }
-                return Err(error);
-            }
-            result
+        Self::spawn(name.clone(), config, true, async move {
+            connect(&args, &name, &task_config).await
         })
     }
 
     fn spawn(
         name: String,
         config: ServerConfig,
+        reconnecting: bool,
         connect: impl std::future::Future<Output = Result<McpExtension>> + Send + 'static,
     ) -> Self {
         let namespace = pi_rs::PendingToolNamespace::new(
@@ -649,6 +634,7 @@ impl BackgroundDiscovery {
         Self {
             namespace,
             config,
+            reconnecting,
             exposure_override: None,
             outcome,
             task: Some(task),

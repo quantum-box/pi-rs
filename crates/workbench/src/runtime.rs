@@ -766,12 +766,8 @@ impl Runtime {
         }
         self.mcp_sign_in.retain(|pending| pending != name);
         self.mcp_auth_required.remove(name);
-        let attempt = mcp_config::BackgroundDiscovery::reconnect(
-            args.clone(),
-            name.into(),
-            config.clone(),
-            self.registry.clone(),
-        );
+        let attempt =
+            mcp_config::BackgroundDiscovery::reconnect(args.clone(), name.into(), config.clone());
         catalog
             .startups
             .lock()
@@ -1489,13 +1485,14 @@ impl McpStartups {
         }
     }
 
-    fn take_ready(&mut self) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
-        self.take_ready_matching(None)
-    }
-
-    fn take_ready_matching(
+    fn take_ready(
         &mut self,
         namespace: Option<&PendingToolNamespace>,
+        finish: impl Fn(
+            &str,
+            &mcp_config::BackgroundDiscovery,
+            mcp_config::BackgroundResult,
+        ) -> mcp_config::BackgroundResult,
     ) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
         let ready = self
             .pending
@@ -1508,7 +1505,7 @@ impl McpStartups {
         let mut connected = Vec::new();
         for (name, result) in ready {
             let attempt = self.pending.remove(&name).expect("MCP startup attempt");
-            match result {
+            match finish(&name, &attempt, result) {
                 Ok(server) => connected.push(server),
                 Err(error) => {
                     let failure = FailedMcpStartup::new(
@@ -1660,11 +1657,32 @@ impl LiveMcpCatalog {
         let _ = tokio::time::timeout(budget, futures_util::future::join_all(ready)).await;
     }
 
-    fn take_ready_startups(&self) -> PendingMcpConnections<'_> {
-        PendingMcpConnections {
-            catalog: self,
-            servers: self.startups.lock().expect("MCP startups").take_ready(),
-        }
+    fn take_ready_startups(
+        &self,
+        current: &Registry,
+        namespace: Option<&PendingToolNamespace>,
+    ) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
+        self.startups.lock().expect("MCP startups").take_ready(
+            namespace,
+            |name, attempt, result| {
+                // Check while holding the catalog mutation lock. An exposure edit
+                // updates the pending config and tool list before publication.
+                if attempt.reconnecting
+                    && let Err(error) = mcp_config::check_manager_connection(
+                        &self.args,
+                        &current.registered_mcp_servers(),
+                        name,
+                        &attempt.config,
+                    )
+                {
+                    if let Ok(server) = result {
+                        self.close_in_background(server);
+                    }
+                    return Err(Arc::new(error));
+                }
+                result
+            },
+        )
     }
 
     async fn publish_startups(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
@@ -1683,11 +1701,7 @@ impl LiveMcpCatalog {
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let mut ready = PendingMcpConnections {
             catalog: self,
-            servers: self
-                .startups
-                .lock()
-                .expect("MCP startups")
-                .take_ready_matching(namespace),
+            servers: self.take_ready_startups(current, namespace),
         };
         if ready.servers.is_empty() {
             return Ok(None);
@@ -2111,8 +2125,10 @@ impl LiveMcpCatalog {
                     startups.failed.remove(&name);
                     startups.pending.insert(name, attempt);
                 }
-                pending.servers.extend(startups.take_ready());
             }
+            pending
+                .servers
+                .extend(self.take_ready_startups(current, None));
             let prepared = self.prepare_refresh(current, &previous, servers, &pending.servers)?;
             let latest = self.declared_configs(current);
             if latest != declarations {
@@ -2475,7 +2491,7 @@ async fn configure_after(
                 .collect(),
             ..McpStartups::default()
         };
-        mcp_connections.extend(startups.take_ready());
+        mcp_connections.extend(startups.take_ready(None, |_, _, result| result));
         let startup = startups.rows();
 
         for connection in &mcp_connections[configured_count..] {
