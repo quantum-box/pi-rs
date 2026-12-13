@@ -22,6 +22,16 @@ pub struct CatalogModelInfo {
     pub cost: Option<CatalogModelCost>,
 }
 
+/// Optional list and search metadata supplied by the host for an exact model.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CatalogModelPresentation {
+    /// Preference among similar models. Lower ranks come first. The default is zero.
+    pub rank: Option<f64>,
+    /// Short annotation to show and search alongside the model's name and ID.
+    pub label: Option<String>,
+}
+
 /// Host-supplied USD prices per million tokens, absent when unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -84,6 +94,16 @@ struct CatalogBinding {
     client: Arc<dyn Model>,
     info: Option<CatalogModelInfo>,
     thinking_levels: Option<Vec<String>>,
+    presentation: Option<CatalogModelPresentation>,
+}
+
+impl CatalogBinding {
+    fn rank(&self) -> f64 {
+        self.presentation
+            .as_ref()
+            .and_then(|info| info.rank)
+            .unwrap_or(0.0)
+    }
 }
 
 fn describe_model<'a>(
@@ -151,6 +171,25 @@ impl ModelCatalogBuilder {
         Ok(self)
     }
 
+    /// Assign list metadata to an already registered provider/model identity.
+    /// A non-finite rank is rejected without changing the previous metadata.
+    pub fn set_presentation(
+        &mut self,
+        provider: &str,
+        model: &str,
+        presentation: CatalogModelPresentation,
+    ) -> Result<&mut Self> {
+        let binding = self
+            .clients
+            .get_mut(&(provider.to_owned(), model.to_owned()))
+            .ok_or_else(|| Error::Config("model is not registered in the catalog".into()))?;
+        if presentation.rank.is_some_and(|rank| !rank.is_finite()) {
+            return Err(Error::Config("model rank must be finite".into()));
+        }
+        binding.presentation = Some(presentation);
+        Ok(self)
+    }
+
     fn register_binding(
         &mut self,
         provider: String,
@@ -167,6 +206,7 @@ impl ModelCatalogBuilder {
                     client,
                     info,
                     thinking_levels: None,
+                    presentation: None,
                 });
                 Ok(self)
             }
@@ -203,6 +243,21 @@ impl ModelCatalog {
     /// List all registered model descriptors, ordered by provider then model.
     pub fn models(&self) -> impl ExactSizeIterator<Item = CatalogModelDescriptor<'_>> {
         self.clients.iter().map(describe_model)
+    }
+
+    /// List models for display, ordered by provider, rank, then model identity.
+    /// This reads the same snapshot as [Self::models] without probing providers.
+    pub fn models_by_rank(&self) -> impl ExactSizeIterator<Item = CatalogModelDescriptor<'_>> {
+        let mut models: Vec<_> = self.clients.iter().collect();
+        // Stable sorting preserves the model identity order for equal ranks.
+        models.sort_by(|((left_provider, _), left), ((right_provider, _), right)| {
+            left_provider.cmp(right_provider).then_with(|| {
+                left.rank()
+                    .partial_cmp(&right.rank())
+                    .expect("catalog ranks are finite")
+            })
+        });
+        models.into_iter().map(describe_model)
     }
 
     /// Find a provider by exact, case-sensitive identity.
@@ -246,6 +301,14 @@ impl ModelCatalog {
     /// This is not a live capability or credential availability check.
     pub fn info(&self, provider: &str, model: &str) -> Option<&CatalogModelInfo> {
         self.find(provider, model)?.info
+    }
+
+    /// Return host-supplied rank and label for an exact provider/model identity.
+    pub fn presentation(&self, provider: &str, model: &str) -> Option<&CatalogModelPresentation> {
+        self.clients
+            .get(&(provider.to_owned(), model.to_owned()))?
+            .presentation
+            .as_ref()
     }
 
     /// Return host-declared thinking levels in selection order for this exact identity.
@@ -559,6 +622,84 @@ mod tests {
             serde_json::from_value::<CatalogModelInfo>(json).unwrap(),
             info
         );
+    }
+
+    #[test]
+    fn model_presentation_ranks_only_display_order_without_changing_exact_lookup() {
+        let mut builder = ModelCatalogBuilder::new();
+        let preset: Arc<dyn Model> = Arc::new(NamedModel("preset"));
+        for (provider, model) in [
+            ("a", "draft"),
+            ("a", "unranked"),
+            ("a", "zero"),
+            ("b", "first"),
+        ] {
+            builder
+                .register(provider, model, Arc::new(NamedModel(model)))
+                .unwrap();
+        }
+        builder.register("a", "preset", preset.clone()).unwrap();
+        for (provider, model, rank, label) in [
+            ("a", "draft", 1.0, "draft"),
+            ("a", "preset", -0.5, "preset"),
+            ("a", "zero", -0.0, "zero"),
+            ("b", "first", -5.0, "preferred"),
+        ] {
+            builder
+                .set_presentation(
+                    provider,
+                    model,
+                    CatalogModelPresentation {
+                        rank: Some(rank),
+                        label: Some(label.into()),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            builder
+                .set_presentation("a", "PRESET", CatalogModelPresentation::default())
+                .is_err()
+        );
+        assert!(
+            builder
+                .set_presentation(
+                    "a",
+                    "preset",
+                    CatalogModelPresentation {
+                        rank: Some(f64::NAN),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        let snapshot = builder.build();
+        let order = snapshot
+            .models_by_rank()
+            .map(|model| (model.provider, model.model))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                ("a", "preset"),
+                ("a", "unranked"),
+                ("a", "zero"),
+                ("a", "draft"),
+                ("b", "first")
+            ]
+        );
+        assert_eq!(snapshot.models().next().unwrap().model, "draft");
+        assert_eq!(
+            snapshot
+                .presentation("a", "preset")
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("preset")
+        );
+        assert!(snapshot.presentation("A", "preset").is_none());
+        assert!(snapshot.presentation("a", "unranked").is_none());
+        assert!(Arc::ptr_eq(&snapshot.get("a", "preset").unwrap(), &preset));
     }
 
     #[test]
