@@ -1701,16 +1701,8 @@ async fn run_worker(
             Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
         );
         let operation = async {
-            if !rpc_agent
-                && matches!(
-                    &request,
-                    Request::Prompt { .. }
-                        | Request::TriggerCustom { .. }
-                        | Request::McpStatus { inspect: false }
-                )
-            {
-                let first_prompt = !matches!(&request, Request::McpStatus { .. });
-                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, first_prompt).await?;
+            if matches!(&request, Request::McpStatus { inspect: false }) {
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, false).await?;
             }
             let session = run_session.insert(args.open_session()?);
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
@@ -1740,16 +1732,6 @@ async fn run_worker(
                 entries
             };
             emit_refreshed_entries(refreshed);
-            if rpc_agent {
-                session
-                    .wait_with_live_model(
-                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
-                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, true),
-                    )
-                    .await?;
-                snapshot.lock().expect("session snapshot").share_base =
-                    Some(Arc::new(runtime.share_base()));
-            }
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
             let mut tool_model_context = live_model
@@ -1774,6 +1756,9 @@ async fn run_worker(
                     if pending_worker_run(session) != Some(run_id) {
                         return Err(Error::Session("run is no longer pending".into()));
                     }
+                    let agent = prepare_worker_run(
+                        &mut runtime, &args, ui.as_ref(), &cancel, session, &snapshot, rpc_agent,
+                    ).await?;
                     agent_preflight = rpc_agent;
                     let answer = Box::pin(agent.run_correlated_with_start(
                         session,
@@ -1816,9 +1801,11 @@ async fn run_worker(
                         ));
                     }
                     if queued_only
-                        && !agent
-                            .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
-                            .await?
+                        && session.queued_inputs().is_empty()
+                        && !session.queued_custom_messages().iter().any(|(_, message)| {
+                            matches!(message.delivery,
+                                pi_rs::CustomMessageDelivery::Steer | pi_rs::CustomMessageDelivery::FollowUp)
+                        })
                     {
                         return Ok(());
                     }
@@ -1904,8 +1891,15 @@ async fn run_worker(
                     {
                         return Err(Error::Config("empty user input".into()));
                     }
-                    if cancel.is_cancelled() {
-                        return Err(Error::Cancelled);
+                    let agent = prepare_worker_run(
+                        &mut runtime, &args, ui.as_ref(), &cancel, session, &snapshot, rpc_agent,
+                    ).await?;
+                    if queued_only
+                        && !agent
+                            .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
+                            .await?
+                    {
+                        return Ok(());
                     }
                     agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
@@ -1967,43 +1961,49 @@ async fn run_worker(
                     let submission = agent.extension_command_with_submission(
                         session, &extension_id, &command, &arguments, &mut observer,
                     )?;
-                    if !matches!(submission, Submission::Handled) {
-                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, true).await?;
-                        let agent = runtime.agent(&args, session);
-                        let run_id = Uuid::new_v4();
-                        let mut text = None;
-                        if let Submission::UserMessage(input) = submission {
+                    let input = match submission {
+                        Submission::Handled => return Ok(()),
+                        Submission::TriggerCustomMessage => None,
+                        Submission::UserMessage(input) => {
                             let Some(input) = agent.prepare_extension_user_input(session, input, &cancel).await? else {
                                 return Ok(());
                             };
-                            if input.images.is_empty() {
-                                text = Some(input.text);
-                            } else {
-                                agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
-                                observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
-                            }
+                            Some(input)
                         }
-                        let answer = Box::pin(agent.run_correlated_with_events(
-                            session,
-                            run_id,
-                            text,
-                            &mut queued,
-                            &cancel,
-                            &mut |event| match event {
-                                pi_rs::AgentEvent::Notification(event) => observer(event),
-                                event if args.trace => {
-                                    let mut event = super::agent_stream_event_json(event);
-                                    if args.mode == Some(super::OutputMode::Rpc) {
-                                        super::attach_redacted_reasoning(&mut event);
-                                    }
-                                    output(super::trace_agent_event_json(event));
-                                }
-                                _ => {}
-                            },
-                        ))
-                        .await?;
-                        output(json!({"type":"answer","content":answer}));
+                    };
+                    let agent = prepare_worker_run(
+                        &mut runtime, &args, ui.as_ref(), &cancel, session, &snapshot, rpc_agent,
+                    ).await?;
+                    let run_id = Uuid::new_v4();
+                    let mut text = None;
+                    if let Some(input) = input {
+                        if input.images.is_empty() {
+                            text = Some(input.text);
+                        } else {
+                            agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
+                            observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
+                        }
                     }
+                    let answer = Box::pin(agent.run_correlated_with_events(
+                        session,
+                        run_id,
+                        text,
+                        &mut queued,
+                        &cancel,
+                        &mut |event| match event {
+                            pi_rs::AgentEvent::Notification(event) => observer(event),
+                            event if args.trace => {
+                                let mut event = super::agent_stream_event_json(event);
+                                if args.mode == Some(super::OutputMode::Rpc) {
+                                    super::attach_redacted_reasoning(&mut event);
+                                }
+                                output(super::trace_agent_event_json(event));
+                            }
+                            _ => {}
+                        },
+                    ))
+                    .await?;
+                    output(json!({"type":"answer","content":answer}));
                 }
                 Request::Compact {
                     summary: Some(summary),
@@ -2337,6 +2337,30 @@ async fn run_worker(
     )
     .await;
     runtime.close().await
+}
+
+async fn prepare_worker_run<'a>(
+    runtime: &'a mut runtime::Runtime,
+    args: &'a Cli,
+    ui: &dyn pi_rs::ExtensionUi,
+    cancel: &CancellationToken,
+    session: &mut Session,
+    snapshot: &Mutex<SessionSnapshot>,
+    rpc: bool,
+) -> Result<pi_rs::Agent<'a>> {
+    let preparation = prepare_worker_mcp(runtime, args, ui, cancel, true);
+    if rpc {
+        session
+            .wait_with_live_model(
+                &mut |event| observe_snapshot(event, args.trace, snapshot),
+                preparation,
+            )
+            .await?;
+    } else {
+        preparation.await?;
+    }
+    snapshot.lock().expect("session snapshot").share_base = Some(Arc::new(runtime.share_base()));
+    Ok(runtime.agent(args, session))
 }
 
 async fn prepare_worker_mcp(

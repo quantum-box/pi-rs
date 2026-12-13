@@ -1740,8 +1740,10 @@ and the CLI closes connections after each run.
 For agent runs, MCP servers connect in the background and enable their
 discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
-deadline capped by ten seconds and the model timeout. The MCP manager is
-available during startup. Late tools appear on subsequent requests.
+deadline capped by ten seconds and the model timeout. The deadline starts when
+a prompt will run the model, after command dispatch and input hooks.
+The MCP manager is available during startup. Late tools appear on subsequent
+requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
 preparation retain foreground discovery.
 Model prompts and the open MCP manager reflect connecting and failed attempts.
