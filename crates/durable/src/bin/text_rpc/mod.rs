@@ -1871,6 +1871,83 @@ mod compaction_publication_tests {
         assert_eq!(ends, expected);
         assert!(compaction.is_none());
     }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn rpc_tracks_a_foreground_retry_until_the_inner_status_settles() {
+        use pi_rs_durable::runtime::{ManualCompaction, ManualCompactionStatus as Status};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = Scheduler::open_paused(
+            dir.path().join("db"),
+            Options {
+                model: Arc::new(ModelStub),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let mut state = scheduler.conversation(id).unwrap();
+        let operation = Uuid::new_v4();
+        let mut tracked = Some(ActiveCompaction::new(operation));
+        let inputs = RpcInputContext {
+            has_image_adapter: false,
+            deferred: None,
+        };
+        // A companion reopening the store can observe a foreground operation
+        // even if it didn't admit the operation itself.
+        state.manual_compactions.push(ManualCompaction {
+            id: operation,
+            status: Status::ForegroundDeferredV1(Box::new(Status::Running)),
+        });
+        publish_compaction_end(
+            &scheduler,
+            &inputs,
+            &mut tracked,
+            &state,
+            false,
+            None,
+            |_| panic!("published the retrying operation as settled"),
+        )
+        .unwrap();
+        assert_eq!(
+            tracked.as_ref().map(|active| active.operation),
+            Some(operation)
+        );
+
+        state.manual_compactions.last_mut().unwrap().status =
+            Status::ForegroundDeferredV1(Box::new(Status::Applied));
+        let mut frames = Vec::new();
+        publish_compaction_end(
+            &scheduler,
+            &inputs,
+            &mut tracked,
+            &state,
+            true,
+            None,
+            |frame| {
+                frames.push(frame.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            frames,
+            [
+                json!({"type":"durable_compaction_end", "operationId":operation, "status":"Applied", "error":null})
+            ]
+        );
+        assert!(tracked.is_none());
+    }
 }
 
 #[cfg(test)]
