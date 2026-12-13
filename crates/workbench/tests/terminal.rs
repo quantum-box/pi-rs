@@ -11459,33 +11459,11 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
     }
 }
 
-fn terminal_runner_exit_order_without_watcher() {
-    if cfg!(libtest_fail_fast) {
-        // Both children have exited when the runner resumes. An unwinding
-        // panic records a timestamp, while abort and process::exit do not.
-        check_terminal_runner_order(
-            None,
-            &std::env::current_exe().unwrap(),
-            &[(true, false, true, true), (true, true, true, true)],
-            true,
-        );
-    }
-}
-
 fn check_terminal_runner_order(
-    native: Option<&str>,
+    native: &str,
     exe: &std::path::Path,
     scenarios: &[(bool, bool, bool, bool)],
-    force_fallback: bool,
 ) {
-    let wait_for = |condition: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !condition() {
-            assert!(std::time::Instant::now() < deadline, "fixture timed out");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
-
     for &(fail, reverse, failure_first, exit_success) in scenarios {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(exe);
@@ -11495,41 +11473,18 @@ fn check_terminal_runner_order(
                 "PI_RS_RUNNER_SCENARIO",
                 if reverse { "order-reversed" } else { "order" },
             )
+            .env("PI_RS_TEST_ORDER_POLL_PAUSE", "before")
             .env("RUSTC_BOOTSTRAP", "0")
             .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"]);
-        if force_fallback {
-            command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
-        }
         if fail {
             command.env("PI_RS_ORDER_FAIL", "1");
-        }
-        if failure_first {
-            command.env("PI_RS_FAILURE_FIRST", "1");
         }
         if exit_success {
             command.env("PI_RS_EXIT_SUCCESS", "1");
         }
         command.stdout(std::process::Stdio::piped());
         let child = command.spawn().unwrap();
-        wait_for(&|| {
-            root.path().join("success_started").exists()
-                && root.path().join("failure_started").exists()
-        });
-        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) }, 0);
-        let runner_pid = child.id().to_string();
-        wait_for(&|| process_has_state(&runner_pid, 'T'));
-        std::fs::write(root.path().join("release"), b"").unwrap();
-        wait_for(&|| {
-            ["success_started", "failure_started"]
-                .into_iter()
-                .all(|name| {
-                    let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
-                    process_has_state(&pid, 'Z')
-                })
-        });
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGCONT);
-        }
+        release_cases_while_poll_paused(root.path(), failure_first);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.success(), !fail);
         assert_eq!(root.path().join("queued").exists(), !fail);
@@ -11540,9 +11495,6 @@ fn check_terminal_runner_order(
         }
         .into_iter()
         .all(|file| root.path().join(file).exists());
-        if force_fallback {
-            assert!(!watched_both);
-        }
         if fail && exit_success {
             let failure_reported_first = if watched_both {
                 failure_first
@@ -11554,12 +11506,14 @@ fn check_terminal_runner_order(
             } else {
                 "1 passed; 1 failed"
             };
-            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(summary),
+                "expected {summary}: {output:#?}"
+            );
         } else if fail {
             let root_native = tempfile::tempdir().unwrap();
             std::fs::write(root_native.path().join("release"), b"").unwrap();
-            let mut command =
-                Command::new(native.expect("native libtest for timestamp comparison"));
+            let mut command = Command::new(native);
             command
                 .env("PI_RS_LIBTEST_FIXTURE_DIR", root_native.path())
                 .env("PI_RS_ORDER_FAIL", "1")
@@ -11594,8 +11548,145 @@ fn check_terminal_runner_order(
             } else {
                 summary
             };
-            assert!(String::from_utf8_lossy(&output.stdout).contains(runner_summary));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(runner_summary),
+                "expected {runner_summary}: {output:#?}"
+            );
         }
+    }
+}
+
+fn release_cases_while_poll_paused(root: &std::path::Path, failure_first: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let paused = root.join("poll_paused");
+    while !paused.exists() {
+        assert!(Instant::now() < deadline, "runner did not pause polling");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut cases = [
+        ("success_started", "release_success"),
+        ("failure_started", "release_failure"),
+    ];
+    if failure_first {
+        cases.reverse();
+    }
+    for (started, release) in cases {
+        let pid = wait_for_case_pid(&root.join(started)).to_string();
+        std::fs::write(root.join(release), b"").unwrap();
+        while !process_has_state(&pid, 'Z') {
+            assert!(
+                Instant::now() < deadline,
+                "{started}: case {pid} did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::fs::write(root.join("allow_poll"), b"").unwrap();
+}
+
+fn run_terminal_runner_poll_order(
+    scenario: &str,
+    pause: &str,
+    disable_exit_watch: bool,
+) -> (tempfile::TempDir, std::process::Output) {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env(super::native_libtest::FIXTURE_DIR, root.path())
+        .env("PI_RS_RUNNER_SCENARIO", scenario)
+        .env("PI_RS_TEST_ORDER_POLL_PAUSE", pause)
+        .env("PI_RS_ORDER_FAIL", "1")
+        .env("PI_RS_EXIT_SUCCESS", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .args([
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=2",
+            "--format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if disable_exit_watch {
+        command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
+    }
+    let child = command.spawn().unwrap();
+    release_cases_while_poll_paused(root.path(), true);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "{scenario}, pause {pause}, watcher disabled: {disable_exit_watch}\n{output:#?}"
+    );
+    if disable_exit_watch {
+        assert!(
+            root.path().read_dir().unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("watched-")
+            }),
+            "{scenario} unexpectedly registered an exit watcher"
+        );
+    }
+    (root, output)
+}
+
+fn assert_terminal_runner_poll_order(
+    root: &std::path::Path,
+    output: &std::process::Output,
+    scenario: &str,
+    success_reported: bool,
+) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (success, failure) = if scenario == "order" {
+        ("a_success", "b_failure")
+    } else {
+        ("b_success", "a_failure")
+    };
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "test" && event["event"] != "started")
+        .map(|event| {
+            (
+                event["name"].as_str().unwrap(),
+                event["event"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = Vec::new();
+    if success_reported {
+        expected.push((success, "ok"));
+    }
+    expected.push((failure, "failed"));
+    assert_eq!(completions, expected, "{scenario}\n{stdout}");
+    let suite = events.last().expect("suite summary");
+    assert_eq!(suite["type"], "suite", "{stdout}");
+    assert_eq!(suite["event"], "failed", "{stdout}");
+    assert_eq!(suite["passed"], u64::from(success_reported), "{stdout}");
+    assert_eq!(suite["failed"], 1, "{stdout}");
+    assert!(
+        !events.iter().any(|event| event["name"] == "c_queued"),
+        "{stdout}"
+    );
+    assert!(!root.join("queued").exists(), "{stdout}");
+}
+
+fn terminal_runner_exit_order_without_watcher() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    for scenario in ["order", "order-reversed"] {
+        let (root, output) = run_terminal_runner_poll_order(scenario, "before", true);
+        // Both exits are visible in the same sweep. The untimed success
+        // precedes an unwinding failure. If both are untimed, failure wins.
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, cfg!(panic = "unwind"));
     }
 }
 
@@ -11603,45 +11694,25 @@ fn terminal_runner_rechecks_exits_observed_during_poll() {
     if !cfg!(libtest_fail_fast) {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .env(super::native_libtest::FIXTURE_DIR, root.path())
-        .env("PI_RS_RUNNER_SCENARIO", "order-reversed")
-        .env("PI_RS_TEST_PAUSE_AFTER_POLL", "1")
-        .env("PI_RS_ORDER_FAIL", "1")
-        .env("PI_RS_FAILURE_FIRST", "1")
-        .env("PI_RS_EXIT_SUCCESS", "1")
-        .env("RUSTC_BOOTSTRAP", "0")
-        .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let failure = wait_for_case_pid(&root.path().join("failure_started")).to_string();
-    let success = wait_for_case_pid(&root.path().join("success_started")).to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !root.path().join("first_polled").exists() {
-        assert!(Instant::now() < deadline, "first case was not polled");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("release"), b"").unwrap();
-    while !process_has_state(&failure, 'Z') {
-        assert!(Instant::now() < deadline, "failing case did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("release_success"), b"").unwrap();
-    while !process_has_state(&success, 'Z') {
-        assert!(Instant::now() < deadline, "successful case did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("allow_poll"), b"").unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(101));
+    let scenario = "order-reversed";
+    let (root, output) = run_terminal_runner_poll_order(scenario, "after-first", false);
     if ["watched-a_failure", "watched-b_success"]
         .into_iter()
         .all(|file| root.path().join(file).exists())
     {
-        assert!(!root.path().join("queued").exists());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("0 passed; 1 failed"));
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, false);
+    }
+}
+
+fn terminal_runner_rechecks_unwatched_exits_during_poll() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    for scenario in ["order", "order-reversed"] {
+        let (root, output) = run_terminal_runner_poll_order(scenario, "after-first", true);
+        // The first case was polled while alive. Both cases have exited by
+        // the time the runner can report a result or release another slot.
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, cfg!(panic = "unwind"));
     }
 }
 
@@ -11669,7 +11740,7 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     check_terminal_runner_order(
-        Some(native),
+        native,
         exe,
         &[
             (true, false, false, false),
@@ -11683,7 +11754,6 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
             (true, false, false, true),
             (true, true, false, true),
         ],
-        false,
     );
 
     for fail_fast in [false, true] {
@@ -11789,6 +11859,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_runner_preserves_group_and_ignored_signals,
         terminal_runner_reaps_cases_on_broken_pipe,
         terminal_runner_rechecks_exits_observed_during_poll,
+        terminal_runner_rechecks_unwatched_exits_during_poll,
         terminal_runner_preserves_interrupt_during_fail_fast,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
