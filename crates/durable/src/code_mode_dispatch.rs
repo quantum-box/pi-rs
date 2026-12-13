@@ -5,7 +5,7 @@ use crate::code_mode_journal::{
     CodeModeAcknowledgement, CodeModeDelivery, CodeModeDeliveryResult, CodeModeJournal,
     CodeModeJournalBatch,
 };
-use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart};
+use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Outcome};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
@@ -21,6 +21,9 @@ pub(crate) struct CodeModeDispatch {
     fingerprints: Vec<String>,
     delivered: HashSet<u32>,
     active: BTreeMap<u32, AsyncTaskCall>,
+    rejected: BTreeMap<u32, CodeModeDeliveryResult>,
+    child_timeout: i64,
+    wake_deadline: Option<i64>,
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
@@ -30,6 +33,7 @@ impl CodeModeDispatch {
     pub(crate) async fn load(
         host: &dyn DurableTaskHost,
         start: &CodeModeStart,
+        child_timeout: std::time::Duration,
     ) -> Result<Self, String> {
         let journal = host.code_mode_journal().await?;
         if journal.call_fingerprints().len() != journal.authorized_through() as usize {
@@ -42,6 +46,9 @@ impl CodeModeDispatch {
             fingerprints: Vec::new(),
             delivered: HashSet::new(),
             active: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+            child_timeout: i64::try_from(child_timeout.as_millis()).unwrap_or(i64::MAX),
+            wake_deadline: host.code_mode_child_deadline_reached(),
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
             finished: false,
@@ -117,28 +124,76 @@ impl CodeModeDispatch {
         // may have died at any point during admission; keys safely reattach.
         for (id, call) in std::mem::take(&mut self.staged) {
             check_deadline(self.deadline)?;
-            let child = host
+            let now = crate::runtime::wall_time_millis().max(self.last_clock);
+            if let Some(at) = self.journal.child_deadline(id) {
+                if now >= at || self.wake_deadline.is_some_and(|cutoff| cutoff >= at) {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                    continue;
+                }
+            } else {
+                let at = now.saturating_add(self.child_timeout);
+                self.journal = host
+                    .commit_code_mode_journal(CodeModeJournalBatch {
+                        expected_revision: self.journal.revision(),
+                        child_deadlines: vec![(id, at)],
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+            match host
                 .start_child_now(&format!("code-mode-{id}"), &call.name, call.arguments)
-                .await?;
-            self.active.insert(id, child);
+                .await
+            {
+                Ok(child) => {
+                    self.active.insert(id, child);
+                }
+                Err(reason) => {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::ChildRejected(reason));
+                }
+            }
         }
-        if self.active.is_empty() {
+        if self.active.is_empty() && self.rejected.is_empty() {
             return Err("Code Mode has no pending call to settle the script".into());
         }
 
         let calls: Vec<_> = self.active.values().cloned().collect();
         let (ended, may_park) = host.code_mode_child_wait_snapshot(&calls).await?;
-        if let Some(first) = ended.first() {
-            check_deadline(self.deadline)?;
+        let now = crate::runtime::wall_time_millis().max(self.last_clock);
+        let ready = if let Some(first) = ended.first() {
             let (&id, child) = self
                 .active
                 .iter()
                 .find(|(_, child)| child.task_id() == *first)
                 .ok_or("Code Mode observed an unknown child")?;
+            Some((id, CodeModeDeliveryResult::Tool(child.clone())))
+        } else {
+            self.active
+                .keys()
+                .filter_map(|&id| {
+                    let at = self.journal.child_deadline(id)?;
+                    (now >= at).then_some((at, id))
+                })
+                .min()
+                .map(|(_, id)| (id, CodeModeDeliveryResult::ChildTimedOut))
+                .or_else(|| self.rejected.pop_first())
+        };
+        if let Some((id, result)) = ready {
+            check_deadline(self.deadline)?;
+            let at_millis = if matches!(result, CodeModeDeliveryResult::ChildTimedOut) {
+                now.max(
+                    self.journal
+                        .child_deadline(id)
+                        .ok_or("missing Code Mode child deadline")?,
+                )
+            } else {
+                now
+            };
             let delivery = CodeModeDelivery {
                 call_id: id,
-                at_millis: crate::runtime::wall_time_millis().max(self.last_clock),
-                result: CodeModeDeliveryResult::Tool(child.clone()),
+                at_millis,
+                result,
             };
             self.journal = host
                 .commit_code_mode_journal(CodeModeJournalBatch {
@@ -164,13 +219,20 @@ impl CodeModeDispatch {
         if id as usize > self.fingerprints.len() || self.delivered.contains(&id) {
             return Err("Code Mode replay has no matching pending call".into());
         }
-        let CodeModeDeliveryResult::Tool(child) = delivery.result else {
-            return Err("Code Mode VM cannot replay this global result".into());
+        let outcome = match delivery.result {
+            CodeModeDeliveryResult::Tool(child) => {
+                let outcome = host
+                    .child_result(&child)
+                    .await?
+                    .ok_or("Code Mode delivery references an unsettled child")?;
+                ordinary_child_outcome(Ok(Some(outcome)))
+            }
+            CodeModeDeliveryResult::ChildRejected(reason) => Outcome::Failed(reason),
+            CodeModeDeliveryResult::ChildTimedOut => ordinary_child_outcome(Ok(None)),
+            CodeModeDeliveryResult::Global { .. } => {
+                return Err("Code Mode VM cannot replay this global result".into());
+            }
         };
-        let outcome = host
-            .child_result(&child)
-            .await?
-            .ok_or("Code Mode delivery references an unsettled child")?;
         self.sequence += 1;
         self.delivered.insert(id);
         self.staged.remove(&id);
@@ -179,7 +241,7 @@ impl CodeModeDispatch {
         Ok(DispatchNext::Vm(CodeModeNext::Deliver {
             id,
             at_millis: delivery.at_millis,
-            outcome: ordinary_child_outcome(Ok(Some(outcome))),
+            outcome,
         }))
     }
 }

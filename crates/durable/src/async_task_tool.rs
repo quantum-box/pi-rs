@@ -1131,6 +1131,11 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        None
+    }
+
+    #[doc(hidden)]
     async fn code_mode_child_wait_snapshot(
         &self,
         _calls: &[AsyncTaskCall],
@@ -1631,7 +1636,8 @@ impl CheckpointableTool {
                             if dispatch.is_none() {
                                 let start = script_start.as_ref().ok_or("missing Code Mode startup")?;
                                 host.cancel_code_mode_children_on_completion()?;
-                                dispatch = Some(CodeModeDispatch::load(host, start).await?);
+                                let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
+                                dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
                             }
                             match dispatch.as_mut().expect("initialized dispatch").advance(host, round).await? {
                                 DispatchNext::Vm(next) => Ok(next),

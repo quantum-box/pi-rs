@@ -1409,6 +1409,12 @@ impl DurableTaskHost for Host<'_, '_> {
         Ok(())
     }
 
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        self.task
+            .child_wait_deadline()
+            .filter(|_| self.task.child_wait_timed_out())
+    }
+
     async fn code_mode_child_wait_snapshot(
         &self,
         calls: &[AsyncTaskCall],
@@ -1637,7 +1643,13 @@ impl Host<'_, '_> {
 
     fn code_mode_wait(&self, calls: &[AsyncTaskCall]) -> Result<WaitFor, String> {
         let start = self.admission.code_mode_start(self.cancellation, None)?;
-        if let Some(until_millis) = start.deadline_millis()? {
+        let journal = self.admission.code_mode_journal(self.cancellation, None)?;
+        let until_millis = start
+            .deadline_millis()?
+            .into_iter()
+            .chain(journal.pending_child_deadline())
+            .min();
+        if let Some(until_millis) = until_millis {
             let children = if calls.is_empty() {
                 Vec::new()
             } else {
@@ -3868,12 +3880,18 @@ impl Handler for Executor {
             if cancellation.is_cancelled() { return Err("tool execution cancelled".into()); }
             if task.child_wait_timed_out() {
                 let start = admission.code_mode_start(cancellation, None)?;
-                if start.deadline_millis()? != task.child_wait_deadline() {
-                    return Err("Code Mode wake does not match its original deadline".into());
+                let cutoff = task.child_wait_deadline().ok_or("missing Code Mode wake deadline")?;
+                if start.deadline_millis()?.is_some_and(|at| at <= cutoff) {
+                    let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
+                    let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
+                    return Ok((DurableToolStep::Complete(result), args, false));
                 }
-                let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
-                let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
-                return Ok((DurableToolStep::Complete(result), args, false));
+                let journal = admission.code_mode_journal(cancellation, None)?;
+                // The invocation may already have committed its timeout delivery
+                // before a crash, so validate against both pending and delivered calls.
+                if !journal.has_child_deadline(cutoff) {
+                    return Err("Code Mode wake does not match a recorded deadline".into());
+                }
             }
             if !args.is_object()
                 || serde_json::to_vec(&args).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024
