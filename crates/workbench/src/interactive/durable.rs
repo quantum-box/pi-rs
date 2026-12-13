@@ -327,6 +327,7 @@ impl Conversation {
                         // A full redraw purges regular-mode scrollback.
                         view.regular.committed = 0;
                         view.regular.committed_rows = 0;
+                        view.regular.live_prefix.clear();
                         view.regular.max_rows = 0;
                         restore_messages(view, &event["data"]);
                         view.append("Forked to new session");
@@ -1656,6 +1657,10 @@ for line in sys.stdin:
         view.regular.max_rows = 8;
         let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
         for session in ["first", "second"] {
+            view.regular.live_prefix.push(Line::plain(
+                "a streamed row already in the original session's scrollback",
+                crossterm::style::Color::Reset,
+            ));
             view.streaming = "Old *paragraph*\n\n\nNext *paragraph*\n\n\nTail".into();
             view.render_live_markdown(&args, &theme, 80, false);
             assert!(view.assistant_markdown_cache.borrow().retained_blocks() > 0);
@@ -1665,6 +1670,7 @@ for line in sys.stdin:
             }));
             assert_eq!(view.regular.committed, 0);
             assert_eq!(view.regular.committed_rows, 0);
+            assert!(view.regular.live_prefix.is_empty());
             assert_eq!(view.regular.max_rows, 0);
             assert!(!view.regular.redraw);
             assert_eq!(view.session_name.as_deref(), Some(session));
