@@ -414,8 +414,9 @@ SDK `resume()` also finds a recoverable summary on the latest branch run after
 reopening, and resumes that run instead of starting an unrelated one. It also
 recognizes interrupted compaction markers before a summary is complete, and
 recognizes a durable overflow or length stop before its marker is written. It
-restores the branch model before checking the interrupted request's identity;
-queued trigger turns do not overtake an unresolved compaction recovery.
+restores the branch model before checking the interrupted request's model and
+its recorded provider. A temporary trigger branch is resumed through its
+recorded handoff before queued triggers on the selected branch run.
 Queued steering and other deferred context are held until interrupted
 compaction is resolved; an unresolved request leaves them queued.
 SDK recovery defers session-start callbacks until recovery succeeds. With
@@ -436,8 +437,13 @@ Ordinary silent-summary model or budget failures also record the skip before
 returning the answer. A saved summary's incurred usage is settled even when
 the restored run budget prevents further work.
 Saved summary usage is settled even when current request limits or the
-auto-compaction setting prevent replay. Cancellation during a silent summary
-returns cancellation and leaves the durable operation available for recovery.
+auto-compaction setting prevent replay. A run-wide SDK abort during a temporary
+trigger's silent summary settles the request and records the compaction skip
+while keeping the saved answer on the trigger branch. If settlement fails,
+`resume()` retries settlement on that branch and returns cancellation after
+recording the skip. The trigger stays cancelled. Cancellation during a silent
+summary on the selected branch leaves its durable operation available for
+recovery.
 Explicit overflow recovery also settles durable failed, cancelled, truncated,
 empty, or oversized summary completions before deciding whether they can be
 reused; uncertain work still requires reconciliation rather than a resend.

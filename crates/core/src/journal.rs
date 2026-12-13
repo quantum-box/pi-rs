@@ -2886,6 +2886,60 @@ impl Session {
             )
     }
 
+    /// Locate started trigger attempts that belong to the selected branch.
+    /// Compaction recovery checks these independently of ordinary trigger order.
+    pub(crate) fn recorded_trigger_handoff_targets(
+        &self,
+    ) -> impl Iterator<Item = (Uuid, u64)> + '_ {
+        let selected = self
+            .unrestored_tree_trigger_handoff()
+            .map_or(self.head, |handoff| handoff.return_to);
+        let selected_path: std::collections::HashSet<_> = self
+            .path(selected)
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        self.tree_trigger_handoffs().rev().filter_map(move |handoff| {
+            if !selected_path.contains(&handoff.return_to) {
+                return None;
+            }
+            let (_, entry) = handoff.entry_checkout()?;
+            let run_id = handoff.run_id;
+            let run_head = self.tree_trigger_run_head(run_id)?;
+            let attempt_head = if handoff
+                .temporary_records()
+                .iter()
+                .any(|record| record.id == run_head)
+            {
+                run_head
+            } else if self.selection_history(entry).any(|record| record.id == run_head) {
+                // A recovery attempt can pause before adding any run records.
+                entry
+            } else {
+                return None;
+            };
+            let head = handoff.head_with_inputs(attempt_head);
+            let branch = self.path(head);
+            if !branch.iter().any(|record| record.id == entry)
+                || !branch.iter().any(|record| {
+                    record.run_id == Some(run_id)
+                        && matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == run_id)
+                })
+                || branch.iter().any(|record| {
+                    matches!(&record.event, Event::InputQueueCleared { ids } if ids.contains(&run_id))
+                })
+            {
+                return None;
+            }
+            Some((run_id, head))
+        })
+    }
+
+    pub(crate) fn active_tree_trigger_run(&self) -> Option<Uuid> {
+        self.unrestored_tree_trigger_handoff()
+            .map(|handoff| handoff.run_id)
+    }
+
     /// The journal position a pending tree trigger would temporarily check out.
     #[doc(hidden)]
     pub fn tree_trigger_handoff_target(&self, run_id: Uuid) -> Option<u64> {

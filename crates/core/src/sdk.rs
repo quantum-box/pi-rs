@@ -3225,7 +3225,9 @@ impl SessionBuilder {
             // A new owner reauthorizes its selected binding and any distinct
             // binding startup needs to resume an interrupted tree trigger.
             let mut required_cycles = cycled.as_slice().to_vec();
-            for target in session.pending_tree_trigger_heads() {
+            let recovery_target =
+                crate::agent::pending_handoff_compaction_run(&session, None).map(|(_, head)| head);
+            for target in session.pending_tree_trigger_heads().chain(recovery_target) {
                 if let Some(selection) = session.cycled_model_at(target)?
                     && !required_cycles.contains(&selection)
                 {
@@ -5953,7 +5955,10 @@ impl AgentSession {
                 "pending extension boundary recovery must be resumed before startup".into(),
             ));
         }
-        if !defer_startup && crate::agent::resumable_compaction_run(&journal).is_some() {
+        if !defer_startup
+            && (crate::agent::resumable_compaction_run(&journal).is_some()
+                || crate::agent::pending_handoff_compaction_run(&journal, None).is_some())
+        {
             return Err(Error::Session(
                 "pending compaction recovery must be resumed before startup".into(),
             ));
@@ -6642,16 +6647,9 @@ impl AgentSession {
                 .pending_extension_boundary_run()
                 .or_else(|| journal.pending_before_agent_start_run());
             let handoff_recovery = if let Some((run_id, _, _)) = &recovery {
-                journal
-                    .pending_tree_trigger_handoff()
-                    .and_then(|(marker, _)| {
-                        matches!(journal.records()[(marker - 1) as usize].event,
-                            crate::Event::TreeTriggerHandoff { run_id: trigger, .. }
-                                if trigger == *run_id)
-                        .then_some(*run_id)
-                    })
+                (journal.active_tree_trigger_run() == Some(*run_id)).then_some(*run_id)
             } else if resumable_run.is_none() {
-                crate::agent::pending_handoff_compaction_run(&journal)
+                crate::agent::pending_handoff_compaction_run(&journal, None).map(|(id, _)| id)
             } else {
                 None
             };
@@ -6671,8 +6669,11 @@ impl AgentSession {
         if let Some(run_id) = handoff_recovery {
             // Startup restored the selection. The agent validates the
             // recovery model after checking out the trigger's branch.
-            if crate::agent::pending_handoff_compaction_run(&*self.journal_async().await)
-                != Some(run_id)
+            if crate::agent::pending_handoff_compaction_run(
+                &*self.journal_async().await,
+                Some(run_id),
+            )
+            .is_none()
             {
                 return Err(Error::Session(
                     "pending compaction recovery requires its original handoff".into(),
@@ -6722,6 +6723,7 @@ impl AgentSession {
             let unresolved = {
                 let journal = self.journal_async().await;
                 crate::agent::resumable_compaction_run(&journal).is_some()
+                    || crate::agent::pending_handoff_compaction_run(&journal, None).is_some()
             };
             if !unresolved {
                 self.start().await?;
@@ -20031,6 +20033,57 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct HandoffCompactionModel {
+        name: &'static str,
+        calls: AtomicUsize,
+        summary_started: tokio::sync::Notify,
+        unconfirmed: Mutex<Vec<Uuid>>,
+        fail_settlement: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for HandoffCompactionModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            assert_eq!(request.model, self.name);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let (answer, input_tokens) = match call {
+                0 => ("parent answer", 10),
+                1 => ("child answer", 1001),
+                2 => {
+                    self.summary_started.notify_one();
+                    return std::future::pending().await;
+                }
+                _ => panic!("unexpected model request"),
+            };
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text(answer.into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: Some(crate::Usage {
+                        input_tokens,
+                        output_tokens: 2,
+                    }),
+                }),
+            ])))
+        }
+
+        async fn record_usage_with_metadata(
+            &self,
+            id: Uuid,
+            usage: &crate::UsageReport,
+            _: &crate::ModelMetadata,
+        ) -> Result<()> {
+            if matches!(usage, crate::UsageReport::Unconfirmed) {
+                self.unconfirmed.lock().unwrap().push(id);
+                if self.fail_settlement.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Session("temporary settlement failure".into()));
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn interrupted_handoff_compaction_requires_the_child_model() {
         struct Router;
@@ -20070,56 +20123,6 @@ mod tests {
             }
         }
 
-        #[derive(Default)]
-        struct PhysicalModel {
-            calls: AtomicUsize,
-            summary_started: tokio::sync::Notify,
-            unconfirmed: Mutex<Vec<Uuid>>,
-            fail_settlement: std::sync::atomic::AtomicBool,
-        }
-
-        #[async_trait::async_trait]
-        impl Model for PhysicalModel {
-            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-                assert_eq!(request.model, "physical-A");
-                let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                let (answer, input_tokens) = match call {
-                    0 => ("parent answer", 10),
-                    1 => ("child answer", 1001),
-                    2 => {
-                        self.summary_started.notify_one();
-                        return std::future::pending().await;
-                    }
-                    _ => panic!("unexpected model request"),
-                };
-                Ok(Box::pin(futures_util::stream::iter([
-                    Ok(ModelEvent::Text(answer.into())),
-                    Ok(ModelEvent::Complete {
-                        calls: vec![],
-                        usage: Some(crate::Usage {
-                            input_tokens,
-                            output_tokens: 2,
-                        }),
-                    }),
-                ])))
-            }
-
-            async fn record_usage_with_metadata(
-                &self,
-                id: Uuid,
-                usage: &crate::UsageReport,
-                _: &crate::ModelMetadata,
-            ) -> Result<()> {
-                if matches!(usage, crate::UsageReport::Unconfirmed) {
-                    self.unconfirmed.lock().unwrap().push(id);
-                    if self.fail_settlement.swap(false, Ordering::SeqCst) {
-                        return Err(Error::Session("temporary settlement failure".into()));
-                    }
-                }
-                Ok(())
-            }
-        }
-
         let timeout = std::time::Duration::from_secs(3);
         for (change_child_provider, fail_settlement) in
             [(false, false), (true, false), (false, true)]
@@ -20140,9 +20143,10 @@ mod tests {
                 })
                 .unwrap();
             let (parent, selected) = seed_settled_handoff_from_origin(&mut journal, None);
-            let physical = Arc::new(PhysicalModel {
+            let physical = Arc::new(HandoffCompactionModel {
+                name: "physical-A",
                 fail_settlement: fail_settlement.into(),
-                ..PhysicalModel::default()
+                ..HandoffCompactionModel::default()
             });
             let mut catalog = crate::ModelCatalogBuilder::new();
             catalog
@@ -20285,6 +20289,313 @@ mod tests {
             if !change_child_provider {
                 assert_eq!(session.prompt("selected branch").await.unwrap(), "model-B");
             }
+        }
+    }
+
+    fn direct_handoff_compaction_session(
+        origin: Arc<HandoffCompactionModel>,
+        replacement: Arc<HandoffCompactionModel>,
+        selected_trigger: Option<Uuid>,
+    ) -> (AgentSession, Uuid, u64) {
+        let mut journal = Session::with_store(MemoryStore::default()).unwrap();
+        journal
+            .select_provider_model_atomic("provider-A", "model-X")
+            .unwrap();
+        journal
+            .append_user_with_images("older context".into(), vec![], None)
+            .unwrap();
+        journal
+            .append(crate::Event::Assistant {
+                content: "older answer".into(),
+                invocations: vec![],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        let (parent, _) = seed_settled_handoff_from_origin(&mut journal, None);
+        if let Some(id) = selected_trigger {
+            journal
+                .append(crate::Event::CustomMessageQueued {
+                    input: crate::QueuedCustomMessage {
+                        id,
+                        message: crate::CustomMessage {
+                            custom_type: "selected".into(),
+                            content: crate::ContextContent::Text("selected trigger".into()),
+                            display: false,
+                            details: None,
+                        },
+                        delivery: crate::CustomMessageDelivery::TriggerTurn,
+                    },
+                })
+                .unwrap();
+        }
+        let selected = journal.head();
+        let session = SessionBuilder::new(Arc::new(NamedBranchModel("model-B")), "model-B")
+            .provider_branch_model("provider-A", "model-X", origin)
+            .unwrap()
+            .provider_branch_model("provider-B", "model-X", replacement)
+            .unwrap()
+            .extension(Arc::new(TriggerFromLifecycle {
+                settled: true,
+                fired: false.into(),
+            }))
+            .unwrap()
+            .limits(Limits {
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                context_window: Some(1000),
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: None,
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            })
+            .build(journal)
+            .unwrap();
+        (session, parent, selected)
+    }
+
+    fn direct_handoff_summary(journal: &Session) -> (Uuid, Uuid) {
+        let (marker_record, child) = journal
+            .records()
+            .iter()
+            .find_map(|record| match &record.event {
+                crate::Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow" => {
+                    Some((record.id, record.run_id.unwrap()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let request = journal.records()[marker_record as usize..]
+            .iter()
+            .find_map(|record| match &record.event {
+                crate::Event::ModelRequested {
+                    request_id: Some(id),
+                    model,
+                    ..
+                } if record.run_id == Some(child) && model == "model-X" => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(journal.records().iter().any(|record| {
+            record.run_id == Some(child)
+                && matches!(&record.event, crate::Event::Assistant { content, .. }
+                    if content == "child answer")
+        }));
+        (child, request)
+    }
+
+    async fn drop_handoff_during_summary(
+        session: &mut AgentSession,
+        origin: &HandoffCompactionModel,
+    ) {
+        platform_time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                result = Box::pin(session.start()) => panic!("expected pending summary, got {result:?}"),
+                _ = origin.summary_started.notified() => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_recovers_child_compaction_before_selected_trigger() {
+        for restore_first in [false, true] {
+            let origin = Arc::new(HandoffCompactionModel {
+                name: "model-X",
+                ..HandoffCompactionModel::default()
+            });
+            let queued = Uuid::new_v4();
+            let (mut session, parent, selected) = direct_handoff_compaction_session(
+                origin.clone(),
+                Arc::new(HandoffCompactionModel::default()),
+                Some(queued),
+            );
+            let mut settlements = session.subscribe_run_settlement();
+            drop_handoff_during_summary(&mut session, &origin).await;
+            let (child, request) = {
+                let mut journal = session.journal().unwrap();
+                assert!(journal.pending_tree_trigger_handoff().is_some());
+                let ids = direct_handoff_summary(&journal);
+                if restore_first {
+                    journal.set_run_id(None);
+                    journal.recover_tree_trigger_handoff().unwrap();
+                    assert_eq!(journal.head(), selected);
+                    assert_eq!(journal.pending_custom_trigger(), Some(queued));
+                }
+                ids
+            };
+            assert_eq!(
+                platform_time::timeout(std::time::Duration::from_secs(3), session.resume())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "child answer"
+            );
+            for run_id in [parent, child, queued] {
+                assert_eq!(
+                    settlements.try_recv().unwrap(),
+                    RunSettlement {
+                        run_id,
+                        aborted: false,
+                    }
+                );
+            }
+            assert_eq!(origin.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(*origin.unconfirmed.lock().unwrap(), [request]);
+            let journal = session.journal().unwrap();
+            assert!(journal.pending_tree_trigger_handoff().is_none());
+            assert_eq!(journal.pending_custom_trigger(), None);
+            assert!(journal.branch().iter().any(|record| record.id == selected));
+            assert!(
+                journal
+                    .branch()
+                    .iter()
+                    .all(|record| record.run_id != Some(child))
+            );
+            assert!(journal.branch().iter().any(|record| {
+                matches!(&record.event, crate::Event::CustomMessageDelivered { id, .. } if *id == queued)
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_direct_handoff_rejects_same_model_from_another_provider() {
+        let origin = Arc::new(HandoffCompactionModel {
+            name: "model-X",
+            ..HandoffCompactionModel::default()
+        });
+        let replacement = Arc::new(HandoffCompactionModel {
+            name: "model-X",
+            ..HandoffCompactionModel::default()
+        });
+        let (mut session, _, selected) =
+            direct_handoff_compaction_session(origin.clone(), replacement.clone(), None);
+        drop_handoff_during_summary(&mut session, &origin).await;
+        {
+            let mut journal = session.journal().unwrap();
+            direct_handoff_summary(&journal);
+            journal
+                .select_provider_model_atomic("provider-B", "model-X")
+                .unwrap();
+        }
+        let result = platform_time::timeout(std::time::Duration::from_secs(3), session.resume())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Error::Session(message))
+            if message == "pending compaction recovery requires its original model"));
+        assert_eq!(origin.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(replacement.calls.load(Ordering::SeqCst), 0);
+        assert!(origin.unconfirmed.lock().unwrap().is_empty());
+        assert!(replacement.unconfirmed.lock().unwrap().is_empty());
+        let journal = session.journal().unwrap();
+        assert_eq!(journal.head(), selected);
+        assert!(!journal.records().iter().any(|record| {
+            matches!(&record.event, crate::Event::SourceEntry { format, .. }
+                if format == "pi-rs:silent-overflow-skipped-v1")
+        }));
+    }
+
+    #[tokio::test]
+    async fn aborting_handoff_summary_closes_compaction_without_restarting_child() {
+        let timeout = std::time::Duration::from_secs(3);
+        for fail_settlement in [false, true] {
+            let origin = Arc::new(HandoffCompactionModel {
+                name: "model-X",
+                fail_settlement: fail_settlement.into(),
+                ..HandoffCompactionModel::default()
+            });
+            let (mut session, parent, selected) = direct_handoff_compaction_session(
+                origin.clone(),
+                Arc::new(HandoffCompactionModel::default()),
+                None,
+            );
+            let control = session.controls();
+            let mut settlements = session.subscribe_run_settlement();
+            let (result, ()) = platform_time::timeout(timeout, async {
+                tokio::join!(session.start(), async {
+                    origin.summary_started.notified().await;
+                    control.abort();
+                })
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(Error::Cancelled)));
+            let (child, request, after_abort) = {
+                let journal = session.journal().unwrap();
+                let (child, request) = direct_handoff_summary(&journal);
+                assert_eq!(journal.head(), selected);
+                assert!(journal.pending_tree_trigger_handoff().is_none());
+                assert!(journal.records().iter().any(|record| {
+                    record.run_id == Some(child)
+                        && matches!(
+                            record.event,
+                            crate::Event::Run {
+                                state: crate::RunState::Cancelled,
+                                ..
+                            }
+                        )
+                }));
+                let skipped = journal.records().iter().any(|record| {
+                    record.run_id == Some(child)
+                        && matches!(&record.event, crate::Event::SourceEntry { format, .. }
+                            if format == "pi-rs:silent-overflow-skipped-v1")
+                });
+                assert_eq!(skipped, !fail_settlement);
+                (child, request, journal.records().len())
+            };
+            assert_eq!(*origin.unconfirmed.lock().unwrap(), [request]);
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: parent,
+                    aborted: false,
+                }
+            );
+            assert_eq!(
+                settlements.try_recv().unwrap(),
+                RunSettlement {
+                    run_id: child,
+                    aborted: true,
+                }
+            );
+            if fail_settlement {
+                let retry = platform_time::timeout(timeout, session.resume())
+                    .await
+                    .unwrap();
+                assert!(matches!(retry, Err(Error::Cancelled)));
+                assert_eq!(*origin.unconfirmed.lock().unwrap(), [request, request]);
+            }
+
+            assert_eq!(
+                platform_time::timeout(timeout, session.resume())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "model-B"
+            );
+            assert_eq!(origin.calls.load(Ordering::SeqCst), 3);
+            assert_ne!(settlements.try_recv().unwrap().run_id, child);
+            assert_eq!(
+                settlements.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            let journal = session.journal().unwrap();
+            assert!(journal.pending_tree_trigger_handoff().is_none());
+            assert!(journal.records()[after_abort..].iter().all(|record| {
+                record.run_id != Some(child)
+                    || matches!(record.event, crate::Event::RequestCallbackAbandoned { .. })
+                    || matches!(&record.event, crate::Event::SourceEntry { format, .. }
+                        if format == "pi-rs:silent-overflow-skipped-v1")
+            }));
+            let skipped = journal.records().iter().filter(|record| {
+                record.run_id == Some(child)
+                    && matches!(&record.event, crate::Event::SourceEntry { format, entry }
+                        if format == "pi-rs:silent-overflow-skipped-v1"
+                            && entry["summaryRequestId"] == request.to_string())
+            });
+            assert_eq!(skipped.count(), 1);
         }
     }
 
