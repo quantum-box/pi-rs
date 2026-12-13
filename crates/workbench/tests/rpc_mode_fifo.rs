@@ -2125,7 +2125,7 @@ fn abort_cancels_queued_run_during_prestart() {
 
 #[cfg(unix)]
 #[test]
-fn rpc_worker_start_reads_and_streams_one_custom_entry() {
+fn rpc_worker_start_streams_custom_entries_and_usage_in_commit_order() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let journal = root.path().join("session.jsonl");
@@ -2174,6 +2174,12 @@ else:
         else:
             value = {'reason':reason,'previous':previous}
         assert call(type='append_entry',entry={'customType':'fixture','data':value}) is None
+        if reason == 'resume':
+            assert frame['has_usage_records']
+            usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+                     'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+            record = {'kind':'lifecycle','provider':'fixture','model':'child','note':'resume','usage':usage}
+            assert call(type='append_usage',record=record) is None
         assert read() == previous + [value]
         import pathlib
         pathlib.Path(__file__).with_suffix('.ok').touch()
@@ -2279,25 +2285,53 @@ else:
             let event = rpc.next();
             assert_ne!(event["type"], "worker_session_started", "{event}");
             assert_ne!(event["type"], "extension_error", "{event}");
-            if event["type"] == "entry_appended" && event["entry"]["customType"] == "fixture" {
+            if event["type"] == "entry_appended"
+                && (event["entry"]["customType"] == "fixture" || event["entry"]["type"] == "usage")
+            {
+                assert!(!responded, "{command} received a late entry: {event}");
                 seen.push(event["entry"].clone());
             }
             if event["id"] == command {
                 assert!(!responded);
                 assert_eq!(event["success"], true, "{event}");
                 assert_eq!(event["data"]["cancelled"], false, "{event}");
-                assert_eq!(seen.len(), 1, "{command} {seen:?}");
+                if command == "switch_session" {
+                    assert_eq!(seen.len(), 2, "{command} {seen:?}");
+                    assert_eq!(seen[1]["type"], "usage");
+                    assert_eq!(seen[1]["note"], "resume");
+                    assert_eq!(seen[1]["parentId"], seen[0]["id"]);
+
+                    // The response follows both durable writes and the release of the writer.
+                    let session = pi_rs::Session::open_existing(&target).unwrap();
+                    let [.., custom, usage] = session.records() else {
+                        panic!("missing startup records");
+                    };
+                    assert!(matches!(
+                        &custom.event,
+                        pi_rs::Event::CustomEntry { entry } if entry.data.as_ref() == Some(&expected)
+                    ));
+                    assert!(matches!(
+                        &usage.event,
+                        pi_rs::Event::UsageRecorded { record }
+                            if record.note.as_deref() == Some("resume") && record.usage.input == 1
+                    ));
+                    assert_eq!(usage.parent, Some(custom.id));
+                    assert_eq!(seen[1]["id"], usage.id.to_string());
+                } else {
+                    assert_eq!(seen.len(), 1, "{command} {seen:?}");
+                }
                 assert_eq!(seen[0]["data"], expected, "{command}");
                 responded = true;
             }
             if event["id"] == "after-start" {
                 assert!(responded, "{command} {event}");
-                assert_eq!(seen.len(), 1, "{command} {seen:?}");
+                assert_eq!(event["success"], true, "{event}");
+                let entries = event["data"]["entries"].as_array().unwrap();
                 assert!(
-                    event["data"]["entries"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&seen[0]),
+                    entries
+                        .iter()
+                        .filter(|entry| seen.contains(entry))
+                        .eq(&seen),
                     "{command} {event}"
                 );
                 break;
@@ -2423,7 +2457,11 @@ stage = (root / 'hold').read_text() if (root / 'hold').exists() else None
 if '--pi-rs-extension-v2' in sys.argv:
     frame = json.loads(sys.stdin.readline())
     event = frame['request']['event']
-    if stage in ('describe', 'lifecycle', 'swap_before_append', 'swap_in_discovery') and event['type'] == 'session_start' and event['reason'] == 'resume':
+    resume_cases = ('describe', 'lifecycle', 'swap_before_append', 'swap_in_discovery', 'unsettled')
+    if event['type'] == 'session_start' and (
+        (event['reason'] == 'resume' and stage in resume_cases)
+        or (event['reason'] == 'fork' and stage == 'describe')
+    ):
         if stage == 'swap_before_append':
             wait_for_release()
         entry = {'customType':'failed-start', 'data':'committed to destination'}
@@ -2431,6 +2469,8 @@ if '--pi-rs-extension-v2' in sys.argv:
         reply = json.loads(sys.stdin.readline())
         if stage == 'swap_before_append':
             assert 'Err' in reply
+        elif stage == 'unsettled':
+            (root / 'append-error').write_text(reply['Err'])
         else:
             assert reply == {'Ok':None}
         if stage == 'lifecycle':
@@ -2453,6 +2493,214 @@ else:
 "#).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     extension
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_switch_to_unsettled_session_replies_to_append_and_finishes_startup() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jsonl");
+    let target = root.path().join("target.jsonl");
+    pi_rs::Session::open(&source)
+        .unwrap()
+        .set_working_directory(root.path())
+        .unwrap();
+    let mut session = pi_rs::Session::open(&target).unwrap();
+    session.set_working_directory(root.path()).unwrap();
+    session
+        .append_user_with_images("read the fixture".into(), vec![], None)
+        .unwrap();
+    let session_id = session.session_id().to_string();
+    let last = session.records().last().unwrap();
+    let (version, last_id) = (last.version, last.id);
+    drop(session);
+
+    let operation_id = uuid::Uuid::new_v4();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .unwrap();
+    for (index, event) in [
+        pi_rs::Event::Assistant {
+            content: String::new(),
+            invocations: vec![pi_rs::Invocation {
+                operation_id,
+                call: pi_rs::ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+            usage: None,
+            request_id: None,
+        },
+        pi_rs::Event::ToolStarted {
+            operation_id,
+            tool_execution: None,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = last_id + index as u64 + 1;
+        let record = pi_rs::Record {
+            timestamp: None,
+            run_id: None,
+            version,
+            id,
+            parent: Some(id - 1),
+            event,
+        };
+        serde_json::to_writer(&mut file, &record).unwrap();
+        writeln!(file).unwrap();
+    }
+    drop(file);
+
+    let extension = startup_gate_extension(root.path());
+    std::fs::write(root.path().join("hold"), "unsettled").unwrap();
+    let mut rpc = Rpc::start_inner(
+        root.path(),
+        false,
+        &[
+            "--offline",
+            "--session",
+            source.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"switch_session","id":"switch","sessionPath":target}));
+    rpc.send(json!({"type":"get_state","id":"current"}));
+    let mut switched = false;
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "entry_appended", "{event}");
+        assert_ne!(event["type"], "extension_error", "{event}");
+        if event["id"] == "switch" {
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["cancelled"], false, "{event}");
+            switched = true;
+        }
+        if event["id"] == "current" {
+            assert!(switched, "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["sessionId"], session_id);
+            break;
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("append-error")).unwrap(),
+        pi_rs::Error::Reconciliation(operation_id).to_string()
+    );
+    {
+        let mut session = pi_rs::Session::open_existing(&target).unwrap();
+        assert_eq!(session.head(), last_id + 2);
+        assert!(matches!(
+            session.ensure_settled(),
+            Err(pi_rs::Error::Reconciliation(id)) if id == operation_id
+        ));
+        session
+            .reconcile(operation_id, pi_rs::Outcome::Succeeded("verified".into()))
+            .unwrap();
+        session.ensure_settled().unwrap();
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    while rpc.next()["id"] != "shutdown" {}
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_fork_and_clone_reject_a_destination_replaced_during_describe() {
+    for command in ["fork", "clone"] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.jsonl");
+        let sessions = root.path().join("sessions");
+        let mut session = pi_rs::Session::open(&source).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        session
+            .append_user_with_images("fork here".into(), vec![], None)
+            .unwrap();
+        let entry_id = session.head().to_string();
+        let source_id = session.session_id().to_string();
+        drop(session);
+
+        let extension = startup_gate_extension(root.path());
+        let mut rpc = Rpc::start_inner(
+            root.path(),
+            false,
+            &[
+                "--offline",
+                "--session",
+                source.to_str().unwrap(),
+                "--session-dir",
+                sessions.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+        );
+        rpc.send(json!({"type":"get_entries","id":"initial"}));
+        loop {
+            let event = rpc.next();
+            if event["id"] == "initial" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        std::fs::write(root.path().join("hold"), "describe").unwrap();
+        rpc.send(json!({"type":command,"id":"replace","entryId":entry_id}));
+        wait_for_callback_file(root.path(), "describe", "waiting", Duration::from_secs(30));
+
+        let destinations: Vec<_> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension() == Some(std::ffi::OsStr::new("jsonl")))
+            .collect();
+        let [target] = destinations.as_slice() else {
+            panic!("expected one {command} destination, got {destinations:?}");
+        };
+        let expected_id = pi_rs::Session::snapshot(target).unwrap().session_id();
+        let moved = root.path().join("moved.jsonl");
+        std::fs::rename(target, &moved).unwrap();
+        let mut replacement = pi_rs::Session::open(target).unwrap();
+        replacement.set_working_directory(root.path()).unwrap();
+        assert_ne!(replacement.session_id(), expected_id);
+        drop(replacement);
+        let replacement_bytes = std::fs::read(target).unwrap();
+        let moved_bytes = std::fs::read(&moved).unwrap();
+
+        std::fs::write(root.path().join("release"), "").unwrap();
+        let mut journal_changed = false;
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "entry_appended", "{command}: {event}");
+            journal_changed |= event["type"] == "error"
+                && event["message"].as_str().is_some_and(|message| {
+                    message.contains("worker session changed during startup")
+                });
+            if event["id"] == "replace" {
+                assert_eq!(event["success"], false, "{command}: {event}");
+                break;
+            }
+        }
+        assert!(journal_changed, "{command}");
+        assert_eq!(std::fs::read(target).unwrap(), replacement_bytes);
+        assert_eq!(std::fs::read(&moved).unwrap(), moved_bytes);
+
+        rpc.send(json!({"type":"get_state","id":"current"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "entry_appended", "{command}: {event}");
+            if event["id"] == "current" {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["sessionId"], source_id);
+                break;
+            }
+        }
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        while rpc.next()["id"] != "shutdown" {}
+        assert!(rpc.child.wait().unwrap().success());
+    }
 }
 
 #[cfg(unix)]

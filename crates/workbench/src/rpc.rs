@@ -905,18 +905,21 @@ pub(super) fn run(
             .then(|| Box::new(args.clone()));
         let mut replaced = false;
         let mut result = command_cancellable(&request, &mut args, &mut worker, Some(&cancelled))
-            .and_then(|data| {
-                if data.as_ref().is_some_and(|data| data["cancelled"] == true) {
-                    return Ok(data);
-                }
-                if let Some(prior) = &previous {
+            .and_then(|(data, fork_session_id)| {
+                if let (Some(prior), Some(session_id)) = (&previous, fork_session_id) {
                     replaced = Worker::transition_rpc(
                         &mut worker,
                         prior,
                         &args,
                         pi_rs::SessionStartReason::Fork,
-                        None,
+                        Some(session_id),
                     )?;
+                    if !replaced {
+                        super::backend::check_startup_session(
+                            &Session::snapshot(&args.session)?,
+                            Some(session_id),
+                        )?;
+                    }
                 }
                 Ok(data)
             });
@@ -2098,21 +2101,21 @@ fn requires_idle(name: &str) -> bool {
 
 #[cfg(test)]
 fn command(request: &Value, args: &mut Cli, worker: &mut Option<Worker>) -> Result<Option<Value>> {
-    command_cancellable(request, args, worker, None)
+    command_cancellable(request, args, worker, None).map(|(data, _)| data)
 }
 fn command_cancellable(
     request: &Value,
     args: &mut Cli,
     worker: &mut Option<Worker>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Option<Value>> {
+) -> Result<(Option<Value>, Option<uuid::Uuid>)> {
     let name = request["type"].as_str().unwrap_or_default();
     if requires_idle(name) && busy(worker) {
         return Err(Error::Config(format!(
             "command {name:?} is unavailable in the current state"
         )));
     }
-    match name {
+    let data: Result<Option<Value>> = match name {
         "abort" | "abort_bash" => Ok(None),
         name if snapshot_command(name) => {
             let session = Session::snapshot(&args.session)?;
@@ -2132,7 +2135,7 @@ fn command_cancellable(
         "cycle_model" => {
             let (available, _) = available_models(args, false)?;
             let Some(next) = super::model_selection::next_model(args, &available, false) else {
-                return Ok(Some(Value::Null));
+                return Ok((Some(Value::Null), None));
             };
             args.change_model(
                 next.provider,
@@ -2172,7 +2175,7 @@ fn command_cancellable(
                     target_session_file: Some(path.clone()),
                 },
             )? {
-                return Ok(Some(json!({"cancelled":true})));
+                return Ok((Some(json!({"cancelled":true})), None));
             }
             switch_session(args, &path)?;
             Ok(Some(json!({"cancelled":false})))
@@ -2225,7 +2228,7 @@ fn command_cancellable(
                 args,
                 pi_rs::BeforeSessionTransition::Fork { entry_id, position },
             )? {
-                return Ok(Some(json!({"cancelled":true})));
+                return Ok((Some(json!({"cancelled":true})), None));
             }
             let destination = if args.no_session {
                 args.session
@@ -2245,7 +2248,7 @@ fn command_cancellable(
             args.selection_discovery_pending = false;
             let switched = switch_session(args, &destination);
             args.selection_discovery_pending = retry_discovery;
-            switched?;
+            let session_id = switched?;
             let mut data = json!({"cancelled":false});
             if let Some(text) = text {
                 data["text"] = json!(text);
@@ -2253,7 +2256,7 @@ fn command_cancellable(
             if request["includeNative"] == true {
                 data["sessionFile"] = json!(args.session);
             }
-            Ok(Some(data))
+            return Ok((Some(data), Some(session_id)));
         }
 
         "new_session" => {
@@ -2271,7 +2274,7 @@ fn command_cancellable(
                     target_session_file: None,
                 },
             )? {
-                return Ok(Some(json!({"cancelled":true})));
+                return Ok((Some(json!({"cancelled":true})), None));
             }
             prepare_new_session(args, parent)?;
             Ok(Some(json!({"cancelled":false})))
@@ -2442,7 +2445,8 @@ fn command_cancellable(
             };
             Err(Error::Config(format!("Unknown command: {command}")))
         }
-    }
+    };
+    Ok((data?, None))
 }
 
 // The upstream diagnostic interpolates the unvalidated JSON value in a JS

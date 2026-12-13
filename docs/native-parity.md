@@ -7019,10 +7019,9 @@ the first session read. Each request uses the current branch, and a write
 holds the journal lock only while the worker commits it. When RPC replaces a
 worker for `new_session`, `switch_session`, `fork` or `clone`, it publishes the
 destination's startup `entry_appended` events in order after resource
-discovery releases its journal writer and the destination's journal ID is
-verified. For `new_session` and `switch_session`, RPC verifies the ID captured
-during preparation. The events precede the command response and the next
-session read.
+discovery releases its journal writer and the worker verifies the journal ID
+captured during preparation. The events precede the command response and the
+next session read.
 If asynchronous replacement preparation or worker startup fails, RPC keeps
 or restores the previous selection, suppresses destination events and rejects
 destination requests accepted through the failure boundary.
