@@ -774,6 +774,114 @@ mod tests {
     }
 
     #[test]
+    fn package_config_saves_project_override_after_cached_pin_disappears() {
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_PACKAGE_CONFIG_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        "packages::package_config::tests::",
+                        "package_config_saves_project_override_after_cached_pin_disappears"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, tmp.path())
+                .env("PI_RS_HOME", tmp.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        };
+        let home = PathBuf::from(home);
+        assert_eq!(config::agent_dir(), home);
+        let mut args = Cli::parse_from(["pi"]);
+        args.trusted = true;
+        args.workspace = home.join("project");
+
+        let source = "git:https://example.invalid/team/repo.git";
+        let pin = format!("{source}#v1");
+        let skill = "skills/shared/SKILL.md";
+        let checkout = |source: &str| {
+            let root = package_cache_directory(source).join("install-fixture/source");
+            let path = root.join(skill);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "---\nname: shared\ndescription: Fixture skill\n---\n")
+                .unwrap();
+            std::fs::write(root.join("pi-package.json"), "{}").unwrap();
+            Installed {
+                source: source.to_owned(),
+                root,
+                version: None,
+                resources: super::super::PackageResources {
+                    skills: vec![path],
+                    ..Default::default()
+                },
+            }
+        };
+        let pinned = checkout(&pin);
+        let unpinned = checkout(source);
+        let installed: Map<String, Value> = [&pinned, &unpinned]
+            .into_iter()
+            .map(|package| (key(&package.source), serde_json::to_value(package).unwrap()))
+            .collect();
+        std::fs::write(
+            home.join("packages/index.json"),
+            serde_json::to_vec(&installed).unwrap(),
+        )
+        .unwrap();
+
+        let scope = Scope::Project;
+        let user_path = Scope::User.settings_path(&args);
+        let project_path = scope.settings_path(&args);
+        let user = json!({"packages": [pin, source]});
+        let mut project = json!({"packages": [{
+            "source": format!("{source}#project"),
+            "autoload": false,
+            "skills": [format!("-{skill}")],
+        }]});
+        std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, user.to_string()).unwrap();
+        std::fs::write(&project_path, project.to_string()).unwrap();
+        args.settings = config::Settings::load(&args.workspace, args.trusted).unwrap();
+
+        let preview = |args: &Cli| {
+            let mut items = discover(args, scope).unwrap();
+            assert_eq!(items.len(), 1);
+            items.pop().unwrap()
+        };
+        assert_eq!(preview(&args).path, pinned.resources.skills[0]);
+        // Leave the stale index entry to exercise checkout revalidation.
+        std::fs::rename(&pinned.root, home.join("old-pin")).unwrap();
+
+        let item = preview(&args);
+        assert_eq!(item.path, unpinned.resources.skills[0]);
+        assert_eq!(item.name, "shared");
+        assert!(!item.enabled);
+        assert_eq!(item.project_override, Override::Unload);
+
+        save(&args, scope, &item).unwrap();
+        project["packages"][0]["skills"] = json!([format!("+{skill}")]);
+        assert_eq!(config::read_object(&project_path).unwrap(), project);
+        assert_eq!(config::read_object(&user_path).unwrap(), user);
+
+        args.settings = config::Settings::load(&args.workspace, args.trusted).unwrap();
+        let item = preview(&args);
+        assert_eq!(item.path, unpinned.resources.skills[0]);
+        assert!(item.enabled);
+        assert_eq!(item.project_override, Override::Load);
+    }
+
+    #[test]
     fn package_config_retains_empty_filter_for_hidden_and_new_themes() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();

@@ -512,6 +512,11 @@ mod tests {
         assert_eq!(resources(&args).unwrap().skills, std::slice::from_ref(&latest));
         assert_unpinned(&args);
 
+        // A transient pin leaves the configured unpinned checkout eligible.
+        let mut transient = args.clone();
+        transient.extensions.push(pin.clone());
+        assert_unpinned(&transient);
+
         // An unpinned index entry cannot use the pinned checkout as its cache.
         let mut aliased = installed.clone();
         aliased.get_mut(&key(source)).unwrap()["root"] = json!(pinned.root);
