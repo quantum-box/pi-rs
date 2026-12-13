@@ -41,7 +41,7 @@ impl From<Error> for CommandDispatchError {
 }
 
 impl CommandDispatchError {
-    fn into_error(self) -> Error {
+    pub fn into_error(self) -> Error {
         match self {
             Self::Callback { id, message } => Error::Extension { id, message },
             Self::Other(error) => error,
@@ -54,6 +54,7 @@ enum CommandInvocation {
     Host,
     Trigger,
     Rpc,
+    Submit { rpc: bool },
 }
 
 // Provider replay may contain private thinking and opaque signatures. Hooks and
@@ -5463,6 +5464,25 @@ impl Agent<'_> {
         Ok(changes)
     }
 
+    /// Run extension-origin input through the session's input hooks.
+    pub async fn prepare_extension_user_input(
+        &self,
+        session: &Session,
+        event: crate::InputEvent,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::InputEvent>> {
+        let states = session.extension_states();
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            prepared = self.registry.prepare_input(event, &states) => prepared,
+        }?;
+        if let Some(input) = &prepared {
+            Session::user_input_event(input.text.clone(), input.images.clone(), None)?;
+        }
+        Ok(prepared)
+    }
+
     /// Execute a discovered slash command before treating input as model text.
     pub fn try_extension_command(
         &self,
@@ -5470,23 +5490,14 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(false);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
             return Ok(false);
         };
         self.extension_command(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
         )?;
         Ok(true)
@@ -5499,23 +5510,14 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> Result<Option<bool>> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(None);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
             return Ok(None);
         };
         self.extension_command_with_trigger(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
         )
         .map(Some)
@@ -5528,25 +5530,43 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> std::result::Result<Option<bool>, CommandDispatchError> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(None);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
             return Ok(None);
         };
         self.extension_command_inner(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
             CommandInvocation::Rpc,
+        )
+        .map(|outcome| {
+            Some(matches!(
+                outcome,
+                crate::ExtensionCommandSubmission::TriggerCustomMessage
+            ))
+        })
+    }
+
+    /// Dispatch a slash command with support for extension-origin user input.
+    pub fn try_extension_command_with_submission(
+        &self,
+        session: &mut Session,
+        input: &str,
+        rpc: bool,
+        observer: &mut Observer<'_>,
+    ) -> std::result::Result<Option<crate::ExtensionCommandSubmission>, CommandDispatchError> {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
+            return Ok(None);
+        };
+        self.extension_command_inner(
+            session,
+            &command.extension_id,
+            &command.name,
+            arguments,
+            observer,
+            CommandInvocation::Submit { rpc },
         )
         .map(Some)
     }
@@ -5589,6 +5609,34 @@ impl Agent<'_> {
             observer,
             CommandInvocation::Trigger,
         )
+        .map(|outcome| {
+            matches!(
+                outcome,
+                crate::ExtensionCommandSubmission::TriggerCustomMessage
+            )
+        })
+        .map_err(CommandDispatchError::into_error)
+    }
+
+    /// Execute an extension command and return its request for a model turn, if any.
+    /// For a user message, the host must run its ordinary user input hooks and
+    /// start the turn with the supplied extension source.
+    pub fn extension_command_with_submission(
+        &self,
+        session: &mut Session,
+        extension_id: &str,
+        command: &str,
+        arguments: &str,
+        observer: &mut Observer<'_>,
+    ) -> Result<crate::ExtensionCommandSubmission> {
+        self.extension_command_inner(
+            session,
+            extension_id,
+            command,
+            arguments,
+            observer,
+            CommandInvocation::Submit { rpc: false },
+        )
         .map_err(CommandDispatchError::into_error)
     }
 
@@ -5600,7 +5648,8 @@ impl Agent<'_> {
         arguments: &str,
         observer: &mut Observer<'_>,
         invocation: CommandInvocation,
-    ) -> std::result::Result<bool, CommandDispatchError> {
+    ) -> std::result::Result<crate::ExtensionCommandSubmission, CommandDispatchError> {
+        use crate::{ExtensionCommandAction as Action, ExtensionCommandSubmission as Submission};
         ensure_settled(session.operations())?;
         let extension = self
             .registry
@@ -5611,10 +5660,12 @@ impl Agent<'_> {
             })
             .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))?;
         let states = self.migrate(session, observer)?;
+        let rpc = matches!(
+            invocation,
+            CommandInvocation::Rpc | CommandInvocation::Submit { rpc: true }
+        );
         let classified = |error| match error {
-            crate::CommandCallbackFailure::Callback(message)
-                if matches!(invocation, CommandInvocation::Rpc) =>
-            {
+            crate::CommandCallbackFailure::Callback(message) if rpc => {
                 CommandDispatchError::Callback {
                     id: extension_id.into(),
                     message,
@@ -5642,7 +5693,7 @@ impl Agent<'_> {
                     registration.host(None),
                 )
                 .map_err(classified)?
-        } else if matches!(invocation, CommandInvocation::Rpc) {
+        } else if rpc {
             extension
                 .command_effects_classified(command, arguments, previous)
                 .map_err(classified)?
@@ -5652,20 +5703,41 @@ impl Agent<'_> {
                 extension.command_effects(command, arguments, previous),
             )?
         };
+        // Validate every action before committing any of the command's effects.
         let mut trigger = false;
+        let mut user_message = None;
         for action in &result.actions {
             match action {
-                crate::ExtensionCommandAction::Entry { entry } => {
-                    crate::journal::validate_custom_entry(entry)?
+                Action::Entry { entry } => crate::journal::validate_custom_entry(entry)?,
+                Action::Message { message } | Action::TriggerMessage { message } => {
+                    crate::journal::validate_custom_message(message)?;
+                    trigger |= matches!(action, Action::TriggerMessage { .. });
                 }
-                crate::ExtensionCommandAction::Message { message }
-                | crate::ExtensionCommandAction::TriggerMessage { message } => {
-                    crate::journal::validate_custom_message(message)?
+                Action::SendUserMessage { .. }
+                    if !matches!(invocation, CommandInvocation::Submit { .. }) =>
+                {
+                    return Err(Error::Config(
+                        "extension command requires a host that supports user input submission"
+                            .into(),
+                    )
+                    .into());
+                }
+                Action::SendUserMessage { message } => {
+                    if user_message.is_some() {
+                        return Err(Error::Config(
+                            "extension command can submit one initial user message".into(),
+                        )
+                        .into());
+                    }
+                    user_message = Some(message.clone().into_input(false)?);
                 }
             }
-            if matches!(action, crate::ExtensionCommandAction::TriggerMessage { .. }) {
-                trigger = true;
-            }
+        }
+        if trigger && user_message.is_some() {
+            return Err(Error::Config(
+                "a command cannot combine custom and user turn triggers".into(),
+            )
+            .into());
         }
         if trigger && matches!(invocation, CommandInvocation::Host) {
             return Err(Error::Config(
@@ -5684,15 +5756,19 @@ impl Agent<'_> {
         }
         for action in result.actions {
             let event = match action {
-                crate::ExtensionCommandAction::Entry { entry } => Event::CustomEntry { entry },
-                crate::ExtensionCommandAction::Message { message }
-                | crate::ExtensionCommandAction::TriggerMessage { message } => {
+                Action::Entry { entry } => Event::CustomEntry { entry },
+                Action::Message { message } | Action::TriggerMessage { message } => {
                     Event::CustomMessage { message }
                 }
+                Action::SendUserMessage { .. } => continue,
             };
             commit(session, event, observer)?;
         }
-        Ok(trigger)
+        Ok(match user_message {
+            Some(input) => Submission::UserMessage(input),
+            None if trigger => Submission::TriggerCustomMessage,
+            None => Submission::Handled,
+        })
     }
 
     /// Replace older context with a supplied summary, preserving the original journal.
@@ -8517,6 +8593,7 @@ impl ToolHost for LifecycleMessageHost {
 
 #[derive(Clone)]
 struct NestedHost {
+    user_messages: mpsc::Sender<crate::extension_user_input::UserMessageRequest>,
     classifier: Option<Arc<dyn crate::Classifier>>,
     ui: Option<Arc<dyn crate::ExtensionUi>>,
     requests: mpsc::Sender<Vec<NestedRequest>>,
@@ -8767,6 +8844,22 @@ impl ToolHost for NestedHost {
             _ = self.cancellation.cancelled() => Err("custom message cancelled".into()),
         }
     }
+    fn supports_user_messages(&self) -> bool {
+        !self.user_messages.is_closed() && !self.cancellation.is_cancelled()
+    }
+
+    async fn send_user_message(
+        &self,
+        message: crate::ExtensionUserMessage,
+    ) -> crate::ExtensionResult<()> {
+        crate::extension_user_input::UserMessageRequest::submit(
+            &self.user_messages,
+            message,
+            &self.cancellation,
+        )
+        .await
+    }
+
     async fn call(&self, name: &str, arguments: serde_json::Value) -> Outcome {
         self.call_batch(vec![(name.into(), arguments)])
             .await
@@ -9499,7 +9592,8 @@ pub(crate) fn queue_input(
             }
             return Ok(());
         }
-        AgentInput::Enqueue { message, reply } => {
+        AgentInput::Enqueue { message, reply }
+        | AgentInput::EnqueueAndContinue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
@@ -14745,6 +14839,7 @@ mod nested_host_tests {
         let parent = CancellationToken::new();
         let invocation = parent.child_token();
         let host = Arc::new(NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -14794,6 +14889,7 @@ mod nested_host_tests {
         let (requests, mut incoming) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -14831,6 +14927,7 @@ mod nested_host_tests {
     async fn batch_retains_invalid_argument_positions_without_dispatching_them() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,
@@ -14867,6 +14964,7 @@ mod nested_host_tests {
     async fn prevalidated_oversized_calls_preserve_order_and_consume_call_budget() {
         let (requests, mut incoming) = mpsc::channel(1);
         let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
             classifier: None,
             ui: None,
             progress: None,

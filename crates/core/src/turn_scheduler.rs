@@ -1,6 +1,9 @@
 use super::*;
 use crate::runtime::time as platform_time;
-use futures_util::{FutureExt, stream::FuturesUnordered};
+use futures_util::{
+    FutureExt,
+    stream::{FuturesOrdered, FuturesUnordered},
+};
 
 pub(super) enum TurnPreparation {
     Ready {
@@ -2413,6 +2416,9 @@ impl Agent<'_> {
                 && extension.handles_tool_execution_updates()
         });
         let (progress_output, mut progress) = mpsc::channel::<TurnProgress>(32);
+        let (user_messages, mut user_inputs) =
+            mpsc::channel::<crate::extension_user_input::UserMessageRequest>(32);
+        let mut user_preparation = FuturesOrdered::new();
         let (lifecycle_sender, mut lifecycle_messages) = mpsc::channel(32);
         let lifecycle_host = Arc::new(LifecycleMessageHost {
             classifier: self.registry.classifier.clone(),
@@ -3026,7 +3032,7 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;
@@ -3160,6 +3166,18 @@ impl Agent<'_> {
                         }
                         }
                     },
+                },
+                Some(request) = user_inputs.recv(), if user_preparation.len() < 32 => {
+                    user_preparation.push_back(request.prepare(
+                        self.registry.clone(),
+                        session.extension_states(),
+                        self.limits.model_timeout,
+                    ));
+                },
+                Some(prepared) = user_preparation.next(), if !user_preparation.is_empty() => {
+                    if let Some(prepared) = prepared {
+                        prepared.commit(session, observer);
+                    }
                 },
                 Some(message) = progress.recv() => match message { TurnProgress::Event(id, event) => notify_tool_update(observer, id, &event), TurnProgress::Custom(input, reply) => { let result = queue_custom_message(session, input, observer).map_err(|error| error.to_string()); let _ = reply.send(result); }, TurnProgress::Flush(reply) => { let _ = reply.send(()); } },
                 Some((message, reply)) = lifecycle_messages.recv() => {

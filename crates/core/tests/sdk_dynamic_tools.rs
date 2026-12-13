@@ -500,3 +500,32 @@ fn clearing_runtime_tools_cannot_broaden_a_read_only_profile() {
         "[static] "
     );
 }
+
+#[test]
+fn rpc_submission_classifies_dynamic_registration_errors_as_callback_failures() {
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(DynamicExtension::default()))
+        .unwrap();
+    let agent = Agent {
+        model: &EchoModel,
+        model_name: "fixture",
+        registry: &registry,
+        system_prompt: "",
+        limits: Limits::default(),
+    };
+    let mut session = Session::with_store(MemoryStore::default()).unwrap();
+    let error = agent
+        .try_extension_command_with_submission(
+            &mut session,
+            "/add-echo-tool bad name",
+            true,
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert!(matches!(error,
+        pi_rs_core::CommandDispatchError::Callback { id, message }
+        if id == "echo_extension" && message.contains("invalid or duplicate tool name")
+    ));
+    assert_eq!(registry.callable_tool_names(), ["echo_session"]);
+}

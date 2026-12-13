@@ -483,6 +483,8 @@ struct Description {
     tool_renderer_overrides: Vec<DescriptionToolRendererOverride>,
     commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    active_input_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     flags: Vec<ExtensionFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     custom_entry_renderers: Vec<String>,
@@ -2242,6 +2244,12 @@ impl Extension for ExecutableExtension {
     fn supports_command_effects(&self) -> bool {
         self.description.command_effects
     }
+    fn command_accepts_active_input(&self, name: &str) -> bool {
+        self.description
+            .active_input_commands
+            .iter()
+            .any(|command| command == name)
+    }
     fn command_effects(
         &self,
         name: &str,
@@ -3083,6 +3091,8 @@ struct DuplexRequest {
     has_progress: bool,
     #[serde(default)]
     has_custom_messages: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_user_messages: bool,
     #[serde(default)]
     has_custom_entries: bool,
     #[serde(default)]
@@ -3115,6 +3125,9 @@ enum DuplexFrame {
     },
     AppendEntry {
         entry: pi_rs_core::CustomEntry,
+    },
+    SendUserMessage {
+        message: pi_rs_core::ExtensionUserMessage,
     },
     SendMessage {
         message: pi_rs_core::CustomMessage,
@@ -3618,6 +3631,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                     | DuplexFrame::Call { .. }
                     | DuplexFrame::CheckedCall { .. }
                     | DuplexFrame::SendMessage { .. }
+                    | DuplexFrame::SendUserMessage { .. }
                     | DuplexFrame::AppendEntry { .. }
                     | DuplexFrame::ListCustomEntries { .. }
                     | DuplexFrame::Ui { .. }
@@ -3641,6 +3655,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             has_ui: host.has_ui(),
             has_progress: host.supports_progress(),
             has_custom_messages: host.supports_custom_messages(),
+            has_user_messages: host.supports_user_messages(),
             has_custom_entries: host.supports_custom_entries(),
             has_custom_entry_read: host.supports_custom_entry_read(),
             has_keyed_messages: host.supports_keyed_messages(),
@@ -3711,6 +3726,19 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                         biased;
                         _ = cancellation.cancelled() => Err("native extension cancelled during entry persistence".to_owned()),
                         result = host.append_entry(entry) => result,
+                    }
+                });
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
+            Ok(Ok(DuplexFrame::SendUserMessage { message })) => {
+                let response = runtime.block_on(async {
+                    if !host.supports_user_messages() {
+                        return Err("user message delivery is unavailable".to_owned());
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Err("native extension cancelled during user message delivery".to_owned()),
+                        result = host.send_user_message(message) => result,
                     }
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
@@ -3837,6 +3865,7 @@ struct RemoteHost {
     has_ui: bool,
     has_progress: bool,
     has_custom_messages: bool,
+    has_user_messages: bool,
     has_custom_entries: bool,
     has_custom_entry_read: bool,
     entry_lifetime: Arc<std::sync::atomic::AtomicBool>,
@@ -4042,6 +4071,27 @@ impl ToolHost for RemoteHost {
     fn supports_custom_messages(&self) -> bool {
         self.has_custom_messages
     }
+    fn supports_user_messages(&self) -> bool {
+        self.has_user_messages
+    }
+    async fn send_user_message(
+        &self,
+        message: pi_rs_core::ExtensionUserMessage,
+    ) -> ExtensionResult<()> {
+        if !self.has_user_messages {
+            return Err("user message delivery is unavailable".into());
+        }
+        let io = self.io.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut io = io
+                .lock()
+                .map_err(|_| "native extension connection lock failed")?;
+            duplex_write_line(&mut io.1, &DuplexFrame::SendUserMessage { message })?;
+            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
     async fn send_message(
         &self,
         message: pi_rs_core::CustomMessage,
@@ -4192,6 +4242,7 @@ fn serve_duplex(extension: Arc<dyn Extension>) -> Result<()> {
         has_ui: request.has_ui,
         has_progress: request.has_progress,
         has_custom_messages: request.has_custom_messages,
+        has_user_messages: request.has_user_messages,
         has_custom_entries: request.has_custom_entries,
         has_custom_entry_read: request.has_custom_entry_read,
         entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -4644,6 +4695,12 @@ async fn dispatch_inner(
             commands: extension
                 .command_names()
                 .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            active_input_commands: extension
+                .command_names()
+                .into_iter()
+                .filter(|name| extension.command_accepts_active_input(name))
                 .map(str::to_owned)
                 .collect(),
             tool_renderer_overrides: extension
@@ -5487,6 +5544,10 @@ fn encode<T: Serialize>(value: ExtensionResult<T>) -> ExtensionResult<Value> {
 #[cfg(all(test, unix))]
 #[path = "process/dynamic_tool_tests.rs"]
 mod dynamic_tool_tests;
+
+#[cfg(all(test, unix))]
+#[path = "process_user_input_tests.rs"]
+mod user_input_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7662,6 +7723,7 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -10039,6 +10101,7 @@ else:
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -10088,6 +10151,7 @@ else:
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: true,
             has_custom_entry_read: true,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
