@@ -5401,22 +5401,21 @@ render_call_id: None,
     fn take_ready_edit_previews<'a>(
         entries: &mut [Entry],
         lines: impl IntoIterator<Item = &'a Line>,
-        modal: bool,
+        covered: bool,
     ) -> BTreeSet<uuid::Uuid> {
         let presented: BTreeSet<_> = lines
             .into_iter()
             .filter_map(|line| line.edit_preview_frame)
             .collect();
         let mut ready = BTreeSet::new();
-        // A modal may stay open indefinitely. Any preview it covers can settle
-        // while still leaving its rows available for the next transcript frame.
-        if modal || !presented.is_empty() {
+        // A picker, dialog or search may keep the preview out of view indefinitely.
+        if covered || !presented.is_empty() {
             for entry in entries {
                 if let Entry::Tool { parts, .. } = entry {
                     for part in parts {
                         if let ToolPart::EditPreview { awaiting_frame, .. } = part
                             && let Some(operation) = *awaiting_frame
-                            && (modal || presented.contains(&operation))
+                            && (covered || presented.contains(&operation))
                         {
                             *awaiting_frame = None;
                             ready.insert(operation);
@@ -5509,22 +5508,30 @@ render_call_id: None,
         let dialog = self.dialog().is_some();
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
+        let previewing = !modal && !searching && self.lines.iter().any(|entry| {
+            matches!(entry, Entry::Tool { finished: false, parts, .. }
+                if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
+                    is_error: false, omitted: false, awaiting_frame: Some(_), ..
+                })))
+        });
         let min_body = if searching {
             Search::OVERLAY_HEIGHT
         } else if modal {
             3
+        } else if previewing {
+            2
         } else {
             1
         };
         let chrome_space = height.saturating_sub(prompt_height + 2 + min_body);
         let footer_limit = chrome_space.saturating_sub(usize::from(!modal));
         let mut footer = self.footer_lines(args, theme, width, footer_limit, true);
-        if modal || searching {
+        if modal || searching || previewing {
             footer.truncate(footer_limit);
         }
         let header_limit = chrome_space.saturating_sub(footer.len());
         let mut header = self.header_lines(args, theme, width, header_limit, true);
-        if modal || searching {
+        if modal || searching || previewing {
             header.truncate(header_limit);
         }
         let header_rows = header.len();
@@ -5554,8 +5561,11 @@ render_call_id: None,
             above.truncate(widget_space - below.len());
             (above, below)
         };
-        let output = self.transcript_options(args, false);
         let body_height = available.saturating_sub(above.len() + below.len());
+        let output = TranscriptOptions {
+            edit_preview_height: previewing.then_some(body_height),
+            ..self.transcript_options(args, false)
+        };
         if let Some(picker) = picker {
             picker.limit_mouse_height(body_height);
         }
@@ -5809,7 +5819,7 @@ render_call_id: None,
         Ok(Self::take_ready_edit_previews(
             &mut self.lines,
             &lines[start..end],
-            modal,
+            modal || searching,
         ))
     }
     fn finish_regular(&mut self) -> Result<()> {
@@ -5881,6 +5891,7 @@ render_call_id: None,
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
             expand_key: self.expand_key,
+            edit_preview_height: None,
             mermaid: match (args.settings.mermaid_mode(), streaming) {
                 ("off", _) | ("final", true) => Mermaid::Off,
                 (_, true) => Mermaid::Streaming,

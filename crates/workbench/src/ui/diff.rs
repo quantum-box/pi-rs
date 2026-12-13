@@ -114,10 +114,72 @@ pub fn render(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
         .unwrap_or(1)
         .to_string()
         .len();
-    render_rows(&rows, digits, theme, width, wrap)
+    render_rows(&rows, digits, theme, width, wrap, |_, _| {})
 }
 
 pub fn render_numbered(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
+    render_rows(&numbered_rows(text), 1, theme, width, wrap_words, |_, _| {})
+}
+
+pub(super) fn render_numbered_preview(
+    text: &str,
+    theme: &Theme,
+    width: usize,
+    height: usize,
+) -> Vec<Line> {
+    let rows = numbered_rows(text);
+    let (mut removed, mut added) = (None, None);
+    let lines = render_rows(&rows, 1, theme, width, wrap_words, |kind, start| {
+        match kind {
+            Kind::Removed => removed.get_or_insert(start),
+            Kind::Added => added.get_or_insert(start),
+            _ => return,
+        };
+    });
+    if lines.len() <= height {
+        return lines;
+    }
+    // Keep room for the heading when the preview needs an excerpt.
+    let height = height.saturating_sub(2).max(3).min(height);
+    if height == 0 {
+        return Vec::new();
+    }
+    let mut changes = [removed, added];
+    changes.sort_unstable();
+    let mut changes = changes.into_iter().flatten();
+    let first = changes.next().unwrap_or(0);
+    let second = changes.next();
+    let show_gap = height > 1 + usize::from(second.is_some());
+    let count = height - usize::from(show_gap);
+    let gap = || Line::themed("...", theme, "toolDiffContext");
+    if let Some(second) = second.filter(|&second| second - first >= count)
+        && count >= 2
+    {
+        // These changes cannot share a contiguous window. Sample both sides in order.
+        let tail = (count / 2).min(lines.len() - second);
+        let mut excerpt = Vec::with_capacity(height);
+        excerpt.extend_from_slice(&lines[first..first + count - tail]);
+        if show_gap {
+            excerpt.push(gap());
+        }
+        excerpt.extend_from_slice(&lines[second..second + tail]);
+        return excerpt;
+    }
+
+    let start = first.min(lines.len() - count);
+    let end = start + count;
+    let mut excerpt = lines[start..end].to_vec();
+    if show_gap {
+        if end < lines.len() {
+            excerpt.push(gap());
+        } else {
+            excerpt.insert(0, gap());
+        }
+    }
+    excerpt
+}
+
+fn numbered_rows(text: &str) -> Vec<Row> {
     // Pi parses the display gutter on each line independently, including empty
     // line numbers. Preserve that gutter instead of normalizing its padding.
     // JavaScript's \s includes the BOM and excludes U+0085; its dot also
@@ -130,8 +192,7 @@ pub fn render_numbered(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
             r"([^\r\n\x{2028}\x{2029}]*)$"
         )).unwrap()
     });
-    let rows: Vec<_> = text
-        .split('\n')
+    text.split('\n')
         .map(|line| {
             if let Some(captures) = DIFF_LINE.captures(line) {
                 let marker = &captures[1];
@@ -155,8 +216,7 @@ pub fn render_numbered(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
                 text: line.into(),
             }
         })
-        .collect();
-    render_rows(&rows, 1, theme, width, wrap_words)
+        .collect()
 }
 
 fn render_rows(
@@ -165,12 +225,14 @@ fn render_rows(
     theme: &Theme,
     width: usize,
     wrap_row: fn(&[Span], usize) -> Vec<Line>,
+    mut on_row: impl FnMut(Kind, usize),
 ) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut index = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
     while index < rows.len() {
         let row = &rows[index];
+        on_row(row.kind, lines.len());
         let paired = std::time::Instant::now() < deadline
             && row.kind == Kind::Removed
             && rows
@@ -215,6 +277,7 @@ fn render_rows(
                 }
             }
             lines.extend(wrap_row(&removed_spans, width));
+            on_row(added.kind, lines.len());
             lines.extend(wrap_row(&added_spans, width));
             index += 2;
         } else {
@@ -235,6 +298,20 @@ fn render_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbered_edit_preview_keeps_both_change_markers_when_a_line_wraps() {
+        let theme = Theme::system();
+        let preview = "-1 removed-content-that-wraps\n+1 added-content-that-wraps";
+        let rows = render_numbered_preview(preview, &theme, 12, 2);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].spans[0].text.starts_with("-1"));
+        assert!(rows[1].spans[0].text.starts_with("+1"));
+
+        let preview = " 1 context-that-wraps\n+2 added-content-that-wraps";
+        let rows = render_numbered_preview(preview, &theme, 12, 2);
+        assert!(rows[0].spans[0].text.starts_with("+2"));
+    }
+
     #[test]
     fn numbered_diff_wraps_words_and_keeps_highlighting_across_rows() {
         let theme = Theme::system();

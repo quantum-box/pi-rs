@@ -522,6 +522,7 @@ pub struct TranscriptOptions<'a> {
     pub hyperlinks: bool,
     pub hidden_thinking_label: Option<&'a str>,
     pub expand_key: Option<crossterm::event::KeyEvent>,
+    pub edit_preview_height: Option<usize>,
 }
 
 impl Entry {
@@ -1030,6 +1031,8 @@ impl Entry {
                         lines.extend(wrap(&[Span::themed(text, theme, "warning")], inner));
                     } else if is_error {
                         lines.extend(wrap(&[Span::themed(text, theme, "error")], inner));
+                    } else if let Some(height) = awaiting_frame.and(options.edit_preview_height) {
+                        lines.extend(super::diff::render_numbered_preview(text, theme, inner, height));
                     } else {
                         lines.extend(super::diff::render_numbered(text, theme, inner));
                     }

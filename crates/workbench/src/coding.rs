@@ -1930,14 +1930,12 @@ pub fn preview_local_edit(
         }
         let mut file = options.open(path).map_err(access_error)?;
         validate_text_file(file.metadata()?, true)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let original =
-            String::from_utf8(bytes).map_err(|error| Error::Config(error.to_string()))?;
+        let mut original = String::new();
+        file.read_to_string(&mut original)?;
         let (edited, _) = crate::text_edit::apply(&original, &args)?;
         let (original, edited) = crate::text_edit::normalized_diff_inputs(&original, &edited);
         let diff = crate::text_edit::EditDiff::new(&original, &edited);
-        Ok(Some(bounded(diff.numbered_diff())))
+        Ok(Some(bounded_edit_preview(diff.numbered_diff())))
     };
     match preview() {
         Ok(Some(diff)) => Some(Ok(diff)),
@@ -4678,19 +4676,57 @@ fn edit_error_text(error: Error) -> String {
     }
 }
 
+const OUTPUT_TRUNCATED: &str = "\n[Output truncated at 50 KiB]";
+
+fn output_prefix(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..text[..end].rfind('\n').unwrap_or(end)]
+}
+
 fn bounded(mut output: String) -> String {
     if output.len() > MAX_OUTPUT_BYTES {
-        let mut end = MAX_OUTPUT_BYTES;
-        while !output.is_char_boundary(end) {
-            end -= 1;
-        }
-        if let Some(newline) = output[..end].rfind('\n') {
-            end = newline;
-        }
-        output.truncate(end);
-        output.push_str("\n[Output truncated at 50 KiB]");
+        output.truncate(output_prefix(&output, MAX_OUTPUT_BYTES).len());
+        output.push_str(OUTPUT_TRUNCATED);
     }
     output
+}
+
+fn bounded_edit_preview(diff: String) -> String {
+    if diff.len() <= MAX_OUTPUT_BYTES {
+        return diff;
+    }
+    let change_start = |marker, prefixed| {
+        if diff.starts_with(marker) {
+            Some(0)
+        } else {
+            diff.find(prefixed).map(|offset| offset + 1)
+        }
+    };
+    let mut starts = [change_start('-', "\n-"), change_start('+', "\n+")];
+    starts.sort_unstable();
+    let cutoff = output_prefix(&diff, MAX_OUTPUT_BYTES).len();
+    match starts {
+        [Some(first), Some(second)] if second >= cutoff => {
+            // Keep the first row of each kind even if one side alone fills the output budget.
+            let gap = "\n ...\n";
+            let budget = (MAX_OUTPUT_BYTES - gap.len()) / 2;
+            let head = output_prefix(diff[first..second].trim_end_matches('\n'), budget);
+            let tail = output_prefix(&diff[second..], MAX_OUTPUT_BYTES - gap.len() - head.len());
+            format!("{head}{gap}{tail}{OUTPUT_TRUNCATED}")
+        }
+        [None, Some(first)] if first >= cutoff => {
+            let gap = " ...\n";
+            let tail = output_prefix(&diff[first..], MAX_OUTPUT_BYTES - gap.len());
+            format!("{gap}{tail}{OUTPUT_TRUNCATED}")
+        }
+        _ => bounded(diff),
+    }
 }
 
 fn operation_timeout(
@@ -7741,6 +7777,26 @@ mod tests {
         let args = json!({"path":"sample.txt","oldText":"one","newText":"two"});
         assert!(preview_local_edit(root.path(), &args).unwrap().is_ok());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn large_edit_preview_payload_keeps_first_removed_and_added_rows() {
+        // Even one changed line can fill the byte budget before the other side starts.
+        for (first, second) in [('-', '+'), ('+', '-')] {
+            let long = "猫".repeat(MAX_OUTPUT_BYTES / 2);
+            let diff = format!("{first}1 {long}\n{second}1 short side");
+            let preview = bounded_edit_preview(diff);
+            assert!(preview.starts_with(&format!("{first}1 猫")));
+            assert!(preview.contains(&format!("\n{second}1 short side")));
+            assert!(preview.ends_with(OUTPUT_TRUNCATED));
+            assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
+        }
+
+        let diff = format!(" 1 {}\n+2 added", "context".repeat(MAX_OUTPUT_BYTES));
+        let preview = bounded_edit_preview(diff);
+        assert!(preview.contains("\n+2 added"));
+        assert!(preview.ends_with(OUTPUT_TRUNCATED));
+        assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
     }
 
     #[test]

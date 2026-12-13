@@ -11838,6 +11838,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
+        oversized_edit_preview_shows_both_sides_in_short_fullscreen,
+        edit_previews_settle_without_moving_fullscreen_search,
+        invalid_utf8_edit_preview_error_is_shown_once,
         regular_edit_preview_reaches_scrollback_under_settings,
         edits_finish_under_the_fullscreen_model_picker,
         edit_preview_heading_follows_the_authorized_path,
@@ -12273,6 +12276,190 @@ fn assert_batched_edit_previews_in_short_terminal(mode: &str) {
     );
     assert_eq!(previews.get(), expected_diffs.len());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    server.join().unwrap();
+}
+
+fn oversized_edit_preview_shows_both_sides_in_short_fullscreen() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let original: String = (1..=16).map(|i| format!("original-{i:02}\n")).collect();
+    let updated: String = (1..=16).map(|i| format!("updated-{i:02}\n")).collect();
+    std::fs::write(&path, &original).unwrap();
+    let extension = edit_preview_extension(root.path());
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":original,"newText":updated})],
+        1,
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command
+        .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the sixteen lines\r").unwrap();
+    output_until(&mut master, |text| {
+        let live = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("- 1 original-01")
+                && plain.contains("+ 1 updated-01")
+                && plain.contains("...")
+                && !plain.contains("Fixture edit committed")
+        });
+        let settled = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(plain.contains("Fixture edit committed"), "{plain}");
+            assert!(
+                !plain.contains("terminal did not display it before the deadline"),
+                "{plain}"
+            );
+            true
+        });
+        live && settled
+    });
+    assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+    server.join().unwrap();
+}
+
+fn edit_previews_settle_without_moving_fullscreen_search() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, "old\n").unwrap();
+    let session_path = root.path().join("session.jsonl");
+    let mut session = pi_rs::Session::open(&session_path).unwrap();
+    session
+        .append_user_with_images(
+            "edit search anchor\nneighboring history".into(),
+            vec![],
+            None,
+        )
+        .unwrap();
+    for i in 0..40 {
+        session
+            .append_user_with_images(format!("historical row {i}"), vec![], None)
+            .unwrap();
+    }
+    drop(session);
+
+    let extension = edit_preview_extension(root.path());
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![
+            json!({"path":"sample.txt","oldText":"old","newText":"middle"}),
+            json!({"path":"sample.txt","oldText":"middle","newText":"new"}),
+        ],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command
+        .args(["--tui-mode", "fullscreen", "--session"])
+        .arg(session_path)
+        .arg("--extension")
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| {
+        text.contains("Ctrl+O") && text.contains("historical row 39")
+    });
+    master.write_all(b"edit the sample\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+    let search_remains_at_anchor = |frame: &str| {
+        let plain = completion_terminal_text(frame);
+        plain.contains(" 1/1 ")
+            && plain.contains("neighboring history")
+            && !plain.contains("historical row 39")
+    };
+    master.write_all(b"\x1b[102;6uedit search anchor").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, search_remains_at_anchor)
+    });
+    release.send(()).unwrap();
+    output_until(&mut master, |text| {
+        server.is_finished()
+            && completed_frame(text, search_remains_at_anchor)
+            && std::fs::read_to_string(&target).is_ok_and(|text| text == "new\n")
+    });
+
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("neighboring history") && !plain.contains(" 1/1 ")
+        })
+    });
+    master.write_all(b"\x1b[1;5F").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert_eq!(
+                plain.matches("Fixture edit committed").count(),
+                2,
+                "{plain}"
+            );
+            assert!(
+                !plain.contains("terminal did not display it before the deadline"),
+                "{plain}"
+            );
+            true
+        })
+    });
+    server.join().unwrap();
+}
+
+fn invalid_utf8_edit_preview_error_is_shown_once() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("sample.txt");
+    let original = b"old\xff\n";
+    std::fs::write(&target, original).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "regular", "--no-session"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the sample\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(
+                plain.contains("stream did not contain valid UTF-8"),
+                "{plain}"
+            );
+            assert_eq!(
+                plain.to_ascii_lowercase().matches("utf-8").count(),
+                1,
+                "{plain}"
+            );
+            true
+        })
+    });
+    assert_eq!(std::fs::read(target).unwrap().as_slice(), original);
     server.join().unwrap();
 }
 

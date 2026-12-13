@@ -3770,15 +3770,18 @@ as execution. A readable, read-only file can therefore show a diff before execut
 reports the permissions error. Fully formed calls with match errors show the
 diagnostic in the call panel.
 
-The full bounded diff appears with either `expandTools` setting in regular and
+The bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
 A standalone edit waits for the frontend to flush preview rows to the visible
 transcript or to regular terminal scrollback. Regular mode flushes a fresh
 preview even if its rows match rows already in scrollback. During normal
 fullscreen transcript display, the frame shifts to an awaiting preview if
-later planned calls would otherwise push it out of view. The user's scroll
-position is preserved. If a picker or dialog covers the panel, the frontend
-releases the wait after drawing the modal. Fresh scrollback rows can still show
+later planned calls would otherwise push it out of view. If the diff exceeds
+the viewport, the live frame shows a numbered excerpt including both additions
+and deletions when present. The 50 KiB preview limit also retains both kinds of
+changes when present. The user's scroll position is preserved. A picker,
+dialog, or active fullscreen transcript search lets a covered edit proceed
+after the frontend draws the current view. Fresh scrollback rows can still show
 the preview in regular mode. If the frontend does not respond within two seconds,
 the worker reports the preview as omitted and proceeds. Cancellation during the
 wait prevents dispatch.
@@ -3787,9 +3790,9 @@ drawing do not consume the parent script's deadline. Upstream Pi shows nested
 calls in their parent's row. Successful edits supply the definitive diff.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
-or a result-only renderer. Editing a directory uses the same diagnostic
-before and after dispatch, so the standard rows show it once. A rendered final
-result replaces the preview diagnostic. The standard rows keep the diagnostic
+or a result-only renderer. Directory edits and invalid UTF-8 use the same
+diagnostic before and after dispatch, so the standard rows show it once.
+A rendered final result replaces the preview diagnostic. The standard rows keep the diagnostic
 with a shell-only override. Inactive or replaced tools, tools excluded from the current turn
 (including read-only plan mode), RPC, JSON and print modes, and resumed history
 do not compute live previews. Preview computation runs in a separate child process with a five-second
