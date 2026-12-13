@@ -3728,10 +3728,11 @@ fn delayed_worker_cancel_does_not_cancel_next_operation() {
         .create_new(true)
         .open(dir.path().join("phase"))
         .unwrap();
-    // Match the worker's shared operation, ID counter, and model run words.
-    let phase_len = 3 * std::mem::size_of::<u64>();
+    // Match RpcPhase's operation, ID counter, model run and catalog-ready words.
+    // The worker appends its command names after this fixed prefix.
+    let phase_len = 4 * std::mem::size_of::<u64>();
     phase_file.set_len(phase_len as u64).unwrap();
-    // The file stays open and is not resized while both processes map it.
+    // The mapped prefix stays allocated while the worker appends to the file.
     let phase = unsafe {
         memmap2::MmapOptions::new()
             .len(phase_len)
@@ -3823,6 +3824,7 @@ fn delayed_worker_cancel_does_not_cancel_next_operation() {
         events,
     };
     while rpc.next()["type"] != "backend_ready" {}
+    assert!(phase_file.metadata().unwrap().len() > phase_len as u64);
     state.store((1 << 2) | 1, Ordering::SeqCst);
     rpc.send(json!({"type":"prompt","content":"first","rpc":true,"id":"first"}));
     loop {
