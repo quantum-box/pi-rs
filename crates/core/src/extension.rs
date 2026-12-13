@@ -2410,6 +2410,15 @@ pub trait RegistryRefresher: Send + Sync {
     async fn refresh_for_dispatch(&self, current: &Registry) -> Result<Option<RegistryUpdate>> {
         self.refresh(current).await
     }
+
+    /// Wait for discovery when a tool the model was offered needs the catalog.
+    async fn refresh_for_calls(
+        &self,
+        current: &Registry,
+        _calls: &[&str],
+    ) -> Result<Option<RegistryUpdate>> {
+        self.refresh_for_dispatch(current).await
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3596,9 +3605,12 @@ impl Registry {
         }
     }
 
-    pub(crate) async fn refreshed_for_dispatch(&self) -> Result<Option<RegistryUpdate>> {
+    pub(crate) async fn refreshed_for_dispatch(
+        &self,
+        calls: &[&str],
+    ) -> Result<Option<RegistryUpdate>> {
         match &self.refresher {
-            Some(refresher) => refresher.refresh_for_dispatch(self).await,
+            Some(refresher) => refresher.refresh_for_calls(self, calls).await,
             None => Ok(None),
         }
     }

@@ -1737,6 +1737,19 @@ stdio and streamable HTTP. It exposes namespaced server tools and resource
 listing/reading. Configuration can reference environment variables or bounded
 credential commands. Server processes are isolated into process groups/jobs,
 and the CLI closes connections after each run.
+For agent runs, servers with only Codemode and hidden exposure start discovery
+in the background. The first model request can use Codemode while those
+namespaces are connecting. A direct per-tool override keeps a mixed server
+in foreground discovery. Native also retains foreground discovery for
+deferred exposure, servers required by a native extension, explicit CLI MCP
+diagnostics, and Radius share preparation.
+Model prompts and the MCP manager show connecting and failed background
+attempts. Later requests pick up tools and summaries from completed discovery.
+Native waits for the outstanding catalog before invoking Codemode or
+`tool_search` from a model reply. Upstream can also wait for individual
+namespaces within a Codemode script. Disable, reconnect, reload, and shutdown
+discard superseded attempts. A background OAuth challenge is available in
+the manager and in the worker's next sign-in check.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the

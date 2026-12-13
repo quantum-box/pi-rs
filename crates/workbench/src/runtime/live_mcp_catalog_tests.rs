@@ -137,6 +137,8 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
             declarations: Default::default(),
             installed_ids: Default::default(),
         }),
+        startups: Default::default(),
+        allow_background: true,
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),
     };
@@ -214,6 +216,94 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement() {
+    struct Owner;
+    impl pi_rs::Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+    }
+    use pi_rs::RegistryRefresher as _;
+
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pending_url = format!("http://{}/pending", stalled.local_addr().unwrap());
+    let (initialized, initializing) = tokio::sync::oneshot::channel();
+    let stalled_peer = tokio::spawn(async move {
+        let (mut socket, _) = stalled.accept().await.unwrap();
+        assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+        initialized.send(()).unwrap();
+        // Keep initialize pending until the registration is withdrawn.
+        std::future::pending::<()>().await;
+        drop(socket);
+    });
+
+    let ready = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready_url = format!("http://{}/replacement", ready.local_addr().unwrap());
+    let ready_peer = serve_mcp_fixture(ready, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let register = |registry: &mut Registry, url: String, exposure: &str| {
+        registry
+            .register_mcp_server(
+                "fixture-owner",
+                pi_rs::McpServerDeclaration {
+                    name: "sample".into(),
+                    config: json!({"url":url,"oauth":false,"exposure":exposure}),
+                },
+            )
+            .unwrap();
+    };
+
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(Arc::new(Owner)).unwrap();
+        register(&mut registry, pending_url, "codemode");
+        let mut registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert!(!registry.has_tool("mcp__sample__pending"));
+        initializing.await.unwrap();
+        assert_eq!(
+            catalog.startup_rows(),
+            [("sample".to_owned(), "connecting")]
+        );
+
+        register(&mut registry, ready_url, "direct");
+        assert!(
+            catalog
+                .refresh_for_dispatch(&registry)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(catalog.startup_rows().is_empty());
+
+        let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert!(!updated.has_tool("mcp__sample__pending"));
+        assert!(updated.has_tool("mcp__sample__replacement"));
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
+    stalled_peer.abort();
+    ready_peer.abort();
     result.unwrap();
 }
 
@@ -335,6 +425,8 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
                 servers: vec![server],
                 declarations: Default::default(),
             }),
+            startups: Default::default(),
+            allow_background: true,
             refresh: tokio::sync::Mutex::new(()),
             closing: Default::default(),
         });
@@ -362,7 +454,8 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
         for options in [None, Some("codemode,tool_search")] {
             let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
             args.tools = options.map(str::to_owned);
-            let (_, documents, _) = tool_discovery(&args, &Registry::default(), &servers).unwrap();
+            let (_, documents, _) =
+                tool_discovery(&args, &Registry::default(), &servers, &[]).unwrap();
             assert!(
                 documents
                     .iter()
@@ -439,7 +532,7 @@ async fn mcp_demotion_auto_activates_only_a_tool_that_reaches_mcp() {
     let selected = |registry: &Registry, tools: Option<&str>| {
         let mut args = args.clone();
         args.tools = tools.map(str::to_owned);
-        let (selection, _, _) = tool_discovery(&args, registry, &servers).unwrap();
+        let (selection, _, _) = tool_discovery(&args, registry, &servers, &[]).unwrap();
         selection.includes("codemode")
     };
 

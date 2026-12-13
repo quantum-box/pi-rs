@@ -233,7 +233,8 @@ impl Runtime {
             }
         }
         let servers = self.catalog.servers();
-        let (selection, _, hidden) = tool_discovery(args, &self.registry, &servers)?;
+        let startup = self.catalog.startup_rows();
+        let (selection, _, hidden) = tool_discovery(args, &self.registry, &servers, &startup)?;
         self.system_prompt = select_tools(
             &mut self.registry,
             &selection,
@@ -241,6 +242,7 @@ impl Runtime {
             &resources,
             args,
             &servers,
+            &startup,
         )?;
         *self.catalog.resources.lock().expect("resource catalog") = resources.clone();
         self.resources = resources;
@@ -416,7 +418,32 @@ impl Runtime {
         }
     }
 
-    pub fn mcp_status(&self, args: &Cli) -> Result<()> {
+    async fn sync_mcp_startups(&mut self) -> Result<()> {
+        if let Some(update) = self.catalog.publish_startups(&self.registry).await? {
+            self.registry = update.registry;
+            if let Some(prompt) = update.system_prompt {
+                self.system_prompt = prompt;
+            }
+        }
+        let startups = self.catalog.startups.lock().expect("MCP startups");
+        for pending in startups.failed.values().flatten() {
+            if self
+                .mcp_auth_required
+                .get(&pending.name)
+                .is_none_or(|known| known.config != pending.config)
+            {
+                if !self.mcp_sign_in.contains(&pending.name) {
+                    self.mcp_sign_in.push_back(pending.name.clone());
+                }
+                self.mcp_auth_required
+                    .insert(pending.name.clone(), pending.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn mcp_status(&mut self, args: &Cli) -> Result<()> {
+        self.sync_mcp_startups().await?;
         let servers = self.catalog.current_servers(&self.registry);
         for (name, value) in
             mcp_config::registered_configurations(args, &self.registry.registered_mcp_servers())?
@@ -426,9 +453,17 @@ impl Runtime {
                     json!({"type":"mcp_server","name":name,"status":"connected","tools":server.tool_count(),"description":server.description}),
                 );
             } else {
-                output(
-                    json!({"type":"mcp_server","name":name,"status":if value["enabled"] == false { "disabled" } else { "disconnected" }}),
-                );
+                let status = if value["enabled"] == false {
+                    "disabled"
+                } else {
+                    self.catalog
+                        .startups
+                        .lock()
+                        .expect("MCP startups")
+                        .status(&name)
+                        .unwrap_or("disconnected")
+                };
+                output(json!({"type":"mcp_server","name":name,"status":status}));
             }
         }
         Ok(())
@@ -441,6 +476,7 @@ impl Runtime {
     ) -> Result<()> {
         let mut status: Option<(String, &str)> = None;
         loop {
+            self.sync_mcp_startups().await?;
             let servers = self.catalog.current_servers(&self.registry);
             let mut inspection = self.mcp_inspection.clone();
             let declared = mcp_config::registered_inspection(
@@ -450,6 +486,14 @@ impl Runtime {
             )?;
             inspection.retain(|entry| !entry.is_extension());
             inspection.extend(declared);
+            {
+                let startups = self.catalog.startups.lock().expect("MCP startups");
+                for entry in &mut inspection {
+                    if let Some(status) = startups.status(&entry.name) {
+                        entry.show_startup_status(status);
+                    }
+                }
+            }
             let selected = status
                 .as_ref()
                 .map(|(name, message)| (name.as_str(), *message));
@@ -520,6 +564,9 @@ impl Runtime {
             let disconnect = self.prepare_mcp_disconnect(&catalog, &request.name)?;
             let updated = mcp_config::edit_manager_config(args, request, cancel).await?;
             request.config = updated.config.clone().expect("validated MCP configuration");
+            catalog.stop_startup(&request.name);
+            self.mcp_sign_in.retain(|name| name != &request.name);
+            self.mcp_auth_required.remove(&request.name);
             self.update_mcp_inspection(updated);
             if let Some(disconnect) = disconnect {
                 self.apply_mcp_disconnect(&catalog, disconnect);
@@ -552,6 +599,17 @@ impl Runtime {
             None
         };
         let updated = mcp_config::edit_manager_config(args, request, cancel).await?;
+        {
+            let mut startups = catalog.startups.lock().expect("MCP startups");
+            if let Some(attempt) = startups.pending.get_mut(&request.name) {
+                attempt.set_exposure(exposure);
+            }
+            if let Some(Some(pending)) = startups.failed.get_mut(&request.name)
+                && let Some(config) = &updated.config
+            {
+                pending.config = config.clone();
+            }
+        }
         if let Some((registry, system_prompt)) = staged {
             self.registry = registry;
             self.system_prompt = system_prompt;
@@ -627,6 +685,7 @@ impl Runtime {
         if cancel.is_cancelled() {
             return Err(pi_rs::Error::Cancelled);
         }
+        catalog.stop_startup(name);
         let index = self
             .prepare_mcp_disconnect(&catalog, name)?
             .map(|disconnect| {
@@ -795,6 +854,7 @@ impl Runtime {
         ui: &dyn ExtensionUi,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.sync_mcp_startups().await?;
         while let Some(name) = self.mcp_sign_in.front().cloned() {
             let Some(pending) = self.mcp_auth_required.get(&name).cloned() else {
                 self.mcp_sign_in.pop_front();
@@ -1197,8 +1257,69 @@ struct LiveMcpCatalog {
     resources: std::sync::Mutex<resources::Resources>,
     configured_namespaces: std::collections::BTreeSet<String>,
     state: std::sync::Mutex<McpCatalogState>,
+    startups: std::sync::Mutex<McpStartups>,
+    allow_background: bool,
     refresh: tokio::sync::Mutex<()>,
     closing: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct McpStartups {
+    pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
+    failed: std::collections::BTreeMap<String, Option<mcp_config::PendingSignIn>>,
+}
+
+impl McpStartups {
+    fn status(&self, name: &str) -> Option<&'static str> {
+        if self.pending.contains_key(name) {
+            Some("connecting")
+        } else {
+            self.failed.get(name).map(|sign_in| {
+                if sign_in.is_some() {
+                    "needs sign-in"
+                } else {
+                    "failed"
+                }
+            })
+        }
+    }
+
+    fn rows(&self) -> Vec<(String, &'static str)> {
+        self.pending
+            .keys()
+            .chain(self.failed.keys())
+            .map(|name| (name.clone(), self.status(name).expect("MCP startup status")))
+            .collect()
+    }
+
+    fn take_ready(&mut self) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
+        let ready = self
+            .pending
+            .iter()
+            .filter_map(|(name, attempt)| attempt.result().map(|result| (name.clone(), result)))
+            .collect::<Vec<_>>();
+        let mut connected = Vec::new();
+        for (name, result) in ready {
+            let attempt = self.pending.remove(&name).expect("MCP startup attempt");
+            match result {
+                Ok(server) => connected.push(server),
+                Err(error) => {
+                    let sign_in = match error.as_ref() {
+                        pi_rs::Error::AuthorizationRequired { challenge, .. } => {
+                            Some(mcp_config::PendingSignIn {
+                                name: name.clone(),
+                                config: attempt.config.clone(),
+                                challenge: challenge.clone(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    self.failed.insert(name, sign_in);
+                }
+            }
+        }
+        connected
+    }
 }
 
 struct McpDisconnect {
@@ -1229,6 +1350,13 @@ struct PendingMcpConnections<'a> {
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
 }
 
+impl PendingMcpConnections<'_> {
+    fn retain_unadopted(&mut self, servers: &[Arc<pi_rs_workbench::mcp::McpExtension>]) {
+        self.servers
+            .retain(|pending| !servers.iter().any(|adopted| Arc::ptr_eq(pending, adopted)));
+    }
+}
+
 impl Drop for PendingMcpConnections<'_> {
     fn drop(&mut self) {
         for server in self.servers.drain(..) {
@@ -1243,7 +1371,9 @@ impl LiveMcpCatalog {
         registry: &mut Registry,
         servers: &[Arc<pi_rs_workbench::mcp::McpExtension>],
     ) -> Result<String> {
-        let (selection, documents, hidden) = tool_discovery(&self.args, registry, servers)?;
+        let startup = self.startup_rows();
+        let (selection, documents, hidden) =
+            tool_discovery(&self.args, registry, servers, &startup)?;
         if self.builtin_tool_search {
             registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
                 documents,
@@ -1251,8 +1381,71 @@ impl LiveMcpCatalog {
         }
         let resources = self.resources.lock().expect("resource catalog");
         select_tools(
-            registry, &selection, &hidden, &resources, &self.args, servers,
+            registry, &selection, &hidden, &resources, &self.args, servers, &startup,
         )
+    }
+
+    fn startup_rows(&self) -> Vec<(String, &'static str)> {
+        self.startups.lock().expect("MCP startups").rows()
+    }
+
+    fn stop_startup(&self, name: &str) {
+        let mut startups = self.startups.lock().expect("MCP startups");
+        startups.failed.remove(name);
+        if let Some(mut attempt) = startups.pending.remove(name) {
+            let task = attempt.abort();
+            let mut closing = self.closing.lock().expect("MCP shutdown tasks");
+            closing.retain(|task| !task.is_finished());
+            closing.push(tokio::spawn(async move {
+                let _ = task.await;
+                if let Some(Ok(server)) = attempt.result() {
+                    server.close().await;
+                }
+            }));
+        }
+    }
+
+    async fn wait_for_startups(&self, all: bool) {
+        let ready = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .pending
+            .values()
+            .filter(|attempt| all || attempt.config.exposure.as_deref() == Some("direct"))
+            .map(mcp_config::BackgroundDiscovery::readiness)
+            .collect::<Vec<_>>();
+        futures_util::future::join_all(ready).await;
+    }
+
+    fn take_ready_startups(&self) -> PendingMcpConnections<'_> {
+        PendingMcpConnections {
+            catalog: self,
+            servers: self.startups.lock().expect("MCP startups").take_ready(),
+        }
+    }
+
+    async fn publish_startups(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
+        let _refresh = self.refresh.lock().await;
+        let previous = self.snapshot();
+        self.retire_changed_servers(&previous, &self.declared_configs(current));
+        let mut ready = self.take_ready_startups();
+        if ready.servers.is_empty() {
+            return Ok(None);
+        }
+        let servers = previous
+            .servers
+            .iter()
+            .filter(|server| !server.is_retired())
+            .cloned()
+            .collect();
+        let prepared = self.prepare_refresh(current, &previous, servers, &ready.servers)?;
+        ready.retain_unadopted(&prepared.servers);
+        report_mcp_demotions(&previous.servers, &prepared.servers);
+        let mut state = self.state.lock().expect("MCP catalog");
+        state.servers = prepared.servers;
+        state.installed_ids = prepared.installed_ids;
+        Ok(Some(prepared.update))
     }
 
     fn snapshot(&self) -> McpCatalogState {
@@ -1274,6 +1467,9 @@ impl LiveMcpCatalog {
 
     async fn close(&self) {
         let _refresh = self.refresh.lock().await;
+        for (name, _) in self.startup_rows() {
+            self.stop_startup(&name);
+        }
         for server in self.servers() {
             self.close_in_background(server);
         }
@@ -1319,12 +1515,39 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         &self,
         current: &Registry,
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
+        self.refresh_dispatch(current, false).await
+    }
+
+    async fn refresh_for_calls(
+        &self,
+        current: &Registry,
+        calls: &[&str],
+    ) -> Result<Option<pi_rs::RegistryUpdate>> {
+        let needs_catalog = calls.iter().any(|name| match *name {
+            "codemode" => current.tool_reaches_tools(name),
+            "tool_search" => self.builtin_tool_search,
+            _ => false,
+        });
+        if needs_catalog {
+            self.refresh_dispatch(current, true).await
+        } else {
+            self.refresh_for_dispatch(current).await
+        }
+    }
+}
+
+impl LiveMcpCatalog {
+    async fn refresh_dispatch(
+        &self,
+        current: &Registry,
+        needs_catalog: bool,
+    ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
-        if previous.installed_ids.is_empty() {
-            return Ok(None);
-        }
         self.retire_changed_servers(&previous, &self.declared_configs(current));
+        if needs_catalog {
+            self.wait_for_startups(true).await;
+        }
         let mut refreshed = Vec::with_capacity(previous.servers.len());
         let mut catalog = Vec::with_capacity(previous.servers.len());
         for server in &previous.servers {
@@ -1343,16 +1566,31 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         }
         self.retire_changed_servers(&previous, &self.declared_configs(current));
         refreshed.retain(|server| !server.is_retired());
-        // Refresh only the transports installed in the request snapshot.
-        // A same-name replacement becomes callable on the next model request.
-        let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
+        let mut ready = if needs_catalog {
+            self.take_ready_startups()
+        } else {
+            PendingMcpConnections {
+                catalog: self,
+                servers: Vec::new(),
+            }
+        };
+        if previous.installed_ids.is_empty() && ready.servers.is_empty() {
+            return Ok(None);
+        }
+        // Refresh only transports installed in the request snapshot, plus completed
+        // startups for its discovery tools. Same-name replacements still wait for
+        // the next model request.
+        let refreshed_count = refreshed.len();
+        let prepared = self.prepare_refresh(current, &previous, refreshed, &ready.servers)?;
+        catalog.extend(prepared.servers.iter().skip(refreshed_count).cloned());
+        ready.retain_unadopted(&prepared.servers);
         report_mcp_demotions(&previous.servers, &catalog);
-        self.state.lock().expect("MCP catalog").servers = catalog;
+        let mut state = self.state.lock().expect("MCP catalog");
+        state.servers = catalog;
+        state.installed_ids = prepared.installed_ids;
         Ok(Some(prepared.update))
     }
-}
 
-impl LiveMcpCatalog {
     fn retire_changed_servers(
         &self,
         previous: &McpCatalogState,
@@ -1366,6 +1604,19 @@ impl LiveMcpCatalog {
                 .is_some_and(|old| declarations.get(name) != Some(old))
             {
                 self.close_in_background(server.clone());
+            }
+        }
+        self.retire_changed_startups(&previous.declarations, declarations);
+    }
+
+    fn retire_changed_startups(
+        &self,
+        previous: &std::collections::BTreeMap<String, serde_json::Value>,
+        declarations: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) {
+        for (name, old) in previous {
+            if declarations.get(name) != Some(old) {
+                self.stop_startup(name);
             }
         }
     }
@@ -1386,11 +1637,13 @@ impl LiveMcpCatalog {
             if previous.servers.is_empty()
                 && previous.installed_ids.is_empty()
                 && declarations == previous.declarations
+                && self.startup_rows().is_empty()
                 && (!retry_missing || declarations.is_empty())
             {
                 return Ok(None);
             }
             self.retire_changed_servers(&previous, &declarations);
+            self.wait_for_startups(false).await;
             let mut servers = Vec::with_capacity(previous.servers.len());
             for server in previous
                 .servers
@@ -1405,19 +1658,27 @@ impl LiveMcpCatalog {
                 servers.push(refreshed);
             }
 
+            let connecting = {
+                let startups = self.startups.lock().expect("MCP startups");
+                startups
+                    .pending
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
             let changed = registrations
                 .into_iter()
                 .filter(|entry| {
                     let name = &entry.server.name;
-                    declarations.get(name).is_some_and(|config| {
-                        previous.declarations.get(name) != Some(config)
-                            || previous
-                                .servers
-                                .iter()
-                                .any(|server| server.server_name == *name && server.is_retired())
-                            || (retry_missing
-                                && !servers.iter().any(|server| server.server_name == *name))
-                    })
+                    !connecting.contains(name)
+                        && declarations.get(name).is_some_and(|config| {
+                            previous.declarations.get(name) != Some(config)
+                                || previous.servers.iter().any(|server| {
+                                    server.server_name == *name && server.is_retired()
+                                })
+                                || (retry_missing
+                                    && !servers.iter().any(|server| server.server_name == *name))
+                        })
                 })
                 .collect::<Vec<_>>();
             let added = mcp_config::discover_registered(
@@ -1426,25 +1687,27 @@ impl LiveMcpCatalog {
                 &self.configured_namespaces,
                 false,
                 None,
+                self.allow_background,
             )
-            .await?
-            .connected;
-            let mut pending = PendingMcpConnections {
-                catalog: self,
-                servers: added,
-            };
+            .await?;
+            {
+                let mut startups = self.startups.lock().expect("MCP startups");
+                for (name, attempt) in added.background {
+                    startups.failed.remove(&name);
+                    startups.pending.insert(name, attempt);
+                }
+            }
+            let mut pending = self.take_ready_startups();
+            pending.servers.extend(added.connected);
             let prepared = self.prepare_refresh(current, &previous, servers, &pending.servers)?;
-            if self.declared_configs(current) != declarations {
+            let latest = self.declared_configs(current);
+            if latest != declarations {
+                self.retire_changed_startups(&declarations, &latest);
                 drop(pending);
                 tokio::task::yield_now().await;
                 continue;
             }
-            pending.servers.retain(|server| {
-                !prepared
-                    .servers
-                    .iter()
-                    .any(|adopted| Arc::ptr_eq(server, adopted))
-            });
+            pending.retain_unadopted(&prepared.servers);
             report_mcp_demotions(&previous.servers, &prepared.servers);
             *self.state.lock().expect("MCP catalog") = McpCatalogState {
                 declarations,
@@ -1598,7 +1861,22 @@ async fn configure_after(
     }
     let configured_extensions = load_configured_extensions(args, &local_resources).await?;
     let mcp_enabled = mcp_config::mcp_enabled(args)?;
-    let mut discovered = mcp_config::discover(args, false, interactive_mcp, share_services).await?;
+    let mut discovered = {
+        // Extension composition needs its declared dependencies before session hooks run.
+        let foreground_extensions = configured_extensions
+            .iter()
+            .filter(|extension| !args.disable_extension.iter().any(|id| id == extension.id()))
+            .flat_map(|extension| extension.dependency_ids())
+            .collect();
+        mcp_config::discover(
+            args,
+            false,
+            interactive_mcp,
+            share_services,
+            &foreground_extensions,
+        )
+        .await?
+    };
     let mut mcp_connections = std::mem::take(&mut discovered.connected);
     let result = async {
         let only_code = match args.settings.value()["codemode"]["mode"]
@@ -1758,16 +2036,24 @@ async fn configure_after(
             &discovered.configured_namespaces,
             interactive_mcp,
             share_services,
+            share_services.is_none(),
         )
         .await?;
         let configured_count = mcp_connections.len();
         mcp_connections.extend(extra.connected);
         discovered.sign_in.extend(extra.sign_in);
+        discovered.background.extend(extra.background);
+        let startups = McpStartups {
+            pending: std::mem::take(&mut discovered.background),
+            ..McpStartups::default()
+        };
+        let startup = startups.rows();
 
         for connection in &mcp_connections[configured_count..] {
             registry.register(connection.clone())?;
         }
-        let (selection, documents, hidden) = tool_discovery(args, &registry, &mcp_connections)?;
+        let (selection, documents, hidden) =
+            tool_discovery(args, &registry, &mcp_connections, &startup)?;
         if builtin_tool_search {
             registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
                 documents,
@@ -1780,6 +2066,7 @@ async fn configure_after(
             &local_resources,
             args,
             &mcp_connections,
+            &startup,
         )?;
         report_mcp_demotions(&[], &mcp_connections);
         let catalog = Arc::new(LiveMcpCatalog {
@@ -1798,6 +2085,8 @@ async fn configure_after(
                     .map(|server| server.id().to_owned())
                     .collect(),
             }),
+            startups: std::sync::Mutex::new(startups),
+            allow_background: share_services.is_none(),
             refresh: tokio::sync::Mutex::new(()),
             closing: Default::default(),
         });
@@ -1973,6 +2262,7 @@ fn tool_discovery(
     args: &Cli,
     registry: &Registry,
     mcp_connections: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+    startup: &[(String, &'static str)],
 ) -> Result<(
     super::tool_selection::Selection,
     Vec<pi_rs_extensions::tool_search::SearchDocument>,
@@ -2012,9 +2302,10 @@ fn tool_discovery(
     {
         selection.enable_automatic("tool_search");
     }
-    if mcp_connections
-        .iter()
-        .any(|connection| connection.has_codemode())
+    if (!startup.is_empty()
+        || mcp_connections
+            .iter()
+            .any(|connection| connection.has_codemode()))
         && registry.tool_reaches_tools("codemode")
         && mcp_config::auto_enable_codemode(args)?
     {
@@ -2030,6 +2321,7 @@ fn select_tools(
     resources: &resources::Resources,
     args: &Cli,
     mcp_connections: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+    startup: &[(String, &'static str)],
 ) -> Result<String> {
     let only_code = args.settings.value()["codemode"]["mode"].as_str() == Some("only");
     registry.retain_tools(|tool| selection.callable(&tool.name));
@@ -2050,7 +2342,7 @@ fn select_tools(
         .collect();
     let (preamble, mut sections) =
         resources.system_prompt_sections(DEFAULT_SYSTEM_PROMPT, &visible_tools, &args.workspace);
-    if !hidden.is_empty() {
+    if !hidden.is_empty() || !startup.is_empty() {
         let mut servers = String::from(
             "Use codemode searchTools() or tool_search to discover tools from these servers.",
         );
@@ -2059,6 +2351,9 @@ fn select_tools(
                 "\n- {}: {}",
                 connection.server_name, connection.description
             ));
+        }
+        for (name, status) in startup {
+            servers.push_str(&format!("\n- {name}: {status}"));
         }
         sections.push(("mcp_servers".into(), servers));
     }

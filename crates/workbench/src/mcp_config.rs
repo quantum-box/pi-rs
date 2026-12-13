@@ -544,11 +544,97 @@ pub fn auto_enable_codemode(args: &Cli) -> Result<bool> {
 #[derive(Default)]
 pub(super) struct Discovery {
     pub connected: Vec<Arc<McpExtension>>,
+    pub background: BTreeMap<String, BackgroundDiscovery>,
     pub sign_in: Vec<PendingSignIn>,
     pub skipped_disabled: BTreeSet<String>,
     pub inspection: Vec<Inspection>,
     pub configured_namespaces: BTreeSet<String>,
     failed: bool,
+}
+
+pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Error>>;
+
+pub(super) struct BackgroundDiscovery {
+    pub config: ServerConfig,
+    exposure_override: Option<String>,
+    outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BackgroundDiscovery {
+    fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
+        let (sender, outcome) = tokio::sync::watch::channel(None);
+        let task_config = config.clone();
+        let task = tokio::spawn(async move {
+            let result = connect(&args, &name, &task_config).await;
+            if let Err(error) = &result
+                && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
+            {
+                eprintln!("MCP {name}: {error}");
+            }
+            sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+        });
+        Self {
+            config,
+            exposure_override: None,
+            outcome,
+            task: Some(task),
+        }
+    }
+
+    pub fn set_exposure(&mut self, exposure: &str) {
+        self.config.exposure = Some(exposure.into());
+        self.exposure_override = Some(exposure.into());
+    }
+
+    pub fn result(&self) -> Option<BackgroundResult> {
+        let result = self.outcome.borrow().clone();
+        let result = result.or_else(|| {
+            if self.outcome.has_changed().is_ok() {
+                return None;
+            }
+            Some(self.outcome.borrow().clone().unwrap_or_else(|| {
+                Err(Arc::new(Error::Config(
+                    "MCP startup task ended unexpectedly".into(),
+                )))
+            }))
+        });
+        result.map(|result| {
+            result.map(|server| match &self.exposure_override {
+                Some(exposure) => Arc::new(server.with_exposure(exposure.clone())),
+                None => server,
+            })
+        })
+    }
+
+    pub fn readiness(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let mut outcome = self.outcome.clone();
+        async move {
+            let _ = outcome.wait_for(Option::is_some).await;
+        }
+    }
+
+    pub fn abort(&mut self) -> tokio::task::JoinHandle<()> {
+        let task = self.task.take().expect("MCP startup task");
+        task.abort();
+        task
+    }
+}
+
+impl Drop for BackgroundDiscovery {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+fn background_codemode(config: &ServerConfig) -> bool {
+    let mut exposures = std::iter::once(config.exposure.as_deref().unwrap_or("codemode"))
+        .chain(config.tool_exposure.values().map(String::as_str));
+    let codemode = |value| matches!(value, "codemode" | "codemode-deferred");
+    exposures.clone().any(codemode)
+        && exposures.all(|value| codemode(value) || matches!(value, "hidden" | "off"))
 }
 
 #[derive(Clone)]
@@ -586,6 +672,7 @@ pub(super) async fn discover(
     report: bool,
     interactive: bool,
     share_services: Option<&super::runtime::ShareServices<'_>>,
+    foreground_extensions: &BTreeSet<&str>,
 ) -> Result<Discovery> {
     if !mcp_enabled(args)? {
         return Ok(Discovery::default());
@@ -606,11 +693,15 @@ pub(super) async fn discover(
     let mut discovery = discover_servers(
         args,
         servers,
-        report,
-        interactive,
         share_services,
         configuration_errors,
-        false,
+        DiscoveryOptions {
+            report,
+            interactive,
+            declared: false,
+            allow_background: !report && !require_complete,
+            foreground_extensions,
+        },
     )
     .await?;
     discovery.configured_namespaces = configured_namespaces;
@@ -624,6 +715,7 @@ pub(super) async fn discover_registered(
     configured_namespaces: &BTreeSet<String>,
     interactive: bool,
     share_services: Option<&super::runtime::ShareServices<'_>>,
+    allow_background: bool,
 ) -> Result<Discovery> {
     if !mcp_enabled(args)? {
         return Ok(Discovery::default());
@@ -632,11 +724,15 @@ pub(super) async fn discover_registered(
     discover_servers(
         args,
         servers,
-        false,
-        interactive,
         share_services,
         Vec::new(),
-        true,
+        DiscoveryOptions {
+            report: false,
+            interactive,
+            declared: true,
+            allow_background: allow_background && share_services.is_none(),
+            foreground_extensions: &BTreeSet::new(),
+        },
     )
     .await
 }
@@ -691,14 +787,26 @@ fn uses_host_mcp_credentials(config: &Value) -> bool {
         || reference(&config["oauth"]["clientSecret"])
 }
 
+struct DiscoveryOptions<'a> {
+    report: bool,
+    interactive: bool,
+    declared: bool,
+    allow_background: bool,
+    foreground_extensions: &'a BTreeSet<&'a str>,
+}
+
 async fn discover_servers(
     args: &Cli,
     servers: BTreeMap<String, Value>,
-    report: bool,
-    interactive: bool,
     share_services: Option<&super::runtime::ShareServices<'_>>,
     configuration_errors: Vec<String>,
-    declared: bool,
+    DiscoveryOptions {
+        report,
+        interactive,
+        declared,
+        allow_background,
+        foreground_extensions,
+    }: DiscoveryOptions<'_>,
 ) -> Result<Discovery> {
     let require_complete = share_services.is_some();
     if !configuration_errors.is_empty() && require_complete {
@@ -740,7 +848,7 @@ async fn discover_servers(
             );
             continue;
         }
-        if !normalized.insert(normalized_name) {
+        if !normalized.insert(normalized_name.clone()) {
             failed = true;
             if report {
                 output(
@@ -770,6 +878,19 @@ async fn discover_servers(
                 output(json!({"type":"mcp_server","name":name,"status":"disabled"}));
             }
             continue;
+        }
+        if allow_background && background_codemode(&config) {
+            let id = format!("mcp-{normalized_name}");
+            if args.disable_extension.contains(&id) {
+                discovery.skipped_disabled.insert(id);
+                continue;
+            }
+            if !foreground_extensions.contains(id.as_str()) {
+                let attempt =
+                    BackgroundDiscovery::start(args.clone(), name.clone(), config, interactive);
+                discovery.background.insert(name, attempt);
+                continue;
+            }
         }
         let args = args.clone();
         pending.push(async move {
@@ -1121,6 +1242,12 @@ pub(super) struct Inspection {
 impl Inspection {
     pub(super) fn is_extension(&self) -> bool {
         self.scope == InspectionScope::Extension
+    }
+
+    pub(super) fn show_startup_status(&mut self, status: &'static str) {
+        if self.status == "disconnected" {
+            self.status = status;
+        }
     }
 }
 
@@ -1523,8 +1650,12 @@ pub(super) async fn inspect_servers(
         }
     }
     // Put disconnected and invalid entries first, as the Pi manager does.
-    entries
-        .sort_by_key(|entry| !matches!(entry.status, "disconnected" | "invalid" | "needs sign-in"));
+    entries.sort_by_key(|entry| {
+        !matches!(
+            entry.status,
+            "disconnected" | "failed" | "invalid" | "needs sign-in"
+        )
+    });
     let options = entries
         .iter()
         .map(|entry| {
@@ -1814,7 +1945,7 @@ pub async fn command(args: &Cli, command: McpCommand) -> Result<()> {
             return list_json(args).await;
         }
         McpCommand::List { json: false } => {
-            let discovery = discover(args, true, false, None).await?;
+            let discovery = discover(args, true, false, None, &BTreeSet::new()).await?;
             for connection in discovery.connected {
                 connection.close().await;
             }

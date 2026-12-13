@@ -2053,7 +2053,7 @@ async fn run_worker(
                     if inspect {
                         runtime.manage_mcp(&args, ui.as_ref(), &cancel).await?;
                     } else {
-                        runtime.mcp_status(&args)?;
+                        runtime.mcp_status(&args).await?;
                     }
                 }
                 Request::Review {

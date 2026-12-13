@@ -2990,11 +2990,16 @@ impl Agent<'_> {
             let dispatch_update = if invocations.is_empty() || truncated {
                 Ok(None)
             } else {
+                let calls = invocations
+                    .iter()
+                    .map(|invocation| invocation.call.name.as_str())
+                    .filter(|name| advertised.contains(*name))
+                    .collect::<Vec<_>>();
                 session.wait_with_live_model(observer, async {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
-                    update = platform_time::timeout(active.limits.model_timeout, active.registry.refreshed_for_dispatch()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
+                    update = platform_time::timeout(active.limits.model_timeout, active.registry.refreshed_for_dispatch(&calls)) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
                 }
                 }).await
             };
