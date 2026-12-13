@@ -1772,12 +1772,13 @@ Calling a pending tool waits for its server. If a flat name such as
 `mcp__docs__v2__update` can belong to both `docs` and `docs__v2`, native
 compares those two catalogs before dispatch. It requires a single exact
 declaration and rejects incomplete or ambiguous matches. Dotted members appended
-to a flat tool prefix use the same comparison. Selecting a server namespace
-explicitly keeps that server for nested members. Exact namespace names
-take precedence over aliases. Native accepts a case-insensitive namespace
-only when it identifies one server. Calls use normal nested tool authorization
-and dispatch. Missing members and failed
-connections reject the call. Each wait is bound to the connection attempt
+to a flat tool prefix use the same comparison. Crossing an embedded `__` in a
+server name this way requires its exact spelling and a pending connection.
+Selecting a server namespace explicitly keeps that server for nested members.
+Exact namespace names take precedence over aliases. Native accepts a
+case-insensitive namespace only when it identifies one server. Calls use normal
+nested tool authorization and dispatch. Missing members and failed connections
+reject the call. Each wait is bound to the connection attempt
 captured at script startup. Cancellation stops a wait. Reconnect, reload, and
 shutdown discard superseded attempts.
 After initial discovery settles, the terminal

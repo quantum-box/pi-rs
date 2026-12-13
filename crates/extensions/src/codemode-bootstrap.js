@@ -65,13 +65,18 @@
         return result.value;
     };
     const pendingTool = (owner, member, flat = false) => {
-        // A path below an embedded server cannot fall back to the shorter
-        // pending owner. A flat key can select the full server name instead.
+        // A literal flat prefix shared by pending owners can be resolved by
+        // comparing their catalogs. Other paths cannot assume the shorter owner.
         if (embeddedServers.size && member.includes("__")) {
             const path = member.split("__");
             for (const server of embeddedServers) {
                 if (!server.startsWith(owner + "__")) continue;
-                const boundary = server.slice(owner.length + 2).split("__");
+                const suffix = server.slice(owner.length + 2);
+                const prefix = suffix + "__";
+                if (flat && pending.has(server) && member.startsWith(prefix) && member.length > prefix.length) {
+                    continue;
+                }
+                const boundary = suffix.split("__");
                 if (path.length > boundary.length &&
                     boundary.every((part, index) => comparable(part) === comparable(path[index]))) {
                     throw new TypeError("Ambiguous namespace tools." + owner + "__" + member + ". Use an exact flat tool name.");

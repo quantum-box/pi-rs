@@ -447,6 +447,7 @@ mod tests {
 
     struct Late {
         servers: Vec<PendingToolNamespace>,
+        ready_tool: Option<(&'static str, &'static str)>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
     }
@@ -457,6 +458,13 @@ mod tests {
         }
 
         fn with_servers(names: &[&str]) -> Arc<Self> {
+            Self::with_ready_tool(names, None)
+        }
+
+        fn with_ready_tool(
+            names: &[&str],
+            ready_tool: Option<(&'static str, &'static str)>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 servers: names
                     .iter()
@@ -467,6 +475,7 @@ mod tests {
                         )
                     })
                     .collect(),
+                ready_tool,
                 waits: Mutex::default(),
                 calls: Mutex::default(),
             })
@@ -477,6 +486,8 @@ mod tests {
                 "mcp__ready" => "v2",
                 "mcp__docs" => "v2__up_date",
                 "mcp__docs__v2" => "update",
+                "mcp__guides" => "v2__items__up_date",
+                "mcp__guides__v2__items" => "update",
                 "mcp__notes" => "_update__item__status",
                 "mcp__notes_" => "update__Item__Status",
                 _ => "lookup",
@@ -521,7 +532,15 @@ mod tests {
             true
         }
         fn tools(&self) -> Vec<ToolSpec> {
-            vec![spec("read")]
+            std::iter::once(spec("read"))
+                .chain(self.ready_tool.map(|(name, _)| spec(name)))
+                .collect()
+        }
+        fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+            self.ready_tool
+                .into_iter()
+                .map(|(name, owner)| (name.into(), owner.into()))
+                .collect()
         }
         fn pending_tool_namespaces(&self) -> Vec<PendingToolNamespace> {
             self.servers.clone()
@@ -785,6 +804,67 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_mixed_flat_path_compares_exact_embedded_pending_owners() {
+        let host = Late::with_servers(&["guides", "guides__v2__items", "stalled"]);
+        host.run(
+            r#"
+            for (const read of [
+                () => tools.mcp__guides__V2.items.up_date,
+                () => tools.mcp.guides.v2.items.up_date,
+            ]) {
+                let error;
+                try { read(); } catch (caught) { error = caught; }
+                if (!(error instanceof TypeError) || !error.message.includes("Ambiguous namespace")) {
+                    throw Error("ambiguous path was allowed: " + read);
+                }
+            }
+
+            await tools.mcp__guides__v2.items.up_date({path: "mixed"});
+            await tools.mcp__guides__v2__items__up_date({path: "flat"});
+            await tools.mcp__guides__v2.items.update({path: "mixed"});
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (
+                    "mcp__guides".into(),
+                    "v2__items__up_date".into(),
+                    json!({"path":"mixed"})
+                ),
+                (
+                    "mcp__guides".into(),
+                    "v2__items__up_date".into(),
+                    json!({"path":"flat"})
+                ),
+                (
+                    "mcp__guides__v2__items".into(),
+                    "update".into(),
+                    json!({"path":"mixed"})
+                ),
+            ]
+        );
+
+        let host = Late::with_ready_tool(
+            &["guides"],
+            Some(("mcp__guides__v2__items__update", "mcp__guides__v2__items")),
+        );
+        host.run(
+            r#"
+            let error;
+            try { await tools.mcp__guides__v2.items.up_date(); } catch (caught) { error = caught; }
+            if (!(error instanceof TypeError) || !error.message.includes("Ambiguous namespace")) {
+                throw Error("crossed a ready server boundary: " + error);
+            }
+        "#,
+        )
+        .await;
+        assert!(host.waits.lock().unwrap().is_empty());
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
