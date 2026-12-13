@@ -503,7 +503,6 @@ struct Pending {
     fallback: Option<AutocompleteReply>,
     slash: SlashCompletion,
     file_completion: FileCompletion,
-    forced_slash_values: BTreeSet<String>,
     refreshing_file_menu: bool,
     submit: Option<KeyEvent>,
 }
@@ -647,7 +646,6 @@ impl DynamicAutocomplete {
             fallback,
             slash,
             file_completion,
-            forced_slash_values: BTreeSet::new(),
             refreshing_file_menu: false,
             submit: None,
         });
@@ -883,18 +881,47 @@ impl View {
     }
 
     fn known_slash_command(&self, args: &Cli, value: &str) -> bool {
-        let Some((command, _)) = slash_submission(value) else {
+        let Some((command, invocation)) = slash_submission(value) else {
             return false;
         };
         let name = &command[1..];
-        self.dynamic_autocomplete.extension_commands.contains(name)
+        if self.dynamic_autocomplete.extension_commands.contains(name)
             || self.resources.prompts.contains_key(name)
             || name
                 .strip_prefix("skill:")
                 .is_some_and(|skill| self.resources.skills.contains_key(skill))
-            || BUILTIN_SLASH_COMPLETIONS
-                .iter()
-                .any(|(builtin, _)| *builtin == command)
+        {
+            return true;
+        }
+        if invocation != command {
+            // Catalog rows can contain spaces in either arguments or file names.
+            return matches!(
+                name,
+                "bug"
+                    | "checkout"
+                    | "context-delete"
+                    | "context-edit"
+                    | "export"
+                    | "extension"
+                    | "fork"
+                    | "import"
+                    | "label"
+                    | "login"
+                    | "logout"
+                    | "model"
+                    | "name"
+                    | "notes"
+                    | "plan"
+                    | "resume"
+                    | "review"
+                    | "theme"
+                    | "thinking"
+                    | "todo"
+            );
+        }
+        BUILTIN_SLASH_COMPLETIONS
+            .iter()
+            .any(|(builtin, _)| *builtin == command)
             // These terminal commands are accepted without a built-in completion row.
             || matches!(
                 name,
@@ -1077,7 +1104,7 @@ impl View {
     }
 
     pub(super) fn reply_autocomplete_fallback(
-        &mut self,
+        &self,
         args: &Cli,
         worker: &mut Worker,
         event: &Value,
@@ -1091,19 +1118,6 @@ impl View {
             .as_ref()
             .filter(|pending| pending.id == id && self.autocomplete_current(pending.call.draft()))
             .and_then(|_| self.delegated_fallback(args, &call));
-        if matches!(call, AutocompleteCall::GetSuggestions { force: true, .. })
-            && let Some((AutocompleteReply::Suggestions { items, .. }, _)) = &fallback
-            && let Some(pending) = &mut self.dynamic_autocomplete.pending
-        {
-            // A forced lookup can return a literal path spelled like a command.
-            // Remember its value even if the callback changes its label or prefix.
-            pending.forced_slash_values.extend(
-                items
-                    .iter()
-                    .filter(|item| item.value.starts_with('/'))
-                    .map(|item| item.value.clone()),
-            );
-        }
         let native_files = fallback
             .as_ref()
             .is_some_and(|(_, native_files)| *native_files);
@@ -1250,12 +1264,18 @@ impl View {
                     && prefix.starts_with('/')
                     && slash_name(&draft.text[..draft.cursor])
                 {
+                    let forced_paths: BTreeSet<_> = event["forced_slash_values"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
                     SlashCompletion::Candidates(
                         items
                             .iter()
                             .filter(|item| {
                                 !item.value.starts_with('/')
-                                    || (!pending.forced_slash_values.contains(&item.value)
+                                    || (!forced_paths.contains(item.value.as_str())
                                         && self.known_slash_command(args, &item.value))
                             })
                             .map(|item| item.value.clone())
@@ -1328,7 +1348,6 @@ mod tests {
             fallback: None,
             slash: SlashCompletion::None,
             file_completion: FileCompletion::None,
-            forced_slash_values: BTreeSet::new(),
             refreshing_file_menu: false,
             submit: None,
         });

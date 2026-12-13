@@ -6902,6 +6902,7 @@ if event['type'] == 'session_start':
         {'value':'/report.txt', 'label':'Catalog root report'},
         {'value':'/readme', 'label':'Catalog readme'},
         {'value':'/tmp/report.txt', 'label':'Catalog report'},
+        {'value':'/quit notes.txt', 'label':'Catalog quit file'},
         {'value':'/nested/status', 'label':'Catalog command'},
         {'value':'/fixture.command', 'label':'Catalog dotted command'},
         {'value':'/name Review Q4', 'label':'Catalog review name'},
@@ -6940,6 +6941,13 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
                 b"\rE".as_slice(),
                 "/tmp/report.txt",
                 "E",
+            ),
+            (
+                b"/q\x1b[201~u".as_slice(),
+                "Catalog quit file",
+                b"\rQ".as_slice(),
+                "/quit notes.txt",
+                "Q",
             ),
             (
                 b"/tm\x1b[201~p".as_slice(),
@@ -7016,6 +7024,72 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
         };
         wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
         wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", "/hotkeys");
+    }
+}
+
+fn discarded_forced_slash_lookup_keeps_callback_command_executable_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/hotkeys', 'label':'Catalog hotkeys'},
+    ]}) is None
+    for key in ('inner', 'outer'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension', triggers=['/']) is True
+    notify('Forced probe ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+
+    call = request['call']
+    key = request['key']
+    trace = Path(__file__).with_name('slash-lookups')
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hot':
+        if key == 'outer':
+            assert not call['force']
+            return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+        if call['force']:
+            return {'type':'next'}
+        with trace.open('a') as output:
+            output.write('command /hotkeys\n')
+        return {'type':'suggestions', 'prefix':'/hot', 'items':[
+            {'value':'/hotkeys', 'label':'Catalog hotkeys'},
+        ]}
+    if key == 'outer' and call['method'] == 'afterDelegate':
+        assert call['delegatedCall']['force']
+        assert call['result'] == {'type':'suggestions', 'prefix':'/hot', 'items':[
+            {'value':'/hotkeys', 'label':'Catalog hotkeys'},
+        ]}
+        trace.write_text('forced /hotkeys\n')
+        return {'type':'next'}
+    if key == 'outer' and call['method'] == 'afterNext':
+        return call['result']
+    return None
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Forced probe ready");
+        master.write_all(b"\x1b[200~/ho\x1b[201~t").unwrap();
+        // Both lookups returned identical rows. Confirm the normal callback ran.
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog hotkeys");
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "slash-lookups",
+            "forced /hotkeys\ncommand /hotkeys\n",
+        );
+        master.write_all(b"\r").unwrap();
+        let visible_binding = if mode == "fullscreen" {
+            "tui.select.confirm"
+        } else {
+            "Scroll to bottom"
+        };
+        wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
     }
 }
 
@@ -14176,6 +14250,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         same_input_next_completes_current_line_commands_in_both_modes,
         slash_catalog_next_and_force_delegate_keep_one_slash_in_both_modes,
         slash_catalog_next_keeps_absolute_paths_editable_in_both_modes,
+        discarded_forced_slash_lookup_keeps_callback_command_executable_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
         delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes,

@@ -261,6 +261,14 @@ pub struct AutocompleteResolution {
     pub used_original_fallback: bool,
 }
 
+/// Host metadata for a fallback reached while resolving a callback chain.
+#[doc(hidden)]
+pub struct AutocompleteSource<P> {
+    pub metadata: P,
+    pub from_original_draft: bool,
+    pub in_final_branch: bool,
+}
+
 struct Chain<'a, F> {
     registry: &'a Registry,
     original: &'a AutocompleteCall,
@@ -297,7 +305,10 @@ where
         mut providers: &'a [AutocompleteCallback],
         call: &'a AutocompleteCall,
         use_fallback: bool,
-    ) -> futures_util::future::BoxFuture<'a, Option<(AutocompleteResolution, Vec<P>)>>
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Option<(AutocompleteResolution, Vec<AutocompleteSource<P>>)>,
+    >
     where
         P: 'a,
     {
@@ -347,8 +358,16 @@ where
                     };
                     match self.invoke(provider, &continuation).await {
                         Some(next) => {
-                            // A later continuation can return items from any earlier call
-                            // on the original draft, even after a probe on a different draft.
+                            // Wrappers can reuse rows from earlier lookups for presentation.
+                            // A new lookup supersedes the previous branch for confirmation.
+                            if matches!(
+                                &next,
+                                AutocompleteReply::Next | AutocompleteReply::Delegate { .. }
+                            ) {
+                                for entry in &mut source {
+                                    entry.in_final_branch = false;
+                                }
+                            }
                             provenance.append(&mut source);
                             reply = next;
                         }
@@ -402,11 +421,11 @@ where
                                 reply,
                                 used_original_fallback: true,
                             },
-                            if matches_original {
-                                vec![provenance]
-                            } else {
-                                Vec::new()
-                            },
+                            vec![AutocompleteSource {
+                                metadata: provenance,
+                                from_original_draft: matches_original,
+                                in_final_branch: true,
+                            }],
                         )
                     })
             } else {
@@ -522,7 +541,8 @@ impl Registry {
     }
 
     /// Preserve host metadata from fallbacks the wrapper can return or decorate.
-    /// Only fallbacks for the original draft and caret contribute metadata.
+    /// Record which sources match the original draft and caret and which remain
+    /// in the branch that produced the final reply.
     #[doc(hidden)]
     pub async fn autocomplete_resolution_with_provenance<F, Fut, P>(
         &self,
@@ -530,7 +550,7 @@ impl Registry {
         call: &AutocompleteCall,
         fallback: F,
         callback_timeout: std::time::Duration,
-    ) -> Option<(AutocompleteResolution, Vec<P>)>
+    ) -> Option<(AutocompleteResolution, Vec<AutocompleteSource<P>>)>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
@@ -963,7 +983,11 @@ mod tests {
                 *force = true;
             }
             assert_eq!(
-                source,
+                source
+                    .iter()
+                    .filter(|entry| entry.from_original_draft)
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>(),
                 reached_original
                     .then_some(expected_source)
                     .into_iter()
