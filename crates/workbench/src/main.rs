@@ -3882,10 +3882,17 @@ async fn execute(
             &mut receiver
         };
         let image_profile = args.model_image_resize();
+        let auto_resize = args.settings.resize_model_images();
         let answer = pi_rs::with_user_image_preparer(
             move |mut text, mut images, delivery| async move {
                 if matches!(delivery, pi_rs::UserImagePreparation::Initial(_)) {
-                    backend::resize_extension_images(&mut text, &mut images, image_profile).await?;
+                    backend::resize_extension_images(
+                        &mut text,
+                        &mut images,
+                        image_profile,
+                        auto_resize,
+                    )
+                    .await?;
                 }
                 Ok((text, images))
             },
