@@ -32,6 +32,30 @@ fn mcp_direct_wait_starts_with_the_first_prompt() {
     run_fixture("delayed-first-prompt");
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_handled_extension_input_preserves_first_prompt_wait() {
+    run_fixture("handled-extension");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_handled_worker_prompt_preserves_first_prompt_wait() {
+    run_fixture("handled-worker");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_handled_rpc_prompt_preserves_first_prompt_wait() {
+    run_fixture("handled-rpc");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_cli_input_hook_runs_before_first_prompt_wait() {
+    run_fixture("handled-cli");
+}
+
 #[test]
 fn mcp_disabling_pending_startup_withdraws_prompt_and_codemode() {
     run_fixture("disable");

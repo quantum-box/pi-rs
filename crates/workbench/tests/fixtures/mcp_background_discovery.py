@@ -387,8 +387,8 @@ class Worker:
         self.process.stdin.write(json.dumps(message) + "\n")
         self.process.stdin.flush()
 
-    def expect(self, event_type, matches=lambda event: True):
-        deadline = time.monotonic() + 5
+    def expect(self, event_type, matches=lambda event: True, timeout=5):
+        deadline = time.monotonic() + timeout
         seen = []
         while time.monotonic() < deadline:
             try:
@@ -456,6 +456,126 @@ def check_late_first_prompt(cli):
                         process.kill()
                         process.wait()
                     worker.reader.join()
+
+
+def input_extension(root):
+    extension = root / "input.py"
+    extension.write_text('''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+kind = request["type"]
+if kind == "describe":
+    result = {"id": "startup-input", "dependencies": [], "tools": [],
+              "commands": ["ask"], "command_effects": True, "input_hook": True}
+elif kind == "command_effects":
+    result = {"actions": [{"type": "send_user_message",
+                           "message": {"content": request["arguments"]}}]}
+elif kind == "input":
+    if request["event"]["text"] == "handled":
+        Path(__file__).with_suffix(".handled").touch()
+        result = {"action": "handled"}
+    else:
+        result = {"action": "continue"}
+elif kind in ("before_request", "context"):
+    result = request["request"]
+else:
+    result = None
+print(json.dumps({"version": 1, "response": {"Ok": result}}))
+''')
+    extension.chmod(0o755)
+    return extension
+
+
+def check_handled_input(cli, scenario):
+    budget = 5
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct", mode="list")
+        extension = input_extension(root)
+        with model_fixture(root) as (endpoint, requests, first_request, _, _):
+            args = command(cli, root, endpoint) + [
+                "--model-timeout-secs", str(budget), "--extension", str(extension),
+            ]
+            prompt = "Give a short fixture answer"
+            rpc = scenario == "handled-rpc"
+            cli_prompt = scenario == "handled-cli"
+            if cli_prompt:
+                args += ["--no-session", "-p", "handled", prompt]
+            else:
+                args += ["--session", str(root / "session.jsonl")]
+                args += ["--mode", "rpc"] if rpc else ["serve"]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(),
+                stdin=subprocess.DEVNULL if cli_prompt else subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            ) as process:
+                worker = None if cli_prompt else Worker(process)
+                try:
+                    if rpc:
+                        # RPC starts its backend lazily. Warm it without submitting a prompt.
+                        worker.send(type="get_commands", id="ready")
+                        ready = worker.expect("response", lambda event: event.get("id") == "ready",
+                                              timeout=8)
+                        assert ready["success"], ready
+                    wait_for(root / "gated", 8)
+                    if cli_prompt:
+                        wait_for(root / "input.handled", 3)
+                    else:
+                        if not rpc:
+                            worker.expect("backend_ready")
+                        if scenario == "handled-extension":
+                            worker.send(type="extension", extension_id="startup-input",
+                                        command="ask", arguments="handled")
+                        elif rpc:
+                            worker.send(type="prompt", id="handled", message="handled")
+                            reply = worker.expect("response", lambda event: event.get("id") == "handled",
+                                                  timeout=3)
+                            assert reply["success"] and reply["data"]["disposition"] == "handled", reply
+                        else:
+                            worker.send(type="prompt", content="handled")
+                        settled = worker.expect("agent_settled", timeout=3)
+                        assert (not settled["aborted"] if rpc else settled["success"]), settled
+                        assert (root / "input.handled").exists()
+                        assert not first_request.is_set(), requests
+                        # Any deadline started by the handled input would now be expired.
+                        time.sleep(budget + 0.25)
+                        if rpc:
+                            worker.send(type="prompt", id="first", message=prompt)
+                        else:
+                            worker.send(type="prompt", content=prompt)
+                            worker.expect("agent_started")
+
+                    assert not first_request.wait(0.5), requests
+                    (root / "release").touch()
+                    if cli_prompt:
+                        stdout, _ = process.communicate(timeout=5)
+                        assert "fixture answer" in stdout, stdout
+                    elif rpc:
+                        reply = worker.expect("response", lambda event: event.get("id") == "first")
+                        assert reply["success"], reply
+                        assert not worker.expect("agent_settled")["aborted"]
+                        worker.send(type="shutdown", id="stop")
+                        assert worker.expect("response", lambda event: event.get("id") == "stop")["success"]
+                    else:
+                        assert worker.expect("agent_settled")["success"]
+                        process.stdin.close()
+                    assert process.wait(timeout=5) == 0
+                    assert len(requests) == 1, requests
+                    released, request = requests[0]
+                    assert released and "mcp__slow__hello" in offered(request), request
+                    users = [message["content"] for message in request["messages"]
+                             if message["role"] == "user"]
+                    assert users == [prompt], request
+                finally:
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    if worker is not None:
+                        worker.reader.join()
 
 
 def assert_failure_detail(detail, after_reconnect=False):
@@ -686,5 +806,7 @@ if __name__ == "__main__":
             check_startup_auth_notice(cli)
         elif scenario == "delayed-first-prompt":
             check_late_first_prompt(cli)
+        elif scenario.startswith("handled-"):
+            check_handled_input(cli, scenario)
         else:
             check(cli, scenario, "direct" if scenario == "foreground-deadline" else "codemode")
