@@ -1771,7 +1771,9 @@ available to nested calls without adding their schemas to model requests.
 Calling a pending tool waits for its server. If a flat name such as
 `mcp__docs__v2__update` can belong to both `docs` and `docs__v2`, native
 compares those two catalogs before dispatch. It requires a single exact
-declaration and rejects incomplete or ambiguous matches. Exact namespace names
+declaration and rejects incomplete or ambiguous matches. Dotted members appended
+to a flat tool prefix use the same comparison. Selecting a server namespace
+explicitly keeps that server for nested members. Exact namespace names
 take precedence over aliases. Native accepts a case-insensitive namespace
 only when it identifies one server. Calls use normal nested tool authorization
 and dispatch. Missing members and failed

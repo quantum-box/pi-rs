@@ -88,7 +88,8 @@
                 if (typeof key !== "string" || key in Object.prototype || key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
-                return pendingTool(owner, member + "__" + key);
+                // A flat tool prefix keeps its resolution mode through nested members.
+                return pendingTool(owner, member + "__" + key, flat);
             },
         });
     };

@@ -477,6 +477,8 @@ mod tests {
                 "mcp__ready" => "v2",
                 "mcp__docs" => "v2__up_date",
                 "mcp__docs__v2" => "update",
+                "mcp__notes" => "_update__item__status",
+                "mcp__notes_" => "update__Item__Status",
                 _ => "lookup",
             }
         }
@@ -738,6 +740,51 @@ mod tests {
             ]
         );
         assert_eq!(host.waits.lock().unwrap()[0], "mcp__search");
+    }
+
+    #[tokio::test]
+    async fn a_mixed_pending_path_keeps_exact_flat_resolution() {
+        let host = Late::with_servers(&["notes", "notes_", "stalled"]);
+        host.run(
+            r#"
+            await tools.mcp__notes___update__item__status();
+            await tools.mcp__notes___update__item.status();
+            await tools.mcp__notes___update.item.status();
+            await tools.mcp__notes___update__Item__Status();
+            await tools.mcp.notes._update.Item.Status();
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (
+                    "mcp__notes".into(),
+                    "_update__item__status".into(),
+                    json!({})
+                ),
+                (
+                    "mcp__notes".into(),
+                    "_update__item__status".into(),
+                    json!({})
+                ),
+                (
+                    "mcp__notes".into(),
+                    "_update__item__status".into(),
+                    json!({})
+                ),
+                (
+                    "mcp__notes_".into(),
+                    "update__Item__Status".into(),
+                    json!({})
+                ),
+                (
+                    "mcp__notes".into(),
+                    "_update__Item__Status".into(),
+                    json!({})
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
