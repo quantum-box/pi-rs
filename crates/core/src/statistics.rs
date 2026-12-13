@@ -168,7 +168,9 @@ fn statistics<'a>(
         .collect();
     let legacy_sources = legacy_costs.values().map(|(source, _)| *source).collect();
     let verified = (!legacy_costs.is_empty())
-        .then(|| crate::pi_import::validate_conversions(session, &legacy_sources).ok())
+        .then(|| {
+            crate::pi_import::validate_conversions_for_cost_recovery(session, &legacy_sources).ok()
+        })
         .flatten();
     for (id, (usage, metadata, record)) in &measured {
         let recovered_cost = legacy_costs.get(id).and_then(|(source, cost)| {

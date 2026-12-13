@@ -5260,9 +5260,12 @@ Model metadata can retain an optional USD total, preserving old journals that
 omit it. Pi imports preserve the reported total for assistant and tool-result
 messages, standalone usage, compaction and branch summaries. Session statistics
 sum each measured request once across all branches and exclude a duplicate
-imported usage completion immediately following its tool result. Missing
-prices, invalid negative prices or unconfirmed usage keep the total unknown
-instead of implying zero cost. An empty session has zero recorded cost.
+imported usage completion immediately following its tool result. When a Pi
+source supplies only cost components, statistics recover their sum after
+verifying the conversion against that source. A duplicate after a verified
+tool result leaves other verified costs in the subtotal. Missing prices,
+invalid negative prices or unconfirmed usage keep the total unknown. An empty
+session has zero recorded cost.
 
 Tests verify reported costs across branches and compaction, file reopening,
 missing costs and invalid costs. The same fixture returns USD 0.9375 from both

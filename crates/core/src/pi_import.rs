@@ -999,6 +999,23 @@ pub(crate) fn validate_conversions(
     session: &crate::Session,
     relevant: &std::collections::HashSet<u64>,
 ) -> Result<BTreeMap<u64, u64>> {
+    validate_conversions_inner(session, relevant, true)
+}
+
+/// Verify conversions for statistics, which already excludes duplicate usage.
+/// Extra completions after a tool result do not change its verified conversion.
+pub(crate) fn validate_conversions_for_cost_recovery(
+    session: &crate::Session,
+    relevant: &std::collections::HashSet<u64>,
+) -> Result<BTreeMap<u64, u64>> {
+    validate_conversions_inner(session, relevant, false)
+}
+
+fn validate_conversions_inner(
+    session: &crate::Session,
+    relevant: &std::collections::HashSet<u64>,
+    reject_trailing_tool_usage_duplicates: bool,
+) -> Result<BTreeMap<u64, u64>> {
     let records = session.records();
     let sources: Vec<_> = records
         .iter()
@@ -1446,7 +1463,8 @@ pub(crate) fn validate_conversions(
             }
             verified.insert(record.id, count);
         }
-        if entry["type"] == "message"
+        if reject_trailing_tool_usage_duplicates
+            && entry["type"] == "message"
             && entry["message"]["role"] == "toolResult"
             && entry["message"]["usage"].is_object()
             && verified.get(&record.id) == Some(&count)

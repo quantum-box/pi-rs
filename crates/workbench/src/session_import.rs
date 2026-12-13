@@ -4223,6 +4223,74 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_tool_usage_preserves_later_legacy_costs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("imported.jsonl");
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"a","parentId":null,"message":{
+                "role":"assistant","provider":"fixture","model":"model",
+                "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}],
+                "usage":{"input":1,"output":1,"cost":{"total":0}}
+            }}),
+            json!({"type":"message","id":"first-result","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"done",
+                "usage":{"input":2,"output":1,"cost":{"input":1,"total":0}}
+            }}),
+            json!({"type":"usage","id":"standalone","parentId":"first-result",
+                "provider":"fixture","model":"model","usage":{
+                    "input":10,"output":2,"cacheRead":1,"cacheWrite":1,
+                    "cost":{"input":0.25,"output":0.125,"cacheRead":0.0625,"cacheWrite":0.0625}
+                }
+            }),
+        ])
+        .unwrap();
+        session.export_jsonl(&path).unwrap();
+        let mut entries: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let usage = usage_index(&entries);
+        assert_eq!(entries[usage + 1]["event"]["type"], "tool_finished");
+        let mut duplicate = entries[usage].clone();
+        duplicate["event"]["request_id"] = json!(Uuid::new_v4());
+        insert_after(&mut entries, usage + 1, duplicate);
+        write_jsonl(&path, &entries);
+
+        let reopened = read(&path).unwrap();
+        let error = reopened.validated_pi_conversion_counts().unwrap_err();
+        assert!(
+            matches!(error, Error::Session(ref message) if message.ends_with("duplicate tool result usage")),
+            "{error:?}"
+        );
+        assert_eq!(reopened.statistics().cost, Some(0.5));
+        assert_eq!(reopened.branch_statistics().cost, Some(0.5));
+        let summary = super::super::sessions::summary(&path, &reopened);
+        assert_eq!(summary.cost, 0.5);
+        assert_eq!(summary.total_tokens, 19);
+        let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([
+                {"key":"fixture/model","cost":0.5,"tokens":16},
+                {"key":"Tools/summaries","cost":0.0,"tokens":3}
+            ])
+        );
+
+        let standalone = entries
+            .iter_mut()
+            .find(|row| row["event"]["entry"]["id"] == "standalone")
+            .unwrap();
+        standalone["event"]["entry"]["usage"]["cost"]["input"] = json!(0.5);
+        write_jsonl(&path, &entries);
+        let reopened = read(&path).unwrap();
+        assert_eq!(reopened.statistics().cost, None);
+        let summary = super::super::sessions::summary(&path, &reopened);
+        assert_eq!(summary.cost, 0.0);
+    }
+
+    #[test]
     fn imported_codemode_breakdown_uses_pi_token_components() {
         let session = import_pi(vec![
             json!({"type":"session","version":3}),
