@@ -93,6 +93,11 @@ fn executable(path: &Path) -> bool {
 fn has_pattern(value: &str) -> bool {
     value.contains(['*', '?', '[', '{'])
 }
+fn is_patterned(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
+    })
+}
 fn pattern_before_parent(path: &Path) -> bool {
     let mut patterned = false;
     for component in path.components() {
@@ -469,12 +474,17 @@ fn absolute(base: &Path, value: &str) -> PathBuf {
 }
 fn configured_path(base: &Path, entry: &str, kind: Kind) -> PathBuf {
     let path = absolute(base, entry);
-    // Pi treats '*' and '?' as globs. Bracket and brace patterns are also
-    // supported natively, but a literal name takes precedence when it exists.
-    if kind == Kind::Theme && !unresolved_pattern_before_parent(&path, entry.contains(['*', '?'])) {
-        normalize_resource_path(&path)
-    } else {
+    if kind != Kind::Theme {
+        return path;
+    }
+    let normalized = normalize_resource_path(&path);
+    // A surviving bracket or brace pattern can still expand after removing
+    // "..". Use the same literal precedence as expand() for those names.
+    let glob = entry.contains(['*', '?']) || (is_patterned(&normalized) && !normalized.exists());
+    if unresolved_pattern_before_parent(&path, glob) {
         path
+    } else {
+        normalized
     }
 }
 
@@ -540,9 +550,7 @@ fn expand(
     } else {
         path
     };
-    let patterned = path.components().any(|component| {
-        matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-    });
+    let patterned = is_patterned(path);
     let literal_exists = !wildcard_parent_path(path) && path.exists();
     if literal_exists || !patterned {
         return collect(path, kind, required, warnings);

@@ -2677,6 +2677,8 @@ mod tests {
             "custom/[legacy]/../z.json",
             "custom/[file]/../z.json",
             "custom/[legacy]/../z*.json",
+            "custom/[legacy]/../[z].json",
+            "custom/[legacy]/../{z,y}.json",
             "custom/missing/../z*.json",
         ] {
             args.settings.resource_layers[0].1 = json!({"themes": [entry]});
@@ -2696,12 +2698,21 @@ mod tests {
             "custom/[missing]/../z.json",
             "custom/[file]/../z*.json",
             "custom/[file]/../?.json",
+            "custom/[file]/../[z].json",
+            "custom/[file]/../{z,y}.json",
         ] {
             args.settings.resource_layers[0].1 = json!({"themes": [entry]});
             let unmatched =
                 resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
             assert!(unmatched.is_empty(), "{entry}: {unmatched:?}");
         }
+
+        // The surviving last component can itself be a literal filename.
+        let literal = args.settings.resource_layers[0].0.join("custom/[z].json");
+        std::fs::write(&literal, "{}").unwrap();
+        args.settings.resource_layers[0].1 = json!({"themes":["custom/[file]/../[z].json"]});
+        let enabled = resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+        assert_eq!(enabled, vec![literal.canonicalize().unwrap()]);
     }
 
     #[cfg(unix)]
