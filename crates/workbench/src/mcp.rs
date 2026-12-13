@@ -2512,6 +2512,9 @@ fn mcp_tool_names<'a>(
             needs_alias.push((raw, name));
         }
     }
+    // A short alias may already be taken by a literal spelling. Resolve
+    // those clashes before allocating names for overlong tools.
+    needs_alias.sort_by_key(|(_, name)| name.len() > MAX_MCP_TOOL_NAME_LENGTH);
     for (raw, name) in needs_alias {
         *name = shortened_mcp_tool_name(server, raw, |candidate| used.contains(candidate));
         used.insert(name.clone());
@@ -4130,6 +4133,27 @@ for line in sys.stdin:
         assert_eq!(shortened_mcp_tool_name("docs", &long, |_| false), alias);
         assert_eq!(names[legacy.as_str()], alias);
         assert_eq!(names[other.as_str()], previous[other.as_str()]);
+        assert_ne!(names[long.as_str()], alias);
+        assert_eq!(names.values().collect::<BTreeSet<_>>().len(), names.len());
+    }
+
+    #[test]
+    fn long_names_preserve_short_aliases_that_needed_a_fallback() {
+        let short = format!("{}___-___--___--__-", "_".repeat(27));
+        let other = "_".repeat(44);
+        let literal = format!("{other}_71c32d18");
+        let long = format!("{}long00161436", "-".repeat(44));
+        let definitions = [&long, &short, &other, &literal].map(|name| {
+            serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
+        });
+        let previous = mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
+        let alias = format!("mcp__docs__{other}_0fc288a0");
+        assert_eq!(previous[short.as_str()], alias);
+        assert_eq!(shortened_mcp_tool_name("docs", &long, |_| false), alias);
+        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        for (raw, name) in previous {
+            assert_eq!(names[raw], name);
+        }
         assert_ne!(names[long.as_str()], alias);
         assert_eq!(names.values().collect::<BTreeSet<_>>().len(), names.len());
     }
