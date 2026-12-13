@@ -469,13 +469,28 @@ fn absolute(base: &Path, value: &str) -> PathBuf {
 }
 fn configured_path(base: &Path, entry: &str, kind: Kind) -> PathBuf {
     let path = absolute(base, entry);
-    // Resolve dot components before following symlinks. Preserve patterns
-    // before `..` so a missing glob cannot become a different selection.
-    if kind == Kind::Theme && !pattern_before_parent(Path::new(entry)) {
+    // Resolve dot components before following symlinks. Preserve unmatched
+    // patterns before `..` so they cannot become a different selection.
+    if kind == Kind::Theme && !unresolved_pattern_before_parent(&path) {
         normalize_resource_path(&path)
     } else {
         path
     }
+}
+
+fn unresolved_pattern_before_parent(path: &Path) -> bool {
+    use std::path::Component;
+
+    let mut components = path.components();
+    if components.rfind(|part| *part == Component::ParentDir).is_none() {
+        return false;
+    }
+    // Only inspect components before the last `..`. An existing literal
+    // prefix can contain glob characters, even when the rest is a glob.
+    components.as_path().ancestors().any(|prefix| {
+        prefix.file_name().is_some_and(|name| has_pattern(&name.to_string_lossy()))
+            && !normalize_resource_path(prefix).exists()
+    })
 }
 
 fn join_resource_path(base: &Path, path: &Path) -> PathBuf {

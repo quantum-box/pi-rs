@@ -2656,7 +2656,9 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         let project = workspace.path().join(".pi");
-        std::fs::create_dir_all(project.join("custom/sub")).unwrap();
+        for directory in ["sub", "[legacy]"] {
+            std::fs::create_dir_all(project.join("custom").join(directory)).unwrap();
+        }
         let target = project.join("custom/z.json");
         std::fs::write(&target, "{}").unwrap();
         let target = target.canonicalize().unwrap();
@@ -2669,7 +2671,12 @@ mod tests {
             ..Settings::default()
         };
         let mut warnings = Vec::new();
-        for entry in ["custom/sub/../z.json", "custom/missing/../z*.json"] {
+        for entry in [
+            "custom/sub/../z.json",
+            "custom/[legacy]/../z.json",
+            "custom/[legacy]/../z*.json",
+            "custom/missing/../z*.json",
+        ] {
             args.settings.resource_layers[0].1 = json!({"themes": [entry]});
             let enabled =
                 resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
@@ -2682,10 +2689,12 @@ mod tests {
         }
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        args.settings.resource_layers[0].1 = json!({"themes": ["custom/missing-*/../z.json"]});
-        let unmatched =
-            resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
-        assert!(unmatched.is_empty(), "{unmatched:?}");
+        for entry in ["custom/missing-*/../z.json", "custom/[missing]/../z.json"] {
+            args.settings.resource_layers[0].1 = json!({"themes": [entry]});
+            let unmatched =
+                resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+            assert!(unmatched.is_empty(), "{entry}: {unmatched:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -2708,7 +2717,9 @@ mod tests {
         let outside = directory.path().join("outside");
         std::fs::create_dir_all(outside.join("nested")).unwrap();
         std::fs::write(outside.join("a.json"), "{}").unwrap();
-        symlink(outside.join("nested"), project.join("themes/sub")).unwrap();
+        for directory in ["sub", "[legacy]"] {
+            symlink(outside.join("nested"), project.join("themes").join(directory)).unwrap();
+        }
         symlink(&target, user.join("themes/user-alias.json")).unwrap();
         let package_alias = directory.path().join("package-alias.json");
         symlink(&target, &package_alias).unwrap();
@@ -2723,7 +2734,12 @@ mod tests {
             ..Settings::default()
         };
         let mut warnings = Vec::new();
-        for entry in ["themes/a.json", "themes/a*.json", "themes/sub/../a.json"] {
+        for entry in [
+            "themes/a.json",
+            "themes/a*.json",
+            "themes/sub/../a.json",
+            "themes/[legacy]/../a.json",
+        ] {
             args.settings.resource_layers[1].1 = json!({"themes": [entry, "-themes/z.json"]});
             let enabled =
                 resource_paths::resolve(&args, Kind::Theme, packaged, &[], &mut warnings).unwrap();
