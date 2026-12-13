@@ -88,6 +88,24 @@ fn recover_running_text_cli(host: &str, adapter_available: bool) {
         assert_eq!(request["input"], original_request["input"]);
         send_answer(&mut recovered, "recovered answer");
         if !adapter_available {
+            let (mut recent, _) = listener.accept().unwrap();
+            let request = read_request(&mut recent);
+            assert_eq!(request["model"], "fixture");
+            assert!(
+                request["input"]
+                    .to_string()
+                    .contains("second turn before compaction")
+            );
+            send_answer(&mut recent, "recent answer");
+
+            let (mut compact, _) = listener.accept().unwrap();
+            let request = read_request(&mut compact);
+            assert_eq!(request["model"], "fixture");
+            let input = request["input"].to_string();
+            assert!(input.contains("resume this prompt"), "{request}");
+            assert!(input.contains("recovered answer"), "{request}");
+            send_answer(&mut compact, "summary after recovery");
+
             let (mut next, _) = listener.accept().unwrap();
             let request = read_request(&mut next);
             assert_eq!(request["model"], "fixture");
@@ -178,6 +196,22 @@ fn recover_running_text_cli(host: &str, adapter_available: bool) {
         let reply = rpc.until(|frame| frame["id"] == "unavailable");
         assert_eq!(reply["success"], false);
         assert_eq!(reply["error"], "foreground provider route unavailable");
+        assert_eq!(state["data"]["durableCompaction"]["version"], 1);
+
+        rpc.send(json!({"type":"prompt","message":"second turn before compaction"}));
+        let end = rpc.until(|frame| frame["type"] == "agent_end");
+        assert_eq!(end["success"], true, "{end}");
+        rpc.send(json!({"type":"durable_compact_with_retry","id":"compact-after-recovery"}));
+        let ack = rpc.until(|frame| frame["id"] == "compact-after-recovery");
+        assert_eq!(ack["success"], true, "{ack}");
+        let operation = ack["data"]["operationId"].as_str().unwrap();
+        assert!(ack["data"].get("deferredInputAdmission").is_none(), "{ack}");
+
+        let end = rpc.until(|frame| frame["type"] == "durable_compaction_end");
+        assert_eq!(end["operationId"], operation, "{end}");
+        assert_eq!(end["status"], "Applied", "{end}");
+        assert_eq!(end["error"], Value::Null, "{end}");
+        assert!(end.get("deferredInputs").is_none(), "{end}");
     }
     rpc.finish_after_eof();
 
