@@ -58,6 +58,23 @@ or pass `false` to save the message without a turn. Native tools and supported
 callbacks can call `ToolHost::send_message` with steering, follow-up, next-turn,
 trigger-turn, or after-turn delivery. Supported callbacks and recovery behavior
 are listed in the [native parity details](native-parity.md#active-run-native-custom-messages).
+Use `ExtensionCommandAction::SendUserMessage` with an
+`ExtensionUserMessage` to submit an idle prompt with user role. Its content
+can be text or text and image blocks. The SDK runs it through
+`AgentSession::extension_command_and_run` or `invoke_registered_command`.
+Workbench also supports this command action in the terminal, print, JSON,
+and RPC modes.
+
+A command that returns only user inputs can opt into running during an active
+Workbench turn with `command_accepts_active_input`. For an executable
+extension, list the command names in the descriptor's `active_input_commands`.
+Every active submission must set `deliver_as` to `Steer` or `FollowUp`.
+Native tools can call `ToolHost::send_user_message` during a run. Executable
+tools receive the optional `has_user_messages` duplex capability and send
+a `send_user_message` frame with a `message` object. Its wire fields are
+`content` and optional `deliverAs`. Successful active host calls acknowledge
+either a durable queue entry or an input handled by an input hook.
+
 To render a displayed message in the terminal, advertise its type through
 `custom_message_renderer_types` and implement `render_custom_message`. The
 first extension in load order for that type receives the message including
