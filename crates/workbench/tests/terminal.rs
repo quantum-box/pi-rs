@@ -2437,6 +2437,78 @@ for line in sys.stdin:
     );
 }
 
+fn durable_early_interrupt_restores_legacy_companion_input() {
+    use std::os::unix::fs::PermissionsExt;
+    for tagged in ["yes", "no"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, os, sys, time
+expected = 'held input\n\ndraft'
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+def reply(command, data=None):
+    emit(type='response', command=command, success=True, data=data)
+for command in ('get_state', 'get_messages'):
+    assert json.loads(sys.stdin.readline())['type'] == command
+# A resumed turn may start before the companion answers get_state.
+emit(type='agent_start')
+now = int(time.time() * 1000)
+emit(type='durable_model_retry', window={'from':now, 'at':now+60000, 'attempt':1, 'maxAttempts':3})
+requests = []
+for line in sys.stdin:
+    req = json.loads(line)
+    requests.append(req)
+    if req['type'] == 'abort':
+        break
+reply('get_state', {'isStreaming':True})
+reply('get_messages', {'messages':[]})
+image = {'type':'image', 'mimeType':'image/png', 'data':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
+if requests == [{'type':'clear_queue','includeContent':True}, {'type':'abort'}]:
+    first = {'content':[{'type':'text','text':'held input'}, image]}
+    if os.environ['TEST_TAGGED_INPUTS']=='yes':
+        reply('clear_queue', {'inputs':[dict(first, inputMode='steer')]})
+    else:
+        expected = 'held input\n\nlater\n\ndraft'
+        later = {'content':[{'type':'text','text':'later'}]}
+        reply('clear_queue', {'inputs':[later, first], 'steering':['held input'], 'followUp':['later']})
+emit(type='agent_end')
+reply('abort')
+prompt = json.loads(sys.stdin.readline())
+if prompt['type'] == 'prompt' and prompt['message'] == expected and prompt['images'] == [image]:
+    reply('get_state', {'sessionId':'restored-image', 'isStreaming':False})
+sys.stdin.read()
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("TEST_TAGGED_INPUTS", tagged)
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("再試行待ち"));
+        master.write_all(b"draft").unwrap();
+        output_until(&mut master, |text| text.contains("draft"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("held input"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| text.contains("restored-image"));
+    }
+}
+
 fn durable_empty_snapshot_keeps_overtaking_events() {
     use std::os::unix::fs::PermissionsExt;
     for mode in ["regular", "fullscreen"] {
@@ -12956,6 +13028,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
