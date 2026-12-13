@@ -125,17 +125,30 @@ pub(super) fn reference_gap_blank_rows(
 
     // Parse the disjoint paragraph gap once. With all other blocks ruled out,
     // any source outside comments and blank lines belongs to definitions.
-    let parser = Parser::new_ext(source_gap, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS);
+    let parser = Parser::new_ext(
+        source_gap,
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
+    );
     parser.reference_definitions().iter().next()?;
     let mut comments = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(Tag::HtmlBlock)
                 if source_gap[range.clone()].starts_with("<!--")
-                    && strip_html_comments(&source_gap[range.clone()]).trim().is_empty() =>
+                    && strip_html_comments(&source_gap[range.clone()])
+                        .trim()
+                        .is_empty() =>
             {
                 comments.push(include_line_indent(source_gap, range.start)..range.end);
             }
+            // Pulldown emits indentation inside a comment as a synthetic
+            // zero-width Text event. Its source is already in the range.
+            Event::Text(indent)
+                if range.is_empty()
+                    && indent.bytes().all(|byte| byte == b' ')
+                    && comments
+                        .last()
+                        .is_some_and(|comment| comment.contains(&range.start)) => {}
             Event::Html(_) | Event::End(TagEnd::HtmlBlock) => {}
             _ => return None,
         }

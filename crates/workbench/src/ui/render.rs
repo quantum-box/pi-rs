@@ -4415,6 +4415,10 @@ mod tests {
                 2,
             ),
             (
+                "[before][r]\n\n[r]: https://example.invalid/\n\n   <!-- indented -->\n\nafter",
+                2,
+            ),
+            (
                 "[before][r]\n\n<!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
                 2,
             ),
