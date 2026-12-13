@@ -5511,7 +5511,8 @@ impl AgentSession {
         }
         let final_inputs = active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
         let result = result.and(final_inputs);
-        drop(activity);
+        // Let a hook-triggered turn install its own input and cancellation handles.
+        // Existing navigation waiters still need the original settlement signal.
         drop(active);
         if let Err(error) = result {
             drop(input_queue);
@@ -5529,6 +5530,7 @@ impl AgentSession {
         if !revoked.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = self.drain_idle_triggers().await?;
         }
+        drop(activity);
         Ok(TreeNavigationResult {
             editor_text,
             summary_entry,

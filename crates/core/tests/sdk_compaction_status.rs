@@ -378,6 +378,7 @@ async fn cancelling_manual_compaction_releases_idle_wait_before_failure_callback
 
 #[derive(Default)]
 struct TreeHooks {
+    trigger_turn: bool,
     preflight: Gate,
     completion: Gate,
     preparation_token: std::sync::Mutex<Option<CancellationToken>>,
@@ -409,10 +410,11 @@ impl Extension for TreeHooks {
         Ok(None)
     }
 
-    async fn lifecycle(
+    async fn lifecycle_with_host(
         &self,
         event: &LifecycleEvent,
         _: Option<&ExtensionState>,
+        host: Arc<dyn pi_rs_core::ToolHost>,
     ) -> ExtensionResult<()> {
         if let LifecycleEvent::SessionTree {
             new_leaf_id,
@@ -425,6 +427,18 @@ impl Extension for TreeHooks {
             assert_eq!(*new_leaf_id, summary.id);
             assert_ne!(new_leaf_id, old_leaf_id);
             self.completion.block().await;
+            if self.trigger_turn {
+                host.send_message(
+                    pi_rs_core::CustomMessage {
+                        custom_type: "tree".into(),
+                        content: pi_rs_core::ContextContent::Text("blocked response".into()),
+                        display: false,
+                        details: None,
+                    },
+                    pi_rs_core::CustomMessageDelivery::TriggerTurn,
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -432,8 +446,20 @@ impl Extension for TreeHooks {
 
 #[tokio::test]
 async fn branch_compaction_status_ends_before_the_session_tree_hook() {
+    observe_navigation_and_wait(false).await;
+}
+
+#[tokio::test]
+async fn idle_wait_includes_the_turn_started_by_the_session_tree_hook() {
+    observe_navigation_and_wait(true).await;
+}
+
+async fn observe_navigation_and_wait(trigger_turn: bool) {
     let model = Arc::new(Fixture::default());
-    let hooks = Arc::new(TreeHooks::default());
+    let hooks = Arc::new(TreeHooks {
+        trigger_turn,
+        ..Default::default()
+    });
     let mut session = SessionBuilder::new(model.clone(), "fixture")
         .extension(hooks.clone())
         .unwrap()
@@ -484,6 +510,13 @@ async fn branch_compaction_status_ends_before_the_session_tree_hook() {
     assert!(futures_util::poll!(wait.as_mut()).is_pending());
     hooks.completion.open();
 
+    if trigger_turn {
+        model.response.wait(navigation.as_mut()).await;
+        assert!(control.is_streaming().unwrap());
+        assert!(!control.is_idle().unwrap());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        model.response.open();
+    }
     let (result, idle) = timeout(TIMEOUT, async { tokio::join!(navigation, wait) })
         .await
         .unwrap();
