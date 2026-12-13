@@ -352,6 +352,40 @@ impl ActiveCompaction {
     }
 }
 
+fn publish_compaction_end(
+    compaction: &mut Option<ActiveCompaction>,
+    state: &Conversation,
+    worker_stopped: bool,
+    failure: Option<&str>,
+    output: impl FnOnce(&Value) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(tracked) = compaction else {
+        return Ok(());
+    };
+    let operation = tracked.operation;
+    let status = state
+        .manual_compactions
+        .iter()
+        .find(|item| item.id == operation)
+        .map(|item| &item.status);
+    let settled = status.is_some_and(|status| {
+        !matches!(
+            status,
+            pi_rs_durable::runtime::ManualCompactionStatus::Running
+        )
+    });
+    if !settled && !worker_stopped {
+        return Ok(());
+    }
+    let error = failure.or((!settled).then_some("compaction worker stopped before settlement"));
+    output(
+        &json!({"type":"durable_compaction_end", "operationId":operation,
+        "status":status, "error":error}),
+    )?;
+    *compaction = None;
+    Ok(())
+}
+
 pub(super) async fn run(
     scheduler: &mut Scheduler,
     id: Uuid,
@@ -401,13 +435,13 @@ pub(super) async fn run(
             received = input.recv(), if input_open => {
                 match received {
                     Some(request) => {
-                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, &mut compaction, request).await?;
+                        watching |= respond(scheduler, id, &provider_model, model.has_image_adapter, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
                     }
                     None => input_open = false,
                 }
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools, &mut compaction).await?;
+                watching = advance(scheduler, id, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
             }
         }
     }
@@ -457,13 +491,21 @@ async fn respond(
     tools: &mut Option<ToolEvents>,
     compaction: &mut Option<ActiveCompaction>,
     request: Result<Value, String>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<bool> {
     let request = match request {
         Ok(request) if request.is_object() => request,
         Ok(_) => {
-            return reply(&Value::Null, Err("RPC request must be an object".into())).map(|_| false);
+            output(&response(
+                &Value::Null,
+                Err("RPC request must be an object".into()),
+            ))?;
+            return Ok(false);
         }
-        Err(error) => return reply(&Value::Null, Err(error)).map(|_| false),
+        Err(error) => {
+            output(&response(&Value::Null, Err(error)))?;
+            return Ok(false);
+        }
     };
     let command = request["type"].as_str().unwrap_or_default();
     let mut admitted = false;
@@ -517,12 +559,20 @@ async fn respond(
                 Ok((keep, instructions)) => {
                     let state = scheduler.conversation(id).map_err(io::Error::other)?;
                     publish_turns(scheduler, &state, active, seen, tools, None, true, None)?;
-                    scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions)
-                        .map(|operation| {
+                    match scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions) {
+                        Ok(operation) => {
+                            if compaction.is_some() {
+                                // Admission (including a no-op) required idle. Re-read the
+                                // old outcome in case it settled during admission.
+                                let settled = scheduler.conversation(id).map_err(io::Error::other)?;
+                                publish_compaction_end(compaction, &settled, true, None, &mut output)?;
+                            }
                             *compaction = operation.map(ActiveCompaction::new);
                             admitted = operation.is_some();
-                            Some(json!({"operationId":operation}))
-                        }).map_err(|error| error.to_string())
+                            Ok(Some(json!({"operationId":operation})))
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
             }
         },
@@ -638,7 +688,7 @@ async fn respond(
         }).map_err(|error| error.to_string()),
         _ => Err("unsupported durable RPC command".into()),
     };
-    reply(&request, result)?;
+    output(&response(&request, result))?;
     if let Some(submission) = staged_run_start {
         // Idle staged inputs precede the new prompt in admission order, but the
         // prompt plays first. Open its event stream before polling both results.
@@ -797,7 +847,7 @@ fn foreground_subagent_view(
     }))
 }
 
-fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
+fn response(request: &Value, result: Result<Option<Value>, String>) -> Value {
     let mut reply = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         reply["command"] = command.clone();
@@ -810,7 +860,7 @@ fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<(
         Err(error) => reply["error"] = json!(error),
         Ok(None) => {}
     }
-    emit(&reply)
+    reply
 }
 
 async fn advance(
@@ -820,6 +870,7 @@ async fn advance(
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
     compaction: &mut Option<ActiveCompaction>,
+    output: impl FnOnce(&Value) -> io::Result<()>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let running = scheduler
         .worker_activity()
@@ -855,41 +906,9 @@ async fn advance(
     } else {
         view.state.clone()
     };
+    publish_compaction_end(compaction, &state, !running, failure.as_deref(), output)?;
     if let Some(tracked) = compaction {
-        let operation = tracked.operation;
-        let status = state
-            .manual_compactions
-            .iter()
-            .find(|item| item.id == operation)
-            .map(|item| &item.status);
-        if !running
-            || status.is_some_and(|status| {
-                !matches!(
-                    status,
-                    pi_rs_durable::runtime::ManualCompactionStatus::Running
-                )
-            })
-        {
-            let end_error = failure.clone().or_else(|| {
-                if status.is_none()
-                    || matches!(
-                        status,
-                        Some(pi_rs_durable::runtime::ManualCompactionStatus::Running)
-                    )
-                {
-                    Some("compaction worker stopped before settlement".to_owned())
-                } else {
-                    None
-                }
-            });
-            emit(
-                &json!({"type":"durable_compaction_end", "operationId":operation,
-                "status":status, "error":end_error}),
-            )?;
-            *compaction = None;
-        } else {
-            tracked.publish_retry(state.compaction_retry_backoff())?;
-        }
+        tracked.publish_retry(state.compaction_retry_backoff())?;
     }
     publish_turns(
         scheduler,
@@ -1434,6 +1453,184 @@ fn text_message(role: &str, text: &str) -> Value {
         message["stopReason"] = json!("stop");
     }
     message
+}
+
+#[cfg(test)]
+mod compaction_publication_tests {
+    use super::*;
+    use futures_util::{StreamExt, stream};
+    use pi_rs_core::{Model, ModelEvent, ModelRequest, ModelStream};
+    use pi_rs_durable::{
+        recovery::UncertainPolicy,
+        runtime::{Config, Options},
+    };
+
+    struct ModelStub;
+
+    #[async_trait::async_trait]
+    impl Model for ModelStub {
+        async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+            Ok(stream::iter([
+                Ok(ModelEvent::Text("fixture response".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_publishes_previous_compaction_end_before_next_admission_reply() {
+        assert_end_before_next_reply(0, true).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_publishes_previous_compaction_end_before_noop_reply() {
+        assert_end_before_next_reply(usize::MAX, false).await;
+    }
+
+    async fn assert_end_before_next_reply(keep_recent_tokens: usize, expect_operation: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = Scheduler::open_paused(
+            dir.path().join("db"),
+            Options {
+                model: Arc::new(ModelStub),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let mut active = None;
+        let mut seen = HashSet::new();
+        let mut tools = None;
+        let mut compaction = None;
+        for prompt in ["first turn", "second turn"] {
+            seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+            scheduler.wait(id).await.unwrap();
+        }
+
+        let (first_operation, watching, frames) = {
+            let mut call = async |scheduler: &mut Scheduler, seen: &mut HashSet<Uuid>, request| {
+                let mut frames = Vec::new();
+                let watching = respond(
+                    scheduler,
+                    id,
+                    "fixture",
+                    false,
+                    &mut active,
+                    seen,
+                    &mut tools,
+                    &mut compaction,
+                    Ok(request),
+                    |frame| {
+                        frames.push(frame.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                (watching, frames)
+            };
+
+            let (watching, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"durable_compact_with_retry","id":"first"}),
+            )
+            .await;
+            assert!(watching);
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["success"], true);
+            let first_operation =
+                serde_json::from_value::<Uuid>(frames[0]["data"]["operationId"].clone()).unwrap();
+
+            // Settle the worker explicitly. Only the final checks call advance,
+            // so no polling can consume the first tracker's terminal event.
+            scheduler.wait(id).await.unwrap();
+            if expect_operation {
+                for prompt in ["third turn", "fourth turn"] {
+                    seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
+                    scheduler.wait(id).await.unwrap();
+                }
+            }
+            let (_, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"get_state","id":"idle"}),
+            )
+            .await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["data"]["isCompacting"], false);
+            assert_eq!(
+                frames[0]["data"]["durableCompaction"]["operationId"],
+                Value::Null
+            );
+
+            let (watching, frames) = call(
+                &mut scheduler,
+                &mut seen,
+                json!({"type":"durable_compact_with_retry","id":"next","keepRecentTokens":keep_recent_tokens}),
+            )
+            .await;
+            (first_operation, watching, frames)
+        };
+        assert_eq!(watching, expect_operation);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(
+            frames[0],
+            json!({"type":"durable_compaction_end","operationId":first_operation,"status":"Applied","error":null})
+        );
+        assert_eq!(frames[1]["id"], "next");
+        assert_eq!(frames[1]["success"], true);
+        let next_operation = serde_json::from_value::<Option<Uuid>>(
+            frames[1]["data"].get("operationId").unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(next_operation.is_some(), expect_operation);
+        assert_ne!(next_operation, Some(first_operation));
+        assert_eq!(
+            compaction.as_ref().map(|active| active.operation),
+            next_operation
+        );
+
+        scheduler.wait(id).await.unwrap();
+        let mut ends = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                !advance(
+                    &mut scheduler,
+                    id,
+                    &mut active,
+                    &mut seen,
+                    &mut tools,
+                    &mut compaction,
+                    |frame| {
+                        ends.push(frame.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let expected: Vec<_> = next_operation
+            .into_iter()
+            .map(|operation| json!({"type":"durable_compaction_end","operationId":operation,"status":"Applied","error":null}))
+            .collect();
+        assert_eq!(ends, expected);
+        assert!(compaction.is_none());
+    }
 }
 
 #[cfg(test)]
