@@ -1360,6 +1360,22 @@ impl DurableTaskHost for Host<'_, '_> {
         self.record_immediate_child(id)
     }
 
+    async fn settled_children_in_commit_order(
+        &self,
+        calls: &[AsyncTaskCall],
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        if self.cancellation.is_cancelled()
+            || calls.iter().any(|call| !call.0.belongs_to(self.task.id()))
+        {
+            return Err("ordered results require a live parent and its direct children".into());
+        }
+        let ids: Vec<_> = calls.iter().map(AsyncTaskCall::task_id).collect();
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .settled_children_in_commit_order(&ids)
+    }
+
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
         let mut docs = self.docs.lock().map_err(|e| e.to_string())?;
         if !child.0.belongs_to(self.task.id()) {

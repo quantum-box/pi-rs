@@ -60,6 +60,10 @@ pub enum Error {
     SignalKeyConsumed,
     #[error("wait contains a missing, duplicate, or non-child task")]
     InvalidChild,
+    #[error("the parent attempt has stopped or changed")]
+    InactiveParentAttempt,
+    #[error("a settled child has no recorded commit sequence")]
+    MissingChildCompletionCommit,
     #[error("task is not waiting")]
     NotWaiting,
     #[error("signal target was not found")]
@@ -405,6 +409,53 @@ impl<'a> TaskStore<'a> {
             .get(&key)?
             .map(|entry| decode(&key, entry))
             .transpose()
+    }
+
+    /// Filter owned children to the ones that settled at one storage boundary.
+    /// Equal commit sequences retain the caller's call order.
+    pub(crate) fn settled_children_in_commit_order(
+        &self,
+        parent: &Task,
+        children: &[Uuid],
+    ) -> Result<Vec<Uuid>, Error> {
+        if children.len() > 256 {
+            return Err(Error::InvalidChild);
+        }
+        self.store.with_read_snapshot(|snapshot| {
+            let parent_key = key(parent.id());
+            let (entry, _) = snapshot
+                .get_with_commit(&parent_key)?
+                .ok_or(Error::InactiveParentAttempt)?;
+            let stored = decode(&parent_key, entry)?;
+            if stored.task != *parent
+                || parent.state() != &crate::task::TaskState::Running
+                || parent.attempt_id().is_none()
+                || parent.abort_requested()
+            {
+                return Err(Error::InactiveParentAttempt);
+            }
+
+            let mut seen = std::collections::HashSet::with_capacity(children.len());
+            let mut ended = Vec::new();
+            for &id in children {
+                if !seen.insert(id) {
+                    return Err(Error::InvalidChild);
+                }
+                let child_key = key(id);
+                let (entry, sequence) = snapshot
+                    .get_with_commit(&child_key)?
+                    .ok_or(Error::InvalidChild)?;
+                let child = decode(&child_key, entry)?;
+                if child.task.owner() != &crate::task::TaskOwner::Task(parent.id()) {
+                    return Err(Error::InvalidChild);
+                }
+                if child.task.is_terminal() {
+                    ended.push((sequence.ok_or(Error::MissingChildCompletionCommit)?, id));
+                }
+            }
+            ended.sort_by_key(|&(sequence, _)| sequence);
+            Ok(ended.into_iter().map(|(_, id)| id).collect())
+        })
     }
 
     /// Returns a snapshot; its versions can become stale immediately.
@@ -2364,6 +2415,87 @@ mod tests {
     use super::*;
     use crate::task::{Checkpoint, TaskOwner, TaskState, WaitFor};
     use serde_json::json;
+
+    #[test]
+    fn settled_child_order_uses_commits_and_breaks_ties_by_call_order_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.sqlite");
+        let store = Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        let mut parent = task(1, 3);
+        parent.start_attempt(Uuid::new_v4()).unwrap();
+        let foreign = task(6, 3);
+        let children: Vec<_> = (2..=5)
+            .map(|id| {
+                Task::new(
+                    Uuid::from_u128(id),
+                    TaskOwner::Task(parent.id()),
+                    parent.checkpoint().clone(),
+                    3,
+                )
+                .unwrap()
+            })
+            .collect();
+        tasks
+            .save(&[Save::Create(&parent), Save::Create(&foreign)])
+            .unwrap();
+        let admissions: Vec<_> = children.iter().map(Save::Create).collect();
+        tasks.save(&admissions).unwrap();
+        let ids: Vec<_> = children.iter().map(Task::id).collect();
+        assert!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap()
+                .is_empty()
+        );
+
+        let terminal = |id| {
+            let ready = tasks.load(id).unwrap().unwrap();
+            tasks.reserve(&ready).unwrap();
+            let mut running = tasks.load(id).unwrap().unwrap();
+            running.task.succeed(json!("done")).unwrap();
+            running
+        };
+        let second = terminal(ids[1]);
+        tasks.save(&[Save::Update(&second)]).unwrap();
+        let first = terminal(ids[0]);
+        let third = terminal(ids[2]);
+        // Store writes in reverse order within one transaction.
+        tasks
+            .save(&[Save::Update(&third), Save::Update(&first)])
+            .unwrap();
+        let expected = [ids[1], ids[0], ids[2]];
+        assert_eq!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap(),
+            expected
+        );
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        assert_eq!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap(),
+            expected
+        );
+        assert!(matches!(
+            tasks.settled_children_in_commit_order(&parent, &[ids[0], foreign.id()]),
+            Err(Error::InvalidChild)
+        ));
+        assert!(matches!(
+            tasks.settled_children_in_commit_order(&parent, &[ids[1], ids[1]]),
+            Err(Error::InvalidChild)
+        ));
+        let latest = tasks.load(parent.id()).unwrap().unwrap();
+        tasks.update(&latest, Task::request_abort).unwrap();
+        assert!(matches!(
+            tasks.settled_children_in_commit_order(&parent, &ids),
+            Err(Error::InactiveParentAttempt)
+        ));
+    }
 
     #[test]
     fn wall_clock_is_refreshed_after_delivery_conflict() {

@@ -3769,6 +3769,15 @@ impl<'a> TaskDocuments<'a> {
         Ok(child.task.clone())
     }
 
+    pub(crate) fn settled_children_in_commit_order(
+        &self,
+        children: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        crate::task_store::TaskStore::new(self.store)
+            .settled_children_in_commit_order(&self.task, children)
+            .map_err(|error| error.to_string())
+    }
+
     /// Probe an immediately admitted child while it can still change. The
     /// caller must pin a terminal result with `get_owned_child` before using it.
     pub(crate) fn owned_child_has_settled(&self, id: uuid::Uuid) -> Result<bool, String> {
