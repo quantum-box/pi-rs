@@ -531,8 +531,10 @@ replays the saved deliveries. Each result advances its
 logical clock before settling the corresponding promise. The journal records
 child admission failures and the host's absolute deadline for each nested
 tool call. A rejected or timed-out child rejects its own promise, so the script
-can catch the error or keep running other calls after a restart. A namespace
-lookup uses its own connection deadline while the catalog is pending.
+can catch the error or keep running other calls after a restart. When a
+parent resumes after a call deadline, it checks the original admission for a
+settled result before recording a timeout. A namespace lookup uses its own
+connection deadline while the catalog is pending.
 Finishing the script cancels unfinished direct task children. Ordinary hosts
 use the live invocation path.
 A macOS standalone-host exercise killed the process after the first result was

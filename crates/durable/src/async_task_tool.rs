@@ -1051,6 +1051,14 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn admitted_code_mode_foreground(
+        &self,
+        _request: &ForegroundSubagentRequest,
+    ) -> Result<Option<crate::owned_subagent::CodeModeForegroundCall>, String> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
     fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
         None
     }
@@ -1193,6 +1201,11 @@ pub trait DurableTaskHost: Send + Sync {
     #[doc(hidden)]
     fn code_mode_child_deadline_reached(&self) -> Option<i64> {
         None
+    }
+
+    #[doc(hidden)]
+    fn admitted_code_mode_child(&self, _key: &str) -> Result<Option<AsyncTaskCall>, String> {
+        Ok(None)
     }
 
     #[doc(hidden)]
