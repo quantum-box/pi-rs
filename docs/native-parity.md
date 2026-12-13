@@ -2272,7 +2272,8 @@ comment-only blocks. The fallback uses the comment ranges from the render
 parser, so long comments and gaps around display math preserve their spacing
 without reparsing the gaps. An indented comment immediately following
 paragraph text retains its line break in both paths.
-Crossing the render deadline alone does not shrink that part of the transcript.
+After the render deadline, those gaps keep their blank rows and display math
+uses its original source, including delimiters.
 A complete image can move to scrollback with following live text. A partially
 visible image uses the active crop until all of its reserved rows leave the
 visible body.

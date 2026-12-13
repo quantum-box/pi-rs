@@ -4560,9 +4560,18 @@ mod tests {
                     first_block_row.starts_with(marker),
                     "{source:?}: {first_block_row:?}"
                 );
+                let mut expected = normal;
+                if block == "$$x^2$$" {
+                    assert_eq!(
+                        expected[blanks + 1].spans,
+                        [Span::themed(marker, &theme, "text")],
+                        "{source:?}"
+                    );
+                    expected[blanks + 1].spans = vec![Span::themed(block, &theme, "text")];
+                }
                 assert_eq!(
                     fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
-                    normal.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                    expected.iter().map(|row| &row.spans).collect::<Vec<_>>(),
                     "{source:?}"
                 );
             }
@@ -4618,21 +4627,23 @@ mod tests {
         let theme = Theme::system();
         let entry = Entry::Assistant(source.into());
         let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
-        let normal = render();
+        let mut expected = render();
         let fallback = {
             let _budget = crate::ui::strike::expired_frame_budget();
             render()
         };
         assert_eq!(
-            fallback
+            expected
                 .iter()
                 .map(|row| display_text(&row.spans))
                 .collect::<Vec<_>>(),
             ["First", "", "", "x²", "", "Second", "", "", "Next", ""]
         );
+        assert_eq!(expected[3].spans, [Span::themed("x²", &theme, "text")]);
+        expected[3].spans = vec![Span::themed("$$x^2$$", &theme, "text")];
         assert_eq!(
             fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
-            normal.iter().map(|row| &row.spans).collect::<Vec<_>>()
+            expected.iter().map(|row| &row.spans).collect::<Vec<_>>()
         );
     }
 
