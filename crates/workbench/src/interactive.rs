@@ -13150,10 +13150,7 @@ fn builtin_candidates(
     let command = command_names && boundary == 0 && autocomplete::slash_name(&prefix);
     let start_in_prefix = if command {
         prefix.len() - prefix.trim_start_matches(autocomplete::pi_whitespace).len()
-    } else if let Some(start) = editor
-        .removed_file_trigger()
-        .filter(|start| *start >= boundary)
-    {
+    } else if let Some(start) = editor.removed_file_trigger() {
         start - boundary
     } else {
         autocomplete::at_file_start(&prefix)

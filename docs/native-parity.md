@@ -7785,7 +7785,17 @@ same text and caret. This works when `AfterDelegate` returns the edit or
 returns `null` to pass it through. A quoted file consumes the search marker
 even if the edit only adds a space after the closing quote. A quoted
 directory keeps its caret inside the closing quote without a separating
-space. Delegated edits that pass through a wrapper keep unchanged leading
+space. Pi inserts a marker for a long paste and uses that line for
+completion. Pi-rs keeps the expanded draft in its extension API and uses
+collapsed pastes as boundaries for built-in and delegated fallback
+completion on the current draft. A removed `@` stops following the cursor
+across a paste marker, and a quote inside a collapsed paste stays in the
+payload. A visible closing quote still participates in completion.
+[Pi paste storage](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L1249-L1266),
+[Pi completion view](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L2314-L2344),
+[Pi quote handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L433-L447).
+
+Delegated edits that pass through a wrapper keep unchanged leading
 and trailing text outside the projected range. This preserves an unchanged
 collapsed paste even when an extension's own prefix spans it.
 Native rows match on value, label, and description first, consuming each

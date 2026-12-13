@@ -370,7 +370,7 @@ impl Editor {
         Some(mapped)
     }
 
-    /// Project the original editor markers onto a completion's forwarded text.
+    /// Project the original editor markers onto the completion draft.
     /// The safe display region does not include any hidden pasted data.
     pub(crate) fn completion_display<'a>(
         &'a self,
@@ -379,6 +379,24 @@ impl Editor {
     ) -> Option<(Cow<'a, str>, usize, Range<usize>)> {
         let display = if text == self.text {
             self.display()
+        } else if let Some(trigger) = self.removed_file_trigger()
+            && cursor == self.cursor + 1
+            && text
+                .strip_prefix(&self.text[..trigger])
+                .and_then(|rest| rest.strip_prefix('@'))
+                == Some(&self.text[trigger..])
+        {
+            DraftDisplay::project(
+                text,
+                self.visible_pastes().map(|paste| {
+                    // The restored trigger is outside every visible paste.
+                    let shift = usize::from(trigger <= paste.source.start);
+                    (
+                        paste.source.start + shift..paste.source.end + shift,
+                        paste.marker.as_str(),
+                    )
+                }),
+            )
         } else {
             let pastes: Vec<_> = self.visible_pastes().collect();
             let mapped = self.remap_pastes(text, &pastes)?;
@@ -411,13 +429,16 @@ impl Editor {
         Some((display.text, cursor, start..end))
     }
 
-    pub fn completion_prefix(&self) -> Option<(usize, &str)> {
-        let boundary = self
-            .collapsed
+    fn completion_boundary(&self) -> usize {
+        self.collapsed
             .iter()
             .rev()
             .find(|paste| paste.source.end <= self.cursor)
-            .map_or(0, |paste| paste.source.end);
+            .map_or(0, |paste| paste.source.end)
+    }
+
+    pub fn completion_prefix(&self) -> Option<(usize, &str)> {
+        let boundary = self.completion_boundary();
         if boundary > 0 && boundary == self.cursor {
             return None;
         }
@@ -426,6 +447,11 @@ impl Editor {
 
     fn file_completion_token(&self) -> Option<(&FileCompletionTrigger, &str)> {
         let trigger = self.file_completion_trigger.as_ref()?;
+        // The collapsed paste separates the cursor from a token on its left,
+        // even if the underlying pasted text contains no token separators.
+        if trigger.start < self.completion_boundary() {
+            return None;
+        }
         let before_cursor = self.text.get(..self.cursor)?;
         let line_start = before_cursor.rfind('\n').map_or(0, |index| index + 1);
         if before_cursor.get(line_start..trigger.start)? != trigger.before {

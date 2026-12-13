@@ -137,10 +137,7 @@ pub(super) fn command_completion_rank(query: &[String], value: &str) -> Option<(
 
 pub(super) fn completion_prefix(editor: &Editor) -> Option<(usize, Cow<'_, str>)> {
     let (boundary, prefix) = editor.completion_prefix()?;
-    let prefix = if let Some(start) = editor
-        .removed_file_trigger()
-        .filter(|start| *start >= boundary)
-    {
+    let prefix = if let Some(start) = editor.removed_file_trigger() {
         let mut prefix = prefix.to_owned();
         prefix.insert(start - boundary, '@');
         Cow::Owned(prefix)
@@ -206,43 +203,27 @@ fn literal_prefix_range(draft: &AutocompleteDraft, prefix: &str) -> Option<Range
     Some(draft.cursor - prefix.len()..draft.cursor)
 }
 
-fn default_edit(
-    draft: &str,
-    mut range: std::ops::Range<usize>,
-    value: &str,
-) -> (std::ops::Range<usize>, usize) {
-    let prefix = &draft[range.clone()];
-    let quoted = prefix.starts_with('"') || prefix.starts_with("@\"");
-    let mut cursor = range.start + value.len();
-    if quoted && value.ends_with('"') {
-        if draft[range.end..].starts_with('"') {
-            range.end += 1;
-        }
-        if value.ends_with("/\"") {
-            cursor -= 1;
-        }
-    }
-    (range, cursor)
-}
-
 fn native_edit(
+    editor: &Editor,
     draft: &AutocompleteDraft,
-    range: Range<usize>,
+    mut range: Range<usize>,
     value: &str,
     at_file: bool,
 ) -> AutocompleteReply {
+    let prefix = &draft.text[range.clone()];
+    let quoted = prefix.starts_with('"') || prefix.starts_with("@\"");
+    let closes_quote = value.ends_with('"');
     let directory = value.strip_suffix('"').unwrap_or(value).ends_with('/');
-    let caret_before_quote = at_file
-        && directory
-        && value.ends_with('"')
-        && !draft.text[range.clone()].starts_with("@\"");
-    let (range, mut cursor) = default_edit(&draft.text, range, value);
+    let caret_before_quote = closes_quote && directory && (quoted || at_file);
+    if quoted && closes_quote && editor.visible_neighbors().1 == Some('"') {
+        range.end += 1;
+    }
+    let mut cursor = range.start + value.len() - usize::from(caret_before_quote);
     let mut text = value.to_owned();
     if at_file && !directory {
         text.push(' ');
         cursor += 1;
     }
-    cursor -= usize::from(caret_before_quote);
     AutocompleteReply::Edit {
         start: range.start,
         end: range.end,
@@ -290,6 +271,7 @@ fn native_file_rows(
 }
 
 fn accepted_file_edit(
+    editor: &Editor,
     draft: &AutocompleteDraft,
     token: usize,
     value: &str,
@@ -301,7 +283,7 @@ fn accepted_file_edit(
     if !prefix.starts_with('@') || !value.starts_with('@') || cursor <= token {
         return None;
     }
-    let closing_quote = prefix.starts_with("@\"") && draft.text[draft.cursor..].starts_with('"');
+    let closing_quote = prefix.starts_with("@\"") && editor.visible_neighbors().1 == Some('"');
     let token_end = draft.cursor + usize::from(closing_quote);
     let before = draft.text.get(token..range.start)?;
     let after = draft.text.get(range.end..token_end)?;
@@ -652,8 +634,9 @@ impl View {
             FileCompletion::None
         };
         let draft = self.autocomplete_draft();
-        if draft.text.get(range.clone()).is_some() {
-            self.apply_completion_edit(&draft, native_edit(&draft, range, value, at_file), &file);
+        if range.end == draft.cursor && draft.text.get(range.clone()).is_some() {
+            let edit = native_edit(&self.editor, &draft, range, value, at_file);
+            self.apply_completion_edit(&draft, edit, &file);
         }
     }
 
@@ -676,9 +659,15 @@ impl View {
             start: token,
             value,
         } = file
-            && let Some(trailing_space) =
-                accepted_file_edit(draft, *token, value, &(start..end), &text, cursor)
-        {
+            && let Some(trailing_space) = accepted_file_edit(
+                &self.editor,
+                draft,
+                *token,
+                value,
+                &(start..end),
+                &text,
+                cursor,
+            ) {
             // A wrapper can leave the trigger in the unchanged part of the
             // token, for example when it inserts just the missing file suffix.
             text.insert_str(0, &draft.text[*token..start]);
@@ -806,6 +795,28 @@ impl View {
         if !draft.valid() {
             return false;
         }
+        let (fallback, command, file_completion) =
+            self.dynamic_suggestion_fallback(args, &draft, explicit, slash);
+        let sent = self.dynamic_autocomplete.send(
+            worker,
+            AutocompleteCall::GetSuggestions { draft, force },
+            fallback,
+            command,
+            file_completion,
+        );
+        if let Some(pending) = &mut self.dynamic_autocomplete.pending {
+            pending.refreshing_file_menu = (refresh || explicit) && refreshing_file_menu;
+        }
+        sent
+    }
+
+    fn dynamic_suggestion_fallback(
+        &self,
+        args: &Cli,
+        draft: &AutocompleteDraft,
+        explicit: bool,
+        slash: bool,
+    ) -> (Option<AutocompleteReply>, bool, FileCompletion) {
         let (fallback, command, file_completion) = if let Some(catalog) =
             catalog_candidates(&self.editor, &self.autocomplete_providers, explicit)
         {
@@ -829,17 +840,7 @@ impl View {
             prefix: draft.text[range].to_owned(),
             items,
         });
-        let sent = self.dynamic_autocomplete.send(
-            worker,
-            AutocompleteCall::GetSuggestions { draft, force },
-            fallback,
-            command,
-            file_completion,
-        );
-        if let Some(pending) = &mut self.dynamic_autocomplete.pending {
-            pending.refreshing_file_menu = (refresh || explicit) && refreshing_file_menu;
-        }
-        sent
+        (fallback, command, file_completion)
     }
 
     fn combined_editor_edit(
@@ -908,13 +909,15 @@ impl View {
                 };
                 // Native file layout depends on the path. A wrapper may
                 // decorate the label without changing the directory caret.
-                (Some(native_edit(&draft, range, &item.value, true)), file)
+                (
+                    Some(native_edit(&self.editor, &draft, range, &item.value, true)),
+                    file,
+                )
             }
             _ => {
                 let fallback = match application {
-                    DefaultApplication::Native(range) => {
-                        range.map(|range| native_edit(&draft, range, &item.value, false))
-                    }
+                    DefaultApplication::Native(range) => range
+                        .map(|range| native_edit(&self.editor, &draft, range, &item.value, false)),
                     DefaultApplication::Combined => {
                         self.combined_editor_edit(&draft, &prefix, item)
                     }
@@ -969,10 +972,16 @@ impl View {
             AutocompleteCall::GetSuggestions { draft, force } => {
                 // Pi's lower provider sees the supplied current line, even when the
                 // line differs from the interactive editor's current line.
-                let before = &draft.text[..draft.cursor];
+                // An unchanged draft still has the editor's paste boundaries.
+                let current = self.autocomplete_current(draft);
+                let boundary = if current {
+                    self.editor.completion_prefix()?.0
+                } else {
+                    0
+                };
+                let before = &draft.text[boundary..draft.cursor];
                 let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
-                let continuing_file = self.editor.removed_file_trigger().is_some()
-                    && self.autocomplete_current(draft);
+                let continuing_file = current && self.editor.removed_file_trigger().is_some();
                 let mut delegated_editor = Editor::default();
                 let (editor, text) = if continuing_file {
                     // Only the unchanged draft can reuse the active token's anchor.
@@ -987,7 +996,7 @@ impl View {
                     catalog
                 } else {
                     let path = &line[path_token_start(line)..];
-                    let slash = !continuing_file && slash_name(line);
+                    let slash = boundary == 0 && !continuing_file && slash_name(line);
                     let builtin = *force
                         || continuing_file
                         || slash
@@ -996,7 +1005,14 @@ impl View {
                         || path.contains('/')
                         || (!line.is_empty() && path.is_empty());
                     let (range, mut items) = builtin
-                        .then(|| builtin_candidates(args, editor, &self.resources, !force))
+                        .then(|| {
+                            builtin_candidates(
+                                args,
+                                editor,
+                                &self.resources,
+                                !force && boundary == 0,
+                            )
+                        })
                         .flatten()?;
                     if slash && !force {
                         pi_command_items(&mut items);
@@ -1184,6 +1200,158 @@ mod tests {
             panic!("expected a completion row");
         };
         at_file
+    }
+
+    fn collapsed_paste_completion_fixture() -> (tempfile::TempDir, Cli) {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("report.txt"), "").unwrap();
+        std::fs::write(directory.path().join("src/report.txt"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        (directory, args)
+    }
+
+    fn type_after_collapsed_paste(args: &Cli, paste: &str) -> View {
+        let mut view = View::default();
+        view.editor.replace("@sr".into());
+        super::super::complete_input(args, &mut view);
+        assert_eq!(view.editor.text, "src/");
+        assert_eq!(view.autocomplete_draft().text, "@src/");
+        view.paste_editor_text(paste);
+        view.editor.type_character('r');
+        view
+    }
+
+    #[test]
+    fn collapsed_paste_ends_at_file_completion_in_native_picker() {
+        use super::super::{complete_input, complete_natural_input};
+
+        let (_directory, args) = collapsed_paste_completion_fixture();
+        let paste = "é".repeat(1001);
+        let mut view = type_after_collapsed_paste(&args, &paste);
+        complete_natural_input(&args, &mut view);
+        assert!(view.picker.is_none());
+        assert_eq!(view.autocomplete_draft().text, format!("src/{paste}r"));
+
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, format!("src/{paste}report.txt"));
+        assert_eq!(
+            view.editor.visible_rows(80, 6).0,
+            ["src/[paste #1 1001 chars]report.txt"]
+        );
+    }
+
+    #[test]
+    fn collapsed_paste_ends_at_file_completion_in_dynamic_fallback() {
+        let (_directory, args) = collapsed_paste_completion_fixture();
+        let paste = "é".repeat(1001);
+        let mut view = type_after_collapsed_paste(&args, &paste);
+        let draft = view.autocomplete_draft();
+        // A refresh also prepares the native fallback without forcing Tab.
+        let (natural, _, _) = view.dynamic_suggestion_fallback(&args, &draft, false, false);
+        assert!(natural.is_none());
+        assert!(!view.has_autocomplete_trigger());
+
+        let (fallback, command, file_completion) =
+            view.dynamic_suggestion_fallback(&args, &draft, true, false);
+        let Some(AutocompleteReply::Suggestions { prefix, items }) = &fallback else {
+            panic!("expected a file suggestion after the paste");
+        };
+        assert_eq!(prefix, "r");
+        assert_eq!(items[0].value, "report.txt");
+        let call = AutocompleteCall::GetSuggestions { draft, force: true };
+        assert_eq!(view.delegated_fallback(&args, &call), fallback);
+        let id = set_pending(&mut view, call);
+        let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
+        pending.fallback = fallback;
+        pending.command = command;
+        pending.file_completion = file_completion;
+        assert!(view.receive_dynamic_autocomplete(
+            &args,
+            None,
+            &json!({"id":id, "native_fallback":true}),
+        ));
+        assert_eq!(view.editor.text, format!("src/{paste}report.txt"));
+        assert_eq!(
+            view.editor.visible_rows(80, 6).0,
+            ["src/[paste #1 1001 chars]report.txt"]
+        );
+    }
+
+    #[test]
+    fn collapsed_paste_hides_quotes_from_native_and_dynamic_file_edits() {
+        use super::super::complete_input;
+
+        let (_directory, args) = collapsed_paste_completion_fixture();
+        let paste = format!("\"{}", "é".repeat(1000));
+        for dynamic in [false, true] {
+            let mut view = View::default();
+            view.editor.replace(r#"@"sr"#.into());
+            view.paste_editor_text(&paste);
+            view.editor.left();
+
+            if dynamic {
+                let draft = view.autocomplete_draft();
+                let (fallback, command, file_completion) =
+                    view.dynamic_suggestion_fallback(&args, &draft, true, false);
+                let id = set_pending(
+                    &mut view,
+                    AutocompleteCall::GetSuggestions { draft, force: true },
+                );
+                let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
+                pending.fallback = fallback;
+                pending.command = command;
+                pending.file_completion = file_completion;
+                assert!(view.receive_dynamic_autocomplete(
+                    &args,
+                    None,
+                    &json!({"id":id, "native_fallback":true}),
+                ));
+            } else {
+                complete_input(&args, &mut view);
+            }
+            assert_eq!(view.editor.text, format!("\"src/\"{paste}"));
+            assert_eq!(view.editor.cursor, "\"src/".len());
+            assert_eq!(view.autocomplete_draft().text, format!("@\"src/\"{paste}"));
+
+            view.editor.type_character('r');
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, format!("\"src/report.txt\" {paste}"));
+            assert_eq!(
+                view.editor.visible_rows(80, 6).0,
+                ["\"src/report.txt\" [paste #1 1001 chars]"]
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_paste_projection_keeps_the_source_range_beside_a_restored_at() {
+        let (_directory, args) = collapsed_paste_completion_fixture();
+        let mut view = View::default();
+        let paste = "@".repeat(1001);
+        view.paste_editor_text(&paste);
+        view.editor.insert("@sr");
+        super::super::complete_input(&args, &mut view);
+        view.editor.type_character('r');
+
+        let draft = view.autocomplete_draft();
+        let item = UiAutocompleteItem {
+            value: "@src/report.txt".into(),
+            label: None,
+            description: None,
+        };
+        assert_eq!(
+            view.combined_editor_edit(&draft, "@src/r", &item),
+            Some(AutocompleteReply::Edit {
+                start: paste.len(),
+                end: draft.cursor,
+                text: "@src/report.txt ".into(),
+                cursor: paste.len() + "@src/report.txt ".len(),
+            })
+        );
     }
 
     #[test]
@@ -1430,7 +1598,13 @@ mod tests {
             start: "see ".len(),
             value: value.into(),
         };
-        let edit = native_edit(&draft, "see ".len()..draft.cursor, value, true);
+        let edit = native_edit(
+            &view.editor,
+            &draft,
+            "see ".len()..draft.cursor,
+            value,
+            true,
+        );
         pending.fallback = Some(edit.clone());
 
         let forwarded = AutocompleteCall::ApplyCompletion {
