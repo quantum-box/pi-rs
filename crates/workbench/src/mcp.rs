@@ -2554,55 +2554,88 @@ fn mcp_auxiliary_tool_name(
     }
 }
 
-/// Reservations for MCP names published during this runtime, including withdrawn names.
+/// Published names remain reserved during this runtime, including after withdrawal.
 #[derive(Clone, Default)]
-pub struct McpToolNameOwners(BTreeMap<String, String>);
+pub struct McpToolNameOwners {
+    names: BTreeMap<McpToolOwner, String>,
+    reserved: BTreeSet<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct McpToolOwner {
+    server: String,
+    remote_name: String,
+    // A server can offer a real tool named just like a resource or prompt helper.
+    auxiliary: bool,
+}
+
+impl McpToolOwner {
+    fn new(server: &str, tool: &McpTool) -> Self {
+        Self {
+            server: server.to_owned(),
+            remote_name: tool.remote_name.clone(),
+            auxiliary: tool.resource,
+        }
+    }
+}
 
 impl McpToolNameOwners {
-    fn owned_by_other_server(&self, name: &str, server: &str) -> bool {
-        self.0.get(name).is_some_and(|owner| owner != server)
-    }
-
-    /// Preserve local assignments unless their names already belong to another server.
+    /// Keep each remote tool's published name when a later catalog adds a literal collision.
     pub fn resolve(&self, mut server: Arc<McpExtension>) -> Arc<McpExtension> {
-        if !server
-            .tools
-            .iter()
-            .any(|tool| self.owned_by_other_server(&tool.spec.name, &server.server_name))
-        {
-            return server;
-        }
-
-        let extension = Arc::make_mut(&mut server);
-        let server_name = &extension.server_name;
-        let prefix = format!("{}__", extension.connection.tool_namespace());
-        let mut used: BTreeSet<_> =
-            mcp_tool_names(server_name, &prefix, &extension.catalog.definitions)
-                .into_values()
-                .collect();
-        used.extend(extension.tools.iter().map(|tool| tool.spec.name.clone()));
-        for tool in &mut extension.tools {
-            if self.owned_by_other_server(&tool.spec.name, server_name) {
-                let name = shortened_mcp_tool_name(server_name, &tool.remote_name, |candidate| {
-                    used.contains(candidate) || self.owned_by_other_server(candidate, server_name)
+        let mut changes = Vec::new();
+        let mut used = None;
+        for (index, tool) in server.tools.iter().enumerate() {
+            let owner = McpToolOwner::new(&server.server_name, tool);
+            let name = if let Some(previous) = self.names.get(&owner) {
+                if previous == &tool.spec.name {
+                    continue;
+                }
+                previous.clone()
+            } else if self.reserved.contains(&tool.spec.name) {
+                let used = used.get_or_insert_with(|| {
+                    let prefix = format!("{}__", server.connection.tool_namespace());
+                    let mut names: BTreeSet<_> =
+                        mcp_tool_names(&server.server_name, &prefix, &server.catalog.definitions)
+                            .into_values()
+                            .collect();
+                    names.extend(server.tools.iter().map(|tool| tool.spec.name.clone()));
+                    names
                 });
+                let name =
+                    shortened_mcp_tool_name(&server.server_name, &tool.remote_name, |candidate| {
+                        self.reserved.contains(candidate) || used.contains(candidate)
+                    });
                 used.insert(name.clone());
-                let tool = Arc::make_mut(tool);
+                name
+            } else {
+                continue;
+            };
+            changes.push((index, name));
+        }
+        if !changes.is_empty() {
+            let extension = Arc::make_mut(&mut server);
+            // Check deferred membership against the old names before assigning any new names.
+            let mut deferred = Vec::new();
+            for (index, name) in changes {
+                let tool = Arc::make_mut(&mut extension.tools[index]);
                 if extension.deferred.remove(&tool.spec.name) {
-                    extension.deferred.insert(name.clone());
+                    deferred.push(name.clone());
                 }
                 tool.spec.name = name;
             }
+            extension.deferred.extend(deferred);
         }
         server
     }
 
-    /// Record the names once the server's registry update has succeeded.
+    /// Record names only after the registry accepts the complete update.
     pub fn remember(&mut self, server: &McpExtension) {
         for tool in &server.tools {
-            self.0
-                .entry(tool.spec.name.clone())
-                .or_insert_with(|| server.server_name.clone());
+            let owner = McpToolOwner::new(&server.server_name, tool);
+            self.names
+                .entry(owner)
+                .or_insert_with(|| tool.spec.name.clone());
+            self.reserved.insert(tool.spec.name.clone());
         }
     }
 }
@@ -4271,6 +4304,85 @@ for line in sys.stdin:
         }
         long.close().await;
         docs.close().await;
+    }
+
+    #[tokio::test]
+    async fn published_alias_calls_the_same_remote_tool_after_catalog_changes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let config = |script: &str, tools: Value| -> ServerConfig {
+            serde_json::from_value(json!({
+                "command":command,
+                "args":["-c", script, tools.to_string()],
+                "exposure":"deferred",
+            }))
+            .unwrap()
+        };
+        let spec = |name: &str| json!({"name":name,"inputSchema":{"type":"object"}});
+        let first_config = config(STATIC_TOOL_SERVER, json!([spec("lookup")]));
+        let first = McpExtension::connect("docs__api", &first_config, workspace.path())
+            .await
+            .unwrap();
+        let mut owners = McpToolNameOwners::default();
+        owners.remember(&first);
+        let remote = "api__lookup";
+        let literal = "api__lookup_e582f920";
+        let alias = format!("mcp__docs__{literal}");
+        let lists = json!([
+            [spec(remote)],
+            [spec(literal), spec(remote)],
+            [spec(literal)],
+            [spec(remote), spec(literal)]
+        ]);
+        let script = STATIC_TOOL_SERVER
+            .replace(
+                "for line in sys.stdin:",
+                "lists = iter(json.loads(sys.argv[1]))\nfor line in sys.stdin:",
+            )
+            .replace(
+                "\"tools\": json.loads(sys.argv[1])",
+                "\"tools\": next(lists)",
+            );
+        let mut docs = owners.resolve(Arc::new(
+            McpExtension::connect("docs", &config(&script, lists), workspace.path())
+                .await
+                .unwrap(),
+        ));
+        owners.remember(&docs);
+        assert_eq!(docs.tools[0].spec.name, alias);
+        let mut added = None;
+        for present in [true, false, true] {
+            docs = owners.resolve(Arc::new(docs.refresh().await.unwrap()));
+            owners.remember(&docs);
+            let mut dispatched = BTreeSet::new();
+            for tool in &docs.tools {
+                let exposed = &tool.spec.name;
+                assert!(docs.deferred.contains(exposed));
+                assert!(dispatched.insert(exposed.clone()));
+                let expected = if exposed == &alias {
+                    remote
+                } else {
+                    assert_eq!(added.get_or_insert_with(|| exposed.clone()), exposed);
+                    literal
+                };
+                let result = tool
+                    .invoke(
+                        json!({}),
+                        ToolContext {
+                            operation_id: Uuid::new_v4(),
+                            cancellation: pi_rs::CancellationToken::new(),
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Outcome::Structured { data, .. } if data["content"][0]["text"] == expected)
+                );
+            }
+            assert_eq!(dispatched.contains(&alias), present);
+            assert_eq!(dispatched.len(), 1 + usize::from(present));
+        }
+        docs.close().await;
+        first.close().await;
     }
 
     #[test]

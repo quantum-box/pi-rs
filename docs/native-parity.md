@@ -1724,8 +1724,12 @@ the allowed ASCII characters with one underscore. For short names that
 normalize to the same spelling, pi-rs retains its original tool-only hash to
 keep existing scripts working. Literal short names take priority if a generated
 alias collides with one. The alias then uses the server and tool hash, retrying
-with a counter if necessary.
+with a counter if necessary. Once published, a name stays bound to the same
+server and remote tool for the life of the runtime, including across catalog
+updates, withdrawal and reconnection. A resource or prompt helper and a
+server tool with the same spelling have separate reservations.
 The registered script namespace keeps the full normalized server name.
+[Pi MCP tool ownership](https://github.com/earendil-works/pi/blob/db59616a6ff116e36e8d43dd711b887f04769428/packages/coding-agent/src/extensions/mcp/index.ts#L412-L451).
 [Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
