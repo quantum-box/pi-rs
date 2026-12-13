@@ -1360,10 +1360,12 @@ async fn run_worker(
                 request = requests.recv() => match request { Some(request) => (request, true), None => break },
                 input = queued.recv() => match input {
                     Some(input) => {
-                        cache.clear(&args.session, "conversation context changed");
                         let capacity = queued.max_capacity();
                         let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                        let result = apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending));
+                        let inputs = std::iter::once(input).chain(pending).inspect(|input| {
+                            cache.observe_idle_input(&args.session, input);
+                        });
+                        let result = apply_idle_inputs(&args, &snapshot, inputs);
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
                             Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),

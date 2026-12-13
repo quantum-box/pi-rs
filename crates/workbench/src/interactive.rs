@@ -6433,7 +6433,7 @@ fn slash(
             view.append(&super::cache_warming::status::describe(
                 view.cache_warming_status.as_ref(),
                 args.settings.cache_warming_mode(),
-                session.head(),
+                &session,
             ));
             let stats = &view.cache_stats;
             if stats.miss_count > 0 {

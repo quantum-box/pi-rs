@@ -8503,8 +8503,9 @@ time until the next decision, an in-flight refresh, and the reason a
 refresh stopped. When pricing is available it shows the expected savings,
 refresh cost, cache miss penalty, and any extension override. The command
 can read the journal during model and tool execution and does not become
-a queued prompt. Changing the active journal head invalidates an idle
-status for the previous head.
+a queued prompt. Appending extension usage to the same branch preserves an
+idle refresh and its displayed status. Other changes at the active journal
+head invalidate the previous idle refresh.
 
 ### Compaction and branch summary billing checkpoint
 
