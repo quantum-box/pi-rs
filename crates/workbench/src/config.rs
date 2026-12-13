@@ -2649,6 +2649,51 @@ mod tests {
         assert!(error.contains("settings.json") && error.contains("prompts"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configured_theme_exclusions_use_alias_spelling() {
+        use super::super::resource_paths::{self, Kind};
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let user = directory.path().join("agent");
+        let workspace = directory.path().join("work");
+        let project = workspace.join(".pi");
+        for base in [&user, &project] {
+            std::fs::create_dir_all(base.join("themes")).unwrap();
+        }
+        let target = project.join("themes/z.json");
+        std::fs::write(&target, "{}").unwrap();
+        symlink("z.json", project.join("themes/a.json")).unwrap();
+        symlink(&target, user.join("themes/user-alias.json")).unwrap();
+        let package_alias = directory.path().join("package-alias.json");
+        symlink(&target, &package_alias).unwrap();
+        let packaged = std::slice::from_ref(&package_alias);
+        let target = target.canonicalize().unwrap();
+
+        let mut args = super::super::Cli::try_parse_from(["pi"]).unwrap();
+        args.workspace = workspace;
+        args.trusted = true;
+        args.settings = Settings {
+            resource_layers: vec![(user, json!({})), (project, json!({}))],
+            ..Settings::default()
+        };
+        let mut warnings = Vec::new();
+        for entry in ["themes/a.json", "themes/a*.json"] {
+            args.settings.resource_layers[1].1 = json!({"themes": [entry, "-themes/z.json"]});
+            let enabled =
+                resource_paths::resolve(&args, Kind::Theme, packaged, &[], &mut warnings).unwrap();
+            assert_eq!(enabled.as_slice(), std::slice::from_ref(&target), "{entry}");
+
+            args.settings.resource_layers[1].1 = json!({"themes": [entry, "-themes/a.json"]});
+            let disabled =
+                resource_paths::resolve(&args, Kind::Theme, packaged, &[], &mut warnings).unwrap();
+            assert!(disabled.is_empty(), "{entry}: {disabled:?}");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
     #[test]
     fn automatic_prompts_are_visible_top_level_files_respecting_local_ignores() {
         use super::super::resource_paths::{self, Kind};

@@ -219,7 +219,14 @@ pub fn resolve(
             append(&mut paths, vec![path]);
             continue;
         }
-        append(&mut paths, expand(&path, kind, true, warnings)?);
+        let mut found = expand(&path, kind, true, warnings)?;
+        if kind == Kind::Theme {
+            for path in &mut found {
+                *path = path.canonicalize()?;
+            }
+            found.sort_unstable();
+        }
+        append(&mut paths, found);
     }
     if kind.disabled(args) {
         return Ok(paths);
@@ -271,10 +278,24 @@ pub fn resolve(
             if found.is_empty() && !path.exists() {
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
-            configured.extend(found);
-        }
-        if kind == Kind::Theme {
-            configured.retain(|path| seen_themes.insert(path_key(path)));
+            if kind == Kind::Theme {
+                // Match settings against the discovered spelling. Use the real
+                // path for precedence and pass it to the theme loader.
+                let mut themes = found
+                    .into_iter()
+                    .map(|path| Ok((path.canonicalize()?, path)))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                themes.sort_unstable();
+                for (resolved, path) in themes {
+                    if seen_themes.insert(resolved.clone())
+                        && (patterns.is_empty() || packages::selected(&path, &base, &patterns))
+                    {
+                        configured.push(resolved);
+                    }
+                }
+            } else {
+                configured.extend(found);
+            }
         }
         if kind == Kind::Prompt {
             configured.retain(|path| {
@@ -283,7 +304,7 @@ pub fn resolve(
                 seen_prompts.len() != previous
                     && (patterns.is_empty() || packages::selected(path, &base, &patterns))
             });
-        } else if !patterns.is_empty() {
+        } else if kind != Kind::Theme && !patterns.is_empty() {
             configured.retain(|path| packages::selected(path, &base, &patterns));
         }
         append(&mut paths, configured);
@@ -554,7 +575,7 @@ fn collect_matching(
     matcher: Option<&globset::GlobMatcher>,
 ) -> Result<Vec<PathBuf>> {
     if path.is_file() {
-        return Ok(vec![if matches!(kind, Kind::Prompt | Kind::Skill) {
+        return Ok(vec![if matches!(kind, Kind::Prompt | Kind::Skill | Kind::Theme) {
             path.to_owned()
         } else {
             path.canonicalize()?
@@ -618,7 +639,7 @@ fn collect_matching(
             && kind.accepts(entry.path())
             && matches_pattern(entry.path(), path, matcher)
         {
-            files.push(if kind == Kind::Prompt {
+            files.push(if matches!(kind, Kind::Prompt | Kind::Theme) {
                 entry.into_path()
             } else {
                 entry.path().canonicalize()?
