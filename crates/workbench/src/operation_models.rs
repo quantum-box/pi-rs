@@ -22,6 +22,7 @@ mod decisions;
 mod image_acceptance;
 mod llama_cpp;
 mod llama_discovery;
+pub(super) mod llama_hub;
 mod openrouter_image_generation;
 mod pi_classifier;
 mod wire;
@@ -1387,6 +1388,162 @@ pub(super) fn configured_llama_chat_router(
 
 pub(super) fn llama_chat_base(root: &Url) -> Url {
     llama_cpp::endpoint(root, "v1")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LlamaRouterAction {
+    Load,
+    Unload,
+}
+
+impl LlamaRouterAction {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Load => "Load",
+            Self::Unload => "Unload",
+        }
+    }
+}
+
+pub(super) struct LlamaRouterModelStatus {
+    pub id: String,
+    pub status: String,
+    pub source: Option<Arc<str>>,
+    pub action: Option<LlamaRouterAction>,
+}
+
+pub(super) struct LlamaRouterCatalog {
+    pub rows: Vec<LlamaRouterModelStatus>,
+    pub feedback: Option<Result<String>>,
+}
+
+#[derive(Clone)]
+pub(super) struct LlamaRouter {
+    root: Url,
+    credential: Option<Credential>,
+}
+
+impl LlamaRouter {
+    pub fn configured(args: &Cli) -> Result<Self> {
+        let (root, credential) =
+            configured_llama_chat_router(&args.model_keys, |name| std::env::var(name).ok())
+                .ok_or_else(|| {
+                    Error::Config(
+                        "Configure a llama.cpp router with LLAMA_BASE_URL or llama.cpp credentials"
+                            .into(),
+                    )
+                })?;
+        Ok(Self { root, credential })
+    }
+
+    async fn transport(&self, args: &Cli) -> Result<(reqwest::Client, Option<String>)> {
+        let client = Operations::route_http_client(
+            &args.settings,
+            args.model_timeout_secs,
+            false,
+            plain_http_loopback(&self.root),
+        )?;
+        let key = match &self.credential {
+            Some(credential) => Some(
+                tokio::time::timeout(Duration::from_secs(2), credential.resolve())
+                    .await
+                    .map_err(|_| {
+                        Error::Config("llama.cpp credential resolution timed out".into())
+                    })??,
+            ),
+            None => None,
+        };
+        Ok((client, key))
+    }
+
+    pub async fn catalog(
+        &self,
+        args: &Cli,
+        change: Option<(LlamaRouterAction, &str)>,
+    ) -> Result<LlamaRouterCatalog> {
+        let (client, key) = self.transport(args).await?;
+        let router = llama_discovery::RouterModels::new(&client, &self.root, key.as_deref());
+        let Some((action, id)) = change else {
+            return Ok(LlamaRouterCatalog {
+                rows: router.status(false).await?,
+                feedback: None,
+            });
+        };
+
+        let timeout = Duration::from_secs(args.model_timeout_secs);
+        let result = router.change_and_wait(action, id, timeout).await;
+        let rows = router.status(false).await.map_err(|refresh| {
+            let outcome = match &result {
+                Ok(()) => format!("{} completed for {id}", action.verb()),
+                Err(error) => format!("{} {id} · {error}", action.verb()),
+            };
+            Error::Model(format!(
+                "{outcome} · Could not refresh router status. {refresh}"
+            ))
+        })?;
+        let feedback = result
+            .map(|()| match action {
+                LlamaRouterAction::Load
+                    if rows
+                        .iter()
+                        .any(|row| row.id == id && row.status == "loaded") =>
+                {
+                    format!("Loaded {id}")
+                }
+                LlamaRouterAction::Load => format!("Load started for {id}"),
+                LlamaRouterAction::Unload => format!("Unloaded {id}"),
+            })
+            .map_err(|error| Error::Model(format!("{} {id} · {error}", action.verb())));
+        Ok(LlamaRouterCatalog {
+            rows,
+            feedback: Some(feedback),
+        })
+    }
+
+    pub async fn download(
+        &self,
+        args: &Cli,
+        id: &str,
+        stop: tokio::sync::oneshot::Receiver<()>,
+        progress: &tokio::sync::watch::Sender<String>,
+    ) -> Result<LlamaRouterCatalog> {
+        use llama_discovery::DownloadOutcome;
+
+        let (client, key) = self.transport(args).await?;
+        let router = llama_discovery::RouterModels::new(&client, &self.root, key.as_deref());
+        let timeout = Duration::from_secs(args.model_timeout_secs);
+        let result = tokio::time::timeout(
+            timeout,
+            router.download_and_wait(id, timeout.min(Duration::from_secs(15)), stop, progress),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::Model(
+                "Timed out waiting for the llama.cpp download".into(),
+            ))
+        });
+        let reload = matches!(&result, Ok(DownloadOutcome::Downloaded));
+        let feedback = result
+            .map(|outcome| match outcome {
+                DownloadOutcome::Downloaded => format!("Downloaded {id}"),
+                DownloadOutcome::Stopped => format!("Paused download of {id}"),
+                DownloadOutcome::Incomplete => format!("Download incomplete for {id}"),
+            })
+            .map_err(|error| Error::Model(format!("Download {id} · {error}")));
+        let rows = router.status(reload).await.map_err(|error| {
+            let outcome = match &feedback {
+                Ok(message) => message.clone(),
+                Err(error) => error.to_string(),
+            };
+            Error::Model(format!(
+                "{outcome} · Could not refresh router status. {error}"
+            ))
+        })?;
+        Ok(LlamaRouterCatalog {
+            rows,
+            feedback: Some(feedback),
+        })
+    }
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]

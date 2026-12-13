@@ -586,9 +586,12 @@ It assigns each registered call a replay position before waiting to enqueue.
 Cancellation before admission leaves later calls at the same positions, so
 they reconnect to their durable results on replay. Rich child results use
 the structured outcome envelope. A timeout or cancellation after
-admission reports uncertainty. UI and extension state remain unavailable.
+admission reports uncertainty. These adapters provide neither interactive UI
+nor extension state.
 The existing `start_child` method stages the child with
 the parent's transition, including for unsafe checkpointable parents.
+
+**Ordinary tool state:** [Upstream](https://github.com/earendil-works/pi/blob/49f07ad832bbc5479d670b894258064d6aa14989/packages/durable/docs/spec.md#L3325-L3333) keeps extension state in session records and documents. The Rust adapter `register_conversation_replay_safe_tool_with_state` opts an ordinary tool into `invoke_transaction` with its own conversation document. A replacement is limited to 64 KiB of encoded JSON. It commits with the checkpointable tool result and is excluded from model messages. Host code can read or observe it via the registration's `address(conversation)`. A fork copies the value at the selected boundary by default. Its key includes the implementation ID, version, tool declaration, child registrations and timeout. This adapter requires replay-safe execution without selected hooks. A concurrent write can cause a retry. Immediate children and live progress keep their separate commits. The existing adapters keep their registration identities and stateless invocation.
 
 A replay-unsafe conversation checkpointable parent can also start a registered
 checkpointable child immediately. A live parent lease authorizes only the
