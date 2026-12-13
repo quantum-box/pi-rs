@@ -1,25 +1,64 @@
 use super::{
-    Api, Configured, Cost, Entry, LlamaCachePolicy, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
+    Api, Configured, Cost, Entry, Kind, LlamaCachePolicy, LlamaChatCatalog, LlamaChatModel,
+    LlamaTemplateThinking, LlamaThinkingEfforts, RESPONSE_LIMIT, llama_cpp, operation_endpoints,
 };
 use crate::model_auth::{Credential, Keys, valid_key};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
 struct Models {
     data: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+struct ModelProps {
+    #[serde(default)]
+    chat_template: Value,
+    #[serde(default)]
+    chat_template_caps: Value,
+}
+
+impl ModelProps {
+    fn thinking(&self) -> LlamaTemplateThinking {
+        let reported = self.chat_template_caps["reasoning_effort_levels"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let includes = |level: &str| reported.iter().any(|value| value.as_str() == Some(level));
+        let levels: Vec<_> = crate::model_thinking_levels::LEVELS
+            .iter()
+            .copied()
+            .filter(|level| *level != "off" && includes(level))
+            .map(str::to_owned)
+            .collect();
+        let template_efforts = (!levels.is_empty()).then(|| LlamaThinkingEfforts {
+            levels,
+            off_none: includes("none"),
+        });
+        let reasoning = template_efforts.is_some()
+            || self
+                .chat_template
+                .as_str()
+                .is_some_and(|template| template.contains("enable_thinking"));
+        LlamaTemplateThinking {
+            template_reasoning: Some(reasoning),
+            template_efforts,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -123,12 +162,13 @@ impl Model {
             decisions,
             text_output,
             image_input,
+            thinking: LlamaTemplateThinking::default(),
             presentation,
         }
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
 struct Presentation {
     rank: Option<u8>,
     label: Option<String>,
@@ -214,7 +254,7 @@ fn classify_sources(models: &[Model]) -> Vec<Presentation> {
         .collect()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct Classifier {
     id: String,
     context_window: u32,
@@ -224,11 +264,17 @@ struct Classifier {
     text_output: bool,
     #[serde(default)]
     image_input: bool,
+    #[serde(flatten)]
+    thinking: LlamaTemplateThinking,
     #[serde(default)]
     presentation: Presentation,
 }
 
 impl Classifier {
+    fn is_chat(&self) -> bool {
+        !self.decisions || self.text_output
+    }
+
     fn entry(self, root: &Url) -> Option<Entry> {
         let api = if self.decisions {
             Api::SystemOne
@@ -322,11 +368,28 @@ pub(super) async fn catalogue(
     key: Option<&str>,
     cache: PathBuf,
 ) -> Vec<Entry> {
-    router_models(client, root, key, cache, LlamaCachePolicy::ReadWrite)
-        .await
+    let (_, refresh) = router_models(
+        client,
+        root,
+        key,
+        cache,
+        LlamaCachePolicy::ReadWrite,
+        Kind::Classifier,
+        None,
+    )
+    .await;
+    refresh
+        .models
         .into_iter()
         .filter_map(|model| model.entry(root))
         .collect()
+}
+
+#[derive(Default)]
+struct RouterRefresh {
+    cache_revision: Option<CacheRevision>,
+    models: Vec<Classifier>,
+    retained: Option<Arc<LlamaChatCatalog>>,
 }
 
 pub(super) async fn chat_catalogue(
@@ -335,19 +398,35 @@ pub(super) async fn chat_catalogue(
     key: Option<&str>,
     cache: PathBuf,
     cache_policy: LlamaCachePolicy,
-) -> Vec<super::LlamaChatModel> {
-    router_models(client, root, key, cache, cache_policy)
-        .await
+    previous: Option<Arc<LlamaChatCatalog>>,
+) -> (
+    Option<String>,
+    Option<CacheRevision>,
+    indexmap::IndexMap<String, LlamaChatModel>,
+) {
+    let (scope, refresh) =
+        router_models(client, root, key, cache, cache_policy, Kind::Chat, previous).await;
+    if let Some(retained) = refresh.retained {
+        return (scope, refresh.cache_revision, retained.models.clone());
+    }
+    let models = refresh
+        .models
         .into_iter()
-        .filter(|model| !model.decisions || model.text_output)
-        .map(|model| super::LlamaChatModel {
-            id: model.id,
-            context_window: model.context_window,
-            images: model.image_input,
-            rank: model.presentation.rank,
-            label: model.presentation.label,
+        .filter(Classifier::is_chat)
+        .map(|model| {
+            (
+                model.id,
+                LlamaChatModel {
+                    context_window: model.context_window,
+                    images: model.image_input,
+                    thinking: model.thinking,
+                    rank: model.presentation.rank,
+                    label: model.presentation.label,
+                },
+            )
         })
-        .collect()
+        .collect();
+    (scope, refresh.cache_revision, models)
 }
 
 async fn router_models(
@@ -356,9 +435,11 @@ async fn router_models(
     key: Option<&str>,
     cache: PathBuf,
     cache_policy: LlamaCachePolicy,
-) -> Vec<Classifier> {
+    kind: Kind,
+    previous: Option<Arc<LlamaChatCatalog>>,
+) -> (Option<String>, RouterRefresh) {
     if key.is_some_and(|key| !valid_key(key)) {
-        return Vec::new();
+        return (None, RouterRefresh::default());
     }
     let mut fingerprint = Sha256::new();
     fingerprint.update(b"pi-rs llama classifier catalog v1\0");
@@ -366,49 +447,154 @@ async fn router_models(
     fingerprint.update([0]);
     fingerprint.update(key.unwrap_or_default());
     let scope = format!("{:x}", fingerprint.finalize());
-    let stored = cached(&cache, &scope).await.unwrap_or_default();
-    let refreshed = match client {
-        Some(client) => discover(client, root, key, &stored).await,
-        None => None,
-    };
-    let classifiers = match refreshed {
-        Some(classifiers) => {
-            if matches!(cache_policy, LlamaCachePolicy::ReadWrite) {
-                let value = json!({ "scope": scope, "models": classifiers });
-                let _ =
-                    tokio::task::spawn_blocking(move || crate::config::write_json(&cache, &value))
-                        .await;
+    let stored = tokio::task::spawn_blocking({
+        let cache = cache.clone();
+        let scope = scope.clone();
+        move || cached(&cache, &scope)
+    })
+    .await
+    .ok()
+    .flatten();
+    let mut refresh = if let Some(client) = client {
+        let stored_models = stored
+            .as_ref()
+            .map_or(&[][..], |snapshot| snapshot.models.as_slice());
+        let refreshed = discover(client, root, key, stored_models, kind).await;
+        let previous = previous.filter(|catalog| {
+            matches!(cache_policy, LlamaCachePolicy::ReadOnly)
+                && catalog.scope.as_deref() == Some(scope.as_str())
+        });
+        let scope = scope.clone();
+        tokio::task::spawn_blocking(move || {
+            let lock = if refreshed.is_some() && matches!(cache_policy, LlamaCachePolicy::ReadWrite)
+            {
+                cache.parent().and_then(|parent| {
+                    std::fs::create_dir_all(parent).ok()?;
+                    crate::config::lock_json_writer(&cache.with_extension("lock")).ok()
+                })
+            } else {
+                None
+            };
+            // A failed props request carries no observation. Read under the
+            // publication lock so it cannot replace a successful concurrent probe.
+            let latest = cached(&cache, &scope);
+            let shared = latest.as_ref().or(stored.as_ref());
+            let cache_revision = shared.map(|snapshot| snapshot.revision);
+            // A changed matching snapshot supersedes observations made against
+            // the old cache. An unrelated snapshot has no revision in this scope.
+            let previous = previous.filter(|catalog| {
+                cache_revision.is_none() || cache_revision == catalog.cache_revision
+            });
+            let mut cache_revision = cache_revision
+                .or_else(|| previous.as_ref().and_then(|catalog| catalog.cache_revision));
+            let Some(refreshed) = refreshed else {
+                return RouterRefresh {
+                    cache_revision,
+                    models: latest
+                        .or(stored)
+                        .map_or_else(Vec::new, |snapshot| snapshot.models),
+                    retained: previous,
+                };
+            };
+            let known: BTreeMap<_, _> = shared
+                .into_iter()
+                .flat_map(|snapshot| &snapshot.models)
+                .map(|model| (model.id.as_str(), &model.thinking))
+                .collect();
+            let models: Vec<_> = refreshed
+                .into_iter()
+                .map(|(template, mut model)| {
+                    // Read-only observations belong to this catalog and can be
+                    // newer than anything in the shared snapshot.
+                    if !matches!(template, TemplateProbe::Skip)
+                        && model.thinking.template_reasoning.is_none()
+                        && let Some(thinking) = previous
+                            .as_ref()
+                            .and_then(|catalog| catalog.models.get(&model.id))
+                            .map(|model| &model.thinking)
+                            .filter(|thinking| thinking.template_reasoning.is_some())
+                            .or_else(|| known.get(model.id.as_str()).copied())
+                    {
+                        model.thinking = thinking.clone();
+                    }
+                    model
+                })
+                .collect();
+            if lock.is_some()
+                && latest.as_ref().map(|snapshot| snapshot.models.as_slice())
+                    != Some(models.as_slice())
+            {
+                let revision = uuid::Uuid::new_v4();
+                let value = json!({ "scope": scope, "revision": revision, "models": models });
+                if crate::config::write_json(&cache, &value).is_ok() {
+                    cache_revision = Some(CacheRevision::Published(revision));
+                }
             }
-            classifiers
-        }
-        None => stored,
+            RouterRefresh {
+                cache_revision,
+                models,
+                retained: None,
+            }
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        stored.map_or_else(RouterRefresh::default, |snapshot| RouterRefresh {
+            cache_revision: Some(snapshot.revision),
+            models: snapshot.models,
+            retained: None,
+        })
     };
     let mut seen = BTreeSet::new();
-    classifiers
-        .into_iter()
-        .filter(|model| !model.id.trim().is_empty() && model.id.len() <= 256)
-        .filter(|model| model.context_window > 0)
-        .filter(|model| seen.insert(model.id.clone()))
-        .collect()
+    refresh.models.retain(|model| {
+        !model.id.trim().is_empty()
+            && model.id.len() <= 256
+            && model.context_window > 0
+            && seen.insert(model.id.clone())
+    });
+    (Some(scope), refresh)
 }
 
-async fn cached(cache: &std::path::Path, scope: &str) -> Option<Vec<Classifier>> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CacheRevision {
+    Published(uuid::Uuid),
+    Legacy([u8; 32]),
+}
+
+struct CachedCatalog {
+    revision: CacheRevision,
+    models: Vec<Classifier>,
+}
+
+fn cached(cache: &Path, scope: &str) -> Option<CachedCatalog> {
     #[derive(Deserialize)]
     struct Snapshot {
         scope: String,
+        revision: Option<uuid::Uuid>,
         models: Vec<Classifier>,
     }
-    let file = tokio::fs::File::open(cache).await.ok()?;
+    let file = std::fs::File::open(cache).ok()?;
     let mut bytes = Vec::new();
     file.take((RESPONSE_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
-        .await
         .ok()?;
     if bytes.len() > RESPONSE_LIMIT {
         return None;
     }
     let snapshot = serde_json::from_slice::<Snapshot>(&bytes).ok()?;
-    (snapshot.scope == scope).then_some(snapshot.models)
+    (snapshot.scope == scope).then(|| CachedCatalog {
+        revision: snapshot.revision.map_or_else(
+            || CacheRevision::Legacy(Sha256::digest(&bytes).into()),
+            CacheRevision::Published,
+        ),
+        models: snapshot.models,
+    })
+}
+
+enum TemplateProbe {
+    Skip,
+    Retain,
+    Probe { sleeping: bool },
 }
 
 async fn discover(
@@ -416,14 +602,15 @@ async fn discover(
     root: &Url,
     key: Option<&str>,
     stored: &[Classifier],
-) -> Option<Vec<Classifier>> {
-    let models = get_json::<Models>(client, root, "models", key).await?;
+    kind: Kind,
+) -> Option<Vec<(TemplateProbe, Classifier)>> {
+    let models = get_json::<Models>(client, llama_cpp::endpoint(root, "models"), key).await?;
     let autoload = if models
         .data
         .iter()
         .any(|model| model.status.value == "unloaded")
     {
-        get_json::<Value>(client, root, "props", key)
+        get_json::<Value>(client, llama_cpp::endpoint(root, "props"), key)
             .await
             .is_some_and(|props| props["models_autoload"] == true)
     } else {
@@ -454,33 +641,64 @@ async fn discover(
                 )
             })
     });
-    Some(
-        selectable
-            .into_iter()
-            .map(|(model, presentation)| {
-                let cached = cached_models.get(model.id.as_str()).copied();
-                model.classifier(cached, presentation)
-            })
-            .collect(),
-    )
+    let mut seen = BTreeSet::new();
+    let models = selectable.into_iter().filter_map(|(model, presentation)| {
+        if model.id.trim().is_empty() || model.id.len() > 256 || !seen.insert(model.id.clone()) {
+            return None;
+        }
+        let cached = cached_models.get(model.id.as_str()).copied();
+        let active = model.is_loaded();
+        let sleeping = model.status.value == "sleeping";
+        let model = model.classifier(cached, presentation);
+        let template = match (model.is_chat(), active) {
+            (false, _) => TemplateProbe::Skip,
+            (true, true) => TemplateProbe::Probe { sleeping },
+            // Unloaded rows here already passed the confirmed autoload and failed-status checks.
+            (true, false) => TemplateProbe::Retain,
+        };
+        Some((template, model))
+    });
+    let mut models: Vec<_> = models.collect();
+    if !matches!(kind, Kind::Chat) {
+        return Some(models);
+    }
+    // Give loaded models first use of the same bounded probe budget.
+    let mut targets: Vec<_> = models
+        .iter_mut()
+        .filter_map(|(template, model)| match template {
+            TemplateProbe::Probe { sleeping } => Some((*sleeping, model)),
+            _ => None,
+        })
+        .collect();
+    targets.sort_by_key(|(sleeping, _)| *sleeping);
+    let probes = stream::iter(targets).for_each_concurrent(4, |(_, model)| async {
+        let mut endpoint = llama_cpp::endpoint(root, "props");
+        endpoint
+            .query_pairs_mut()
+            .append_pair("model", &model.id)
+            .append_pair("autoload", "false");
+        if let Some(props) = get_json::<ModelProps>(client, endpoint, key).await {
+            model.thinking = props.thinking();
+        }
+    });
+    let _ = tokio::time::timeout(TIMEOUT, probes).await;
+    Some(models)
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(
     client: &Client,
-    root: &Url,
-    route: &str,
+    endpoint: Url,
     key: Option<&str>,
 ) -> Option<T> {
-    let mut request = client
-        .get(llama_cpp::endpoint(root, route))
-        .timeout(TIMEOUT);
+    let mut request = client.get(endpoint).timeout(TIMEOUT);
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
-    let mut response = request.send().await.ok()?.error_for_status().ok()?;
-    if response
-        .content_length()
-        .is_some_and(|size| size > RESPONSE_LIMIT as u64)
+    let mut response = request.send().await.ok()?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|size| size > RESPONSE_LIMIT as u64)
     {
         return None;
     }
@@ -549,6 +767,683 @@ mod tests {
         let (root, key) = configured_server(&Keys::default(), env).unwrap();
         assert_eq!(root.as_str(), "https://env.example/");
         assert!(matches!(key, Some(Credential::Literal(key)) if key == "env-key"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum TemplateFixture {
+        Template(&'static str, u32),
+        PropsFailure(u32),
+        Sleeping(u32),
+        SleepingEfforts,
+        Unloaded { autoload: bool, failed: bool },
+        ModelsFailure,
+        InvalidCatalog,
+        EmptyCatalog,
+    }
+
+    type TemplateCase = (&'static str, &'static str, &'static str, TemplateFixture);
+
+    async fn template_router(
+        cases: &'static [TemplateCase],
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            for &(prefix, key, id, reply) in cases {
+                let model_props_route = format!("/{prefix}/props?model={id}&autoload=false");
+                let (status, models, props) = match reply {
+                    TemplateFixture::Template(template, context) => (
+                        "200 OK",
+                        json!({"data":[{"id":id,"status":{"value":"loaded"},"meta":{"n_ctx":context}}]}),
+                        Some((
+                            model_props_route,
+                            "200 OK",
+                            json!({"chat_template":template}),
+                        )),
+                    ),
+                    TemplateFixture::PropsFailure(context) => (
+                        "200 OK",
+                        json!({"data":[{"id":id,"status":{"value":"loaded"},"meta":{"n_ctx":context}}]}),
+                        Some((model_props_route, "503 Unavailable", json!({}))),
+                    ),
+                    TemplateFixture::Sleeping(context) => (
+                        "200 OK",
+                        json!({"data":[{"id":id,"status":{"value":"sleeping"},"meta":{"n_ctx":context}}]}),
+                        Some((model_props_route, "503 Unavailable", json!({}))),
+                    ),
+                    TemplateFixture::SleepingEfforts => (
+                        "200 OK",
+                        json!({"data":[{"id":id,"status":{"value":"sleeping"}}]}),
+                        Some((
+                            model_props_route,
+                            "200 OK",
+                            json!({
+                                "chat_template_caps":{
+                                    "supports_reasoning_effort":false,
+                                    "reasoning_effort_levels":["xhigh","LOW","none",null,0,"low","xhigh","other"]
+                                }
+                            }),
+                        )),
+                    ),
+                    TemplateFixture::Unloaded { autoload, failed } => (
+                        "200 OK",
+                        json!({"data":[
+                            {"id":id,"source":"preset","status":{"value":"unloaded","failed":failed}},
+                            {"id":"unknown","source":"preset","status":{"value":"unloaded"}}
+                        ]}),
+                        Some((
+                            format!("/{prefix}/props"),
+                            "200 OK",
+                            json!({"models_autoload":autoload}),
+                        )),
+                    ),
+                    TemplateFixture::ModelsFailure => ("503 Unavailable", json!({}), None),
+                    TemplateFixture::InvalidCatalog => ("200 OK", json!({"data":null}), None),
+                    TemplateFixture::EmptyCatalog => ("200 OK", json!({"data":[]}), None),
+                };
+                let models = (format!("/{prefix}/models"), status, models);
+                for (route, status, body) in std::iter::once(models).chain(props) {
+                    let (stream, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .unwrap_or_else(|_| panic!("missing {route}"))
+                            .unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, format!("GET {route} HTTP/1.1\r\n"));
+                    let mut authorized = false;
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        authorized |= line
+                            .trim()
+                            .eq_ignore_ascii_case(&format!("authorization: Bearer {key}"));
+                    }
+                    assert!(authorized);
+                    let body = body.to_string();
+                    stream.write_all(format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len(),
+                    ).as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (address, fixture)
+    }
+
+    #[tokio::test]
+    async fn sleeping_efforts_are_saved_and_reused_only_by_the_autoloadable_model() {
+        use TemplateFixture::*;
+
+        const AUTOLOAD: TemplateFixture = Unloaded {
+            autoload: true,
+            failed: false,
+        };
+        const CASES: &[TemplateCase] = &[
+            ("router", "fixture", "chat", SleepingEfforts),
+            ("router", "fixture", "chat", AUTOLOAD),
+            ("router", "other-key", "chat", AUTOLOAD),
+            ("other", "fixture", "chat", AUTOLOAD),
+            (
+                "router",
+                "fixture",
+                "chat",
+                Unloaded {
+                    autoload: true,
+                    failed: true,
+                },
+            ),
+            (
+                "router",
+                "fixture",
+                "chat",
+                Unloaded {
+                    autoload: false,
+                    failed: false,
+                },
+            ),
+            ("router", "fixture", "chat", EmptyCatalog),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (index, &(prefix, key, id, _)) in CASES.iter().enumerate() {
+            let root = server_root(&format!("http://{address}/{prefix}")).unwrap();
+            let (_, _, models) = chat_catalogue(
+                Some(&client),
+                &root,
+                Some(key),
+                cache.clone(),
+                if index <= 1 {
+                    LlamaCachePolicy::ReadWrite
+                } else {
+                    LlamaCachePolicy::ReadOnly
+                },
+                None,
+            )
+            .await;
+            if index <= 1 {
+                assert!(models[id].reasoning());
+                assert_eq!(models[id].thinking_levels(), ["off", "low", "xhigh"]);
+                assert_eq!(
+                    models[id].thinking_efforts().unwrap().off_effort(),
+                    Some("none")
+                );
+                let (_, _, offline) = chat_catalogue(
+                    None,
+                    &root,
+                    Some(key),
+                    cache.clone(),
+                    LlamaCachePolicy::ReadOnly,
+                    None,
+                )
+                .await;
+                assert_eq!(offline[id].thinking_levels(), models[id].thinking_levels());
+                assert_eq!(
+                    offline[id].thinking_efforts().unwrap().off_effort(),
+                    Some("none")
+                );
+            } else if index <= 3 {
+                assert!(models.contains_key(id));
+                assert_eq!(models[id].thinking_levels(), ["off"]);
+            } else {
+                assert!(!models.contains_key(id));
+            }
+            if (1..=4).contains(&index) {
+                assert!(!models["unknown"].reasoning());
+                assert_eq!(models["unknown"].thinking_levels(), ["off"]);
+            } else {
+                assert!(!models.contains_key("unknown"));
+            }
+        }
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn llama_before_request_uses_only_the_final_models_template_thinking() {
+        use clap::Parser;
+        use pi_rs::{Extension, Model, ModelRequest};
+        use tokio::io::AsyncReadExt;
+
+        struct Rewrite(&'static str);
+        #[async_trait::async_trait]
+        impl Extension for Rewrite {
+            fn id(&self) -> &str {
+                "rewrite-llama-model"
+            }
+
+            async fn before_request(
+                &self,
+                request: &mut pi_rs::ContextRequest<'_>,
+                _: pi_rs::RequestPurpose,
+                _: Option<&pi_rs::ExtensionState>,
+            ) -> pi_rs::ExtensionResult<pi_rs::ContextChange> {
+                request.model = self.0.into();
+                Ok(pi_rs::ContextChange::Changed)
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = server_root(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let base = super::llama_cpp::endpoint(&root, "v1").to_string();
+        let fixture = tokio::spawn(async move {
+            for (model, expected) in [
+                (
+                    "a",
+                    Some(json!({"enable_thinking":true,"reasoning_effort":"high"})),
+                ),
+                (
+                    "b",
+                    Some(json!({"enable_thinking":true,"reasoning_effort":"low"})),
+                ),
+                ("unknown", None),
+                ("unknown", Some(json!({"configured":true}))),
+            ] {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
+                let mut length = 0;
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.trim_end().split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    authorized |= name.eq_ignore_ascii_case("authorization")
+                        && value.trim() == "Bearer fixture";
+                }
+                assert!(authorized);
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["model"], model);
+                assert_eq!(
+                    body.get("chat_template_kwargs"),
+                    expected.as_ref(),
+                    "{body}"
+                );
+                assert!(body.get("reasoning_effort").is_none(), "{body}");
+                let body = "data: [DONE]\n\n";
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut args = crate::Cli::parse_from(["pi", "--api-key", "fixture"]);
+        args.thinking = Some("high".into());
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({})).unwrap();
+        args.model_profiles
+            .add_llama_router(Some((root, None)))
+            .unwrap();
+        args.provider = args.model_profiles.provider("llama.cpp").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.model = "a".into();
+        args.llama_chat_catalog = Some(Arc::new(LlamaChatCatalog {
+            endpoint: args.endpoint.clone(),
+            credential: Some(Credential::Literal("fixture".into())),
+            scope: None,
+            cache_revision: None,
+            models: [("a", "high"), ("b", "low")]
+                .into_iter()
+                .map(|(id, level)| {
+                    let props: ModelProps = serde_json::from_value(json!({
+                        "chat_template_caps":{"reasoning_effort_levels":[level]}
+                    }))
+                    .unwrap();
+                    (
+                        id.into(),
+                        LlamaChatModel {
+                            thinking: props.thinking(),
+                            context_window: 8192,
+                            images: false,
+                            rank: None,
+                            label: None,
+                        },
+                    )
+                })
+                .collect(),
+        }));
+        assert!(args.llama_chat_model().is_some());
+        assert!(args.llama_chat_model_for(&args.provider, "b").is_some());
+        let dispatch = |model: crate::image_policy::WorkbenchModel, final_model| async move {
+            let mut request = ModelRequest {
+                model: "a".into(),
+                messages: vec![pi_rs::Message::User {
+                    content: "Synthetic turn".into(),
+                }],
+                tools: Vec::new(),
+                max_output_tokens: 16,
+            };
+            Rewrite(final_model)
+                .before_request(
+                    &mut pi_rs::ContextRequest::new(&mut request),
+                    pi_rs::RequestPurpose::Turn,
+                    None,
+                )
+                .await
+                .unwrap();
+            let bound = model.prepare_context(&request).await?.unwrap();
+            drop(bound.stream(request).await?);
+            Ok::<_, pi_rs::Error>(())
+        };
+        for final_model in ["a", "b", "unknown"] {
+            dispatch(
+                crate::runtime::model_client(&args, false, false).unwrap(),
+                final_model,
+            )
+            .await
+            .unwrap();
+        }
+
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({"providers":{"llama.cpp":{
+            "api":"openai-completions", "baseUrl":base,
+            "compat":{"thinkingFormat":"chat-template","chatTemplateKwargs":{"configured":true}},
+            "models":[{"id":"a","reasoning":true},{"id":"other-route","baseUrl":"http://127.0.0.1:9/v1"}]
+        }}})).unwrap();
+        dispatch(
+            crate::runtime::model_client(&args, false, false).unwrap(),
+            "unknown",
+        )
+        .await
+        .unwrap();
+        let error = dispatch(
+            crate::runtime::model_client(&args, false, false).unwrap(),
+            "other-route",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("different endpoint route"),
+            "{error}"
+        );
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_template_fallback_requires_the_same_root_key_and_model() {
+        use TemplateFixture::*;
+
+        const CASES: &[TemplateCase] = &[
+            ("first", "key-a", "chat", Template("enable_thinking", 1024)),
+            ("first", "key-a", "chat", PropsFailure(1024)),
+            ("first", "key-a", "chat", Sleeping(1024)),
+            ("first", "key-a", "chat", ModelsFailure),
+            ("first", "key-a", "chat", InvalidCatalog),
+            ("second", "key-a", "chat", ModelsFailure),
+            ("first", "key-b", "chat", ModelsFailure),
+            ("second", "key-a", "chat", PropsFailure(1024)),
+            ("first", "key-b", "chat", Sleeping(1024)),
+            ("first", "key-a", "other-model", Sleeping(1024)),
+            ("first", "key-a", "chat", EmptyCatalog),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut previous = None;
+        let expected = [
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            None,
+            Some(false),
+            Some(false),
+            Some(false),
+            None,
+        ];
+        assert_eq!(CASES.len(), expected.len());
+        for (&(prefix, key, id, _), expected) in CASES.iter().zip(expected) {
+            let root = server_root(&format!("http://{address}/{prefix}")).unwrap();
+            let (scope, cache_revision, models) = chat_catalogue(
+                Some(&client),
+                &root,
+                Some(key),
+                cache.clone(),
+                LlamaCachePolicy::ReadOnly,
+                previous.clone(),
+            )
+            .await;
+            assert_eq!(
+                models.get(id).map(LlamaChatModel::reasoning),
+                expected,
+                "{prefix}/{id}"
+            );
+            assert_eq!(
+                models.len(),
+                usize::from(expected.is_some()),
+                "{prefix}/{id}"
+            );
+            if let Some(model) = models.get(id) {
+                assert_eq!(model.context_window, 1024);
+            }
+            if previous.is_none() {
+                previous = Some(Arc::new(LlamaChatCatalog {
+                    endpoint: super::llama_cpp::endpoint(&root, "v1/chat/completions").to_string(),
+                    credential: Some(Credential::Literal(key.into())),
+                    scope,
+                    cache_revision,
+                    models,
+                }));
+            }
+        }
+        assert!(!cache.exists());
+        assert!(!cache.with_extension("lock").exists());
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sleeping_chat_retains_published_thinking_until_a_probe_clears_it() {
+        use TemplateFixture::*;
+
+        const CASES: &[TemplateCase] = &[
+            (
+                "router",
+                "fixture",
+                "chat",
+                Template("enable_thinking", 1024),
+            ),
+            ("router", "fixture", "chat", Sleeping(2048)),
+            ("router", "fixture", "chat", Template("plain", 2048)),
+            ("router", "fixture", "chat", Sleeping(2048)),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let root = server_root(&format!("http://{address}/router")).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (index, expected) in [true, true, false, false].into_iter().enumerate() {
+            let (_, _, live) = chat_catalogue(
+                Some(&client),
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                LlamaCachePolicy::ReadWrite,
+                None,
+            )
+            .await;
+            let (_, _, offline) = chat_catalogue(
+                None,
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                LlamaCachePolicy::ReadOnly,
+                None,
+            )
+            .await;
+            let context = if index == 0 { 1024 } else { 2048 };
+            for catalog in [live, offline] {
+                assert_eq!(catalog["chat"].thinking.template_reasoning, Some(expected));
+                assert_eq!(catalog["chat"].context_window, context);
+            }
+        }
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_model_preparation_preserves_router_thinking_until_fresh_discovery() {
+        use crate::{Cli, ModelChangeMode, model_profiles::Profiles, thinking};
+        use TemplateFixture::*;
+        use clap::Parser;
+
+        const CASES: &[TemplateCase] = &[
+            ("router", "fixture", "chat", Sleeping(1024)),
+            (
+                "router",
+                "fixture",
+                "chat",
+                Template("enable_thinking", 1024),
+            ),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let root = server_root(&format!("http://{address}/router")).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut args =
+            Cli::parse_from(["pi", "--offline", "--model", "before", "--thinking", "off"]);
+        args.model_profiles = Profiles::parse(&json!({
+            "providers": {"fixture-origin": {
+                "api": "openai-completions",
+                "baseUrl": format!("http://{address}/other/v1"),
+                "apiKey": "other-fixture",
+                "models": [{"id": "plain", "reasoning": false}]
+            }}
+        }))
+        .unwrap();
+        args.model_profiles
+            .add_llama_router(Some((root.clone(), None)))
+            .unwrap();
+        let provider = args.model_profiles.provider("llama.cpp").unwrap();
+        let endpoint = args.model_profiles.endpoint(&provider).to_owned();
+        args.provider = provider.clone();
+        args.endpoint.clone_from(&endpoint);
+        args.initial_connection = Some((provider.clone(), endpoint.clone()));
+        args.api_key = Some("fixture".into());
+
+        let catalog = |scope, cache_revision, models| {
+            Arc::new(LlamaChatCatalog {
+                endpoint: endpoint.clone(),
+                credential: Some(Credential::Literal("fixture".into())),
+                scope,
+                cache_revision,
+                models,
+            })
+        };
+        let refresh = |previous| {
+            chat_catalogue(
+                Some(&client),
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                LlamaCachePolicy::ReadOnly,
+                previous,
+            )
+        };
+        let (scope, revision, models) = refresh(None).await;
+        assert_eq!(models["chat"].thinking.template_reasoning, None);
+        args.llama_chat_catalog = Some(catalog(scope, revision, models));
+        let select = |provider, model: &str, requested: &str, mode| {
+            args.prepare_model_change(
+                provider,
+                model.into(),
+                Some(requested.into()),
+                pi_rs::ModelSelectSource::Set,
+                mode,
+            )
+            .unwrap()
+        };
+        let idle = select(
+            provider.clone(),
+            "chat",
+            "high",
+            ModelChangeMode::IdleWithFreshCatalog,
+        );
+        assert_eq!(idle.thinking.as_deref(), Some("off"));
+        let mut live = select(provider.clone(), "chat", "high", ModelChangeMode::Live);
+        let mut off = select(provider.clone(), "chat", "off", ModelChangeMode::Live);
+        assert_eq!(live.thinking.as_deref(), Some("high"));
+        for selected in [&live, &off] {
+            assert_eq!(
+                selected.model_endpoint_for(&provider, Some("chat")),
+                endpoint
+            );
+            assert!(matches!(
+                selected.model_credential_for(&provider, &endpoint),
+                Some(Credential::Literal(key)) if key == "fixture"
+            ));
+        }
+
+        let (scope, revision, models) = refresh(live.llama_chat_catalog.clone()).await;
+        let loaded = catalog(scope, revision, models);
+        live.llama_chat_catalog = Some(loaded.clone());
+        off.llama_chat_catalog = Some(loaded);
+        thinking::adjust(&mut live);
+        thinking::adjust(&mut off);
+        assert_eq!(live.thinking.as_deref(), Some("medium"));
+        assert_eq!(off.thinking.as_deref(), Some("off"));
+
+        let other = args.model_profiles.provider("fixture-origin").unwrap();
+        let selected = select(other.clone(), "plain", "high", ModelChangeMode::Live);
+        assert_eq!(selected.thinking.as_deref(), Some("off"));
+        let other_endpoint = selected.model_endpoint_for(&other, Some("plain"));
+        assert_eq!(
+            other_endpoint,
+            format!("http://{address}/other/v1/chat/completions")
+        );
+        assert!(matches!(
+            selected.model_credential_for(&other, other_endpoint),
+            Some(Credential::Literal(key)) if key == "other-fixture"
+        ));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_model_list_prefers_a_newer_matching_shared_snapshot() {
+        use TemplateFixture::*;
+
+        const CASES: &[TemplateCase] = &[
+            ("router", "fixture", "chat", Template("plain", 8192)),
+            (
+                "router",
+                "fixture",
+                "chat",
+                Template("enable_thinking", 1024),
+            ),
+            ("router", "fixture", "chat", ModelsFailure),
+            ("other", "fixture", "chat", Template("plain", 2048)),
+            ("router", "fixture", "chat", ModelsFailure),
+            // This publication has the same model data as the first.
+            ("router", "fixture", "chat", Template("plain", 8192)),
+            ("router", "fixture", "chat", ModelsFailure),
+            ("router", "fixture", "chat", PropsFailure(8192)),
+            ("router", "fixture", "chat", EmptyCatalog),
+            ("router", "fixture", "chat", ModelsFailure),
+        ];
+        let (address, fixture) = template_router(CASES).await;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("catalog.json");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut previous = None;
+        for (index, &(prefix, _, _, _)) in CASES.iter().enumerate() {
+            let root = server_root(&format!("http://{address}/{prefix}")).unwrap();
+            let policy = if matches!(index, 0 | 3 | 5 | 8) {
+                LlamaCachePolicy::ReadWrite
+            } else {
+                LlamaCachePolicy::ReadOnly
+            };
+            let (scope, cache_revision, models) = chat_catalogue(
+                Some(&client),
+                &root,
+                Some("fixture"),
+                cache.clone(),
+                policy,
+                previous.clone(),
+            )
+            .await;
+            if index >= 8 {
+                assert!(models.is_empty(), "phase {index}");
+            } else {
+                let model = &models["chat"];
+                assert_eq!(
+                    model.reasoning(),
+                    matches!(index, 1 | 2 | 4),
+                    "phase {index}"
+                );
+                let context = match index {
+                    1 | 2 | 4 => 1024,
+                    3 => 2048,
+                    _ => 8192,
+                };
+                assert_eq!(model.context_window, context, "phase {index}");
+            }
+            if matches!(index, 1 | 2 | 4) {
+                previous = Some(Arc::new(LlamaChatCatalog {
+                    endpoint: super::llama_cpp::endpoint(&root, "v1/chat/completions").to_string(),
+                    credential: Some(Credential::Literal("fixture".into())),
+                    scope,
+                    cache_revision,
+                    models,
+                }));
+            }
+        }
+        fixture.await.unwrap();
     }
 
     #[tokio::test]
@@ -664,6 +1559,14 @@ mod tests {
         let saved = tokio::fs::read_to_string(&cache).await.unwrap();
         assert!(!saved.contains("fixture"));
         assert!(!saved.contains(root.as_str()));
+        let mut legacy: Value = serde_json::from_str(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("revision").unwrap();
+        tokio::fs::write(&cache, legacy.to_string()).await.unwrap();
+        let restored = catalogue(None, &root, Some("fixture"), cache.clone()).await;
+        assert_eq!(
+            restored.iter().map(Entry::descriptor).collect::<Vec<_>>(),
+            expected
+        );
         assert!(
             catalogue(None, &root, Some("other"), cache.clone())
                 .await

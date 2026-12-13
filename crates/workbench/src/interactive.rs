@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{TranscriptMarkdownContext, TranscriptMarkdownKind};
 use crate::config::NoticeKind;
@@ -700,11 +700,18 @@ struct RegularLayout {
     output: TranscriptOptions<'static>,
     code_block_indent: String,
 }
+
+struct RegularOverlay {
+    widgets: Vec<Line>,
+    rows: Vec<Line>,
+    cursor: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 struct RegularState {
     committed: usize,
     committed_rows: usize,
-    // Text already written above the mutable region, but still subject to
+    // Rows already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
     max_rows: usize,
@@ -719,7 +726,7 @@ impl RegularState {
     fn live_prefix_matches(&self, rows: &[Line]) -> bool {
         rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
             prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
-                row.image.is_none()
+                row.image == previous.image
                     && row.background == previous.background
                     && row.spans == previous.spans
             })
@@ -797,6 +804,7 @@ enum ModelListIntent {
 struct DiscoveredModelNames {
     models: Vec<String>,
     provider_count: Option<usize>,
+    llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
 }
 
 struct ModelDiscovery {
@@ -1750,8 +1758,10 @@ struct View {
     history_index: Option<usize>,
     request_started: Option<Instant>,
     phase: Option<&'static str>,
+    durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
+    durable_queue: durable::InputQueue,
 }
 fn append_indexed(
     items: &mut std::collections::BTreeMap<u64, String>,
@@ -2594,6 +2604,9 @@ impl View {
         }
     }
     fn working_phase(&self) -> &'static str {
+        if self.durable_retry_deadline_ms.is_some() {
+            return "再試行待ち";
+        }
         match (
             self.tree_navigation.map(|(_, summarize)| summarize),
             self.phase,
@@ -2611,6 +2624,7 @@ impl View {
         !self.shell_running
             && self.tree_navigation.is_none()
             && !self.summarizing
+            && self.durable_retry_deadline_ms.is_none()
             && self.phase != Some("再試行待ち")
     }
 
@@ -2622,6 +2636,15 @@ impl View {
         } else {
             working.animation_started = None;
         }
+    }
+
+    fn durable_retry_seconds(&self) -> Option<u128> {
+        let deadline = self.durable_retry_deadline_ms?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Some(u128::from(deadline).saturating_sub(now_ms).div_ceil(1_000))
     }
 
     fn working_status(
@@ -2659,7 +2682,11 @@ impl View {
         };
         let separator = if frame.is_empty() { "" } else { " " };
         let mut label = format!("{frame}{separator}{message}");
-        let mut suffix = format!("{:.1}s ", elapsed.as_secs_f32());
+        let mut suffix = if let Some(seconds) = self.durable_retry_seconds() {
+            format!("{seconds}s ")
+        } else {
+            format!("{:.1}s ", elapsed.as_secs_f32())
+        };
         if let Some(key) = interrupt {
             use std::fmt::Write;
             let label = crate::ui::keys::binding_hint(Some(key));
@@ -2752,6 +2779,16 @@ impl View {
             keys.interrupt_binding(|key| self.draft_receives_interrupt(args, keys, key)),
         );
         format!("{working}{other}")
+    }
+
+    fn input_border(&self, status: &str, width: usize, theme: &Theme) -> Line {
+        let rule = "─".repeat(width.saturating_sub(text_width(status)));
+        if self.durable_retry_deadline_ms.is_none() {
+            return Line::themed(&format!("{status}{rule}"), theme, "border");
+        }
+        let mut line = Line::themed(status, theme, "warning");
+        line.spans.extend(Line::themed(&rule, theme, "border").spans);
+        line
     }
 
     fn status_refresh_wait(
@@ -4014,6 +4051,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .llama_chat_catalog
+            .clone_from(&args.llama_chat_catalog);
         selected.selection_events.clear();
         selected
     }
@@ -4059,6 +4099,41 @@ impl View {
             return;
         };
         if value["success"] == true {
+            if let Some(thinking) = value["data"].get("thinking") {
+                let previous_level = self
+                    .accepted_model(args)
+                    .thinking
+                    .as_deref()
+                    .unwrap_or("off");
+                let level = thinking.as_str().unwrap_or("off");
+                let events = &mut choice.selected.selection_events;
+                events.retain(|event| {
+                    !matches!(event, pi_rs::LifecycleEvent::ThinkingLevelSelect { .. })
+                });
+                if level != previous_level {
+                    events.insert(
+                        0,
+                        pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                            level: level.to_owned(),
+                            previous_level: previous_level.to_owned(),
+                        },
+                    );
+                }
+                let cycled = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        pi_rs::LifecycleEvent::ModelSelect {
+                            source: pi_rs::ModelSelectSource::Cycle,
+                            ..
+                        }
+                    )
+                });
+                choice.selected.thinking = thinking.as_str().map(str::to_owned);
+                if cycled {
+                    choice.status =
+                        model_cycle_status(&choice.selected, value["data"]["reasoning"].as_bool());
+                }
+            }
             if let Some(previous) = self.live_model_applied.take() {
                 choice
                     .selected
@@ -5002,6 +5077,12 @@ render_call_id: None,
         self.request_started = None;
         self.phase = None;
     }
+    fn expire_flash(&mut self) -> bool {
+        self.flash
+            .take_if(|(_, at)| at.elapsed() >= Duration::from_secs(2))
+            .is_some()
+    }
+
     fn copy_selected_text(&mut self, text: &str) {
         let message = match sessions::copy_text(text) {
             Ok(()) => "Copied!".to_owned(),
@@ -5031,6 +5112,15 @@ render_call_id: None,
     }
 
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
+        self.fullscreen_mouse_with_copy(event, args, Self::copy_selected_text)
+    }
+
+    fn fullscreen_mouse_with_copy(
+        &mut self,
+        event: MouseEvent,
+        args: &Cli,
+        copy: impl FnOnce(&mut Self, &str),
+    ) -> bool {
         if self.picker.is_some() || self.dialog().is_some() {
             return false;
         }
@@ -5132,7 +5222,7 @@ render_call_id: None,
                     && args.settings.boolean("fullscreenCopyOnSelect") != Some(false)
                     && let Some(text) = self.mouse.text()
                 {
-                    self.copy_selected_text(&text);
+                    copy(self, &text);
                 }
             }
             _ => return false,
@@ -5333,6 +5423,15 @@ render_call_id: None,
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             above.truncate(widget_space - below.len());
+            if !modal && !searching {
+                self.durable_queue.append(
+                    &mut above,
+                    theme,
+                    self.durable_queue.dequeue_binding(self, args, keys),
+                    width,
+                    widget_space - below.len(),
+                );
+            }
             (above, below)
         };
         let output = self.transcript_options(args, false);
@@ -5527,16 +5626,8 @@ render_call_id: None,
         }
         let border_row = height - prompt_height - 2 - footer.len() - below.len();
         queue!(out, MoveTo(0, border_row as u16))?;
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(text_width(&status)))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         for (row, line) in prompt.iter().enumerate() {
             queue!(out, MoveTo(0, (border_row + 1 + row) as u16))?;
             let mut line = Line::themed(line, theme, "text");
@@ -5815,19 +5906,75 @@ render_call_id: None,
             code_block_indent: Some(args.settings.code_block_indent()),
             ..self.base_transcript_options(args, false)
         };
-        let width = usize::from(terminal::size()?.0.max(1));
+        let (width, height) = terminal::size()?;
+        let width = usize::from(width.max(1));
         let mut out = std::io::stdout().lock();
         queue!(out, MoveToColumn(0), Print("\r\n"))?;
         for entry in &self.lines {
             for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, usize::from(height))?;
                 queue!(out, Print("\r\n"))?;
             }
         }
         out.flush()?;
         Ok(())
+    }
+
+    fn regular_overlay(
+        &self,
+        args: &Cli,
+        theme: &Theme,
+        width: usize,
+        dialog_height: usize,
+        terminal_height: usize,
+        keys: &Keys,
+    ) -> RegularOverlay {
+        if let Some(dialog) = self.dialog() {
+            return RegularOverlay {
+                widgets: Vec::new(),
+                rows: dialog.render(theme, width, dialog_height, keys),
+                cursor: dialog.cursor(width, dialog_height),
+            };
+        }
+
+        let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+        let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
+        widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        if self.picker.is_none() {
+            self.durable_queue.append(
+                &mut widgets,
+                theme,
+                self.durable_queue.dequeue_binding(self, args, keys),
+                width,
+                dialog_height.saturating_sub(1),
+            );
+        }
+        let keep = dialog_height - widgets.len();
+        let (rows, cursor) = if let Some(picker) = &self.picker {
+            let picker_height = if minimum_rows > 0 {
+                keep
+            } else {
+                dialog_height
+            };
+            let mut rows =
+                picker.render_in_terminal(theme, width, picker_height, terminal_height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, picker_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        }
     }
 
     fn draw_regular(
@@ -5840,13 +5987,14 @@ render_call_id: None,
     ) -> Result<()> {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
-        let height = usize::from(height.max(7));
+        let screen_rows = usize::from(height.max(1));
+        let height = screen_rows.max(7);
         let hardware_cursor = args.settings.show_hardware_cursor();
         let base_output = self.base_transcript_options(args, false);
         let layout = RegularLayout {
             color_mode,
             width,
-            height,
+            height: screen_rows,
             cell: images::cell_dimensions(),
             theme: theme.clone(),
             expand_tools: self.expand_tools,
@@ -5928,46 +6076,25 @@ render_call_id: None,
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
-            if let Some(picker) = &self.picker {
-                active = picker.render_in_terminal(
-                    theme,
-                    width,
-                    height - editor_region - below.len(),
-                    height,
-                    keys,
-                );
-            }
         }
         let dialog_height = height - editor_region - below.len();
-        let (mut hidden, widgets, modal_cursor) = if let Some(dialog) = self.dialog() {
-            active = dialog.render(theme, width, dialog_height, keys);
-            (0, Vec::new(), dialog.cursor(width, dialog_height))
-        } else {
-            let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            widgets.truncate(dialog_height);
-            let keep = dialog_height.saturating_sub(widgets.len());
-            let hidden = active.len().saturating_sub(keep);
-            let cursor = self
-                .picker
-                .as_ref()
-                .and_then(|picker| picker.input_cursor(width, dialog_height))
-                .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep);
-            (hidden, widgets, cursor)
-        };
+        let RegularOverlay {
+            widgets,
+            rows: overlay,
+            cursor: modal_cursor,
+        } = self.regular_overlay(args, theme, width, dialog_height, height, keys);
+        let keep = dialog_height - widgets.len();
+        let mut hidden = active.len().saturating_sub(keep);
         // Compare against the untrimmed rows: offscreen Markdown changes still
         // need a redraw, even if the editor now leaves more room for the body.
         let transcript = if committing { &pending } else { &active };
-        let live_prefix_changed = !modal && !self.regular.live_prefix_matches(transcript);
+        let live_prefix_changed = !self.regular.live_prefix_matches(transcript);
         let mut live_prefix_len = 0;
-        if !modal && !committing {
-            // Leave multi-row images in the existing active-image path.
-            live_prefix_len = active[..hidden]
-                .iter()
-                .take_while(|line| line.image.is_none())
-                .count();
+        if !committing {
+            live_prefix_len = images::history_boundary(&active, hidden);
         }
-        let projected_region = active.len() - hidden + widgets.len() + editor_region + below.len();
+        let projected_region =
+            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -5975,7 +6102,7 @@ render_call_id: None,
             || (args.settings.clear_terminal_on_shrink()
                 && !modal
                 && projected_rows < self.regular.max_rows);
-        if !redraw && !modal && !committing {
+        if !redraw && !committing {
             // More room under a shorter editor does not invalidate matching
             // rows already in scrollback. Keep the mutable region after them.
             let already_written = self.regular.live_prefix.len();
@@ -5983,6 +6110,21 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -6028,7 +6170,7 @@ render_call_id: None,
             {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -6038,16 +6180,17 @@ render_call_id: None,
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
             self.regular.committed_rows += already_written;
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
-        } else if !modal {
+        } else {
             for line in &live_prefix[self.regular.live_prefix.len()..] {
                 line.draw(&mut out, width, color_mode)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
             }
             self.regular.live_prefix = live_prefix;
@@ -6070,16 +6213,8 @@ render_call_id: None,
             queue!(out, Print("\r\n"))?;
         }
         let status = self.border_status(args, busy, Instant::now(), width, keys);
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(text_width(&status)))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         queue!(out, Print("\r\n"))?;
         for (row, line) in prompt.iter().enumerate() {
             let mut line = Line::themed(line, theme, "text");
@@ -6308,19 +6443,15 @@ fn slash(
         "/fork" if rest.is_empty() => {
             let session = args.open_session()?;
             let items: Vec<_> = session
-                .branch()
-                .iter()
-                .filter_map(|record| match &record.event {
-                    pi_rs::Event::User { content, .. }
-                    | pi_rs::Event::UserWithImages { content, .. } => Some(Item {
-                        label: format!(
-                            "{} {}",
-                            record.id,
-                            content.chars().take(90).collect::<String>()
-                        ),
-                        selection: Selection::Fork(record.id),
-                    }),
-                    _ => None,
+                .fork_messages()?
+                .into_iter()
+                .map(|message| Item {
+                    label: format!(
+                        "{} {}",
+                        message.entry_id,
+                        message.text.chars().take(90).collect::<String>()
+                    ),
+                    selection: Selection::Fork(message.entry_id),
                 })
                 .collect();
             if items.is_empty() {
@@ -6342,16 +6473,46 @@ fn slash(
                     .iter()
                     .find(|record| record.id == target)
                     .ok_or_else(|| Error::Config("invalid fork record".into()))?;
-                let (pi_rs::Event::User { content, .. }
-                | pi_rs::Event::UserWithImages { content, .. }) = &record.event
-                else {
-                    return Err(Error::Config("fork must select a user message".into()));
+                // Imported choices identify the source entry. Read the original
+                // input from its conversion and fork before the source itself.
+                let input_record = match &record.event {
+                    pi_rs::Event::SourceEntry { format, entry }
+                        if format == "pi"
+                            && entry["type"] == "message"
+                            && entry["message"]["role"] == "user" =>
+                    {
+                        let id = super::rpc_entries::editable_record(&session, record.id)?;
+                        session
+                            .records()
+                            .iter()
+                            .find(|record| record.id == id)
+                            .ok_or_else(|| Error::Config("invalid fork record".into()))?
+                    }
+                    _ => record,
+                };
+                let (content, images) = match &input_record.event {
+                    pi_rs::Event::User { content, .. } => {
+                        // Pi imports store images in the next event in this conversion.
+                        let image_record = session
+                            .records()
+                            .get(input_record.id as usize)
+                            .filter(|next| next.parent == Some(input_record.id));
+                        let images = match image_record.map(|next| &next.event) {
+                            Some(pi_rs::Event::UserImages { images }) => images.as_slice(),
+                            _ => &[],
+                        };
+                        (content.as_str(), images)
+                    }
+                    pi_rs::Event::UserWithImages {
+                        content, images, ..
+                    } => (content.as_str(), images.as_slice()),
+                    _ => return Err(Error::Config("fork must select a user message".into())),
                 };
                 (
                     record.id,
                     pi_rs::ForkPosition::Before,
                     record.parent.unwrap_or(1),
-                    Some(content.clone()),
+                    Some((content, images)),
                 )
             } else {
                 (
@@ -6377,14 +6538,16 @@ fn slash(
                 &destination,
                 &args.workspace,
             )?;
+            let input = input.map(|(content, images)| (content.to_owned(), images.to_vec()));
             drop(session);
             args.session = destination;
             args.restore_session_model(&args.open_session()?)?;
             view.restore(args)?;
             view.clear_extension_chrome();
             args.session_transition = Some(pi_rs::SessionStartReason::Fork);
-            if let Some(input) = input {
-                view.editor.replace(input);
+            if let Some((content, images)) = input {
+                view.editor.replace(content);
+                view.draft_images = images;
             }
         }
         "/export" => {
@@ -7719,14 +7882,19 @@ pub(super) async fn run(
                 Ok(Ok(DiscoveredModelNames {
                     models,
                     provider_count,
+                    llama_chat,
                 })) => {
                     view.model_list = None;
+                    if let Some(catalog) = llama_chat {
+                        args.llama_chat_catalog = Some(catalog);
+                    }
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
                     if models.is_empty()
                         && !matches!(&intent, ModelListIntent::Select { query }
-                            if super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+                            if !args.model_scope.is_empty()
+                                || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
                     {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
@@ -7795,35 +7963,28 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     view.model_list = None;
-                    if let ModelListIntent::Select { query } = &intent
-                        && super::model_selection::qualified_model(query, &args.model_profiles)
-                            .is_some()
-                    {
-                        let models = view.available_models.clone();
-                        if let Err(error) = finish_model_selector(
-                            &mut args,
-                            &mut view,
-                            worker.as_mut(),
-                            models,
-                            query.clone(),
-                        ) {
-                            view.append(&error.to_string());
-                        }
-                    } else if let Some(mut state) = view.thinking_settings.take() {
-                        state.parent.show_feedback(Err(error.to_string()));
-                        view.picker = Some(state.parent);
-                    } else {
-                        view.append(&error.to_string());
-                    }
+                    model_discovery_failed(
+                        &mut args,
+                        &mut view,
+                        worker.as_mut(),
+                        &intent,
+                        &error.to_string(),
+                    );
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
-                        state
-                            .parent
-                            .show_feedback(Err("Model discovery stopped".into()));
-                        view.picker = Some(state.parent);
+                    if view.thinking_settings.is_some()
+                        || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
+                    {
+                        model_discovery_failed(
+                            &mut args,
+                            &mut view,
+                            worker.as_mut(),
+                            &intent,
+                            "Model discovery stopped",
+                        );
+                        dirty = true;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -8294,14 +8455,7 @@ pub(super) async fn run(
             dirty = true;
         }
         dirty |= view.poll_clipboard();
-        if view
-            .flash
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2))
-        {
-            view.flash = None;
-            dirty = true;
-        }
+        dirty |= view.expire_flash();
         if view
             .scrollbar_activity
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
@@ -9150,23 +9304,12 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Save(selection) => {
-                            let result = match selection {
-                                Selection::Model(model) => select_model_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &model,
-                                    true,
-                                ),
-                                Selection::Thinking(thinking) => select_thinking_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &thinking,
-                                    true,
-                                ),
-                                _ => Ok(()),
-                            };
+                            let result = save_picker_selection(
+                                selection,
+                                &mut args,
+                                &mut view,
+                                worker.as_mut(),
+                            );
                             if let Err(error) = result {
                                 picker.show_feedback(Err(error.to_string()));
                                 view.picker = Some(picker);
@@ -10413,6 +10556,32 @@ fn exact_model_query(
     Ok(Some((first.0, first.1.to_owned())))
 }
 
+fn model_discovery_failed(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    intent: &ModelListIntent,
+    failure: &str,
+) {
+    let has_scope = !args.model_scope.is_empty();
+    if let ModelListIntent::Select { query } = intent
+        && (has_scope
+            || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+    {
+        let models = view.available_models.clone();
+        if let Err(error) = finish_model_selector(args, view, worker, models, query.clone()) {
+            view.append(&error.to_string());
+        } else if has_scope && let Some(picker) = &mut view.picker {
+            picker.show_feedback(Err(failure.to_owned()));
+        }
+    } else if let Some(mut state) = view.thinking_settings.take() {
+        state.parent.show_feedback(Err(failure.to_owned()));
+        view.picker = Some(state.parent);
+    } else {
+        view.append(failure);
+    }
+}
+
 fn finish_model_selector(
     args: &mut Cli,
     view: &mut View,
@@ -10421,7 +10590,6 @@ fn finish_model_selector(
     query: String,
 ) -> Result<()> {
     let exact = exact_model_query(args, &query, &models);
-    let presentation = model_picker_presentation(args, &models);
     view.available_models.clone_from(&models);
     if let Some((provider, model)) = exact? {
         return select_model(
@@ -10437,17 +10605,67 @@ fn finish_model_selector(
         );
     }
 
-    let provider =
-        super::model_selection::qualified_model(&query, &args.model_profiles).map(|(provider, _)| provider);
-    let mut picker = Picker::select_models(models, presentation, query.clone());
-    if let Some(provider) = provider
-        && !picker.focus_model_provider(provider.id())
-    {
-        // A qualified ID outside the catalog can still target a native custom route.
-        return select_model_input(args, view, worker, &query, false);
+    let provider = super::model_selection::qualified_model(&query, &args.model_profiles)
+        .map(|(provider, _)| provider);
+    let scoped_models: Vec<_> = args
+        .model_scope
+        .iter()
+        .map(super::model_selection::ScopedChoice::qualified)
+        .collect();
+    let mut presentation = model_picker_presentation(args, &models);
+    presentation.extend(model_picker_presentation(args, &scoped_models));
+    let current = view.model_choice(args);
+    let current = format!("{}/{}", current.provider.id(), current.model);
+    let mut picker = Picker::select_models(models, presentation, query.clone())
+        .with_model_picker_scope(scoped_models, current);
+    if let Some(provider) = provider {
+        let provider = provider.id();
+        // Keep qualified queries working across providers when the active scope has no match.
+        let has_match = picker.focus_model_provider(provider)
+            || (picker.toggle_model_picker_scope() && picker.focus_model_provider(provider));
+        if !has_match {
+            // A qualified ID outside the catalog can still target a native custom route.
+            return select_model_input(args, view, worker, &query, false);
+        }
     }
     view.picker = Some(picker);
     Ok(())
+}
+
+fn save_picker_selection(
+    selection: Selection,
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+) -> Result<()> {
+    match selection {
+        Selection::Model(model) => select_model_row(args, view, worker, &model, true),
+        Selection::Thinking(thinking) => select_thinking_input(args, view, worker, &thinking, true),
+        _ => Ok(()),
+    }
+}
+
+fn select_model_row(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    reference: &str,
+    save_default: bool,
+) -> Result<()> {
+    let (provider, model) =
+        super::model_selection::qualified_model(reference, &view.model_choice(args).model_profiles)
+            .ok_or_else(|| Error::Config(format!("Unknown model provider in {reference:?}")))?;
+    select_model(
+        args,
+        view,
+        worker,
+        provider,
+        super::model_selection::Choice {
+            model: model.to_owned(),
+            thinking: None,
+        },
+        save_default,
+    )
 }
 
 fn select_model_input(
@@ -10496,6 +10714,7 @@ fn select_model(
             selection.model,
             selection.thinking,
             pi_rs::ModelSelectSource::Set,
+            crate::ModelChangeMode::Live,
         )?;
         let persist = save_default.then_some(SelectionDefault::Model);
         return view.stage_model_choice(worker, selected, status, persist);
@@ -10594,8 +10813,9 @@ fn cycle_model(
             choice.model,
             choice.thinking,
             pi_rs::ModelSelectSource::Cycle,
+            crate::ModelChangeMode::Live,
         )?;
-        let status = model_cycle_status(&selected);
+        let status = model_cycle_status(&selected, None);
         return view.stage_model_choice(worker, selected, status, None);
     }
     args.change_model(
@@ -10604,11 +10824,11 @@ fn cycle_model(
         choice.thinking,
         pi_rs::ModelSelectSource::Cycle,
     )?;
-    view.show_status(args.tui_mode, model_cycle_status(args));
+    view.show_status(args.tui_mode, model_cycle_status(args, None));
     Ok(())
 }
 
-fn model_cycle_status(args: &Cli) -> String {
+fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
     let name = args
         .model_profiles
         .model(&args.provider, &args.model)
@@ -10617,7 +10837,7 @@ fn model_cycle_status(args: &Cli) -> String {
         .unwrap_or_else(|| args.model.clone());
     let mut status = format!("Switched to {name}");
     if let Some(level) = args.thinking.as_deref().filter(|level| *level != "off")
-        && super::thinking::adopted_reasoning(args) == Some(true)
+        && reasoning.or_else(|| super::thinking::adopted_reasoning(args)) == Some(true)
     {
         status.push_str(&format!(" (thinking: {level})"));
     }
@@ -11138,7 +11358,11 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 .enable_all()
                 .build()?;
             let (catalogs, provider_count) =
-                match runtime.block_on(super::model_selection::catalogs(&args, false)) {
+                match runtime.block_on(super::model_selection::catalogs_with_llama_cache(
+                    &args,
+                    false,
+                    super::operation_models::LlamaCachePolicy::ReadOnly,
+                )) {
                     Ok(catalogs) => {
                         let provider_count =
                             super::model_selection::available_provider_count(&catalogs);
@@ -11147,6 +11371,9 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                     Err(_) if thinking => (Vec::new(), None),
                     Err(error) => return Err(error),
                 };
+            let llama_chat = catalogs
+                .iter()
+                .find_map(|catalog| catalog.llama_chat.clone());
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -11164,6 +11391,7 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
             Ok(DiscoveredModelNames {
                 models,
                 provider_count,
+                llama_chat,
             })
         })();
         let _ = sender.send(result);
@@ -12076,7 +12304,7 @@ fn select(
             slash(&format!("/fork {id}"), args, view, Some(worker))?;
         }
         Selection::Model(model) => {
-            select_model_input(args, view, worker.as_mut(), &model, false)?;
+            select_model_row(args, view, worker.as_mut(), &model, false)?;
         }
         Selection::Completion {
             range,
@@ -12522,6 +12750,9 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
 async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     if std::mem::take(&mut args.terminal_resume) {
         let mut session = args.open_session()?;
+        args.restore_session_model(&session)?;
+        args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
         initialize_open_session(&mut args, &mut session)?;
         return Ok(args);
     }
@@ -12534,6 +12765,8 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     let mut args = receiver
         .await
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
+    args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     initialize_session(&mut args)?;
     Ok(args)
 }
@@ -13577,6 +13810,7 @@ mod tests {
                 "after".into(),
                 None,
                 pi_rs::ModelSelectSource::Cycle,
+                crate::ModelChangeMode::Live,
             )
             .unwrap();
         assert_eq!(selected.thinking.as_deref(), Some("high"));
@@ -13656,6 +13890,202 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_tab_uses_the_running_scope_without_editing_it() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "ollama",
+            "--model",
+            "current",
+        ]);
+        args.model_scope = vec![
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "scoped-first".into(),
+                thinking: Some("high".into()),
+            },
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "current".into(),
+                thinking: Some("low".into()),
+            },
+        ];
+        let expected_scope = ["ollama/scoped-first:high", "ollama/current:low"];
+        let catalog = ["ollama/all-only", "ollama/current", "ollama/scoped-first"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut view = View::default();
+        finish_model_selector(&mut args, &mut view, None, catalog.clone(), String::new()).unwrap();
+        let picker = view.picker.as_mut().unwrap();
+        let keys = Keys::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for (navigation, expected) in [
+            (KeyCode::Up, "ollama/scoped-first"),
+            (KeyCode::Tab, "ollama/current"),
+            (KeyCode::Up, "ollama/all-only"),
+            (KeyCode::Tab, "ollama/current"),
+        ] {
+            assert!(matches!(
+                picker.input(key(navigation), &keys),
+                Input::Continue
+            ));
+            assert!(matches!(
+                picker.input(key(KeyCode::Enter), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ));
+        }
+        assert_eq!(view.available_models, catalog);
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(super::super::model_selection::ScopedChoice::pattern)
+                .collect::<Vec<_>>(),
+            expected_scope
+        );
+        assert_eq!(args.model, "current");
+    }
+
+    #[test]
+    fn model_picker_enter_and_save_keep_unlisted_literal_tags() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_TEST_LITERAL_PICKER_ROW";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::model_picker_enter_and_save_keep_unlisted_literal_tags",
+                ])
+                .env("PI_RS_HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = super::super::config::agent_dir();
+        let keys = Keys::default();
+        for (action, save) in [("tui.select.confirm", false), ("app.models.save", true)] {
+            let mut args = Cli::parse_from([
+                "pi",
+                "--offline",
+                "--provider",
+                "ollama",
+                "--model",
+                "before",
+            ]);
+            args.workspace = home.clone();
+            args.session = home.join(if save { "save.jsonl" } else { "enter.jsonl" });
+            args.model_scope = vec![super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "example:high".into(),
+                thinking: None,
+            }];
+            let mut view = View::default();
+            finish_model_selector(
+                &mut args,
+                &mut view,
+                None,
+                vec!["ollama/example".into()],
+                String::new(),
+            )
+            .unwrap();
+            let mut picker = view.picker.take().unwrap();
+            let input = picker.input(keys.first_binding(action).unwrap(), &keys);
+            match (input, save) {
+                (Input::Select(selection), false) => select(
+                    selection,
+                    &mut args,
+                    &mut view,
+                    &mut Theme::system(),
+                    &mut None,
+                )
+                .unwrap(),
+                (Input::Save(selection), true) => {
+                    save_picker_selection(selection, &mut args, &mut view, None).unwrap()
+                }
+                _ => panic!("model picker did not dispatch {action}"),
+            }
+            assert_eq!(args.provider, super::super::Provider::Ollama);
+            assert_eq!(args.model, "example:high");
+            let settings = home.join("settings.json");
+            if save {
+                let value: Value =
+                    serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+                assert_eq!(value["defaultProvider"], "ollama");
+                assert_eq!(value["defaultModel"], "example:high");
+            } else {
+                assert!(!settings.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn model_discovery_failure_opens_the_running_scope() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider: super::super::Provider::Ollama,
+            model: "scoped-only".into(),
+            thinking: None,
+        }];
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let tab = keys.first_binding("tui.input.tab").unwrap();
+        for catalog in [vec![], vec!["ollama/cached".to_owned()]] {
+            let mut view = View {
+                available_models: catalog.clone(),
+                ..View::default()
+            };
+            model_discovery_failed(
+                &mut args,
+                &mut view,
+                None,
+                &ModelListIntent::Select {
+                    query: String::new(),
+                },
+                "catalog unavailable",
+            );
+            let mut picker = view.picker.take().unwrap();
+            assert!(
+                picker
+                    .render(&Theme::system(), 80, 10, &keys)
+                    .iter()
+                    .any(|line| line
+                        .spans
+                        .iter()
+                        .any(|span| span.text == "catalog unavailable"))
+            );
+            assert!(
+                matches!(picker.input(enter, &keys), Input::Select(Selection::Model(model)) if model == "ollama/scoped-only")
+            );
+            picker.input(tab, &keys);
+            match (picker.input(enter, &keys), catalog.first()) {
+                (Input::Continue, None) => (),
+                (Input::Select(Selection::Model(model)), Some(cached)) => {
+                    assert_eq!(&model, cached)
+                }
+                _ => panic!("fallback picker did not preserve the cached catalog"),
+            }
+        }
+    }
+
+    #[test]
     fn newer_model_selection_discards_pending_model_discovery() {
         use clap::Parser;
 
@@ -13696,6 +14126,7 @@ mod tests {
                 .send(Ok(super::DiscoveredModelNames {
                     models: Vec::new(),
                     provider_count: Some(0),
+                    llama_chat: None,
                 }))
                 .is_err()
         );
@@ -13741,6 +14172,60 @@ mod tests {
         assert_eq!(args.model, "after");
         assert!(view.live_model_choices.is_empty());
     }
+    #[test]
+    fn live_router_acknowledgement_adopts_the_worker_level_and_events() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--thinking", "off"]);
+        let mut view = View::default();
+        for (requested, effective) in [("high", "medium"), ("off", "off")] {
+            let mut selected = view.prepare_live_choice(&args);
+            selected.thinking = Some(requested.into());
+            if requested == "high" {
+                selected.model = "chat".into();
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ModelSelect {
+                        model: json!({"id":"chat"}),
+                        previous_model: None,
+                        source: pi_rs::ModelSelectSource::Cycle,
+                    });
+            }
+            let id = uuid::Uuid::new_v4();
+            view.live_model_choices.push_back(LiveModelChoice {
+                id,
+                selected,
+                status: "Model: chat".into(),
+                persist: None,
+            });
+            view.accept_model_choice(
+                &json!({"id":id, "success":true, "data":{"thinking":effective,"reasoning":true}}),
+                &mut args,
+            );
+            assert_eq!(
+                view.accepted_model(&args).thinking.as_deref(),
+                Some(effective)
+            );
+            if requested == "high" {
+                assert!(matches!(
+                    view.lines.last(),
+                    Some(Entry::Status(status)) if status == "Switched to chat (thinking: medium)"
+                ));
+            }
+        }
+        assert!(view.finish_model_choice(&mut args));
+        assert_eq!(args.thinking.as_deref(), Some("off"));
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level: medium, previous_level: off },
+                pi_rs::LifecycleEvent::ModelSelect { .. },
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level, previous_level },
+            ] if medium == "medium" && off == "off" && level == "off" && previous_level == "medium"
+        ));
+    }
+
     #[test]
     fn extension_controls_tool_expansion_without_opening_a_dialog() {
         use pi_rs::{UiRequest, UiResponse};
@@ -17779,6 +18264,7 @@ exit {exit}
                 .send(Ok(super::DiscoveredModelNames {
                     models: vec!["stale".into()],
                     provider_count: Some(1),
+                    llama_chat: None,
                 }))
                 .is_err()
         );
@@ -18810,6 +19296,130 @@ exit {exit}
         assert!(view.clear_extension_chrome());
         assert!(view.extension_chrome.header.is_none());
         assert!(!view.clear_extension_chrome());
+    }
+
+    #[test]
+    fn regular_resume_picker_reserves_rows_before_widgets() {
+        use super::*;
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let directory = tempfile::tempdir().unwrap();
+        let selected_path = directory.path().join("b.jsonl");
+        std::fs::write(&selected_path, "").unwrap();
+        let mut picker = Picker::sessions(
+            vec![
+                Item {
+                    label: "test-first".into(),
+                    selection: Selection::Resume(directory.path().join("a.jsonl")),
+                },
+                Item {
+                    label: "test-second".into(),
+                    selection: Selection::Resume(selected_path.clone()),
+                },
+            ],
+            directory.path().join("active.jsonl"),
+            Default::default(),
+        );
+        picker.paste("test");
+        picker.input(keys.first_binding("tui.select.down").unwrap(), &keys);
+        picker.input(keys.first_binding("tui.editor.cursorLeft").unwrap(), &keys);
+        let mut view = View {
+            picker: Some(picker),
+            ..Default::default()
+        };
+        let press = |view: &mut View, action| {
+            view.picker
+                .as_mut()
+                .unwrap()
+                .input(keys.first_binding(action).unwrap(), &keys)
+        };
+        assert!(
+            view.ui_request(&json!({
+                "id": uuid::Uuid::new_v4(), "method": "setWidget", "widgetKey": "fixture",
+                "widgetLines": ["widget one", "widget two", "widget three"],
+                "widgetPlacement": "aboveEditor",
+            }))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            view.widget_lines(&theme, 16, pi_rs::WidgetPlacement::AboveEditor)
+                .len(),
+            3
+        );
+
+        for height in [2, 3, 4] {
+            let RegularOverlay {
+                widgets,
+                mut rows,
+                cursor,
+            } = view.regular_overlay(&args, &theme, 16, height, 7, &keys);
+            assert_eq!(widgets.len(), height - 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(cursor, Some((0, 3)));
+            rows[0].mark_cursor(3);
+            assert!(
+                rows[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "t")
+            );
+            assert_eq!(rows[1].background, Some(theme.color("selectedBg")));
+            assert!(
+                rows[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.contains("test-second"))
+            );
+        }
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::Resume(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "app.session.delete"),
+            Input::Continue
+        ));
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert!(cursor.is_none());
+        assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::DeleteSession(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "tui.select.cancel"),
+            Input::Continue
+        ));
+        assert!(matches!(
+            press(&mut view, "app.session.rename"),
+            Input::Continue
+        ));
+        view.picker.as_mut().unwrap().paste("renamed");
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].spans[0].text, "Rename session");
+        assert_eq!(rows[1].spans[0].text, "renamed");
+        assert_eq!(cursor, Some((1, 7)));
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::RenameSession(path, name)) if path == selected_path && name == "renamed"
+        ));
     }
 
     #[test]

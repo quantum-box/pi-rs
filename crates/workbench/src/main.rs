@@ -397,6 +397,13 @@ struct VerifiedLocalCatalog {
     models: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelChangeMode {
+    Idle,
+    IdleWithFreshCatalog,
+    Live,
+}
+
 impl Cli {
     fn resume_requires_existing(&self) -> bool {
         self.bound_resume_paths(&self.session).is_some()
@@ -494,15 +501,41 @@ impl Cli {
     }
 
     fn llama_chat_model(&self) -> Option<&operation_models::LlamaChatModel> {
-        let endpoint = self.model_endpoint_for(&self.provider, Some(&self.model));
+        self.llama_chat_model_for(&self.provider, &self.model)
+    }
+
+    fn llama_chat_model_for(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<&operation_models::LlamaChatModel> {
         let catalog = self.llama_chat_catalog.as_ref()?;
-        catalog
-            .matches(self, &self.provider, endpoint)
-            .then(|| catalog.models.get(&self.model))
-            .flatten()
+        let endpoint = self.model_endpoint_for(provider, Some(model));
+        if catalog.matches(self, provider, endpoint) {
+            catalog.models.get(model)
+        } else {
+            None
+        }
+    }
+
+    fn uses_llama_chat_router(&self) -> bool {
+        self.provider.id() == "llama.cpp"
+            && self
+                .model_profiles
+                .llama_router(self.model_endpoint_for(&self.provider, Some(&self.model)))
+                .is_some()
     }
 
     async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_llama_chat_catalog(cache_policy).await;
+        }
+    }
+
+    async fn refresh_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
         let Some(provider) = self.model_profiles.provider("llama.cpp") else {
             return;
         };
@@ -512,10 +545,12 @@ impl Cli {
         } else {
             self.endpoint_for(&provider)
         };
-        if self.llama_chat_catalog.as_ref().is_some_and(|catalog| {
-            catalog.matches(self, &provider, endpoint)
-                && (!selected || catalog.models.contains_key(&self.model))
-        }) {
+        if !selected
+            && self
+                .llama_chat_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.matches(self, &provider, endpoint))
+        {
             return;
         }
         let probe = selected && self.allow_model_probes();
@@ -524,6 +559,30 @@ impl Cli {
                 .await
         {
             self.llama_chat_catalog = Some(catalog);
+        }
+    }
+
+    fn load_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_selected_llama_chat_catalog(cache_policy);
+        }
+    }
+
+    fn refresh_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.uses_llama_chat_router() {
+            let mut selected = self.clone();
+            if let Ok(catalog) = model_selection::discover_models(move || async move {
+                selected.refresh_llama_chat_catalog(cache_policy).await;
+                Ok(selected.llama_chat_catalog)
+            }) {
+                self.llama_chat_catalog = catalog;
+            }
         }
     }
 
@@ -1123,7 +1182,18 @@ impl Cli {
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
     ) -> Result<()> {
-        let selected = self.prepare_model_change(provider, model, thinking, source)?;
+        self.change_model_in_mode(provider, model, thinking, source, ModelChangeMode::Idle)
+    }
+
+    fn change_model_in_mode(
+        &mut self,
+        provider: Provider,
+        model: String,
+        thinking: Option<String>,
+        source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
+    ) -> Result<()> {
+        let selected = self.prepare_model_change(provider, model, thinking, source, mode)?;
         selected.record_model_selection(&mut selected.open_session()?)?;
         *self = selected;
         Ok(())
@@ -1135,6 +1205,7 @@ impl Cli {
         model: String,
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
@@ -1142,6 +1213,12 @@ impl Cli {
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
+        let cache = operation_models::LlamaCachePolicy::ReadWrite;
+        match mode {
+            ModelChangeMode::Idle => selected.refresh_selected_llama_chat_catalog(cache),
+            ModelChangeMode::IdleWithFreshCatalog => selected.load_selected_llama_chat_catalog(cache),
+            ModelChangeMode::Live => {}
+        }
         if thinking.is_some() {
             selected.thinking = thinking;
         } else {
@@ -1157,15 +1234,18 @@ impl Cli {
             }
             selected.apply_model_thinking_defaults();
         }
-        thinking::adjust(&mut selected);
-        let level = selected.thinking.as_deref().unwrap_or("off");
-        if previous_level != level {
-            selected
-                .selection_events
-                .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
-                    level: level.to_owned(),
-                    previous_level,
-                });
+        // The live worker refreshes router capability on the selected route.
+        if !(mode == ModelChangeMode::Live && selected.uses_llama_chat_router()) {
+            thinking::adjust(&mut selected);
+            let level = selected.thinking.as_deref().unwrap_or("off");
+            if previous_level != level {
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                        level: level.to_owned(),
+                        previous_level,
+                    });
+            }
         }
         if self.provider != selected.provider || self.model != selected.model {
             selected
@@ -3017,6 +3097,9 @@ async fn execute(
         }
         args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
             .await;
+        if args.uses_llama_chat_router() {
+            thinking::adjust(&mut args);
+        }
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {
