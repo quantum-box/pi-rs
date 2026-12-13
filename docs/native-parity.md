@@ -2439,12 +2439,14 @@ provider-qualified selection and thinking level with
 `AgentSession::select_virtual_model`. The selected identity remains visible
 through tool continuations, retries, compaction, checkout, forks, and native
 reopen. Each agent request routes to a physical identity. The completion records
-that physical model and context checks use its capacity.
+that physical model and context checks use its capacity. Length-stop recovery
+uses the routed model's output ceiling.
 
 The router receives the request reason, model-visible messages, the selected
 thinking level, the previous physical reply, retry information, and its JSON
-state on the current branch. A successful routing decision can update that
-state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+state on the current branch. When SDK resume finds a pending provider retry, the
+router receives the recorded failed target and failure classification.
+A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and
 skip router state. A summary supplied by an extension requires no routing.

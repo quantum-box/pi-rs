@@ -6273,7 +6273,8 @@ impl AgentSession {
                 crate::agent::resumable_compaction_run(&journal),
                 journal
                     .pending_extension_boundary_run()
-                    .or_else(|| journal.pending_before_agent_start_run()),
+                    .or_else(|| journal.pending_before_agent_start_run())
+                    .or_else(|| crate::agent::resumable_retry_run(&journal)),
             )
         };
         let (_, startup_error, _) = self

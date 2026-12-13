@@ -20,7 +20,9 @@ enum Response {
     Say(&'static str),
     Write { id: &'static str, succeeds: bool },
     Retry,
+    RetryWithPartial,
     Overflow,
+    Length(u64),
 }
 
 struct Provider {
@@ -62,7 +64,30 @@ impl Model for Provider {
             .unwrap_or_else(|| panic!("unexpected {} request", self.id));
         let (text, calls) = match response {
             Response::Retry => return Err(Error::RetryableModel("overloaded".into())),
+            Response::RetryWithPartial => {
+                return Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("partial".into())),
+                    Err(Error::RetryableModel("overloaded".into())),
+                ])));
+            }
             Response::Overflow => return Err(Error::Model("prompt is too long".into())),
+            Response::Length(output_tokens) => {
+                assert_eq!(request.max_output_tokens, 16);
+                return Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("length-limited".into())),
+                    Ok(ModelEvent::Metadata(pi_rs_core::ModelMetadata {
+                        finish_reason: Some("length".into()),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(Usage {
+                            input_tokens: 30,
+                            output_tokens,
+                        }),
+                    }),
+                ])));
+            }
             Response::Say(text) => (text, vec![]),
             Response::Write { id, succeeds } => (
                 "",
@@ -137,6 +162,8 @@ impl VirtualModelRouter for Router {
                 .failed
                 .map(|f| (f.target.model.model, f.failure, f.error)),
         };
+        let failed_plan = matches!(&seen.failed,
+            Some((model, Some(ModelFailure::Retryable), _)) if model == "plan");
         self.seen.lock().unwrap().push(seen);
         let (provider, model, state) = if request.reason == ModelRouteReason::Direct {
             (PHYSICAL_PROVIDER, "summary", Some(json!("ignored")))
@@ -153,7 +180,13 @@ impl VirtualModelRouter for Router {
             });
         } else if saw_user("router error") {
             return Err(Error::Model("router unavailable".into()));
-        } else if edited || request.state == Some(json!("implementation")) || saw_user("switch") {
+        } else if edited
+            || request.state == Some(json!("implementation"))
+            || saw_user("switch")
+            || (saw_user("fallback after failure")
+                && request.reason == ModelRouteReason::Retry
+                && failed_plan)
+        {
             (PHYSICAL_PROVIDER, "fast", Some(json!("implementation")))
         } else {
             (PHYSICAL_PROVIDER, "plan", Some(json!("planning")))
@@ -253,6 +286,10 @@ impl Harness {
     }
 
     fn builder_with_fast_window(&self, window: u32) -> SessionBuilder {
+        self.builder_with_fast_limits(window, None)
+    }
+
+    fn builder_with_fast_limits(&self, window: u32, max_output: Option<u32>) -> SessionBuilder {
         let mut catalog = ModelCatalogBuilder::new();
         for (client, window) in [
             (&self.plan, 50_000),
@@ -266,6 +303,11 @@ impl Harness {
                     client.clone(),
                     pi_rs_core::CatalogModelInfo {
                         context_window: Some(window),
+                        max_output_tokens: if client.id == "fast" {
+                            max_output
+                        } else {
+                            None
+                        },
                         ..Default::default()
                     },
                 )
@@ -553,6 +595,153 @@ async fn compacts_against_the_new_physical_window_and_keeps_the_prepared_route()
         ]
     );
     assert_eq!(seen[2].state, None);
+}
+
+#[tokio::test]
+async fn length_recovery_uses_the_routed_output_ceiling() {
+    for output in [16, 5] {
+        let h = Harness::new();
+        let mut session = h
+            .builder_with_fast_limits(24_000, Some(16))
+            .limits(pi_rs_core::Limits {
+                output_tokens_per_request: 64,
+                ..Default::default()
+            })
+            .in_memory()
+            .unwrap();
+        Harness::select(&mut session).await;
+        session
+            .controls()
+            .set_compaction_tokens(pi_rs_core::CompactionTokens {
+                keep_recent_tokens: Some(1),
+                reserve_tokens: None,
+            })
+            .unwrap();
+        h.plan
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("first"));
+        h.fast
+            .responses
+            .lock()
+            .unwrap()
+            .extend([Response::Length(output), Response::Say("recovered")]);
+        h.summary
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("previous context"));
+        session.prompt("old context ".repeat(100)).await.unwrap();
+        let answer = session.prompt("switch").await.unwrap();
+        let seen = h.seen.lock().unwrap();
+        if output == 16 {
+            assert_eq!(answer, "length-limited");
+            assert_eq!(seen.as_slice(), ["plan", "fast"]);
+        } else {
+            assert_eq!(answer, "recovered");
+            assert_eq!(seen.as_slice(), ["plan", "fast", "summary", "fast"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reopen_routes_a_scheduled_retry_to_the_fallback() {
+    for (response, legacy_marker) in [(Response::Retry, false), (Response::RetryWithPartial, true)]
+    {
+        let h = Harness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = h.builder().in_memory().unwrap();
+        Harness::select(&mut session).await;
+        let controls = session.controls();
+        controls
+            .set_retry_settings(RetrySettings {
+                enabled: true,
+                max_retries: 1,
+                base_delay_ms: 60_000,
+                max_agent_delay_ms: 60_000,
+            })
+            .unwrap();
+        h.plan.responses.lock().unwrap().push_back(response);
+        assert!(matches!(
+            session
+                .prompt_with_observer("fallback after failure", &mut |event| {
+                    if matches!(
+                        event,
+                        pi_rs_core::Notification::Retry(pi_rs_core::RetryEvent::Start { .. })
+                    ) {
+                        controls.abort_retry().unwrap();
+                    }
+                })
+                .await,
+            Err(Error::Cancelled)
+        ));
+
+        // Reopen the exact journal prefix that a process exit during backoff
+        // leaves behind, before cancellation was recorded.
+        let records = session.journal().unwrap().records().to_vec();
+        let marker = records
+            .iter()
+            .position(|record| {
+                matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:retry-scheduled")
+            })
+            .unwrap();
+        let run_id = records[marker].run_id;
+        let mut interrupted = records[..=marker].to_vec();
+        if legacy_marker && let Event::SourceEntry { entry, .. } = &mut interrupted[marker].event {
+            entry.as_object_mut().unwrap().remove("attempt").unwrap();
+        }
+        let path = dir.path().join("interrupted.jsonl");
+        pi_rs_core::Session::from_records(interrupted)
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        h.fast
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("fallback"));
+        let mut reopened = h.builder().open(&path).unwrap();
+        assert_eq!(reopened.resume().await.unwrap(), "fallback");
+        assert!(reopened.journal().unwrap().records().iter().any(|record| {
+            record.run_id == run_id
+                && matches!(
+                    record.event,
+                    Event::Run {
+                        state: pi_rs_core::RunState::Completed,
+                        ..
+                    }
+                )
+        }));
+        assert_eq!(*h.seen.lock().unwrap(), ["plan", "fast"]);
+        {
+            let routes = h.router.seen.lock().unwrap();
+            assert_eq!(routes[1].reason, ModelRouteReason::Retry);
+            assert_eq!(
+                routes[1].failed,
+                Some(("plan".into(), Some(ModelFailure::Retryable), None))
+            );
+        }
+
+        // The same marker on a branch checked out from the cancelled history
+        // cannot carry retry routing into a fresh run.
+        let path = dir.path().join("cancelled.jsonl");
+        let marker_id = records[marker].id;
+        let mut cancelled = pi_rs_core::Session::from_records(records).unwrap();
+        cancelled.checkout(marker_id).unwrap();
+        cancelled.export_jsonl(&path).unwrap();
+        h.plan
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Response::Say("fresh"));
+        let mut reopened = h.builder().open(&path).unwrap();
+        assert_eq!(reopened.resume().await.unwrap(), "fresh");
+        let routes = h.router.seen.lock().unwrap();
+        assert_eq!(routes[2].reason, ModelRouteReason::User);
+        assert_eq!(routes[2].failed, None);
+    }
 }
 
 #[tokio::test]

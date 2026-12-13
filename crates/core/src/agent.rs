@@ -2178,6 +2178,8 @@ impl<'agent> Agent<'agent> {
             }
         }
         let mut pending = pending_reply(session, run_id);
+        let scheduled_retry =
+            pending_scheduled_retry(session).filter(|retry| retry.run_id == run_id);
         queue_inputs(session, followups, observer)?;
         if pending.is_none() && !recovering_compaction {
             let accepted = self
@@ -2224,7 +2226,7 @@ impl<'agent> Agent<'agent> {
                 _ => None,
             })
             .flatten()
-            .filter(|_| !trigger_unanswered && !force_request)
+            .filter(|_| !trigger_unanswered && !force_request && scheduled_retry.is_none())
         {
             if recovering_compaction {
                 self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
@@ -2336,8 +2338,18 @@ impl<'agent> Agent<'agent> {
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let retry_control = session.retry_control();
         let reported_attempt = retry_control.track_response_attempt();
-        let mut retry_attempt = 0;
-        let mut failed_route = None;
+        let mut retry_attempt = scheduled_retry.as_ref().map_or(0, |retry| retry.attempt);
+        let mut failed_route = scheduled_retry
+            .and_then(|retry| virtual_model::retry_target(session, retry.request_id));
+        if retry_attempt > 0 {
+            reported_attempt.set(retry_attempt);
+            observer(Notification::Retry(crate::RetryEvent::Start {
+                attempt: retry_attempt,
+                max_attempts: retry_control.settings().max_retries.max(retry_attempt),
+                delay_ms: 0,
+                error_message: "Retrying a recorded provider failure".into(),
+            }));
+        }
         let mut route_after_compaction = None;
         let mut recovery_marker_created_in_run = false;
         let lifecycle = crate::lifecycle::enabled(self.registry);
@@ -2535,8 +2547,12 @@ impl<'agent> Agent<'agent> {
                 timestamp: crate::lifecycle::now(),
                 recovered,
             };
-            let (reply, advertised, allowance) = if let Some((request, metadata, usage, recorded)) =
-                pending.take()
+            let (reply, advertised, allowance, output_ceiling) = if let Some((
+                request,
+                metadata,
+                usage,
+                recorded,
+            )) = pending.take()
             {
                 if lifecycle {
                     active
@@ -2558,6 +2574,17 @@ impl<'agent> Agent<'agent> {
                         )
                         .await?;
                 }
+                let mut reply_limits = active.limits.clone();
+                let output_ceiling = virtual_model::recorded_route(&session.branch(), request)
+                    .map_or(reply_limits.output_tokens_per_request, |route| {
+                        route.output_ceiling.unwrap_or_else(|| {
+                            active
+                                .registry
+                                .virtual_models
+                                .apply_limits(&route.target, &mut reply_limits);
+                            reply_limits.output_tokens_per_request
+                        })
+                    });
                 let allowance = recorded
                     .max_output_tokens
                     .min(active.limits.output_tokens_per_request)
@@ -2581,6 +2608,7 @@ impl<'agent> Agent<'agent> {
                     },
                     recorded.advertised_tools.into_iter().collect(),
                     allowance,
+                    output_ceiling,
                 )
             } else {
                 active
@@ -2998,7 +3026,7 @@ impl<'agent> Agent<'agent> {
                 }
                 let ReplyAttempt {
                     outcome: result,
-                    partial_request,
+                    request_id,
                 } = active
                     .reply(
                         session,
@@ -3050,19 +3078,20 @@ impl<'agent> Agent<'agent> {
                     && retry_attempt < settings.max_retries
                     && request_index + 1 < active.limits.model_requests
                 {
-                    // Persist the omission before notifying the caller or entering
-                    // cancellable backoff. The failed completion remains in history.
-                    if let Some(request_id) = partial_request {
-                        commit(
-                            session,
-                            Event::SourceEntry {
-                                format: crate::journal::RETRY_SCHEDULED.into(),
-                                entry: serde_json::json!({"requestId": request_id}),
-                            },
-                            observer,
-                        )?;
-                    }
                     retry_attempt += 1;
+                    // Persist the retry before backoff, even if the provider
+                    // failed before streaming any text.
+                    commit(
+                        session,
+                        Event::SourceEntry {
+                            format: crate::journal::RETRY_SCHEDULED.into(),
+                            entry: serde_json::json!({
+                                "requestId": request_id,
+                                "attempt": retry_attempt,
+                            }),
+                        },
+                        observer,
+                    )?;
                     reported_attempt.set(retry_attempt);
                     let delay_ms = settings.delay_ms(retry_attempt);
                     let retry_wait = control.begin_wait();
@@ -3103,7 +3132,12 @@ impl<'agent> Agent<'agent> {
                     retry_attempt = 0;
                     reported_attempt.set(0);
                 }
-                (reply, advertised, allowance)
+                (
+                    reply,
+                    advertised,
+                    allowance,
+                    active.limits.output_tokens_per_request,
+                )
             };
             let output_tokens = reply
                 .usage
@@ -3113,9 +3147,8 @@ impl<'agent> Agent<'agent> {
             }
             budget -= output_tokens as u32;
             let recoverable_length = reply.truncated
-                && reply.usage.is_some_and(|usage| {
-                    usage.output_tokens < u64::from(active.limits.output_tokens_per_request)
-                });
+                && reply.usage.is_some()
+                && output_tokens < u64::from(output_ceiling);
             if recoverable_length
                 && session.auto_compaction_control().enabled()
                 && request_index + 1 < active.limits.model_requests
@@ -5175,7 +5208,7 @@ impl<'agent> Agent<'agent> {
             Err(error) if input_failed => Err(error),
             outcome => Ok(ReplyAttempt {
                 outcome,
-                partial_request: partial_failure.map(|_| request_id),
+                request_id,
             }),
         }
     }
@@ -7884,6 +7917,27 @@ fn completed_overflow_summary(
         record.run_id == Some(run_id)
             && matches!(&record.event, Event::SourceEntry { format, .. } if format == marker_format)
     })?;
+    let plan_index = |index: usize| {
+        let Event::ModelRequested {
+            request_id: Some(id),
+            model,
+            ..
+        } = &branch[index].event
+        else {
+            return None;
+        };
+        let previous = index.checked_sub(1)?;
+        // A routed summary records its physical target immediately before the
+        // request. Skip only that request's own route entry.
+        if branch[previous].run_id == Some(run_id)
+            && virtual_model::recorded_route(&branch[previous..index], *id)
+                .is_some_and(|route| route.target.model.model == *model)
+        {
+            previous.checked_sub(1)
+        } else {
+            Some(previous)
+        }
+    };
     let mut attempts = branch
         .iter()
         .enumerate()
@@ -7901,33 +7955,39 @@ fn completed_overflow_summary(
         // Pending input can be journaled during backoff without changing the
         // summary prefix. Require the same retention plan and reject any
         // intervening records that could change the projected context.
-        let previous_plan = branch[request_index - 1];
-        let next_plan = branch[index - 1];
+        let previous_plan = branch[plan_index(request_index)?];
+        let next_plan_index = plan_index(index)?;
+        let next_plan = branch[next_plan_index];
         if request.run_id != Some(run_id)
             || previous_plan.run_id != Some(run_id)
             || next_plan.run_id != Some(run_id)
             || !matches!((&previous_plan.event, &next_plan.event),
                 (Event::SourceEntry { format, entry }, Event::SourceEntry { format: next_format, entry: next_entry })
                     if format == "pi-rs:overflow-retention-v1" && format == next_format && entry == next_entry)
-            || !branch[request_index + 1..index - 1].iter().any(|record| {
-                record.run_id == Some(run_id)
-                    && matches!(record.event, Event::ModelFinished {
+            || next_plan_index <= request_index
+            || !branch[request_index + 1..next_plan_index]
+                .iter()
+                .any(|record| {
+                    record.run_id == Some(run_id)
+                        && matches!(record.event, Event::ModelFinished {
                     request_id, failure: Some(ModelFailure::Retryable), reply: None, ..
                 } if request_id == id)
-            })
-            || branch[request_index + 1..index - 1].iter().any(|record| {
-                !matches!(record.event,
-                    Event::ModelFinished { request_id, .. } if request_id == id
-                ) && !matches!(
-                    record.event,
-                    Event::InputQueued { .. }
-                        | Event::InputQueuedWithImages { .. }
-                        | Event::InputQueueCleared { .. }
-                        | Event::QueueModeSelected { .. }
-                        | Event::CustomMessageQueued { .. }
-                        | Event::UsageRecorded { .. }
-                )
-            })
+                })
+            || branch[request_index + 1..next_plan_index]
+                .iter()
+                .any(|record| {
+                    !matches!(record.event,
+                        Event::ModelFinished { request_id, .. } if request_id == id
+                    ) && !matches!(
+                        record.event,
+                        Event::InputQueued { .. }
+                            | Event::InputQueuedWithImages { .. }
+                            | Event::InputQueueCleared { .. }
+                            | Event::QueueModeSelected { .. }
+                            | Event::CustomMessageQueued { .. }
+                            | Event::UsageRecorded { .. }
+                    )
+                })
         {
             return None;
         }
@@ -7942,10 +8002,10 @@ fn completed_overflow_summary(
     else {
         return None;
     };
-    if model != model_name {
+    if model != model_name || request.run_id != Some(run_id) {
         return None;
     }
-    let plan = branch.get(request_index.checked_sub(1)?)?;
+    let plan = branch[plan_index(request_index)?];
     let Event::SourceEntry { format, entry } = &plan.event else {
         return None;
     };
@@ -9467,7 +9527,7 @@ impl PreparedAttempt<'_> {
 
 struct ReplyAttempt {
     outcome: Result<Reply>,
-    partial_request: Option<Uuid>,
+    request_id: Uuid,
 }
 
 struct Reply {
@@ -9486,6 +9546,145 @@ fn summary_usage_metadata(
         crate::SummaryUsageMetadata::from_completion(&session.records().last()?.event)?;
     (Some(usage) == reply.usage && metadata.request_id == reply.request_id)
         .then(|| Box::new(metadata))
+}
+
+struct ScheduledRetry {
+    run_id: Uuid,
+    request_id: Uuid,
+    attempt: u32,
+}
+
+pub(crate) fn resumable_retry_run(session: &Session) -> Option<Uuid> {
+    pending_scheduled_retry(session).map(|retry| retry.run_id)
+}
+
+fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
+    let branch = session.branch();
+    let latest_run = branch
+        .iter()
+        .rev()
+        .find(|record| matches!(record.event, Event::Run { .. }))?;
+    let Event::Run {
+        state: RunState::Running,
+        ..
+    } = latest_run.event
+    else {
+        return None;
+    };
+    let run_id = latest_run.run_id?;
+    let (index, marker) =
+        branch
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, record)| match &record.event {
+                Event::Run {
+                    state: RunState::Running,
+                    ..
+                } if record.run_id == Some(run_id) => false,
+                Event::Run { .. }
+                | Event::ModelRequested { .. }
+                | Event::ModelFinished { .. }
+                | Event::Assistant { .. }
+                | Event::User { .. }
+                | Event::UserWithImages { .. }
+                | Event::Compacted { .. }
+                | Event::ContextEdited { .. }
+                | Event::Checkout { .. } => true,
+                Event::SourceEntry { format, .. } => format == crate::journal::RETRY_SCHEDULED,
+                _ => false,
+            })?;
+    let request_id = scheduled_retry_request(&branch, index, run_id)?;
+    // A checkout can expose a retry that was dispatched or whose run ended
+    // on another branch of this journal.
+    if session.records()[marker.id as usize..]
+        .iter()
+        .any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(
+                    record.event,
+                    Event::Run {
+                        state: RunState::Cancelled | RunState::Completed | RunState::Failed,
+                        ..
+                    } | Event::ModelRequested { .. }
+                )
+        })
+    {
+        return None;
+    }
+    let Event::SourceEntry { entry, .. } = &marker.event else {
+        return None;
+    };
+    let attempt = entry["attempt"]
+        .as_u64()
+        .and_then(|attempt| u32::try_from(attempt).ok())
+        .filter(|attempt| *attempt > 0)
+        .unwrap_or_else(|| {
+            // Older journals stored only the request ID. Count distinct
+            // scheduled failures since the previous turn reply.
+            let earlier = branch[..index]
+                .iter()
+                .enumerate()
+                .rev()
+                .take_while(|(_, record)| match record.event {
+                    Event::Run { state, .. } => {
+                        record.run_id == Some(run_id) && state == RunState::Running
+                    }
+                    Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => false,
+                    _ => true,
+                })
+                .filter_map(|(index, _)| scheduled_retry_request(&branch, index, run_id))
+                .filter(|id| *id != request_id)
+                .collect::<HashSet<_>>()
+                .len();
+            u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1)
+        });
+    Some(ScheduledRetry {
+        run_id,
+        request_id,
+        attempt,
+    })
+}
+
+fn scheduled_retry_request(branch: &[&Record], index: usize, run_id: Uuid) -> Option<Uuid> {
+    let marker = branch[index];
+    let Event::SourceEntry { format, entry } = &marker.event else {
+        return None;
+    };
+    if marker.run_id != Some(run_id) || format != crate::journal::RETRY_SCHEDULED {
+        return None;
+    }
+    let id = Uuid::parse_str(entry["requestId"].as_str()?).ok()?;
+    let mut model_records = branch[..index]
+        .iter()
+        .rev()
+        .take_while(|record| {
+            !matches!(
+                record.event,
+                Event::Run { .. }
+                    | Event::User { .. }
+                    | Event::UserWithImages { .. }
+                    | Event::Assistant { .. }
+                    | Event::Checkout { .. }
+            )
+        })
+        .filter(|record| {
+            matches!(
+                record.event,
+                Event::ModelRequested { .. } | Event::ModelFinished { .. }
+            )
+        });
+    let completion = model_records.next()?;
+    let request = model_records.next()?;
+    (completion.run_id == Some(run_id)
+        && request.run_id == Some(run_id)
+        && matches!(&completion.event, Event::ModelFinished {
+            request_id, failure: Some(ModelFailure::Retryable), metadata, reply: None, ..
+        } if *request_id == id && metadata.finish_reason.as_deref() != Some("pi-rs:context-overflow"))
+        && matches!(request.event, Event::ModelRequested {
+            request_id: Some(request_id), ..
+        } if request_id == id))
+    .then_some(id)
 }
 
 fn pending_reply(
@@ -12996,7 +13195,15 @@ mod tree_tests {
 
     #[test]
     fn saved_summary_is_not_reused_after_context_or_model_change() {
-        for (changed_model, retried) in [(false, false), (true, false), (false, true)] {
+        for (changed_model, retried, routed, wrong_route_id) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, true, true, false),
+            (false, false, true, true),
+            (false, true, true, true),
+        ] {
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
             let run_id = Uuid::new_v4();
             let summary_id = Uuid::new_v4();
@@ -13029,9 +13236,43 @@ mod tree_tests {
                 context_configuration_sha256: None,
                 tool_decision: None,
             };
+            let append_route = |session: &mut Session, request_id| {
+                if routed {
+                    session
+                        .append(
+                            virtual_model::route_record(
+                                request_id,
+                                &virtual_model::RouteDispatch {
+                                    selected: crate::ResolvedModelIdentity {
+                                        provider: "virtual".into(),
+                                        model: "auto".into(),
+                                    },
+                                    target: crate::ModelRouteTarget {
+                                        model: crate::ResolvedModelIdentity {
+                                            provider: "physical".into(),
+                                            model: "fixture".into(),
+                                        },
+                                        thinking_level: None,
+                                    },
+                                    output_ceiling: None,
+                                },
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+            };
             if retried {
                 let retry_id = Uuid::new_v4();
                 session.append(plan.clone()).unwrap();
+                append_route(
+                    &mut session,
+                    if wrong_route_id {
+                        Uuid::new_v4()
+                    } else {
+                        retry_id
+                    },
+                );
                 session.append(request(retry_id)).unwrap();
                 session
                     .append(Event::ModelFinished {
@@ -13048,6 +13289,14 @@ mod tree_tests {
                     .unwrap();
             }
             session.append(plan).unwrap();
+            append_route(
+                &mut session,
+                if wrong_route_id && !retried {
+                    Uuid::new_v4()
+                } else {
+                    summary_id
+                },
+            );
             session.append(request(summary_id)).unwrap();
             session
                 .append(Event::ModelFinished {
@@ -13064,7 +13313,7 @@ mod tree_tests {
                     reply: None,
                 })
                 .unwrap();
-            if !changed_model {
+            if !changed_model && !wrong_route_id {
                 assert!(
                     completed_overflow_summary(
                         &session,
