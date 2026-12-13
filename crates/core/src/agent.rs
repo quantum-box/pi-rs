@@ -15128,8 +15128,10 @@ mod tree_tests {
                         )
                         .unwrap()
                         .unwrap();
-                    command
-                        .effects
+                    let ActiveCommandPayload::Effects { effects, .. } = &mut command.payload else {
+                        panic!("expected ordinary command effects");
+                    };
+                    effects
                         .actions
                         .push(crate::ExtensionCommandAction::TriggerMessage {
                             message: crate::CustomMessage {
@@ -15604,16 +15606,16 @@ mod tree_tests {
         let mut after = prepare(None);
         // A command that only appends an entry must still detect an intervening
         // compaction once is_compacting is false again.
-        after.effects.state = None;
-        after
-            .effects
-            .actions
-            .push(crate::ExtensionCommandAction::Entry {
-                entry: crate::CustomEntry {
-                    custom_type: "stale-command".into(),
-                    data: None,
-                },
-            });
+        let ActiveCommandPayload::Effects { effects, .. } = &mut after.payload else {
+            panic!("expected ordinary command effects");
+        };
+        effects.state = None;
+        effects.actions.push(crate::ExtensionCommandAction::Entry {
+            entry: crate::CustomEntry {
+                custom_type: "stale-command".into(),
+                data: None,
+            },
+        });
 
         let states = session.extension_states();
         let (sender, mut inputs) = mpsc::channel(1);
