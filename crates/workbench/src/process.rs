@@ -1155,7 +1155,7 @@ fn prepare_images(args: &Cli, request: &mut Value) -> Result<()> {
         return Ok(());
     };
     let images = match request["type"].as_str() {
-        Some("prompt" | "steer" | "followup") => request.get_mut("images"),
+        Some("prompt" | "active_prompt" | "steer" | "followup") => request.get_mut("images"),
         Some("queue_input") => request
             .get_mut("message")
             .and_then(|message| message.get_mut("images")),

@@ -757,9 +757,17 @@ remain prompt errors. Native in-process extensions report command callback error
 as strings and do not distinguish a transport error unless they override the
 classified callback.
 RPC validates images before command dispatch. An idle command that triggers a
-model turn reports `handled` before that turn completes, as in Pi. Commands
-submitted while a turn is active cannot yet execute immediately. A normal model turn returns
-`started` before completion. Wait for `agent_settled` to know the run is idle.
+model turn reports `handled` before that turn completes, as in Pi. During an
+active model run, RPC `prompt` dispatches a registered extension command before
+input hooks and queue handling, with or without `streamingBehavior`. The
+response follows the callback and acceptance of its effects. Direct `steer`
+and `follow_up` reject registered commands. A command's explicit custom messages
+can steer the current run (`TriggerMessage`) or add context after the tool
+results (`Message`). Native rejects effects if the originating run has ended,
+and rejects state writes when tools still need settlement or the callback's
+state snapshot has changed. Commands submitted during other busy operations
+retain the native admission rules. A normal model turn returns `started`
+before completion. Wait for `agent_settled` to know the run is idle.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start`. Each `agent_end` carries the messages

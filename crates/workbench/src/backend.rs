@@ -178,6 +178,14 @@ enum Request {
         #[serde(default)]
         images: Vec<pi_rs::ImageContent>,
     },
+    ActivePrompt {
+        operation: u64,
+        content: String,
+        #[serde(default)]
+        images: Vec<pi_rs::ImageContent>,
+        kind: Option<InputKind>,
+        id: Option<serde_json::Value>,
+    },
     QueueInput {
         message: QueuedMessage,
         command: String,
@@ -361,12 +369,21 @@ struct ControlState {
     pending_rpc_cancels: std::collections::HashSet<u64>,
     queued_rpc_operations: std::collections::HashSet<u64>,
     rpc_operation: Option<u64>,
+    rpc_model_run: Option<Uuid>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
 }
 
 impl ControlState {
+    fn has_rpc_model_run(&self, run_id: Uuid) -> bool {
+        self.rpc_model_run == Some(run_id)
+            && self
+                .token
+                .as_ref()
+                .is_some_and(|cancel| !cancel.is_cancelled())
+    }
+
     fn cancel_rpc(&mut self, operation: u64, phase: Option<u64>) {
         if self.rpc_operation == Some(operation) {
             if let Some(cancel) = &self.token {
@@ -1735,7 +1752,10 @@ async fn run_worker(
                         None,
                         &mut queued,
                         &cancel,
-                        &mut |_| {
+                        &mut |run_id| {
+                            if rpc_agent {
+                                active.lock().expect("worker control").rpc_model_run = Some(run_id);
+                            }
                             if rpc_agent && !started {
                                 started = true;
                                 output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
@@ -1882,7 +1902,10 @@ async fn run_worker(
                         content,
                         &mut queued,
                         &cancel,
-                        &mut |_| {
+                        &mut |run_id| {
+                            if rpc_agent {
+                                active.lock().expect("worker control").rpc_model_run = Some(run_id);
+                            }
                             if rpc_agent && !started {
                                 if let Some(id) = prompt_response.take() {
                                     control_response(
@@ -2113,10 +2136,17 @@ async fn run_worker(
             Ok::<(), Error>(())
         };
         let operation_phase = rpc_phase.clone();
+        let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
             move |active| {
                 if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
                     phase.set_phase(operation, if active { 1 } else { 2 });
+                    if !active {
+                        operation_control
+                            .lock()
+                            .expect("worker control")
+                            .rpc_model_run = None;
+                    }
                 }
             },
             operation,
@@ -2150,6 +2180,7 @@ async fn run_worker(
             let mut state = active.lock().expect("worker control");
             state.token = None;
             state.rpc_operation = None;
+            state.rpc_model_run = None;
             if compact_response.is_none()
                 && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
             {
@@ -2703,6 +2734,7 @@ fn read_requests(
         snapshot: snapshot.clone(),
         resources,
         resources_ready: resources_ready.clone(),
+        command_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         registry,
         lifecycle_timeout,
         rpc_selection_hooks,
@@ -2748,6 +2780,47 @@ fn read_requests(
                     output(json!({"type":"input_rejected","reason":"invalid worker request"}));
                     continue;
                 }
+            };
+            // A registered prompt command must not wait behind input hooks or
+            // queue controls. Unregistered slash text takes the normal queue path.
+            let request = match request {
+                Request::ActivePrompt {
+                    operation,
+                    content,
+                    images,
+                    kind,
+                    id,
+                } => {
+                    if processor.start_command(&runtime, operation, &content, id.clone()) {
+                        continue;
+                    }
+                    let Some(kind) = kind else {
+                        let mut request = json!({"type":"prompt"});
+                        if let Some(id) = id {
+                            request["id"] = id;
+                        }
+                        output(super::rpc::response_value(
+                            &request,
+                            Err(Error::Config(
+                                super::rpc::STREAMING_BEHAVIOR_REQUIRED.into(),
+                            )),
+                        ));
+                        continue;
+                    };
+                    Request::QueueInput {
+                        message: QueuedMessage {
+                            input: pi_rs::QueuedInput {
+                                id: Uuid::new_v4(),
+                                kind,
+                                content,
+                            },
+                            images,
+                        },
+                        command: "prompt".into(),
+                        id,
+                    }
+                }
+                request => request,
             };
             match request {
                 Request::RenderChrome {

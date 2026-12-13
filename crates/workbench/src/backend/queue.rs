@@ -21,6 +21,7 @@ pub(super) struct Processor {
     pub snapshot: Arc<Mutex<SessionSnapshot>>,
     pub resources: Arc<Mutex<crate::resources::Resources>>,
     pub resources_ready: tokio::sync::watch::Receiver<bool>,
+    pub command_slots: Arc<tokio::sync::Semaphore>,
     pub registry: Registry,
     pub lifecycle_timeout: Duration,
     pub(super) rpc_selection_hooks: Option<RpcSelectionHooks>,
@@ -94,6 +95,92 @@ impl Processor {
             }
             _ => unreachable!("only queue requests are routed to this task"),
         }
+    }
+
+    pub(super) fn start_command(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        operation: u64,
+        content: &str,
+        id: Option<Value>,
+    ) -> bool {
+        let run_id = {
+            let state = self.active.lock().expect("worker control");
+            state.rpc_model_run.filter(|run_id| {
+                state.rpc_operation == Some(operation) && state.has_rpc_model_run(*run_id)
+            })
+        };
+        let Some(run_id) = run_id else {
+            return false;
+        };
+        let Some((command, arguments)) = self.registry.resolve_command(content) else {
+            return false;
+        };
+        let Ok(slot) = self.command_slots.clone().try_acquire_owned() else {
+            control_response(
+                "prompt",
+                id,
+                Err(Error::Config("too many active extension commands".into())),
+            );
+            return true;
+        };
+        let snapshot = self.snapshot.clone();
+        let registry = self.registry.clone();
+        let arguments = arguments.to_owned();
+        let invocation = command.invocation_name.clone();
+        let active = self.active.clone();
+        let inputs = self.inputs.clone();
+        runtime.spawn(async move {
+            let _slot = slot;
+            let admission = active.clone();
+            let settled = || Error::Session("extension command's model run has settled".into());
+            let callback = tokio::task::spawn_blocking(move || {
+                let records = snapshot.lock().expect("session snapshot").records.clone();
+                let previous = Session::from_records(records)?
+                    .extension_states()
+                    .remove(&command.extension_id);
+                if !admission.lock().expect("worker control").has_rpc_model_run(run_id) {
+                    return Err(settled().into());
+                }
+                registry.active_extension_command(&command, &arguments, run_id, previous)
+            })
+            .await;
+            let result = match callback {
+                Ok(Ok(Some(command))) => {
+                    let (reply, receiver) = oneshot::channel();
+                    let delivery = {
+                        let state = active.lock().expect("worker control");
+                        if state.has_rpc_model_run(run_id) {
+                            inputs
+                                .try_send(AgentInput::ApplyExtensionCommand { command, reply })
+                                .map_err(|_| queue_full())
+                        } else {
+                            Err(settled())
+                        }
+                    };
+                    match delivery {
+                        Ok(()) => receiver
+                            .await
+                            .map_err(|_| channel_closed())
+                            .and_then(|result| result),
+                        Err(error) => Err(error),
+                    }
+                }
+                Ok(Ok(None)) => Ok(()),
+                Ok(Err(pi_rs::CommandDispatchError::Callback { id, message })) => {
+                    output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{invocation}"),"event":"command","message":message}));
+                    Ok(())
+                }
+                Ok(Err(pi_rs::CommandDispatchError::Other(error))) => Err(error),
+                Err(error) => Err(Error::Session(format!("extension command task failed: {error}"))),
+            };
+            control_response(
+                "prompt",
+                id,
+                result.map(|()| json!({"disposition":"handled"})),
+            );
+        });
+        true
     }
 
     async fn prepare(

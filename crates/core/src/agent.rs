@@ -56,6 +56,193 @@ enum CommandInvocation {
     Rpc,
 }
 
+/// Validated on the session owner before an active RPC command can change its run.
+#[doc(hidden)]
+pub struct ActiveExtensionCommand {
+    run_id: Uuid,
+    extension_id: String,
+    previous: Option<crate::ExtensionState>,
+    effects: crate::ExtensionCommandEffects,
+}
+
+impl Registry {
+    #[doc(hidden)]
+    pub fn resolve_command<'a>(
+        &self,
+        input: &'a str,
+    ) -> Option<(crate::RegisteredCommand, &'a str)> {
+        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let name = name.strip_prefix('/')?;
+        let command = self
+            .registered_commands()
+            .into_iter()
+            .find(|command| command.invocation_name == name)?;
+        Some((command, arguments.trim_start()))
+    }
+
+    /// Run the callback against a snapshot without owning or opening its journal.
+    #[doc(hidden)]
+    pub fn active_extension_command(
+        &self,
+        command: &crate::RegisteredCommand,
+        arguments: &str,
+        run_id: Uuid,
+        previous: Option<crate::ExtensionState>,
+    ) -> std::result::Result<Option<ActiveExtensionCommand>, CommandDispatchError> {
+        let extension = command_extension(self, &command.extension_id, &command.name)?;
+        let migrated = hook(extension, extension.migrate(previous.as_ref()))?;
+        let mut effects = rpc_command_effects(
+            extension,
+            &command.name,
+            arguments,
+            migrated.as_ref().or(previous.as_ref()),
+        )?;
+        effects.state = effects.state.or(migrated);
+        if effects.state.is_none() && effects.actions.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ActiveExtensionCommand {
+            run_id,
+            extension_id: command.extension_id.clone(),
+            previous,
+            effects,
+        }))
+    }
+}
+
+fn refresh_extension_states(session: &Session, from: &mut usize, states: &mut ExtensionStates) {
+    let records = session.records();
+    if records[*from..]
+        .iter()
+        .any(|record| matches!(record.event, Event::ExtensionStates { .. }))
+    {
+        *states = session.extension_states();
+    }
+    *from = records.len();
+}
+
+fn command_extension<'a>(
+    registry: &'a Registry,
+    id: &str,
+    name: &str,
+) -> Result<&'a dyn crate::Extension> {
+    registry
+        .extensions
+        .iter()
+        .find(|extension| extension.id() == id && extension.command_names().contains(&name))
+        .map(AsRef::as_ref)
+        .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))
+}
+
+fn rpc_command_effects(
+    extension: &dyn crate::Extension,
+    name: &str,
+    arguments: &str,
+    state: Option<&crate::ExtensionState>,
+) -> std::result::Result<crate::ExtensionCommandEffects, CommandDispatchError> {
+    extension
+        .command_effects_classified(name, arguments, state)
+        .map_err(|error| match error {
+            crate::CommandCallbackFailure::Callback(message) => CommandDispatchError::Callback {
+                id: extension.id().into(),
+                message,
+            },
+            crate::CommandCallbackFailure::Transport(message) => {
+                CommandDispatchError::Other(Error::Extension {
+                    id: extension.id().into(),
+                    message,
+                })
+            }
+        })
+}
+
+fn validate_command_effects(effects: &crate::ExtensionCommandEffects) -> Result<bool> {
+    use crate::ExtensionCommandAction::*;
+    let mut trigger = false;
+    for action in &effects.actions {
+        match action {
+            Entry { entry } => crate::journal::validate_custom_entry(entry)?,
+            Message { message } | TriggerMessage { message } => {
+                crate::journal::validate_custom_message(message)?;
+            }
+        }
+        trigger |= matches!(action, TriggerMessage { .. });
+    }
+    Ok(trigger)
+}
+
+fn apply_command_effects(
+    session: &mut Session,
+    extension_id: String,
+    effects: crate::ExtensionCommandEffects,
+    observer: &mut Observer<'_>,
+    active: bool,
+) -> Result<()> {
+    use crate::ExtensionCommandAction::*;
+    if let Some(state) = effects.state {
+        commit(
+            session,
+            Event::ExtensionStates {
+                states: [(extension_id, state)].into(),
+            },
+            observer,
+        )?;
+    }
+    for action in effects.actions {
+        let delivery = match &action {
+            Message { .. } if active => Some(crate::CustomMessageDelivery::AfterTurn),
+            TriggerMessage { .. } if active => Some(crate::CustomMessageDelivery::Steer),
+            _ => None,
+        };
+        let event = match action {
+            Entry { entry } => Event::CustomEntry { entry },
+            Message { message } | TriggerMessage { message } => {
+                if let Some(delivery) = delivery {
+                    queue_custom_message(
+                        session,
+                        crate::QueuedCustomMessage {
+                            id: Uuid::new_v4(),
+                            delivery,
+                            message,
+                        },
+                        observer,
+                    )?;
+                    continue;
+                }
+                Event::CustomMessage { message }
+            }
+        };
+        commit(session, event, observer)?;
+    }
+    Ok(())
+}
+
+impl ActiveExtensionCommand {
+    fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
+        if session.current_run_id() != Some(self.run_id) {
+            return Err(Error::Session(
+                "extension command's model run has settled".into(),
+            ));
+        }
+        validate_command_effects(&self.effects)?;
+        if self.effects.state.is_some() {
+            // A running tool can still commit state computed from an earlier
+            // snapshot. Keep the existing settlement requirement for state writes.
+            ensure_settled(session.operations()).map_err(|_| {
+                Error::Session(
+                    "extension command cannot change state while tools are unsettled".into(),
+                )
+            })?;
+            if session.extension_states().get(&self.extension_id) != self.previous.as_ref() {
+                return Err(Error::Session(
+                    "extension command state changed during execution".into(),
+                ));
+            }
+        }
+        apply_command_effects(session, self.extension_id, self.effects, observer, true)
+    }
+}
+
 // Provider replay may contain private thinking and opaque signatures. Hooks and
 // observers receive portable messages; only unchanged messages regain replay.
 fn portable_request(request: &ModelRequest) -> ModelRequest {
@@ -2226,6 +2413,7 @@ impl Agent<'_> {
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
+        let mut state_record_count = session.records().len();
         while next_request_index < self.limits.model_requests {
             let request_index = next_request_index;
             next_request_index += 1;
@@ -2247,6 +2435,7 @@ impl Agent<'_> {
             if let Some(control) = session.live_model.clone() {
                 control.commit_pending(session, observer);
             }
+            refresh_extension_states(session, &mut state_record_count, &mut states);
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
@@ -2971,6 +3160,8 @@ impl Agent<'_> {
                     "Truncated response recovery failed after one compact-and-retry attempt.",
                 );
             }
+            // Active commands can update state while the provider is streaming.
+            refresh_extension_states(session, &mut state_record_count, &mut states);
             let finished = reply.invocations.is_empty();
             let answer = finished.then(|| reply.content.clone());
             let invocations = reply.invocations.clone();
@@ -3047,6 +3238,7 @@ impl Agent<'_> {
                 return Err(err);
             }
 
+            refresh_extension_states(session, &mut state_record_count, &mut states);
             let turn_messages =
                 lifecycle.then(|| crate::lifecycle::messages(session, |id| id >= assistant_record));
             let requested = crate::extension_boundary::dispatch_turn_end(
@@ -5532,23 +5724,14 @@ impl Agent<'_> {
         input: &str,
         observer: &mut Observer<'_>,
     ) -> std::result::Result<Option<bool>, CommandDispatchError> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let Some(name) = name.strip_prefix('/') else {
-            return Ok(None);
-        };
-        let Some(command) = self
-            .registry
-            .registered_commands()
-            .into_iter()
-            .find(|command| command.invocation_name == name)
-        else {
+        let Some((command, arguments)) = self.registry.resolve_command(input) else {
             return Ok(None);
         };
         self.extension_command_inner(
             session,
             &command.extension_id,
             &command.name,
-            arguments.trim_start(),
+            arguments,
             observer,
             CommandInvocation::Rpc,
         )
@@ -5606,78 +5789,25 @@ impl Agent<'_> {
         invocation: CommandInvocation,
     ) -> std::result::Result<bool, CommandDispatchError> {
         ensure_settled(session.operations())?;
-        let extension = self
-            .registry
-            .extensions
-            .iter()
-            .find(|extension| {
-                extension.id() == extension_id && extension.command_names().contains(&command)
-            })
-            .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))?;
+        let extension = command_extension(self.registry, extension_id, command)?;
         let states = self.migrate(session, observer)?;
-        let result = if matches!(invocation, CommandInvocation::Rpc) {
-            extension
-                .command_effects_classified(command, arguments, states.get(extension_id))
-                .map_err(|error| match error {
-                    crate::CommandCallbackFailure::Callback(message) => {
-                        CommandDispatchError::Callback {
-                            id: extension_id.into(),
-                            message,
-                        }
-                    }
-                    crate::CommandCallbackFailure::Transport(message) => {
-                        CommandDispatchError::Other(Error::Extension {
-                            id: extension_id.into(),
-                            message,
-                        })
-                    }
-                })?
+        let state = states.get(extension_id);
+        let effects = if matches!(invocation, CommandInvocation::Rpc) {
+            rpc_command_effects(extension, command, arguments, state)?
         } else {
             hook(
-                extension.as_ref(),
-                extension.command_effects(command, arguments, states.get(extension_id)),
+                extension,
+                extension.command_effects(command, arguments, state),
             )?
         };
-        let mut trigger = false;
-        for action in &result.actions {
-            match action {
-                crate::ExtensionCommandAction::Entry { entry } => {
-                    crate::journal::validate_custom_entry(entry)?
-                }
-                crate::ExtensionCommandAction::Message { message }
-                | crate::ExtensionCommandAction::TriggerMessage { message } => {
-                    crate::journal::validate_custom_message(message)?
-                }
-            }
-            if matches!(action, crate::ExtensionCommandAction::TriggerMessage { .. }) {
-                trigger = true;
-            }
-        }
+        let trigger = validate_command_effects(&effects)?;
         if trigger && matches!(invocation, CommandInvocation::Host) {
             return Err(Error::Config(
                 "extension command requires a host that supports triggering a model turn".into(),
             )
             .into());
         }
-        if let Some(state) = result.state {
-            commit(
-                session,
-                Event::ExtensionStates {
-                    states: [(extension_id.to_string(), state)].into(),
-                },
-                observer,
-            )?;
-        }
-        for action in result.actions {
-            let event = match action {
-                crate::ExtensionCommandAction::Entry { entry } => Event::CustomEntry { entry },
-                crate::ExtensionCommandAction::Message { message }
-                | crate::ExtensionCommandAction::TriggerMessage { message } => {
-                    Event::CustomMessage { message }
-                }
-            };
-            commit(session, event, observer)?;
-        }
+        apply_command_effects(session, extension_id.into(), effects, observer, false)?;
         Ok(trigger)
     }
 
@@ -9493,6 +9623,12 @@ pub(crate) fn queue_input(
                 message.delivery = crate::CustomMessageDelivery::Steer;
             }
             return reply_to_control(queue_custom_message(session, message, observer), reply);
+        }
+        AgentInput::ApplyExtensionCommand { command, reply } => {
+            // A command failure belongs to its RPC request, not the run that
+            // happened to be streaming while the command was submitted.
+            let _ = reply.send(command.apply(session, observer));
+            return Ok(());
         }
         AgentInput::ClearQueue { reply } => {
             return reply_to_control(clear_queued_inputs(session, observer), reply);

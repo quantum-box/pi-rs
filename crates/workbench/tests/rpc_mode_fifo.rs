@@ -1622,6 +1622,379 @@ fn write_loopback_response(mut socket: std::net::TcpStream, status: &str, mime: 
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn rpc_active_extension_commands_bypass_queue_without_interrupting_the_turn() {
+    use pi_rs::Event;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let extension = root.join("probe.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+r = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+
+def wait_for_release(name):
+    (root / (name + "-started")).touch()
+    for _ in range(1500):
+        if (root / ("release-" + name)).exists():
+            return
+        time.sleep(0.02)
+    raise RuntimeError("gate timed out: " + name)
+
+result = None
+if r["type"] == "describe":
+    result = {"id":"probe","dependencies":[],"commands":["probe"],"tools":[],
+              "input_hook":True,"command_effects":True,"command_failure_classification_v1":True,
+              "before_agent_start_hook":True}
+elif r["type"] == "before_agent_start":
+    wait_for_release("preflight")
+    result = {}
+elif r["type"] == "input":
+    text = r["event"]["text"]
+    with (root / "input.jsonl").open("a") as log:
+        log.write(json.dumps(text) + "\n")
+    if text == "gated input":
+        wait_for_release("input")
+    result = {"action":"continue"}
+elif r["type"] == "command_effects_classified_v1":
+    argument = r["arguments"]
+    with (root / "command.jsonl").open("a") as log:
+        log.write(json.dumps(argument) + "\n")
+    if argument == "model":
+        wait_for_release("command")
+        result = {"Ok":{"state":{"version":1,"data":"committed during model"}}}
+    elif argument == "tool":
+        assert r["state"]["data"] == "committed during model"
+        result = {"Ok":{"actions":[
+            {"type":"entry","entry":{"customType":"tool-command"}},
+            {"type":"message","message":{"customType":"probe","content":"context after tool","display":False}},
+            {"type":"trigger_message","message":{"customType":"probe","content":"command steering","display":False}}
+        ]}}
+    elif argument == "callback":
+        result = {"Err":{"Callback":"fixture callback failure"}}
+    elif argument == "transport":
+        result = {"Err":{"Transport":"fixture transport failure"}}
+    elif argument == "state":
+        result = {"Ok":{"state":{"version":1,"data":"unsafe tool-time state"}}}
+    elif argument == "late":
+        wait_for_release("late")
+        result = {"Ok":{"actions":[{"type":"entry","entry":{"customType":"late-command"}}]}}
+    else:
+        raise RuntimeError("unexpected command: " + argument)
+elif r["type"] in ("context", "before_request"):
+    result = r["request"]
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        root.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"steeringMode":"all","followUpMode":"all"}"#,
+    )
+    .unwrap();
+    let (release_model, model_gate) = mpsc::channel();
+    let (send_request, requests) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for turn in 0..3 {
+            let (socket, request) = read_loopback_request(&listener);
+            send_request.send(request).unwrap();
+            let (delta, finish) = if turn == 0 {
+                model_gate.recv_timeout(Duration::from_secs(30)).unwrap();
+                (
+                    json!({"tool_calls":[{"index":0,"id":"held-tool","type":"function",
+                        "function":{"name":"bash","arguments":json!({
+                            "command":"touch tool-started; while [ ! -f release-tool ]; do sleep 0.02; done; echo tool-result-sentinel"
+                        }).to_string()}}]}),
+                    "tool_calls",
+                )
+            } else {
+                (json!({"content":format!("reply {turn}")}), "stop")
+            };
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+            let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+            write_loopback_response(socket, "200 OK", "text/event-stream", &events);
+        }
+    });
+
+    let journal = root.join("session.jsonl");
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--tool-timeout-secs",
+            "45",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    let wait_file = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !root.join(name).exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for {name}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let release = |name: &str| std::fs::write(root.join(name), "").unwrap();
+    let response = |rpc: &Rpc, events: &mut Vec<Value>, id: &str| {
+        loop {
+            let event = rpc.next();
+            let is_response = event["type"] == "response" && event["id"] == id;
+            events.push(event.clone());
+            if is_response {
+                return event;
+            }
+        }
+    };
+    let handled = |id: &str| json!({"type":"response","command":"prompt","id":id,"success":true,"data":{"disposition":"handled"}});
+
+    let mut events = Vec::new();
+    rpc.send(json!({"type":"prompt","id":"start","message":"start held model"}));
+    wait_file("preflight-started");
+    rpc.send(json!({"type":"prompt","id":"preflight-command","message":"/probe preflight"}));
+    let preflight = response(&rpc, &mut events, "preflight-command");
+    assert_eq!(preflight["success"], false, "{preflight}");
+    assert_eq!(
+        preflight["error"],
+        "streamingBehavior is required while running"
+    );
+    release("release-preflight");
+    assert_eq!(
+        response(&rpc, &mut events, "start")["data"]["disposition"],
+        "started"
+    );
+    let first = requests.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(first.to_string().contains("start held model"), "{first}");
+
+    rpc.send(json!({"type":"prompt","id":"gated-input","message":"gated input","streamingBehavior":"followUp"}));
+    wait_file("input-started");
+    rpc.send(json!({"type":"prompt","id":"model-command","message":"/probe model"}));
+    wait_file("command-started");
+    rpc.send(json!({"type":"get_state","id":"held-state"}));
+    let held = response(&rpc, &mut events, "held-state");
+    assert_eq!(held["data"]["isStreaming"], true, "{held}");
+    assert!(!events.iter().any(|event| event["id"] == "model-command"));
+    assert!(!events.iter().any(|event| event["id"] == "gated-input"));
+    release("release-command");
+    assert_eq!(
+        response(&rpc, &mut events, "model-command"),
+        handled("model-command")
+    );
+    release("release-input");
+    assert_eq!(
+        response(&rpc, &mut events, "gated-input")["data"]["disposition"],
+        "queued"
+    );
+
+    release_model.send(()).unwrap();
+    wait_file("tool-started");
+    rpc.send(json!({"type":"prompt","id":"tool-command","message":"/probe tool","streamingBehavior":"steer"}));
+    assert_eq!(
+        response(&rpc, &mut events, "tool-command"),
+        handled("tool-command")
+    );
+    assert!(events.iter().any(|event| {
+        event["type"] == "entry_appended" && event["entry"]["customType"] == "tool-command"
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["message"]["customType"] == "probe")
+    );
+
+    rpc.send(json!({"type":"prompt","id":"callback","message":"/probe callback","streamingBehavior":"followUp"}));
+    assert_eq!(response(&rpc, &mut events, "callback"), handled("callback"));
+    assert!(events[..events.len() - 1].iter().any(|event| {
+        event["type"] == "extension_error"
+            && event["extensionPath"] == "command:probe"
+            && event["error"] == "fixture callback failure"
+    }));
+    for (id, diagnostic) in [
+        ("transport", "fixture transport failure"),
+        ("state", "cannot change state while tools are unsettled"),
+    ] {
+        rpc.send(json!({"type":"prompt","id":id,"message":format!("/probe {id}")}));
+        let rejected = response(&rpc, &mut events, id);
+        assert_eq!(rejected["success"], false, "{rejected}");
+        assert!(
+            rejected["error"].as_str().unwrap().contains(diagnostic),
+            "{rejected}"
+        );
+    }
+
+    for kind in ["steer", "follow_up"] {
+        rpc.send(json!({"type":kind,"id":kind,"message":"/probe direct"}));
+        let rejected = response(&rpc, &mut events, kind);
+        assert_eq!(rejected["success"], false, "{rejected}");
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("an extension command cannot be queued"),
+            "{rejected}"
+        );
+    }
+    rpc.send(json!({"type":"prompt","id":"unqualified","message":"ordinary input without mode"}));
+    let rejected = response(&rpc, &mut events, "unqualified");
+    assert_eq!(rejected["success"], false, "{rejected}");
+    assert_eq!(
+        rejected["error"],
+        "streamingBehavior is required while running"
+    );
+
+    rpc.send(json!({"type":"prompt","id":"plain-slash","message":"/unregistered text","streamingBehavior":"steer"}));
+    assert_eq!(
+        response(&rpc, &mut events, "plain-slash")["data"]["disposition"],
+        "queued"
+    );
+    rpc.send(json!({"type":"get_state","id":"queued-state"}));
+    let queued = response(&rpc, &mut events, "queued-state");
+    assert_eq!(queued["data"]["pendingMessageCount"], 2, "{queued}");
+    rpc.send(json!({"type":"prompt","id":"late","message":"/probe late"}));
+    wait_file("late-started");
+
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("tool_execution_end" | "agent_settled")
+            )
+        }),
+        "{events:?}"
+    );
+    release("release-tool");
+    let after_tool = requests.recv_timeout(Duration::from_secs(15)).unwrap();
+    let after_tool = after_tool["messages"].to_string();
+    let tool = after_tool.find("tool-result-sentinel").expect(&after_tool);
+    assert!(tool < after_tool.find("context after tool").expect(&after_tool));
+    assert!(tool < after_tool.find("command steering").expect(&after_tool));
+    assert!(after_tool.contains("/unregistered text"), "{after_tool}");
+    assert!(!after_tool.contains("gated input"), "{after_tool}");
+    let follow_up = requests.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        follow_up["messages"].to_string().contains("gated input"),
+        "{follow_up}"
+    );
+    loop {
+        let event = rpc.next();
+        let settled = event["type"] == "agent_settled";
+        if settled {
+            assert_eq!(event["aborted"], false, "{event}");
+        }
+        events.push(event);
+        if settled {
+            break;
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["type"] == "agent_end" && event["success"] == true })
+    );
+    release("release-late");
+    let late = response(&rpc, &mut events, "late");
+    assert_eq!(late["success"], false, "{late}");
+    assert!(
+        late["error"]
+            .as_str()
+            .unwrap()
+            .contains("model run has settled"),
+        "{late}"
+    );
+
+    for id in [
+        "start",
+        "model-command",
+        "tool-command",
+        "callback",
+        "transport",
+        "state",
+        "late",
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "response" && event["id"] == id)
+                .count(),
+            1,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "agent_start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "extension_error")
+            .count(),
+        1
+    );
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    let branch = session.branch();
+    assert!(!branch.iter().any(|record| {
+        matches!(&record.event, Event::CustomEntry { entry } if entry.custom_type == "late-command")
+    }));
+    assert_eq!(
+        session.extension_states()["probe"].data,
+        "committed during model"
+    );
+    let inputs = std::fs::read_to_string(root.join("input.jsonl")).unwrap();
+    assert_eq!(
+        inputs
+            .lines()
+            .map(|line| serde_json::from_str::<String>(line).unwrap())
+            .collect::<Vec<_>>(),
+        ["start held model", "gated input", "/unregistered text"]
+    );
+    let commands = std::fs::read_to_string(root.join("command.jsonl")).unwrap();
+    assert_eq!(
+        commands
+            .lines()
+            .map(|line| serde_json::from_str::<String>(line).unwrap())
+            .collect::<Vec<_>>(),
+        ["model", "tool", "callback", "transport", "state", "late"]
+    );
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(response(&rpc, &mut events, "shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
 #[test]
 fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
     use std::net::TcpListener;

@@ -1052,6 +1052,8 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
     }
 }
 
+pub(super) const STREAMING_BEHAVIOR_REQUIRED: &str = "streamingBehavior is required while running";
+
 fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Result<()> {
     use pi_rs::{InputKind, QueuedInput, QueuedMessage};
     let name = request["type"].as_str().expect("prompt command");
@@ -1067,6 +1069,27 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     if request["message"].as_str().is_none() && images.is_empty() {
         return Err(Error::Config("message or images are required".into()));
     }
+    let streaming_kind = match request["streamingBehavior"].as_str() {
+        Some("steer") => Some(InputKind::Steer),
+        Some("followUp") => Some(InputKind::FollowUp),
+        _ => None,
+    };
+    if name == "prompt"
+        && message.starts_with('/')
+        && let Some(active) = worker.as_ref().filter(|worker| worker.operation_busy())
+    {
+        let operation = active
+            .rpc_pending_submission()
+            .unwrap_or(active.rpc_phase().0);
+        return Worker::control(
+            worker,
+            args,
+            json!({
+                "type":"active_prompt","operation":operation,"content":message,
+                "images":images,"kind":streaming_kind,"id":request.get("id")
+            }),
+        );
+    }
     let queue_kind = match name {
         "steer" => Some(InputKind::Steer),
         "follow_up" => Some(InputKind::FollowUp),
@@ -1074,15 +1097,7 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
             .as_ref()
             .is_some_and(|worker| worker.operation_busy()) =>
         {
-            match request["streamingBehavior"].as_str() {
-                Some("steer") => Some(InputKind::Steer),
-                Some("followUp") => Some(InputKind::FollowUp),
-                _ => {
-                    return Err(Error::Config(
-                        "streamingBehavior is required while running".into(),
-                    ));
-                }
-            }
+            Some(streaming_kind.ok_or_else(|| Error::Config(STREAMING_BEHAVIOR_REQUIRED.into()))?)
         }
         _ => None,
     };

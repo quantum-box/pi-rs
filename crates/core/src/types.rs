@@ -88,6 +88,11 @@ pub enum AgentInput {
         message: crate::QueuedCustomMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    #[doc(hidden)]
+    ApplyExtensionCommand {
+        command: crate::ActiveExtensionCommand,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     ClearQueue {
         reply: tokio::sync::oneshot::Sender<Result<Vec<QueuedMessage>>>,
     },
