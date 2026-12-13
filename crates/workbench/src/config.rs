@@ -2659,6 +2659,7 @@ mod tests {
         for directory in ["sub", "[legacy]"] {
             std::fs::create_dir_all(project.join("custom").join(directory)).unwrap();
         }
+        std::fs::write(project.join("custom/[file]"), "ordinary file").unwrap();
         let target = project.join("custom/z.json");
         std::fs::write(&target, "{}").unwrap();
         let target = target.canonicalize().unwrap();
@@ -2689,7 +2690,11 @@ mod tests {
         }
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        for entry in ["custom/missing-*/../z.json", "custom/[missing]/../z.json"] {
+        for entry in [
+            "custom/missing-*/../z.json",
+            "custom/[missing]/../z.json",
+            "custom/[file]/../z*.json",
+        ] {
             args.settings.resource_layers[0].1 = json!({"themes": [entry]});
             let unmatched =
                 resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();

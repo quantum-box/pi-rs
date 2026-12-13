@@ -485,11 +485,11 @@ fn unresolved_pattern_before_parent(path: &Path) -> bool {
     if components.rfind(|part| *part == Component::ParentDir).is_none() {
         return false;
     }
-    // Only inspect components before the last `..`. An existing literal
+    // Only inspect components before the last `..`. A literal directory
     // prefix can contain glob characters, even when the rest is a glob.
     components.as_path().ancestors().any(|prefix| {
         prefix.file_name().is_some_and(|name| has_pattern(&name.to_string_lossy()))
-            && !normalize_resource_path(prefix).exists()
+            && !normalize_resource_path(prefix).is_dir()
     })
 }
 
