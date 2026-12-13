@@ -6706,7 +6706,10 @@ snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
 session owner records the queue entries. The queue retains the original
 attachments until delivery, when Workbench prepares them using the selected
-model's resize profile. For terminal input, command lookup
+model's resize profile. Like Pi, the worker prepares images once before
+the message-start hook. Switching models during that hook leaves the
+already delivered image unchanged for both the transcript and the request.
+For terminal input, command lookup
 trims leading and trailing Pi whitespace. An unmatched draft keeps its
 original whitespace, including indentation and spaces within a path. The same
 delivery modes are available to model-invoked tools through
