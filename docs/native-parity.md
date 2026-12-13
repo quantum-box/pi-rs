@@ -7733,13 +7733,12 @@ Pi's leading whitespace, including a BOM. Ordinary prompts keep their draft
 whitespace, and confirming a multi-component absolute path leaves the completed
 path in the editor. Explicitly submitting a slash-led draft checks the full
 normalized command name in the worker, including a name such as `ops/status`.
-When leading whitespace or a BOM exposes a multi-component name such as
-`/tmp/report.md` and lookup misses, the original draft goes through ordinary
-prompt handling with its leading and trailing whitespace. A slash-led draft
-with no leading whitespace still reports `Unknown command. Use /help.` on
-a miss, including multi-component names. Unknown single-component commands
-keep the same error after normalization.
-[Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
+When a draft starts with whitespace or a BOM and command lookup misses,
+ordinary prompt handling receives the original draft, including all leading
+and trailing whitespace. This applies to both `/etc` and `/tmp/report.md`.
+A slash command typed without leading whitespace still reports
+`Unknown command. Use /help.` on a miss, even for a multi-component name.
+[Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash

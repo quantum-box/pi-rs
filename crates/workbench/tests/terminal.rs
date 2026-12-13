@@ -5632,12 +5632,12 @@ fn submitted_multi_component_extension_commands_reach_the_worker_in_both_modes()
 import json, sys
 request = json.load(sys.stdin)
 if request["type"] == "describe":
-    result = {"id":"nested-command","dependencies":[],"commands":["ops/status"],"tools":[],
+    result = {"id":"nested-command","dependencies":[],"commands":["ops/status","status"],"tools":[],
               "command_effects":True}
 elif request["type"] == "command_effects":
-    assert request["name"] == "ops/status"
     result = {"actions":[{"type":"message","message":{
-        "customType":"nested-command","content":"Extension received " + request["arguments"],"display":True
+        "customType":"nested-command",
+        "content":"Extension received " + request["name"] + " " + request["arguments"],"display":True
     }}]}
 else:
     result = None
@@ -5645,19 +5645,21 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
         );
         wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
-        for (prefix, argument, suffix) in
-            [("", "plain", ""), ("  \u{feff}\u{a0}", "normalized", "  ")]
-        {
+        for (prefix, command, argument, suffix) in [
+            ("", "ops/status", "plain", ""),
+            ("  \u{feff}\u{a0}", "ops/status", "normalized", "  "),
+            ("\u{feff}", "status", "single", "  "),
+        ] {
             write!(
                 master,
-                "\x1b[200~{prefix}/ops/status {argument}{suffix}\x1b[201~\r"
+                "\x1b[200~{prefix}/{command} {argument}{suffix}\x1b[201~\r"
             )
             .unwrap();
             wait_for_fixture_frame(
                 &mut master,
                 root.path(),
                 mode,
-                &format!("Extension received {argument}"),
+                &format!("Extension received {command} {argument}"),
             );
         }
 
@@ -5683,7 +5685,12 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
 fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
-        for draft in ["  /tmp/report.md  ", "\u{feff}\u{a0}/tmp/report.md  "] {
+        for draft in [
+            " /etc ",
+            "\u{feff}/etc  ",
+            "  /tmp/report.md  ",
+            "\u{feff}\u{a0}/tmp/report.md  ",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let journal = root.path().join("session.jsonl");
             let (mut master, _process) = start_ui_extension(
@@ -5704,7 +5711,7 @@ fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
             read_terminal_until(
                 &mut master,
                 Duration::from_secs(10),
-                &format!("{mode} committed padded path prompt"),
+                &format!("{mode} committed padded path prompt {draft:?}"),
                 |_| {
                     pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
                         let prompts: Vec<_> = session

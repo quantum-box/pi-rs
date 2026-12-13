@@ -9874,13 +9874,10 @@ pub(super) async fn run(
                                     if let Some(mut request) = view.pending_request.take() {
                                         let prompt = request["type"] == "prompt";
                                         if prompt {
-                                            // Leading space can expose a nested command that
-                                            // previously went through the ordinary prompt path.
+                                            // Probe using the normalized command, and keep the
+                                            // original padded draft if the worker has no match.
                                             if request["require_command"] == true
                                                 && input.starts_with(autocomplete::pi_whitespace)
-                                                && command_name
-                                                    .strip_prefix('/')
-                                                    .is_some_and(|name| name.contains('/'))
                                             {
                                                 request["_terminal_command_probe"] =
                                                     json!(command_input);
