@@ -1781,24 +1781,6 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let journal = root.join("session.jsonl");
-    let mut session = pi_rs::Session::open(&journal).unwrap();
-    for text in ["earlier context", "more recent context"] {
-        session
-            .append(pi_rs::Event::User {
-                content: text.into(),
-                input_id: None,
-            })
-            .unwrap();
-        session
-            .append(pi_rs::Event::Assistant {
-                content: format!("answer to {text}"),
-                invocations: vec![],
-                usage: None,
-                request_id: None,
-            })
-            .unwrap();
-    }
-    drop(session);
     std::fs::write(
         root.join("settings.json"),
         r#"{"compaction":{"keepRecentTokens":1}}"#,
@@ -1808,13 +1790,18 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
     let (send_request, requests) = mpsc::channel();
     let (release_summary, summary_gate) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        for (turn, answer) in ["manual summary", "normal response"]
-            .into_iter()
-            .enumerate()
+        for (turn, answer) in [
+            "first answer",
+            "second answer",
+            "manual summary",
+            "normal response",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let (socket, request) = read_loopback_request(&listener);
             send_request.send(request).unwrap();
-            if turn == 0 {
+            if turn == 2 {
                 summary_gate.recv_timeout(Duration::from_secs(40)).unwrap();
             }
             let chunk =
@@ -1843,6 +1830,22 @@ fn rpc_manual_compaction_rejects_ordinary_prompts_before_queueing() {
             journal.to_str().unwrap(),
         ],
     );
+
+    // Seed real model turns through the public RPC protocol, including the
+    // normal session metadata used to decide which history can be compacted.
+    for (id, message) in [
+        ("seed-1", "earlier context"),
+        ("seed-2", "more recent context"),
+    ] {
+        rpc.send(json!({"type":"prompt","id":id,"message":message}));
+        assert_eq!(rpc.response(id)["data"]["disposition"], "started");
+        let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            request["messages"].to_string().contains(message),
+            "{request}"
+        );
+        while rpc.next()["type"] != "agent_settled" {}
+    }
 
     rpc.send(json!({"type":"compact","id":"compact"}));
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
