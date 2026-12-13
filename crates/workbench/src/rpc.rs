@@ -931,9 +931,17 @@ fn live_thinking_event(
     }
     let selection = pending.take().expect("pending thinking");
     if event["success"] == true {
-        args.thinking = Some(selection.level);
-        emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
-        response(&selection.request, Ok(None))?;
+        let reported = event["data"]["thinking"].as_str();
+        let level = reported.map_or(selection.level, str::to_owned);
+        let changed = args.thinking.as_deref().unwrap_or("off") != level;
+        args.thinking = Some(level);
+        if changed {
+            emit(json!({"type":"thinking_level_changed","level":args.thinking}))?;
+        }
+        response(
+            &selection.request,
+            Ok(reported.map(|_| json!({"level":args.thinking}))),
+        )?;
     } else {
         let mut event = event.clone();
         event["command"] = selection.request["type"].clone();
@@ -1059,23 +1067,27 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     if request["message"].as_str().is_none() && images.is_empty() {
         return Err(Error::Config("message or images are required".into()));
     }
+    let active = worker.as_ref().is_some_and(|worker| worker.operation_busy());
+    let streaming_kind = match request["streamingBehavior"].as_str() {
+        Some("steer") => Some(InputKind::Steer),
+        Some("followUp") => Some(InputKind::FollowUp),
+        _ => None,
+    };
+    if name == "prompt" && active && images.is_empty() && message.starts_with('/') {
+        let fallback = streaming_kind.map(|kind| QueuedMessage {
+            input: QueuedInput { id: uuid::Uuid::new_v4(), kind, content: message.into() },
+            images: Vec::new(),
+        });
+        return Worker::control(worker, args, json!({
+            "type": "active_input_command", "content": message, "fallback": fallback, "id": request.get("id"),
+        }));
+    }
     let queue_kind = match name {
         "steer" => Some(InputKind::Steer),
         "follow_up" => Some(InputKind::FollowUp),
-        _ if worker
-            .as_ref()
-            .is_some_and(|worker| worker.operation_busy()) =>
-        {
-            match request["streamingBehavior"].as_str() {
-                Some("steer") => Some(InputKind::Steer),
-                Some("followUp") => Some(InputKind::FollowUp),
-                _ => {
-                    return Err(Error::Config(
-                        "streamingBehavior is required while running".into(),
-                    ));
-                }
-            }
-        }
+        _ if active => Some(streaming_kind.ok_or_else(|| Error::Config(
+            "streamingBehavior is required while running".into(),
+        ))?),
         _ => None,
     };
     if let Some(kind) = queue_kind {
@@ -2990,7 +3002,7 @@ fn response(request: &Value, result: Result<Option<Value>>) -> Result<()> {
     emit(response_value(request, result))
 }
 
-fn response_value(request: &Value, result: Result<Option<Value>>) -> Value {
+pub(super) fn response_value(request: &Value, result: Result<Option<Value>>) -> Value {
     let mut value = json!({"type":"response","success":result.is_ok()});
     if let Some(command) = request.get("type") {
         value["command"] = command.clone();
