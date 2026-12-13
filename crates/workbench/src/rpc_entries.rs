@@ -2081,6 +2081,48 @@ mod tests {
     }
 
     #[test]
+    fn extension_usage_projects_and_groups_across_branches() {
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let payload = json!({
+            "kind":"subagent","provider":"fixture","model":"child","note":"",
+            "usage":{"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":123,
+                     "cacheWrite1h":9,"imageOutput":4,"reasoning":3,
+                     "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1,"totalFromProvider":true}}
+        });
+        let record: pi_rs::UsageRecord = serde_json::from_value(payload.clone()).unwrap();
+        let before = session.records().len();
+        session.append_usage(record.clone()).unwrap();
+        let changes = changes(&session, before).unwrap();
+        assert_eq!(changes.len(), 1);
+        let entry = &changes[0];
+        assert_eq!(entry["type"], "usage");
+        assert_eq!(entry["parentId"], parent.to_string());
+        assert_eq!(entry["usage"], payload["usage"]);
+        assert!(entry.get("note").is_none());
+        session.checkout(parent).unwrap();
+        session
+            .append_usage(pi_rs::UsageRecord {
+                kind: "other".into(),
+                ..record
+            })
+            .unwrap();
+        assert_eq!(session.current_messages().len(), 1);
+        assert_eq!(session.statistics().tokens.total, 200);
+        let summary = super::super::sessions::summary(std::path::Path::new("usage.jsonl"), &session);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([
+                {"key":"fixture/child","tokens":200,"cost":2.0}
+            ])
+        );
+    }
+
+    #[test]
     fn native_custom_entries_are_visible_without_entering_messages() {
         let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
         session
