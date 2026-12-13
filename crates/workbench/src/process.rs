@@ -266,7 +266,6 @@ impl RpcPhase {
 
 pub(super) struct Worker {
     pub(super) compacting: bool,
-    pub(super) retrying: bool,
     pub(super) bashing: bool,
     pub(super) steering_mode: pi_rs::QueueMode,
     pub(super) follow_up_mode: pi_rs::QueueMode,
@@ -602,7 +601,6 @@ impl Worker {
         }
         Ok(Self {
             compacting: operation.first() == Some(&"compact"),
-            retrying: false,
             bashing: false,
             steering_mode,
             follow_up_mode,
@@ -1369,7 +1367,6 @@ mod tests {
         let (sender, events) = mpsc::channel();
         let mut worker = super::Worker {
             compacting: false,
-            retrying: false,
             bashing: false,
             steering_mode: pi_rs::QueueMode::All,
             follow_up_mode: pi_rs::QueueMode::All,

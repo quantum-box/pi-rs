@@ -15,6 +15,7 @@ const BUILTINS: &[&str] = &[
     "ls",
 ];
 
+#[derive(Clone)]
 pub struct Selection {
     active: BTreeSet<String>,
     allow: Option<Vec<regex::Regex>>,
