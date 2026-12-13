@@ -2825,6 +2825,33 @@ declarations. Titled roots and titles with invalid identifier characters render
 inline. Request-time help and discovery signatures use the exact callable
 key, with bracket notation for names that cannot be written as a dot property.
 Signatures show the call syntax with TypeScript types for arguments and results.
+
+Codemode scripts can use the unique case- and punctuation-insensitive
+spelling of a tool or model helper. For example, `tools.WebSearch` calls
+`web-search` and `models.Classify` refers to `models.classify`. The host
+still receives the registered tool name. The same lookup works in nested
+namespaces such as `tools.MCP.Docs.ListUsers` for `mcp__docs__list_users`.
+Each namespace segment prefers the exact spelling even when a script mixes
+`.` and `__` in one access. If both `docs_v2` and
+`docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
+Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
+membership checks. A missing or ambiguous member reports suggestions before
+dispatch. pi-rs retains exact registered keys and rejects an ambiguous
+underscore alias even when Pi would use the first registration. Three or
+more adjacent underscores can hide the boundary between server and tool.
+Use the exact flat key from `ALL_TOOLS` for such names. For example,
+`tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
+does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
+also carry the server name, so a server named `docs__v2` is never exposed
+as a child of `docs`. Use the exact flat key for a server with an embedded
+`__` or a leading or trailing underscore. A unique flat alias such as
+`Web__Search` still resolves to `web-search` alongside `web__status`, but
+requires an exact name if `web__search` also exists. An exact namespace also
+takes precedence over a loosely matching tool here. For example,
+`tools.mcp.changes.update.preview()` stays under `update` even when
+`up_date` is callable in the same group.
+[Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
+
 Exact tool and namespace names take precedence over normalized names. Selectors
 with an explicit `mcp__` prefix stay within MCP.
 `describeTool()` accepts aliases that identify exactly one callable. Native

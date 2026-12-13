@@ -472,6 +472,10 @@ struct Connection {
     page_outputs: PageOutputs,
 }
 impl Connection {
+    fn tool_namespace(&self) -> String {
+        tool_namespace(&self.name)
+    }
+
     fn identity(&self) -> ConnectionIdentity {
         self.identity
             .read()
@@ -1058,7 +1062,7 @@ impl McpExtension {
             .iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        let prefix = format!("{}__", tool_namespace(&name));
+        let prefix = format!("{}__", connection.tool_namespace());
         let mut counts = BTreeMap::<String, usize>::new();
         for definition in &catalog.definitions {
             *counts.entry(normalize(&definition.name)).or_default() += 1;
@@ -2373,6 +2377,10 @@ impl Tool for McpTool {
         self.script_output_schema.clone()
     }
 
+    fn script_tool_namespace(&self) -> Option<String> {
+        Some(self.connection.tool_namespace())
+    }
+
     fn is_model_declarable(&self) -> bool {
         self.model_declarable
     }
@@ -2629,6 +2637,26 @@ mod tests {
     use super::*;
     use rmcp::service::ClientLifecycleMode;
 
+    const STATIC_TOOL_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if request["method"] == "initialize":
+        reply["result"] = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "serverInfo": {"name": "fixture", "version": "1"},
+            "capabilities": {"tools": {}},
+        }
+    elif request["method"] == "tools/list":
+        reply["result"] = {"tools": json.loads(sys.argv[1])}
+    else:
+        reply["error"] = {"code": -32601, "message": "Method unavailable"}
+    print(json.dumps(reply), flush=True)
+"#;
+
     #[tokio::test]
     async fn codemode_names_mcp_output_types() {
         use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
@@ -2713,29 +2741,10 @@ mod tests {
         .map(|(name, output)| json!({"name": name, "inputSchema": {"type":"object"}, "outputSchema": output}))
         .collect();
         let command = if cfg!(windows) { "python" } else { "python3" };
-        let server = r#"
-import json, sys
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    reply = {"jsonrpc": "2.0", "id": request["id"]}
-    if request["method"] == "initialize":
-        reply["result"] = {
-            "protocolVersion": request["params"]["protocolVersion"],
-            "serverInfo": {"name": "fixture", "version": "1"},
-            "capabilities": {"tools": {}},
-        }
-    elif request["method"] == "tools/list":
-        reply["result"] = {"tools": json.loads(sys.argv[1])}
-    else:
-        reply["error"] = {"code": -32601, "message": "Method unavailable"}
-    print(json.dumps(reply), flush=True)
-"#;
         let workspace = tempfile::tempdir().unwrap();
         let config = serde_json::from_value(json!({
             "command": command,
-            "args": ["-c", server, json!(definitions).to_string()]
+            "args": ["-c", STATIC_TOOL_SERVER, json!(definitions).to_string()]
         }))
         .unwrap();
         let mcp = Arc::new(
@@ -2755,6 +2764,117 @@ for line in sys.stdin:
             "done"
         );
         mcp.close().await;
+    }
+
+    #[tokio::test]
+    async fn nested_host_preserves_registered_mcp_server_namespaces() {
+        use pi_rs::{
+            ExtensionState, Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder,
+            ToolCall, ToolHost,
+        };
+
+        const PROBE: &str = "mcp__namespace_probe";
+
+        struct RequestProbe;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Model for RequestProbe {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let mut events = Vec::new();
+                let calls = if let Some(Message::Tool { content, .. }) = request.messages.last() {
+                    assert!(content.contains("received namespaces"), "{content}");
+                    events.push(Ok(ModelEvent::Text("done".into())));
+                    vec![]
+                } else {
+                    vec![ToolCall {
+                        id: "inspect-namespaces".into(),
+                        name: PROBE.into(),
+                        arguments: "{}".into(),
+                    }]
+                };
+                events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        struct NamespaceProbe;
+
+        impl Extension for NamespaceProbe {
+            fn id(&self) -> &str {
+                "namespace-probe"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn Tool>> {
+                vec![Arc::new(Self)]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for NamespaceProbe {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: PROBE.into(),
+                    description: "Read the script tool namespaces".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+                unreachable!("namespace probe requires a tool host");
+            }
+
+            async fn invoke_with_host(
+                &self,
+                _: Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                let expected = BTreeMap::from(
+                    [
+                        ("mcp__docs__lookup__item", "mcp__docs"),
+                        ("mcp__docs__v2__lookup__item", "mcp__docs__v2"),
+                        ("mcp___lab__lookup__item", "mcp___lab"),
+                        ("mcp__lab___lookup__item", "mcp__lab_"),
+                        ("mcp__docs_search__lookup__item", "mcp__docs_search"),
+                    ]
+                    .map(|(name, namespace)| (name.to_owned(), namespace.to_owned())),
+                );
+                assert_eq!(host.script_tool_namespaces(), expected);
+                Outcome::Succeeded("received namespaces".into())
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let definitions = json!([{"name": "lookup__item", "inputSchema": {"type": "object"}}]);
+        let config = serde_json::from_value(json!({
+            "command": command,
+            "args": ["-c", STATIC_TOOL_SERVER, definitions.to_string()]
+        }))
+        .unwrap();
+        let mut builder = SessionBuilder::new(Arc::new(RequestProbe), "fixture")
+            .extension(Arc::new(NamespaceProbe))
+            .unwrap();
+        let mut servers = Vec::new();
+        for name in ["docs", "docs__v2", "_lab", "lab_", "docs-search"] {
+            let server = Arc::new(
+                McpExtension::connect(name, &config, workspace.path())
+                    .await
+                    .unwrap(),
+            );
+            builder = builder.extension(server.clone()).unwrap();
+            servers.push(server);
+        }
+        let mut session = builder.in_memory().unwrap();
+        session.set_active_tools([PROBE.into()]).unwrap();
+        assert_eq!(
+            session.prompt("Inspect the namespaces").await.unwrap(),
+            "done"
+        );
+        for server in servers {
+            server.close().await;
+        }
     }
 
     #[test]

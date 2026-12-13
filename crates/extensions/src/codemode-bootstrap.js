@@ -51,6 +51,7 @@
     };
     const tools = Object.create(null);
     const aliases = new Map();
+    const registered = new Map();
     for (const tool of __catalog) {
         const call = async (args = {}) => {
             const result = JSON.parse(await __call_tool(tool.name, JSON.stringify(args)));
@@ -59,13 +60,164 @@
         };
         tools[tool.name] = call;
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
+        if (tool.namespace) registered.set(alias, tool.namespace);
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
     for (const [alias, original] of aliases) {
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
-    globalThis.tools = Object.freeze(tools);
+    const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    // Aliases and namespaces are lookups only. Keep enumeration and 'in'
+    // checks tied to the actual exported members.
+    const members = (target, names, label, prefix) => {
+        const candidates = names.map(name => ({ name, key: comparable(name) }));
+        return new Proxy(Object.freeze(target), {
+            get(object, key, receiver) {
+                if (typeof key !== "string" || Object.hasOwn(object, key) || key in Object.prototype ||
+                    key === "then" || key === "toJSON") {
+                    return Reflect.get(object, key, receiver);
+                }
+                if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
+                const wanted = comparable(key);
+                const matches = candidates.filter(item => item.key === wanted);
+                const split = prefix === undefined ? -1 : key.indexOf("__");
+                // A flat tool such as web-search may be spelled Web__Search.
+                // Resolve that spelling before traversing a coincidental web
+                // namespace, but never choose between two matching tools.
+                const flat = matches.some(item => !item.name.includes("__"));
+                if (flat && split !== -1 && matches.length > 1) {
+                    throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if (!flat && split !== -1 && !key.includes("___")) {
+                    const parent = namespace(prefix + key.slice(0, split));
+                    if (parent) return parent[key.slice(split + 2)];
+                }
+                if (prefix !== undefined && exactOnly.has(prefix + wanted)) {
+                    throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if ((flat || !key.includes("___")) && matches.length === 1 &&
+                    (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
+                    return object[matches[0].name];
+                }
+                if (prefix !== undefined && key.includes("___")) {
+                    throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if (prefix !== undefined) {
+                    const group = namespace(prefix + key);
+                    if (group) return group;
+                }
+                if (key in object) return Reflect.get(object, key, receiver);
+                const suggestions = matches.length ? matches : candidates.filter(item =>
+                    wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
+                let message = label + "." + key + " does not exist.";
+                if (suggestions.length) {
+                    message += " Did you mean " + suggestions.slice(0, 5).map(item => label + "." + item.name).join(", ") + "?";
+                } else if (names.length <= 20) {
+                    message += " Available: " + names.join(", ") + ".";
+                }
+                if (prefix !== undefined) message += " await api(" + JSON.stringify(prefix + key) + ") shows the APIs it may mean.";
+                throw new TypeError(message + " Check for a member with " + JSON.stringify(key) + " in " + label + ".");
+            },
+        });
+    };
+    // A run of three underscores can end the server name or start the
+    // tool name. Keep that flat key callable, but avoid guessing a split.
+    // Reserve aliases relative to each real parent. Flattening the entire
+    // path could shadow an unrelated server such as docs__v2 vs docsv2.
+    const exactOnly = new Set();
+    const embeddedServers = new Set();
+    const identifiers = [];
+    const namespaces = new Set();
+    for (const name of aliases.keys()) {
+        // A server name is one registered identifier. Do not turn a
+        // separator inside it into a child of an unrelated server.
+        const owner = registered.get(name);
+        if (owner?.startsWith("mcp__")) {
+            const server = owner.slice(5);
+            if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
+                if (server.includes("__")) embeddedServers.add(owner);
+                exactOnly.add(comparable(name));
+                exactOnly.add("mcp__" + comparable(name.slice(5)));
+                exactOnly.add("mcp__" + comparable(server));
+                continue;
+            }
+        }
+        const boundary = name.indexOf("___");
+        if (boundary === -1) {
+            identifiers.push(name);
+            for (let i = name.indexOf("__"); i !== -1; i = name.indexOf("__", i + 2)) {
+                namespaces.add(name.slice(0, i));
+            }
+            continue;
+        }
+        const parts = name.split(/_{2,}/);
+        let parent = "";
+        for (const [i, part] of parts.entries()) {
+            exactOnly.add(parent + comparable(parts.slice(i).join("")));
+            // Either side of the delimiter may carry extra underscores.
+            // The registered MCP prefix itself is always literal.
+            if (parent.length + part.length >= boundary && !(i === 0 && name.startsWith("mcp__"))) {
+                exactOnly.add(parent + comparable(part));
+            }
+            // Stop at the first ambiguous boundary. An _lab sibling
+            // cannot reserve members under an exactly selected lab.
+            if (parent.length > boundary) break;
+            parent += part + "__";
+        }
+    }
+    const paths = identifiers.map(name => name.split("__"));
+    const groups = new Map();
+    const namespace = requested => {
+        if (groups.has(requested)) return groups.get(requested);
+        // Resolve one segment at a time. Never mix the tools of servers
+        // whose names differ only in punctuation or letter case.
+        let candidates = paths;
+        const parts = requested.split("__");
+        for (const [i, part] of parts.entries()) {
+            const nested = candidates.filter(path => path.length > i + 1);
+            if (!nested.length) return undefined;
+            candidates = nested.filter(path => path[i] === part);
+            if (candidates.length) continue;
+            const parent = i ? nested[0].slice(0, i).join("__") + "__" : "";
+            if (exactOnly.has(parent + comparable(part))) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+            const wanted = comparable(part);
+            candidates = nested.filter(path => comparable(path[i]) === wanted);
+            if (!candidates.length) return undefined;
+            if (candidates.some(path => path[i] !== candidates[0][i])) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+        // A nested tool prefix like docs.v2 can spell the registered
+        // server docs__v2. A namespace view cannot disambiguate that
+        // path, so require an exact flat tool name before dispatch.
+        const resolved = candidates[0].slice(0, parts.length);
+        for (let i = 3; i <= resolved.length && embeddedServers.size; i++) {
+            if (embeddedServers.has(resolved.slice(0, i).join("__"))) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+        const prefix = resolved.join("__");
+        if (groups.has(prefix)) return groups.get(prefix);
+        const label = "tools." + prefix;
+        const keys = candidates.map(path => path.slice(parts.length).join("__"));
+        const group = () => {
+            throw new TypeError(label + " is a namespace, not a tool: call one of its tools, " +
+                label + "." + keys[0] + "(args). await api(" + JSON.stringify(prefix) + ") shows them.");
+        };
+        // Function metadata must not shadow nested namespaces.
+        delete group.name;
+        delete group.length;
+        for (const key of keys) {
+            Object.defineProperty(group, key, { value: tools[prefix + "__" + key], enumerable: true });
+        }
+        const view = members(group, keys, label, prefix + "__");
+        groups.set(prefix, view);
+        return view;
+    };
+    globalThis.tools = members(tools, identifiers, "tools", "");
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
     globalThis.searchTools = async (...args) => {
         // Normalize public arguments through the same JSON boundary as Pi.
@@ -205,7 +357,7 @@
         if (!reply.ok) throw new Error(reply.error);
         return reply.value;
     };
-    globalThis.models = Object.freeze({
+    const models = {
         getModelsOfType: (...args) => listModels(false, false, ...args),
         getAvailableOfType: (...args) => listModels(true, false, ...args),
         getModelOfType: async (...args) => {
@@ -217,7 +369,8 @@
         },
         classify: (model, context, options) => modelOperation("classify", model, context, options),
         generateImages: (model, context, options) => modelOperation("generateImages", model, context, options),
-    });
+    };
+    globalThis.models = members(models, Object.keys(models), "models");
     const exitToken = Symbol("exit");
     globalThis.exit = () => { throw exitToken; };
     globalThis.__run = async action => {

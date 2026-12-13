@@ -2478,6 +2478,7 @@ impl Agent<'_> {
         let mut all_tools: HashSet<String> = self.registry.tools.keys().cloned().collect();
         let mut specs = Arc::new(self.registry.tool_specs());
         let mut script_output_schemas = Arc::new(self.registry.script_output_schemas());
+        let mut script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
         let mut catalog_update: Option<crate::RegistryUpdate> = None;
         let mut first_error = None;
         let mut error_origin = None;
@@ -2989,6 +2990,7 @@ impl Agent<'_> {
                             all_tools = update.registry.tools.keys().cloned().collect();
                             specs = Arc::new(update.registry.tool_specs());
                             script_output_schemas = Arc::new(update.registry.script_output_schemas());
+                            script_tool_namespaces = Arc::new(update.registry.script_tool_namespaces());
                             dispatch_registry = Arc::new(update.registry.clone());
                             catalog_update = Some(*update);
                         }
@@ -3120,15 +3122,15 @@ impl Agent<'_> {
                                     settlement: Arc::default(),
                                 };
                                 let registry = call_registry(&calls[index], &dispatch_registry);
-                                let (specs, script_output_schemas) = if calls[index].registry.is_some() {
-                                    (Arc::new(registry.tool_specs()), Arc::new(registry.script_output_schemas()))
+                                let (specs, script_output_schemas, script_tool_namespaces) = if calls[index].registry.is_some() {
+                                    (Arc::new(registry.tool_specs()), Arc::new(registry.script_output_schemas()), Arc::new(registry.script_tool_namespaces()))
                                 } else {
-                                    (specs.clone(), script_output_schemas.clone())
+                                    (specs.clone(), script_output_schemas.clone(), script_tool_namespaces.clone())
                                 };
                                 let classifier = registry.classifier.clone();
                                 let omit = registry.omit_default_tool_timeout;
                                 let pending_tools = PendingToolScope::for_caller(registry, &calls[index].invocation.call.name);
-                                let host = Arc::new(NestedHost { classifier, ui: ui.clone(), requests: requests.clone(), pending_tools, specs, script_output_schemas, parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { classifier, ui: ui.clone(), requests: requests.clone(), pending_tools, specs, script_output_schemas, script_tool_namespaces, parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;
