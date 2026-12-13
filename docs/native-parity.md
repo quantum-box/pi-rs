@@ -922,10 +922,12 @@ responses are matched to the operation that produced them. Abort requests and
 cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
-An explicit RPC shutdown gives accepted inputs up to five seconds to reply
-before stopping the worker. The worker cancels remaining extension commands,
-including callbacks from settled runs. RPC forwards buffered replies and
-reports any missing replies as errors before acknowledging shutdown.
+An explicit RPC shutdown gives queued inputs and concurrent commands up to
+five seconds to reply. A prompt waiting for initial discovery can be stopped
+immediately. On shutdown or stdin EOF the worker cancels unfinished command
+callbacks and drains replies for commands already handed to the journal owner.
+RPC forwards buffered replies and reports missing replies as errors before
+acknowledging shutdown. The normal worker shutdown deadline still applies.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation

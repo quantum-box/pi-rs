@@ -390,6 +390,12 @@ pub(super) fn run(
                         && pending_aborts.is_empty()
                         && pending_shutdown.is_none() =>
                 {
+                    if !pending_inputs.is_empty() && let Some(active) = &mut worker {
+                        // Drain replies that raced stdin EOF through the
+                        // same worker-exit path as an explicit shutdown.
+                        active.stop();
+                        continue;
+                    }
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {

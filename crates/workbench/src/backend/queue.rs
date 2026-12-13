@@ -1,16 +1,18 @@
 //! Prepare queue submissions in order without blocking cancellation or extension UI replies.
 #[path = "mode_coordinator.rs"]
 mod mode_coordinator;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_rs::{
-    ActiveExtensionCommandAdmission, AgentInput, CommandDispatchError, Error, InputEvent,
-    InputKind, InputSource, QueueMode, QueuedInput, QueuedMessage, RegisteredCommand, Registry,
-    Result, Session,
+    ActiveExtensionCommandAdmission, AgentInput, CancellationToken, CommandDispatchError, Error,
+    InputEvent, InputKind, InputSource, QueueMode, QueuedInput, QueuedMessage, RegisteredCommand,
+    Registry, Result, Session,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::{
@@ -26,6 +28,40 @@ pub(super) struct PendingActiveInput {
     arguments: String,
 }
 
+#[derive(Default)]
+pub(super) struct RpcCommands {
+    stopping: CancellationToken,
+    tasks: Mutex<JoinSet<()>>,
+}
+
+impl RpcCommands {
+    fn spawn(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let mut tasks = self.tasks.lock().expect("RPC commands");
+        if self.stopping.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn_on(task, runtime);
+        Ok(())
+    }
+
+    pub(super) fn stop_callbacks(&self) {
+        self.stopping.cancel();
+    }
+
+    pub(super) async fn drain(&self) {
+        self.stop_callbacks();
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().expect("RPC commands"));
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+type JournalReply = oneshot::Receiver<Result<()>>;
+
 pub(super) struct Processor {
     pub commands: mpsc::Sender<Request>,
     pub inputs: mpsc::Sender<AgentInput>,
@@ -34,6 +70,7 @@ pub(super) struct Processor {
     pub resources: Arc<Mutex<crate::resources::Resources>>,
     pub resources_ready: tokio::sync::watch::Receiver<bool>,
     pub command_slots: Arc<tokio::sync::Semaphore>,
+    pub(super) rpc_commands: Arc<RpcCommands>,
     pub registry: Registry,
     pub lifecycle_timeout: Duration,
     pub(super) rpc_selection_hooks: Option<RpcSelectionHooks>,
@@ -73,10 +110,11 @@ impl Processor {
                 };
                 let result = async {
                     if let Some(active_input) = active_input {
-                        return self
-                            .submit_active_input(active_input, false)
+                        let replies = self
+                            .dispatch_active_input(active_input, false)
                             .await
-                            .map_err(CommandDispatchError::into_error);
+                            .map_err(CommandDispatchError::into_error)?;
+                        return wait_for_journal(replies).await;
                     }
                     if let Some(message) = self.prepare(message, InputSource::Interactive).await? {
                         self.inputs
@@ -154,7 +192,7 @@ impl Processor {
         content: &str,
         streaming_kind: Option<InputKind>,
         id: Option<Value>,
-    ) -> Result<tokio::task::AbortHandle> {
+    ) -> Result<()> {
         let unavailable = || {
             Error::Config(
                 if streaming_kind.is_some() {
@@ -193,14 +231,15 @@ impl Processor {
             .map_err(|_| Error::Config("too many active extension commands".into()))?;
         let processor = self.clone();
         let arguments = arguments.to_owned();
-        let task = runtime.spawn(async move {
+        self.rpc_commands.spawn(runtime, async move {
             let _slot = slot;
-            let result = processor
+            if let Some(result) = processor
                 .rpc_command_response(run, admission, command, arguments, active_input)
-                .await;
-            control_response("prompt", id, result);
-        });
-        Ok(task.abort_handle())
+                .await
+            {
+                control_response("prompt", id, result);
+            }
+        })
     }
 
     async fn rpc_command_response(
@@ -210,47 +249,57 @@ impl Processor {
         command: RegisteredCommand,
         arguments: String,
         active_input: bool,
-    ) -> Result<Value> {
+    ) -> Option<Result<Value>> {
         let invocation = command.invocation_name.clone();
         let _cancel_on_drop = admission.cancellation().clone().drop_guard();
-        let result = if active_input {
-            self.submit_active_input(
-                PendingActiveInput {
-                    run,
-                    admission: Ok(admission),
-                    command,
-                    arguments,
-                },
-                true,
-            )
-            .await
-        } else {
-            self.apply_rpc_command(run, admission, command, arguments)
+        let dispatch = async {
+            if active_input {
+                self.dispatch_active_input(
+                    PendingActiveInput {
+                        run,
+                        admission: Ok(admission),
+                        command,
+                        arguments,
+                    },
+                    true,
+                )
                 .await
+            } else {
+                self.dispatch_rpc_command(run, admission, command, arguments)
+                    .await
+            }
         };
-        // The callback and session owner check cancellation before applying
-        // effects. A later abort must not turn an acknowledged journal write
-        // into a failure that invites the client to repeat it.
-        match result {
+        // Dispatch returns the journal receivers in the same poll that sends
+        // the inputs. Shutdown only cancels work before that handoff. Dropping
+        // the admission guard then stops the blocking callback, and the parent
+        // reports the missing reply after the worker exits.
+        let dispatched = tokio::select! {
+            biased;
+            _ = self.rpc_commands.stopping.cancelled() => return None,
+            result = dispatch => result,
+        };
+        let result = match dispatched {
+            Ok(replies) => wait_for_journal(replies).await,
             Err(CommandDispatchError::Callback { id, message }) => {
                 output(json!({
                     "type":"extension_error", "extension":id,
                     "extensionPath":format!("command:{invocation}"), "event":"command",
                     "message":message
                 }));
+                Ok(())
             }
-            result => result.map_err(CommandDispatchError::into_error)?,
-        }
-        Ok(json!({"disposition":"handled"}))
+            Err(error) => Err(error.into_error()),
+        };
+        Some(result.map(|()| json!({"disposition":"handled"})))
     }
 
-    async fn apply_rpc_command(
+    async fn dispatch_rpc_command(
         &self,
         run: ActiveModelRun,
         admission: ActiveExtensionCommandAdmission,
         command: RegisteredCommand,
         arguments: String,
-    ) -> std::result::Result<(), CommandDispatchError> {
+    ) -> std::result::Result<Vec<JournalReply>, CommandDispatchError> {
         let snapshot = self.snapshot.clone();
         let registry = self.registry.clone();
         let control = self.active.clone();
@@ -277,7 +326,7 @@ impl Processor {
         .await
         .map_err(|error| Error::Session(format!("extension command task failed: {error}")))??;
         let Some(command) = command else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let (reply, receiver) = oneshot::channel();
         {
@@ -287,15 +336,14 @@ impl Processor {
                 .try_send(AgentInput::ApplyExtensionCommand { command, reply })
                 .map_err(|_| queue_full())?;
         }
-        receiver.await.map_err(|_| channel_closed())??;
-        Ok(())
+        Ok(vec![receiver])
     }
 
-    async fn submit_active_input(
+    async fn dispatch_active_input(
         &self,
         pending: PendingActiveInput,
         rpc: bool,
-    ) -> std::result::Result<(), CommandDispatchError> {
+    ) -> std::result::Result<Vec<JournalReply>, CommandDispatchError> {
         let PendingActiveInput {
             run,
             admission,
@@ -368,30 +416,24 @@ impl Processor {
                 submissions.push(message);
             }
         }
-        let replies = {
-            let state = self.active.lock().expect("worker control");
-            check_command_dispatch(&state, &run, &admission)?;
-            let permits = self
-                .inputs
-                .try_reserve_many(submissions.len())
-                .map_err(|_| queue_full())?;
-            permits
-                .zip(submissions)
-                .map(|(permit, message)| {
-                    let (reply, response) = oneshot::channel();
-                    permit.send(AgentInput::EnqueueExtensionInput {
-                        admission: admission.clone(),
-                        message,
-                        reply,
-                    });
-                    response
-                })
-                .collect::<Vec<_>>()
-        };
-        for reply in replies {
-            reply.await.map_err(|_| channel_closed())??;
-        }
-        Ok(())
+        let state = self.active.lock().expect("worker control");
+        check_command_dispatch(&state, &run, &admission)?;
+        let permits = self
+            .inputs
+            .try_reserve_many(submissions.len())
+            .map_err(|_| queue_full())?;
+        Ok(permits
+            .zip(submissions)
+            .map(|(permit, message)| {
+                let (reply, response) = oneshot::channel();
+                permit.send(AgentInput::EnqueueExtensionInput {
+                    admission: admission.clone(),
+                    message,
+                    reply,
+                });
+                response
+            })
+            .collect())
     }
 
     async fn prepare(
@@ -688,6 +730,18 @@ fn mode_command(kind: InputKind) -> &'static str {
     }
 }
 
+async fn wait_for_journal(replies: Vec<JournalReply>) -> Result<()> {
+    let mut result = Ok(());
+    for reply in replies {
+        let written = reply
+            .await
+            .map_err(|_| channel_closed())
+            .and_then(|result| result);
+        result = result.and(written);
+    }
+    result
+}
+
 fn check_command_dispatch(
     state: &ControlState,
     run: &ActiveModelRun,
@@ -729,26 +783,67 @@ mod tests {
         }
 
         fn command_names(&self) -> Vec<&str> {
-            vec!["probe"]
+            vec!["probe", "probe-input"]
+        }
+
+        fn command_accepts_active_input(&self, name: &str) -> bool {
+            name == "probe-input"
         }
 
         fn command_effects(
             &self,
-            _: &str,
+            name: &str,
             arguments: &str,
             _: Option<&pi_rs::ExtensionState>,
         ) -> pi_rs::ExtensionResult<pi_rs::ExtensionCommandEffects> {
             assert_eq!(arguments, "current");
-            Ok(pi_rs::ExtensionCommandEffects {
-                state: None,
-                actions: vec![pi_rs::ExtensionCommandAction::Entry {
+            let action = if name == "probe-input" {
+                pi_rs::ExtensionCommandAction::SendUserMessage {
+                    message: pi_rs::ExtensionUserMessage {
+                        content: pi_rs::ContextContent::Text(arguments.into()),
+                        deliver_as: Some(pi_rs::UserMessageDelivery::Steer),
+                    },
+                }
+            } else {
+                pi_rs::ExtensionCommandAction::Entry {
                     entry: pi_rs::CustomEntry {
                         custom_type: "probe".into(),
                         data: None,
                     },
-                }],
+                }
+            };
+            Ok(pi_rs::ExtensionCommandEffects {
+                state: None,
+                actions: vec![action],
             })
         }
+    }
+
+    fn probe_processor(
+        session: &Session,
+        control: ControlState,
+    ) -> (Arc<Processor>, mpsc::Receiver<AgentInput>) {
+        let mut registry = Registry::default();
+        registry.register(Arc::new(ProbeCommand)).unwrap();
+        let (inputs, receive) = mpsc::channel(1);
+        let processor = Arc::new(Processor {
+            commands: mpsc::channel(1).0,
+            inputs,
+            active: Arc::new(Mutex::new(control)),
+            snapshot: Arc::new(Mutex::new(SessionSnapshot::new(
+                session.records().to_vec(),
+                false,
+            ))),
+            resources: Arc::default(),
+            resources_ready: tokio::sync::watch::channel(true).1,
+            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            rpc_commands: Arc::default(),
+            registry,
+            lifecycle_timeout: Duration::from_secs(5),
+            rpc_selection_hooks: None,
+            trace: false,
+        });
+        (processor, receive)
     }
 
     #[tokio::test]
@@ -776,25 +871,7 @@ mod tests {
         assert_eq!(preflight.generation, current.generation);
         assert_eq!(phase.snapshot(), (operation, 1));
 
-        let mut registry = Registry::default();
-        registry.register(Arc::new(ProbeCommand)).unwrap();
-        let (inputs, mut receive) = mpsc::channel(1);
-        let processor = Arc::new(Processor {
-            commands: mpsc::channel(1).0,
-            inputs,
-            active: Arc::new(Mutex::new(control)),
-            snapshot: Arc::new(Mutex::new(SessionSnapshot::new(
-                session.records().to_vec(),
-                false,
-            ))),
-            resources: Arc::default(),
-            resources_ready: tokio::sync::watch::channel(true).1,
-            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            registry,
-            lifecycle_timeout: Duration::from_secs(5),
-            rpc_selection_hooks: None,
-            trace: false,
-        });
+        let (processor, mut receive) = probe_processor(&session, control);
         let runtime = tokio::runtime::Handle::current();
         assert!(
             processor
@@ -860,8 +937,96 @@ mod tests {
             ));
         }
         assert_eq!(
-            response.await.unwrap().unwrap(),
+            response.await.unwrap().unwrap().unwrap(),
             json!({"disposition":"handled"})
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_shutdown_drains_commands_already_received_by_the_journal_owner() {
+        for (prompt, active_input, write_succeeds) in [
+            ("/probe current", false, true),
+            ("/probe-input current", true, true),
+            ("/probe current", false, false),
+        ] {
+            let session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+            let phase = RpcPhase::create().unwrap();
+            let cancel = CancellationToken::new();
+            let mut control = ControlState {
+                rpc_operation: Some(phase.begin()),
+                ..Default::default()
+            };
+            control.begin_model_run(
+                Some(&phase),
+                Uuid::new_v4(),
+                session.active_extension_command_scope(cancel.clone()),
+            );
+            let run = control
+                .rpc_model_run(phase.model_run().generation)
+                .unwrap()
+                .clone();
+            let admission = run.scope.admit(run.id).unwrap();
+            let (processor, mut receive) = probe_processor(&session, control);
+            let (command, arguments) = processor.registry.resolve_extension_command(prompt).unwrap();
+            let arguments = arguments.to_owned();
+            let (respond, mut response) = oneshot::channel();
+            let commands = processor.rpc_commands.clone();
+            commands
+                .spawn(&tokio::runtime::Handle::current(), async move {
+                    let result = processor
+                        .rpc_command_response(run, admission, command, arguments, active_input)
+                        .await;
+                    let _ = respond.send(result);
+                })
+                .unwrap();
+            let input = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = match input {
+                AgentInput::ApplyExtensionCommand { reply, .. } if !active_input => reply,
+                AgentInput::EnqueueExtensionInput { reply, .. } if active_input => reply,
+                _ => panic!("unexpected journal input for {prompt}"),
+            };
+
+            // The owner has taken the input but its write is still in progress
+            // when the parent ends the shutdown grace period.
+            commands.stop_callbacks();
+            cancel.cancel();
+            drop(receive);
+            let drain = commands.drain();
+            tokio::pin!(drain);
+            tokio::select! {
+                biased;
+                _ = &mut drain => panic!("worker drained before the journal replied for {prompt}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+
+            let written = if write_succeeds {
+                Ok(())
+            } else {
+                Err(Error::Session("probe journal write failed".into()))
+            };
+            assert!(
+                reply.send(written).is_ok(),
+                "{prompt} lost its journal receiver"
+            );
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("shutdown did not finish after the journal replied");
+            let result = response.try_recv().unwrap().unwrap();
+            if write_succeeds {
+                assert_eq!(result.unwrap(), json!({"disposition":"handled"}), "{prompt}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Session(message)) if message == "probe journal write failed"),
+                    "{prompt} did not return the journal error"
+                );
+            }
+        }
     }
 }

@@ -305,6 +305,8 @@ impl ToolRenderOptions {
 }
 
 struct ReaderControls {
+    rpc_commands: Arc<queue::RpcCommands>,
+    stop_notify: Arc<tokio::sync::Notify>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     render_transcript: bool,
     auto_compaction: pi_rs::AutoCompactionControl,
@@ -1187,6 +1189,7 @@ async fn run_worker(
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
     let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let rpc_commands = Arc::new(queue::RpcCommands::default());
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
@@ -1210,6 +1213,8 @@ async fn run_worker(
         stopping.clone(),
         ui.clone(),
         ReaderControls {
+            rpc_commands: rpc_commands.clone(),
+            stop_notify: stop_notify.clone(),
             snapshot: snapshot.clone(),
             render_transcript: args.terminal_managed_worker,
             auto_compaction: runtime.auto_compaction.clone(),
@@ -1239,9 +1244,11 @@ async fn run_worker(
     let signal_active = active.clone();
     let signal_stopping = stopping.clone();
     let signal_notify = stop_notify.clone();
+    let signal_rpc_commands = rpc_commands.clone();
     let signal_selection_interrupt = selection_interrupt.clone();
     if !args.terminal_managed_worker {
         super::install_ctrl_c(move || {
+            signal_rpc_commands.stop_callbacks();
             signal_stopping.store(true, Ordering::SeqCst);
             signal_selection_interrupt.cancel();
             signal_notify.notify_one();
@@ -1705,7 +1712,7 @@ async fn run_worker(
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
-            if std::mem::take(&mut state.pending_cancel) {
+            if std::mem::take(&mut state.pending_cancel) || stopping.load(Ordering::SeqCst) {
                 cancel.cancel();
             }
             (
@@ -2423,6 +2430,10 @@ async fn run_worker(
             );
         }
     }
+    // The session owner has finished any input it took from the queue.
+    // Release unread inputs so their response receivers can also finish.
+    drop(queued);
+    rpc_commands.drain().await;
     while let Ok(request) = requests.try_recv() {
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
@@ -2848,6 +2859,8 @@ fn read_requests(
     controls: ReaderControls,
 ) {
     let ReaderControls {
+        rpc_commands,
+        stop_notify,
         auto_compaction,
         retry,
         command_catalog,
@@ -2881,6 +2894,7 @@ fn read_requests(
         resources,
         resources_ready: resources_ready.clone(),
         command_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+        rpc_commands,
         registry,
         lifecycle_timeout,
         rpc_selection_hooks,
@@ -2913,7 +2927,6 @@ fn read_requests(
     };
     std::thread::spawn(move || {
         let mut autocomplete: Option<AutocompleteTask> = None;
-        let mut rpc_commands: Vec<tokio::task::AbortHandle> = Vec::new();
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -2935,16 +2948,14 @@ fn read_requests(
                     kind,
                     id,
                 } => {
-                    rpc_commands.retain(|task| !task.is_finished());
-                    match processor.start_command(&runtime, run, &content, kind, id.clone()) {
-                        Ok(task) => rpc_commands.push(task),
-                        Err(error) => {
-                            let mut request = json!({"type":"prompt"});
-                            if let Some(id) = id {
-                                request["id"] = id;
-                            }
-                            output(super::rpc::response_value(&request, Err(error)));
+                    if let Err(error) =
+                        processor.start_command(&runtime, run, &content, kind, id.clone())
+                    {
+                        let mut request = json!({"type":"prompt"});
+                        if let Some(id) = id {
+                            request["id"] = id;
                         }
+                        output(super::rpc::response_value(&request, Err(error)));
                     }
                 }
                 Request::RenderChrome {
@@ -3460,17 +3471,13 @@ fn read_requests(
             }
         }
         drop(autocomplete);
-        // The RPC parent has already waited for accepted inputs. Drop each
-        // remaining command's cancellation guard while the runtime can still
-        // stop its blocking callback, including commands from settled runs.
-        for task in rpc_commands {
-            task.abort();
-        }
+        processor.rpc_commands.stop_callbacks();
         selection_task.abort();
         if let Some(queue) = queue {
             queue.abort();
         }
         stopping.store(true, Ordering::SeqCst);
+        stop_notify.notify_one();
         cancel_active(&active);
     });
 }
