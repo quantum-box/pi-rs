@@ -1891,6 +1891,15 @@ fn edit_success(display_path: &str, original: &str, output: &str, count: usize) 
     }
 }
 
+fn validate_text_file(metadata: std::fs::Metadata, unrestricted: bool) -> Result<()> {
+    if !metadata.is_file() || (!unrestricted && metadata.len() > MAX_FILE_BYTES) {
+        return Err(Error::Config(
+            "expected a regular text file up to 4 MiB".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Compute the local edit's display diff using a read-only file handle.
 /// Incomplete arguments have no preview.
 pub fn preview_local_edit(
@@ -1911,9 +1920,7 @@ pub fn preview_local_edit(
             let mapped = Error::Io(error);
             mapped
         };
-        if !path.metadata().map_err(access_error)?.is_file() {
-            return Err(Error::Config("expected a regular text file".into()));
-        }
+        validate_text_file(path.metadata().map_err(access_error)?, true)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -1922,9 +1929,7 @@ pub fn preview_local_edit(
             options.custom_flags(libc::O_NONBLOCK);
         }
         let mut file = options.open(path).map_err(access_error)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Config("expected a regular text file".into()));
-        }
+        validate_text_file(file.metadata()?, true)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let original =
@@ -3205,12 +3210,7 @@ impl CodingTool {
     }
 
     fn text(&self, path: &Path) -> Result<String> {
-        let metadata = path.metadata()?;
-        if !metadata.is_file() || (!self.unrestricted && metadata.len() > MAX_FILE_BYTES) {
-            return Err(Error::Config(
-                "expected a regular text file up to 4 MiB".into(),
-            ));
-        }
+        validate_text_file(path.metadata()?, self.unrestricted)?;
         Ok(std::fs::read_to_string(path)?)
     }
 

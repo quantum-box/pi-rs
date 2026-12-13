@@ -11837,11 +11837,13 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
+        batched_edit_previews_in_short_fullscreen_are_acknowledged,
         regular_edit_preview_reaches_scrollback_under_settings,
         edits_finish_under_the_fullscreen_model_picker,
         edit_preview_heading_follows_the_authorized_path,
         edit_preview_custom_renderers_use_authorized_arguments,
         edit_preview_error_is_shown_once_with_a_result_only_renderer,
+        directory_edit_preview_error_is_shown_once_in_regular_terminal,
         edit_preview_keeps_a_shell_only_override_in_both_modes,
         edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
         edit_preview_stays_out_of_public_json_and_rpc,
@@ -12186,6 +12188,14 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
 }
 
 fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
+    assert_batched_edit_previews_in_short_terminal("regular");
+}
+
+fn batched_edit_previews_in_short_fullscreen_are_acknowledged() {
+    assert_batched_edit_previews_in_short_terminal("fullscreen");
+}
+
+fn assert_batched_edit_previews_in_short_terminal(mode: &str) {
     use serde_json::json;
     use std::cell::Cell;
 
@@ -12212,9 +12222,10 @@ fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
     let (endpoint, server) = edit_preview_model(edits, 1);
     let mut command = edit_preview_command(root.path(), &endpoint);
     command
-        .args(["--tui-mode", "regular", "--no-session", "--extension"])
+        .args(["--tui-mode", mode, "--no-session", "--extension"])
         .arg(extension);
-    // The first diff goes to scrollback while the pending call panels fill the viewport.
+    // Pending call panels fill the viewport. The earlier previews need scrollback
+    // in regular mode or a viewport adjustment in fullscreen.
     let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
     output_until(&mut master, |text| text.contains("Ctrl+O"));
     master.write_all(b"edit all eight lines\r").unwrap();
@@ -12565,6 +12576,43 @@ fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
         assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
         server.join().unwrap();
     }
+}
+
+fn directory_edit_preview_error_is_shown_once_in_regular_terminal() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("directory");
+    std::fs::create_dir(&target).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"directory","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "regular", "--no-session"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the directory\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(
+                plain.contains("expected a regular text file up to 4 MiB"),
+                "{plain}"
+            );
+            assert_eq!(
+                plain.matches("expected a regular text file").count(),
+                1,
+                "{plain}"
+            );
+            true
+        })
+    });
+    assert!(target.is_dir());
+    server.join().unwrap();
 }
 
 fn edit_preview_keeps_a_shell_only_override_in_both_modes() {

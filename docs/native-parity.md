@@ -3774,19 +3774,23 @@ The full bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
 A standalone edit waits for the frontend to flush preview rows to the visible
 transcript or to regular terminal scrollback. Regular mode flushes a fresh
-preview even if its rows match rows already in scrollback. If a picker or
-dialog covers the panel, the frontend releases the wait after drawing the modal. Fresh
-scrollback rows can still show the preview in regular mode. If the frontend
-does not respond within two seconds, the worker reports the preview as omitted
-and proceeds. Cancellation during the wait prevents dispatch.
+preview even if its rows match rows already in scrollback. During normal
+fullscreen transcript display, the frame shifts to an awaiting preview if
+later planned calls would otherwise push it out of view. The user's scroll
+position is preserved. If a picker or dialog covers the panel, the frontend
+releases the wait after drawing the modal. Fresh scrollback rows can still show
+the preview in regular mode. If the frontend does not respond within two seconds,
+the worker reports the preview as omitted and proceeds. Cancellation during the
+wait prevents dispatch.
 Nested edits use their execution result for the diff, so preview computation and
 drawing do not consume the parent script's deadline. Upstream Pi shows nested
 calls in their parent's row. Successful edits supply the definitive diff.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
-or a result-only renderer. A rendered final result replaces the preview
-diagnostic. The standard rows keep the diagnostic with a shell-only
-override. Inactive or replaced tools, tools excluded from the current turn
+or a result-only renderer. Editing a directory uses the same diagnostic
+before and after dispatch, so the standard rows show it once. A rendered final
+result replaces the preview diagnostic. The standard rows keep the diagnostic
+with a shell-only override. Inactive or replaced tools, tools excluded from the current turn
 (including read-only plan mode), RPC, JSON and print modes, and resumed history
 do not compute live previews. Preview computation runs in a separate child process with a five-second
 deadline, independent of the pre-tool hook timeout. Cancellation or timeout
@@ -3803,9 +3807,10 @@ and when a custom tool renderer is active. Unlike upstream, a slow
 preview may therefore be omitted. There is no additional file-size limit.
 Validation errors rejected before authorization appear as execution diagnostics.
 
-PTY checks cover all eight previews of a batch in a short regular terminal
-and a preview reaching scrollback under the settings picker. They also cover
-fast sequential edits in regular and restored fullscreen sessions and edits
+PTY checks cover all eight previews of a batch in short regular and fullscreen
+terminals, a preview reaching scrollback under the settings picker, and a single
+diagnostic for a directory edit in regular mode. They also cover fast
+sequential edits in regular and restored fullscreen sessions and edits
 redirected by an authorization hook with both standard and custom headings.
 These fixtures suppress the final diff so the displayed diff comes from the
 preview. In both terminal modes, the result-only renderer fixture observes the

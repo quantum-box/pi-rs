@@ -5428,6 +5428,29 @@ render_call_id: None,
         ready
     }
 
+    fn fullscreen_edit_preview_top(lines: &[Line], top: usize, height: usize) -> usize {
+        let Some(first) = lines
+            .iter()
+            .position(|line| line.edit_preview_frame.is_some())
+        else {
+            return top;
+        };
+        let operation = lines[first].edit_preview_frame;
+        let preview_rows = lines[first..]
+            .iter()
+            .take(height)
+            .take_while(|line| line.edit_preview_frame == operation)
+            .count();
+        if preview_rows == 0 || (first >= top && first + preview_rows <= top + height) {
+            return top;
+        }
+        // Planned calls can fill the viewport below the edit being previewed.
+        // Reserve room for its heading where possible and keep the user's scroll position.
+        first
+            .saturating_sub((height - preview_rows).min(2))
+            .min(lines.len().saturating_sub(height))
+    }
+
     fn draw(
         &mut self,
         args: &Cli,
@@ -5619,7 +5642,12 @@ render_call_id: None,
             {
                 self.viewport.reveal(rows);
             }
-            self.viewport.top()
+            let top = self.viewport.top();
+            if searching {
+                top
+            } else {
+                Self::fullscreen_edit_preview_top(&lines, top, body_height)
+            }
         };
         let end = (start + body_height).min(lines.len());
         self.panel_rows.clear();
@@ -5697,7 +5725,7 @@ render_call_id: None,
             && (scrollbar_mode == "always"
                 || (scrollbar_mode == "auto"
                     && (self.scrollbar_activity.is_some() || self.scrollbar_dragging)))
-            && let Some(thumb) = self.viewport.scrollbar()
+            && let Some(thumb) = self.viewport.scrollbar_at(start)
         {
             for row in 0..body_height {
                 let (glyph, role) = if thumb.contains(&row) {
