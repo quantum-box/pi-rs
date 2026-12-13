@@ -561,8 +561,10 @@ the resolved definition, so later catalog changes do not redirect the call.
 Native Code Mode saves the authorized namespace catalog in its startup
 snapshot. A script can call a declared member by its flat name or through
 its namespace object. Member lookup also handles tool names such as `name`
-and `call` that are properties of JavaScript functions. An undeclared member
-of a connecting namespace is
+and `call` that are properties of JavaScript functions. A declared tool
+that is also a namespace prefix remains callable and exposes its registered
+and pending members. Existing rounds without namespaces retain their VM
+identity and use the original call queue. An undeclared member of a connecting namespace is
 resolved through that namespace's catalog when it publishes. The journal
 keeps the first lookup deadline even across another registry update or a
 process restart. Once a call is admitted, its execution deadline is committed
