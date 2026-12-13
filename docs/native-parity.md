@@ -3328,8 +3328,16 @@ has no separate default timeout, while the caller's configured tool deadline
 continues to apply. A shell that exits while descendants hold its output pipes
 returns after both pipes close or 100 ms without further output. Output from
 an active descendant resets that idle period. Unlike Pi, pi-rs also caps the
-post-exit drain at two seconds to bound continuously writing descendants. Unit and CLI fixtures cover line/byte
-limits, file recovery, Unicode boundaries, timeout output and inherited pipes.
+post-exit drain at two seconds to bound continuously writing descendants.
+Paused-clock tests exercise that cap with ready readers and with output
+backpressure. Gated real-process fixtures check both shell paths across
+three idle windows, including stdout and stderr after exit, explicit
+timeout and process-group cleanup. A separate paused-clock fixture verifies
+the cancellation and timeout results after reaping the shell while a writer
+in another process group keeps supplying stdout and stderr. The test
+synchronizes each write and reaps the detached writer during cleanup.
+Unit and CLI fixtures also cover line and byte limits, file recovery and
+Unicode boundaries.
 
 If a local model shell exits before its timeout while background processes
 hold the output pipes open, the diagnostic includes the shell's exit code
@@ -8713,8 +8721,15 @@ Native extensions can cancel new sessions, resumes, and forks through
 are configured, the terminal and RPC start a worker for the first
 transition even before a model request. A veto keeps the active journal and skips creating
 the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the same fork
-hook through `AgentSession::fork_with_hooks`.
+position immediately before it. The owned SDK exposes the fork hook through
+`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+`new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
+`Error::Cancelled` before destination journal I/O. After an accepted switch,
+`session_shutdown` on the source precedes `session_start` on the destination.
+SDK hosts supply the destination builder, including the model and extensions,
+and select the native journal path or in-memory storage for a new session.
+They rebind controls and subscriptions to the new session. The browser
+JavaScript API retains its separate, host-managed storage and session handles.
 
 ### Tool-call argument mutation checkpoint
 
