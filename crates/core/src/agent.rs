@@ -751,14 +751,20 @@ impl<'agent> Agent<'agent> {
         })
     }
 
-    pub(crate) async fn settle_recovery_before_hooks(
-        &self,
+    pub(crate) fn settle_recovery_before_hooks<'a>(
+        &'a self,
         session: &Session,
         run_id: Uuid,
-    ) -> Result<()> {
-        let _activity = session.compaction_status.begin();
-        self.settle_recorded_recovery(session, durable_recovery_usage(session, run_id))
-            .await
+    ) -> impl std::future::Future<Output = Result<()>> + Send + use<'a, 'agent> {
+        // Resolve the clients before awaiting so a non-Sync store can still
+        // be used by a Send SDK task.
+        let status = session.compaction_status.clone();
+        let settlement =
+            self.settle_recorded_recovery(session, durable_recovery_usage(session, run_id));
+        async move {
+            let _activity = status.begin();
+            settlement.await
+        }
     }
 
     async fn prepare_handoff_compaction_recovery<T: Into<AgentInput> + Send>(
