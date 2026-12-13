@@ -2955,9 +2955,12 @@ fn forward_event(
             *busy = false;
             let aborted = event["aborted"] == true;
             let mut started = event["started"] != false;
-            if !started && aborted && stream.has_committed_rpc_initial_input() {
-                // The cancelled start hook prevented the worker's start signal,
-                // but its run already committed the prepared initial message.
+            if !started
+                && aborted
+                && stream.has_committed_rpc_initial_input(event["_rpc_precommitted_input"].as_str())
+            {
+                // Cancellation interrupted startup after the initial message
+                // was admitted. Publish its buffered notifications before settling.
                 emit_rpc_agent_start(stream, args)?;
                 started = true;
             }

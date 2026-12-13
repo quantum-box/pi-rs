@@ -6744,9 +6744,11 @@ Workbench passes the original images to `before_agent_start` and saves the
 hook results before preparing images using the selected model's resize profile.
 The saved hook results and prepared input are reused on resume. A later switch
 during `agent_start` can change the model used for the first request while the
-request and transcript keep the prepared images. Cancelling during `agent_start`
-still records the prepared input in the transcript. RPC emits `agent_start`
-and `turn_start` before that input's message notifications, then sends
+request and transcript keep the prepared images. Cancelling during
+`before_agent_start` records the admitted original input. Cancelling during
+`agent_start` records the prepared input or retains the direct RPC attachment
+already in the transcript. For these cancelled image prompts, RPC emits
+`agent_start` and `turn_start` before the user message notifications, then sends
 `agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
 each image that fails preparation and appends the reason to the user text.
 The terminal draws committed user text and images using the same content for

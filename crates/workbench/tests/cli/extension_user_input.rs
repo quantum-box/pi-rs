@@ -163,13 +163,14 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 }
 
 #[tokio::test]
-async fn rpc_extension_image_input_notifies_once_when_started_or_cancelled() {
+async fn rpc_image_input_notifies_once_when_started_or_cancelled() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
     let root = tempfile::tempdir().unwrap();
     let journal = root.path().join("session.jsonl");
     let extension = root.path().join("images.py");
-    let gate = root.path().join("agent-start");
+    let gate = root.path().join("start-hook");
     let waiting = gate.with_extension("waiting");
     std::fs::write(
         &extension,
@@ -180,21 +181,25 @@ kind = request['type']
 result = None
 if kind == 'describe':
     result = {'id':'image-input','dependencies':[],'tools':[],
-              'commands':['ask'],'command_effects':True,'lifecycle_hook':True}
+              'commands':['ask'],'command_effects':True,
+              'lifecycle_hook':True,'before_agent_start_hook':True}
 elif kind == 'command_effects':
     label = request['arguments']
     png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC'
     data = 'iVBORw0KGgo=' if label.endswith('omit') else png
     content = [{'type':'text','text':label}, {'type':'image','mimeType':'image/png','data':data}]
     result = {'actions':[{'type':'send_user_message','message':{'content':content}}]}
-elif kind == 'lifecycle' and request['event']['type'] == 'agent_start':
+elif kind == 'before_agent_start' or (kind == 'lifecycle' and request['event']['type'] == 'agent_start'):
+    phase = 'before_agent_start' if kind == 'before_agent_start' else 'agent_start'
+    if phase == 'before_agent_start':
+        result = {}
     gate = pathlib.Path(os.environ['PI_TEST_EXTENSION_IMAGE_GATE'])
-    if gate.exists():
+    if gate.exists() and gate.read_text() == phase:
         gate.with_suffix('.waiting').touch()
         deadline = time.monotonic() + 30
         while gate.exists():
             if time.monotonic() >= deadline:
-                raise TimeoutError('agent_start fixture was not cancelled')
+                raise TimeoutError(f'{phase} fixture was not cancelled')
             time.sleep(0.01)
 elif kind in ('before_request','context'):
     result = request['request']
@@ -280,16 +285,32 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     let mut input = child.stdin.take().unwrap();
     let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
 
-    for (label, aborted, omitted) in [
-        ("cancel-keep", true, false),
-        ("normal-keep", false, false),
-        ("cancel-omit", true, true),
-        ("normal-omit", false, true),
+    let mut expected_history = Vec::new();
+    for (label, abort_at, direct, omitted) in [
+        (
+            "cancel-before-start",
+            Some("before_agent_start"),
+            false,
+            false,
+        ),
+        ("cancel-direct", Some("agent_start"), true, false),
+        ("cancel-keep", Some("agent_start"), false, false),
+        ("normal-keep", None, false, false),
+        ("cancel-omit", Some("agent_start"), false, true),
+        ("normal-omit", None, false, true),
     ] {
-        if aborted {
-            std::fs::write(&gate, "").unwrap();
+        let aborted = abort_at.is_some();
+        if let Some(phase) = abort_at {
+            std::fs::write(&gate, phase).unwrap();
         }
-        let prompt = json!({"type":"prompt","id":label,"message":format!("/ask {label}")});
+        let prompt = if direct {
+            json!({
+                "type":"prompt","id":label,"message":label,
+                "images":[{"type":"image","data":PNG,"mimeType":"image/png"}]
+            })
+        } else {
+            json!({"type":"prompt","id":label,"message":format!("/ask {label}")})
+        };
         let mut events = Vec::new();
         tokio::time::timeout(Duration::from_secs(25), async {
             input
@@ -382,6 +403,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             .filter(|record| matches!(record["type"].as_str(), Some("user" | "user_with_images")))
             .collect();
         assert_eq!(inputs.len(), 1, "{label}: {events:?}");
+        expected_history.push((*inputs[0]).clone());
         let content = &message["content"];
         assert_eq!(content[0]["text"], inputs[0]["content"]);
         if omitted {
@@ -400,6 +422,9 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             assert_eq!(content[1]["type"], "image");
             assert_eq!(content[1]["mimeType"], "image/png");
             assert_eq!(content[1]["data"], inputs[0]["images"][0]["data"]);
+            if direct || abort_at == Some("before_agent_start") {
+                assert_eq!(content[1]["data"], PNG);
+            }
         }
         assert_eq!(
             records
@@ -422,4 +447,18 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     );
     group.disarm();
     server.join().unwrap();
+
+    let snapshot = Session::snapshot(&journal).unwrap();
+    let history: Vec<_> = snapshot
+        .records()
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.event,
+                pi_rs::Event::User { .. } | pi_rs::Event::UserWithImages { .. }
+            )
+        })
+        .map(|record| serde_json::to_value(&record.event).unwrap())
+        .collect();
+    assert_eq!(history, expected_history);
 }
