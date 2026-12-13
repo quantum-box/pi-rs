@@ -2267,7 +2267,9 @@ overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
 Matching rows are retained when the turn completes. The bounded Markdown
 fallback preserves blank runs around recognized reference definitions between
-top-level paragraphs, including repeated labels and unused definitions.
+top-level paragraphs, including repeated labels and unused definitions. When
+comment-only blocks share the gap, the fallback preserves the same spacing
+as the normal renderer.
 Crossing the render deadline alone does not shrink that part of the transcript.
 A complete image can move to scrollback with following live text. A partially
 visible image uses the active crop until all of its reserved rows leave the

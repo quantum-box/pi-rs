@@ -25,6 +25,7 @@ use crate::backend::TranscriptMarkdownKind;
 use super::{
     cell_width::{grapheme_width, text_width},
     color::ColorMode,
+    markdown_spaces::strip_html_comments,
     theme::Theme,
 };
 
@@ -2820,24 +2821,6 @@ fn append_math_section(output: &mut Vec<Line>, mut next: Vec<Line>) {
     output.append(&mut next);
 }
 
-fn strip_html_comments(html: &str) -> std::borrow::Cow<'_, str> {
-    let Some(first) = html.find("<!--") else {
-        return html.into();
-    };
-    let mut result = html[..first].to_owned();
-    let mut rest = &html[first + 4..];
-    while let Some(end) = rest.find("-->") {
-        rest = &rest[end + 3..];
-        let Some(start) = rest.find("<!--") else {
-            result.push_str(rest);
-            break;
-        };
-        result.push_str(&rest[..start]);
-        rest = &rest[start + 4..];
-    }
-    result.into()
-}
-
 // Replace only complete inline events within list math ranges. Containers stay
 // intact so the usual list marker and continuation indentation are retained.
 fn insert_list_math(
@@ -4414,6 +4397,55 @@ mod tests {
             assert_eq!(
                 settled.iter().map(|line| &line.spans).collect::<Vec<_>>(),
                 live.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_reference_and_comment_spacing_survives_expired_frame_budget() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                "[before][r]\n\n[r]: https://example.invalid/\n\n<!-- note -->\n\nafter",
+                2,
+            ),
+            (
+                "[before][r]\n\n<!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+                2,
+            ),
+            (
+                concat!(
+                    "[before][r]\n\n[r]: https://example.invalid/\n\n",
+                    "  <!-- first\n\ncomment -->\n\n<!-- second -->\n\n",
+                    "[R]: https://ignored.invalid/\n\nafter",
+                ),
+                3,
+            ),
+        ];
+        for (source, blanks) in cases {
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, options);
+            let normal = render();
+            let expired = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+            assert_eq!(normal.len(), blanks + 3, "{source:?}");
+            assert_eq!(
+                normal[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/"),
+                "{source:?}"
+            );
+            assert!(normal[1..=blanks].iter().all(|line| line.spans.is_empty()));
+            assert_eq!(normal[blanks + 1].spans[0].text, "after", "{source:?}");
+            assert_eq!(
+                expired.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                normal.iter().map(|line| &line.spans).collect::<Vec<_>>(),
                 "{source:?}"
             );
         }

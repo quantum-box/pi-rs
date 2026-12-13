@@ -1,6 +1,4 @@
-//! Work-in-progress source-gap classification for Markdown block spacing.
-//! The caller must provide normalized LF source and already identified
-//! reference-definition ranges; no rendered output is changed by this module.
+//! Source-gap classification for Markdown block spacing on normalized LF source.
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -95,13 +93,16 @@ pub(super) fn reference_gap_blank_rows(
     definitions: &[Range<usize>],
 ) -> Option<usize> {
     let source_gap = source.get(gap.clone())?;
-    if !source_gap.trim_start_matches([' ', '\t', '\n']).starts_with('[') {
+    let start = source_gap.trim_start_matches([' ', '\t', '\n']);
+    if !start.starts_with('[') && !(start.starts_with("<!--") && start.contains('[')) {
         return None;
     }
     let first = definitions.partition_point(|definition| definition.start < gap.start);
-    let mut definitions = definitions[first..]
+    let definitions = definitions[first..]
         .iter()
-        .take_while(|definition| definition.end <= gap.end)
+        .take_while(|definition| definition.end <= gap.end);
+    let mut ranges = definitions
+        .clone()
         .map(|definition| {
             reference_definition_range(
                 source_gap,
@@ -109,8 +110,8 @@ pub(super) fn reference_gap_blank_rows(
             )
         })
         .peekable();
-    if definitions.peek().is_some()
-        && let Some(tokens) = classify_gap(source_gap, definitions, true)
+    if ranges.peek().is_some()
+        && let Some(tokens) = classify_gap(source_gap, ranges, true)
     {
         let spaces = tokens
             .iter()
@@ -122,25 +123,94 @@ pub(super) fn reference_gap_blank_rows(
         return Some(spaces + usize::from(margin));
     }
 
-    // The reference map holds only the first occurrence of each label. Parse
-    // just this gap once to verify that the omitted text is all definitions.
-    // Paragraph gaps are disjoint. Duplicates separate blank runs even though
-    // they emit no token.
-    let mut parser = Parser::new_ext(source_gap, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS);
-    if parser.reference_definitions().iter().next().is_none() || parser.next().is_some() {
-        return None;
+    // Parse the disjoint paragraph gap once. With all other blocks ruled out,
+    // any source outside comments and blank lines belongs to definitions.
+    let parser = Parser::new_ext(source_gap, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS);
+    parser.reference_definitions().iter().next()?;
+    let mut comments = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(Tag::HtmlBlock)
+                if source_gap[range.clone()].starts_with("<!--")
+                    && strip_html_comments(&source_gap[range.clone()]).trim().is_empty() =>
+            {
+                comments.push(include_line_indent(source_gap, range.start)..range.end);
+            }
+            Event::Html(_) | Event::End(TagEnd::HtmlBlock) => {}
+            _ => return None,
+        }
     }
-    let mut blank = false;
-    let rows = source_gap
-        .split_inclusive('\n')
-        .filter(|line| {
+    let definitions = definitions.map(|definition| definition.start - gap.start);
+    Some(verified_gap_blank_rows(source_gap, comments, definitions))
+}
+
+fn verified_gap_blank_rows(
+    source: &str,
+    comments: Vec<Range<usize>>,
+    definitions: impl Iterator<Item = usize>,
+) -> usize {
+    use BlockTokenKind::{Block, Definition, Space};
+    const COMMENT: BlockTokenKind = Block(BlockFlavor::Html);
+    let mut definitions = definitions.peekable();
+    let mut tokens = Vec::new();
+    let mut cursor = 0;
+    for comment in comments
+        .into_iter()
+        .chain(std::iter::once(source.len()..source.len()))
+    {
+        let mut blank = false;
+        for line in source[cursor..comment.start].split_inclusive('\n') {
             let space = line.ends_with('\n') && line.trim_matches([' ', '\t', '\n']).is_empty();
-            let starts_run = space && !blank;
+            if space && !blank {
+                tokens.push(Space);
+            }
             blank = space;
-            starts_run
-        })
-        .count();
-    Some(rows.max(1))
+            cursor += line.len();
+            // Duplicate definitions separate blank runs without emitting a token.
+            while definitions.next_if(|&start| start < cursor).is_some() {
+                tokens.push(Definition);
+            }
+        }
+        if !comment.is_empty() {
+            tokens.push(COMMENT);
+        }
+        cursor = comment.end;
+    }
+
+    // Match the block renderer's reverse removal order. A comment flanked by
+    // spaces consumes the following space, including beside another comment.
+    let mut tokens = tokens.into_iter().rev().peekable();
+    let mut remaining = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token == COMMENT {
+            if tokens.peek() == Some(&Space) && remaining.last() == Some(&Space) {
+                remaining.pop();
+            }
+        } else {
+            remaining.push(token);
+        }
+    }
+    // The preceding paragraph supplies its own margin when no space follows it.
+    remaining.iter().filter(|&&token| token == Space).count()
+        + usize::from(remaining.last() != Some(&Space))
+}
+
+pub(super) fn strip_html_comments(html: &str) -> Cow<'_, str> {
+    let Some(first) = html.find("<!--") else {
+        return html.into();
+    };
+    let mut result = html[..first].to_owned();
+    let mut rest = &html[first + 4..];
+    while let Some(end) = rest.find("-->") {
+        rest = &rest[end + 3..];
+        let Some(start) = rest.find("<!--") else {
+            result.push_str(rest);
+            break;
+        };
+        result.push_str(&rest[..start]);
+        rest = &rest[start + 4..];
+    }
+    result.into()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
