@@ -1718,7 +1718,10 @@ async fn run_worker(
             &request,
             Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
         );
-        let operation = async {
+        // The worker operation carries the complete command state. Pin it
+        // before either task-local scope so wrapping and polling it cannot
+        // copy that state through several Windows debug stack frames.
+        let operation = Box::pin(async {
             if !rpc_agent
                 && matches!(
                     &request,
@@ -2213,7 +2216,7 @@ async fn run_worker(
                 _ => return Err(Error::Config("invalid worker operation".into())),
             }
             Ok::<(), Error>(())
-        };
+        });
         let image_control = active.clone();
         let image_cancel = cancel.clone();
         let operation = pi_rs::with_queue_image_preparer(
