@@ -1628,8 +1628,8 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // No list-change subscription: the client refreshes before provider
-    // requests and again before dispatching a returned tool call.
+    // Direct exposure makes the first prompt wait for initial discovery.
+    // Without list-change subscriptions, each later boundary refreshes the catalog.
     for (gate, pipelined_shutdown) in [(2, false), (3, false), (4, false), (4, true)] {
         let dir = tempfile::tempdir().unwrap();
         let mcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1638,7 +1638,8 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         std::fs::write(
             dir.path().join("mcp.json"),
             json!({"mcpServers":{"fixture":{
-                "url":format!("http://{}/mcp",mcp.local_addr().unwrap()),"oauth":false,"timeout":60
+                "url":format!("http://{}/mcp",mcp.local_addr().unwrap()),
+                "oauth":false,"timeout":60,"exposure":"direct"
             }}})
             .to_string(),
         )

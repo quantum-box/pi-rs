@@ -28,6 +28,11 @@ fn mcp_direct_startup_deadline_allows_late_publication() {
 }
 
 #[test]
+fn mcp_direct_wait_starts_with_the_first_prompt() {
+    run_fixture("delayed-first-prompt");
+}
+
+#[test]
 fn mcp_disabling_pending_startup_withdraws_prompt_and_codemode() {
     run_fixture("disable");
 }
@@ -49,6 +54,11 @@ fn mcp_dispatch_deadline_preserves_other_advertised_tool_calls() {
 }
 
 #[test]
+fn mcp_invalid_tool_search_does_not_wait_for_pending_discovery() {
+    run_fixture("invalid-search");
+}
+
+#[test]
 fn mcp_tool_search_runs_between_preceding_and_following_tools() {
     run_fixture("ordered-search");
 }
@@ -67,4 +77,9 @@ fn mcp_manager_keeps_submenus_open_during_other_discovery() {
 #[test]
 fn mcp_manager_shows_failure_details_without_transport_secrets() {
     run_fixture("manager-failure");
+}
+
+#[test]
+fn mcp_failed_reconnect_preserves_diagnostic_and_discovery_tool() {
+    run_fixture("manager-reconnect-failure");
 }

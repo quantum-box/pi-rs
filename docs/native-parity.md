@@ -1738,20 +1738,21 @@ listing/reading. Configuration can reference environment variables or bounded
 credential commands. Server processes are isolated into process groups/jobs,
 and the CLI closes connections after each run.
 For agent runs, MCP servers connect in the background and enable their
-discovery tools from configuration. The first model request waits up to ten
-seconds for direct exposure, including direct per-tool overrides. The MCP
-manager is available during startup. Late tools appear on subsequent requests.
+discovery tools from configuration. The first prompt waits up to ten seconds
+for direct tools, including per-tool direct overrides. The MCP manager is
+available during startup. Late tools appear on subsequent requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
 preparation retain foreground discovery.
 Model prompts and the open MCP manager reflect connecting and failed attempts.
 The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
+The manager also shows the latest failure after a reconnect attempt.
 Disabling a pending server also removes it from the model's catalog. In model
 tool order, native gives the outstanding catalog up to ten seconds (capped by
-the model timeout) before executing Codemode or `tool_search`. Earlier calls
-settle before this wait, and following calls run after the discovery call.
-The call uses the catalog available when it starts. Upstream Codemode can wait
+the model timeout) after validating the arguments to Codemode or `tool_search`.
+Earlier calls settle before this wait, and following calls run after the
+discovery call. The call uses the catalog available when it starts. Upstream Codemode can wait
 for individual namespaces inside a script. Reconnect, reload, and shutdown
 discard superseded attempts. A background OAuth challenge is available in the
 manager and in the worker's next sign-in check.

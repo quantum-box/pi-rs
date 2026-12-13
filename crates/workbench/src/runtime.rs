@@ -730,16 +730,23 @@ impl Runtime {
         let replacement = match result {
             Ok(server) => Arc::new(server),
             Err(error) => {
-                if let pi_rs::Error::AuthorizationRequired { challenge, .. } = &error {
-                    self.mcp_auth_required.insert(
-                        name.into(),
-                        mcp_config::PendingSignIn {
-                            name: name.into(),
-                            config: config.clone(),
-                            challenge: challenge.clone(),
-                        },
-                    );
+                check_config()?;
+                let failure = FailedMcpStartup::new(name, config, &error);
+                if let Some(pending) = &failure.sign_in {
+                    self.mcp_auth_required.insert(name.into(), pending.clone());
+                } else {
+                    self.mcp_sign_in.retain(|pending| pending != name);
+                    self.mcp_auth_required.remove(name);
                 }
+                catalog
+                    .startups
+                    .lock()
+                    .expect("MCP startups")
+                    .failed
+                    .insert(name.into(), failure);
+                let mut registry = self.registry.clone();
+                self.system_prompt = catalog.select_mcp_tools(&mut registry, &servers, None)?;
+                self.registry = registry;
                 return Err(error);
             }
         };
@@ -1309,6 +1316,28 @@ struct FailedMcpStartup {
     diagnostic: Option<&'static str>,
 }
 
+impl FailedMcpStartup {
+    fn new(name: &str, config: &pi_rs_workbench::mcp::ServerConfig, error: &pi_rs::Error) -> Self {
+        let sign_in = match error {
+            pi_rs::Error::AuthorizationRequired { challenge, .. } => {
+                Some(mcp_config::PendingSignIn {
+                    name: name.into(),
+                    config: config.clone(),
+                    challenge: challenge.clone(),
+                })
+            }
+            _ => None,
+        };
+        Self {
+            diagnostic: sign_in
+                .is_none()
+                .then(|| mcp_config::startup_diagnostic(name, error)),
+            exposure: mcp_config::StartupExposure::from_config(config),
+            sign_in,
+        }
+    }
+}
+
 struct McpStartupRow {
     name: String,
     status: &'static str,
@@ -1378,27 +1407,8 @@ impl McpStartups {
             match result {
                 Ok(server) => connected.push(server),
                 Err(error) => {
-                    let sign_in = match error.as_ref() {
-                        pi_rs::Error::AuthorizationRequired { challenge, .. } => {
-                            Some(mcp_config::PendingSignIn {
-                                name: name.clone(),
-                                config: attempt.config.clone(),
-                                challenge: challenge.clone(),
-                            })
-                        }
-                        _ => None,
-                    };
-                    let diagnostic = sign_in
-                        .is_none()
-                        .then(|| mcp_config::startup_diagnostic(&name, &error));
-                    self.failed.insert(
-                        name,
-                        FailedMcpStartup {
-                            diagnostic,
-                            exposure: mcp_config::StartupExposure::from_config(&attempt.config),
-                            sign_in,
-                        },
-                    );
+                    let failure = FailedMcpStartup::new(&name, &attempt.config, &error);
+                    self.failed.insert(name, failure);
                 }
             }
         }
@@ -1515,7 +1525,7 @@ impl LiveMcpCatalog {
             .lock()
             .expect("MCP startups")
             .first_model_readiness();
-        let _ = tokio::time::timeout(budget, ready).await;
+        let _ = tokio::time::timeout(budget.min(mcp_config::STARTUP_WAIT_LIMIT), ready).await;
         self.startups
             .lock()
             .expect("MCP startups")
@@ -1810,13 +1820,13 @@ impl LiveMcpCatalog {
                 catalog: self,
                 servers: added.connected,
             };
-            futures_util::future::join_all(
+            let ready = futures_util::future::join_all(
                 added
                     .background
                     .values()
                     .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
-            )
-            .await;
+            );
+            let _ = tokio::time::timeout(mcp_config::STARTUP_WAIT_LIMIT, ready).await;
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
                 for (name, attempt) in added.background {

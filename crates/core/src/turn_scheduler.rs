@@ -23,6 +23,41 @@ enum TurnNormalized {
     ArgumentRejected(String),
 }
 
+impl TurnNormalized {
+    fn with_refreshed_tool(
+        self,
+        registry: &Registry,
+        decision: Option<&crate::ToolDecisionSnapshot>,
+    ) -> Result<Self> {
+        let Self::Ready { tool, args } = self else {
+            return Ok(self);
+        };
+        // Apply argument preparation only once. The catalog may replace the
+        // implementation, but the validated and advertised contract must match.
+        let Some(replacement) = registry.tools.get(&tool.spec.name).filter(|replacement| {
+            replacement.owner == tool.owner
+                && replacement.spec == tool.spec
+                && replacement.tool.is_model_declarable()
+        }) else {
+            return Ok(Self::Skipped(
+                "tool changed during catalog discovery".into(),
+            ));
+        };
+        if let Some(decision) = decision
+            && turn_is_strict(decision, &tool.spec.name)?
+            && turn_recovery_identity(replacement)? != turn_recovery_identity(&tool)?
+        {
+            return Err(Error::Session(
+                "constrained tool recovery identity changed during catalog discovery".into(),
+            ));
+        }
+        Ok(Self::Ready {
+            tool: replacement.clone(),
+            args,
+        })
+    }
+}
+
 const TOOL_TIMEOUT_SETTLEMENT_WINDOW: Duration = Duration::from_millis(250);
 const TOOL_PROGRESS_HOOK_BUDGET: Duration = Duration::from_millis(250);
 const MAX_TOOL_PROGRESS_ARGUMENT_BYTES: usize = 16 * 1024;
@@ -2243,6 +2278,7 @@ enum TurnEvent {
         usize,
         Result<TurnNormalized>,
         Vec<(String, &'static str, String)>,
+        Option<Box<crate::RegistryUpdate>>,
     ),
     Prepared(
         usize,
@@ -2531,30 +2567,6 @@ impl Agent<'_> {
                 }
             }
             let polling = calls.iter().any(turn_poll_unsettled);
-            if !fatal
-                && !polling
-                && let Some((_, refresh)) = root_groups.front_mut()
-                && std::mem::take(refresh)
-            {
-                let current = catalog_update
-                    .as_ref()
-                    .map_or(self.registry, |update| &update.registry);
-                let update = session
-                    .wait_with_live_model(observer, async {
-                        tokio::select! {
-                            biased;
-                            _ = scope.cancellation.cancelled() => Err(Error::Cancelled),
-                            update = current.refreshed_before_call(self.limits.model_timeout) => update,
-                        }
-                    })
-                    .await?;
-                if let Some(update) = update {
-                    all_tools = update.registry.tools.keys().cloned().collect();
-                    specs = Arc::new(update.registry.tool_specs());
-                    script_output_schemas = Arc::new(update.registry.script_output_schemas());
-                    catalog_update = Some(update);
-                }
-            }
             let dispatch_registry = catalog_update
                 .as_ref()
                 .map_or(self.registry, |update| &update.registry);
@@ -2633,6 +2645,8 @@ impl Agent<'_> {
                     if !parallel {
                         writes.insert(index);
                     }
+                    let refresh = lane_id.is_none()
+                        && root_groups.front().is_some_and(|(_, refresh)| *refresh);
                     let registry = dispatch_registry.clone();
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
@@ -2675,8 +2689,25 @@ impl Agent<'_> {
                             let mut collect = |event: Notification<'_>| if let Notification::ExtensionLifecycleError { extension, event, message } = event { errors.push((extension.to_owned(), event, message.to_owned())); };
                             tokio::select! { biased; _ = cancel.cancelled() => {}, _ = crate::lifecycle::notify_with_host(&registry, event, &state_snapshot, model_timeout, &mut collect, hook_host) => {} }
                         }
-                        let result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
-                        TurnEvent::Normalized(index, result, errors)
+                        let mut result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
+                        let mut catalog = None;
+                        if refresh && matches!(&result, Ok(TurnNormalized::Ready { .. })) {
+                            match tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => Err(Error::Cancelled),
+                                update = registry.refreshed_before_call(model_timeout) => update,
+                            } {
+                                Ok(Some(update)) => {
+                                    result = result.and_then(|normalized| {
+                                        normalized.with_refreshed_tool(&update.registry, decision.as_deref())
+                                    });
+                                    catalog = Some(Box::new(update));
+                                }
+                                Ok(None) => {}
+                                Err(error) => result = Err(error),
+                            }
+                        }
+                        TurnEvent::Normalized(index, result, errors, catalog)
                     }.boxed());
                     if !parallel {
                         break;
@@ -2944,12 +2975,19 @@ impl Agent<'_> {
                     }
                 },
                 Some(event) = futures.next() => match event {
-                    TurnEvent::Normalized(index, normalized, errors) => {
+                    TurnEvent::Normalized(index, normalized, errors, update) => {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
+                        if let Some(update) = update {
+                            all_tools = update.registry.tools.keys().cloned().collect();
+                            specs = Arc::new(update.registry.tool_specs());
+                            script_output_schemas = Arc::new(update.registry.script_output_schemas());
+                            catalog_update = Some(*update);
+                        }
                         match normalized {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
                             Ok(normalized) => {
-                                let registry = dispatch_registry.clone(); let snapshot = states.clone();
+                                let registry = catalog_update.as_ref().map_or(self.registry, |update| &update.registry).clone();
+                                let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
                                 let future = async move {

@@ -10714,7 +10714,7 @@ for line in sys.stdin:
     std::fs::write(&tool_name, "fail").unwrap();
     master.write_all(b"r").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Status · disconnected") && text.contains("Tools · 0")
+        text.contains("Status · failed") && text.contains("Tools · 0")
     });
     std::fs::write(&tool_name, "fixture_tool").unwrap();
     master.write_all(b"r").unwrap();

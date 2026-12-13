@@ -584,7 +584,6 @@ pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Er
 pub(super) struct BackgroundDiscovery {
     pub config: ServerConfig,
     exposure_override: Option<String>,
-    foreground_deadline: tokio::time::Instant,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -605,7 +604,6 @@ impl BackgroundDiscovery {
         Self {
             config,
             exposure_override: None,
-            foreground_deadline: tokio::time::Instant::now() + STARTUP_WAIT_LIMIT,
             outcome,
             task: Some(task),
         }
@@ -644,16 +642,9 @@ impl BackgroundDiscovery {
     }
 
     pub fn direct_readiness(&self) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
-        let deadline = self.foreground_deadline;
-        if !StartupExposure::from_config(&self.config).direct
-            || deadline <= tokio::time::Instant::now()
-        {
-            return None;
-        }
-        let ready = self.readiness();
-        Some(async move {
-            let _ = tokio::time::timeout_at(deadline, ready).await;
-        })
+        StartupExposure::from_config(&self.config)
+            .direct
+            .then(|| self.readiness())
     }
 
     pub fn abort(&mut self) -> tokio::task::JoinHandle<()> {
