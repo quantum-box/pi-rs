@@ -842,7 +842,7 @@ enum RemoteEvent {
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
-    RadiusRedirect(String, radius_auth::ManualRedirect),
+    RadiusRedirect(reqwest::Url, radius_auth::ManualRedirect),
     GoogleAiUltraRedirect {
         authorization_url: reqwest::Url,
         input: super::google_ai_ultra_auth::ManualRedirect,
@@ -8376,16 +8376,8 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
-                Ok(RemoteEvent::RadiusRedirect(notice, input)) => {
-                    view.append(&notice);
-                    view.local_editor = Some((
-                        LocalEditor::RadiusRedirect(Some(input)),
-                        crate::ui::dialog::Dialog::masked_input(
-                            "Sign in to Radius".into(),
-                            radius_auth::MANUAL_REDIRECT_PROMPT,
-                            None,
-                        ),
-                    ));
+                Ok(RemoteEvent::RadiusRedirect(authorization_url, input)) => {
+                    show_radius_redirect(&mut view, authorization_url, input);
                     dirty = true;
                 }
                 Ok(RemoteEvent::GoogleAiUltraRedirect {
@@ -8421,16 +8413,7 @@ pub(super) async fn run(
                     dirty = true;
                 }
                 Ok(RemoteEvent::Finished(result)) => {
-                    view.remote_task = None;
-                    clear_auth_editor(&mut view);
-                    match result {
-                        Ok(lines) => {
-                            for line in lines {
-                                view.append(&line);
-                            }
-                        }
-                        Err(error) => view.append(&error.to_string()),
-                    }
+                    finish_remote_task(&mut view, result);
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -11242,6 +11225,9 @@ fn interrupt_remote_task(view: &mut View) {
         view.remote_task = None;
         clear_auth_editor(view);
         view.append(message);
+    } else if task.status == "Signing in to Radius" {
+        clear_auth_editor(view);
+        view.append("Radius sign-in is completing and will report its result");
     } else if task.meta_login_control.is_some() {
         view.append(if task.status == "Signing in to xAI" {
             "xAI sign-in is completing; waiting for the result"
@@ -11261,6 +11247,19 @@ fn interrupt_remote_task(view: &mut View) {
     }
 }
 
+fn finish_remote_task(view: &mut View, result: Result<Vec<String>>) {
+    view.remote_task = None;
+    clear_auth_editor(view);
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                view.append(&line);
+            }
+        }
+        Err(error) => view.append(&error.to_string()),
+    }
+}
+
 fn clear_auth_editor(view: &mut View) {
     if matches!(
         view.local_editor,
@@ -11277,31 +11276,63 @@ fn clear_auth_editor(view: &mut View) {
     }
 }
 
+fn show_radius_redirect(
+    view: &mut View,
+    authorization_url: reqwest::Url,
+    input: radius_auth::ManualRedirect,
+) {
+    view.local_editor = Some((
+        LocalEditor::RadiusRedirect(Some(input)),
+        crate::ui::dialog::Dialog::masked_input(
+            "Sign in to Radius".into(),
+            radius_auth::MANUAL_REDIRECT_PROMPT,
+            Some(format!("Continue in your browser: {authorization_url}")),
+        ),
+    ));
+}
+
+fn radius_login_task<F, Fut>(login: F) -> RemoteTask
+where
+    F: FnOnce(super::meta_auth::LoginControl, std::sync::mpsc::Sender<RemoteEvent>) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let control = super::meta_auth::LoginControl::default();
+    let task_control = control.clone();
+    let mut task = RemoteTask::start(
+        "Signing in to Radius",
+        "Radius login cancelled",
+        move |sender| async move {
+            login(task_control, sender).await?;
+            Ok(vec!["Signed in to Radius".into()])
+        },
+    );
+    task.meta_login_control = Some(control);
+    task
+}
+
 fn start_radius_login(
     view: &mut View,
     settings: &crate::config::Settings,
     method: radius_auth::Method,
 ) -> Result<()> {
     let gateway = radius_auth::Gateway::configured_with_settings(settings)?;
-    view.remote_task = Some(RemoteTask::start(
-        "Signing in to Radius",
-        "Radius login cancelled",
-        move |sender| async move {
-            gateway
-                .login(method, |notice| {
-                    let message = notice.to_string();
-                    let event = match notice {
-                        radius_auth::Notice::Browser(_, input) => {
-                            RemoteEvent::RadiusRedirect(message, input)
-                        }
-                        radius_auth::Notice::Device { .. } => RemoteEvent::Notice(message),
-                    };
-                    let _ = sender.send(event);
-                })
-                .await?;
-            Ok(vec!["Signed in to Radius".into()])
-        },
-    ));
+    view.remote_task = Some(radius_login_task(move |control, sender| async move {
+        gateway
+            .login(method, control, |notice| {
+                let event = match notice {
+                    radius_auth::Notice::Browser(url, input) => {
+                        RemoteEvent::RadiusRedirect(url, input)
+                    }
+                    notice @ radius_auth::Notice::Device { .. } => {
+                        RemoteEvent::Notice(notice.to_string())
+                    }
+                };
+                let _ = sender.send(event);
+            })
+            .await
+    }));
     Ok(())
 }
 
@@ -16137,6 +16168,119 @@ exit {exit}
             if replace {
                 assert!(view.remote_task.is_some());
             }
+        }
+    }
+
+    #[test]
+    fn radius_redirect_dialog_shows_url_masks_paste_and_clears_on_escape() {
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        let keys = super::Keys::default();
+        let theme = super::Theme::system();
+        let mut view = super::View::default();
+
+        for _ in 0..2 {
+            let attempt_url = url.clone();
+            view.remote_task = Some(super::radius_login_task(move |_, events| async move {
+                let (input, manual) = tokio::sync::oneshot::channel();
+                events
+                    .send(super::RemoteEvent::RadiusRedirect(attempt_url, input))
+                    .unwrap();
+                let _ = manual.await;
+                Ok(())
+            }));
+            let super::RemoteEvent::RadiusRedirect(url, input) = view
+                .remote_task
+                .as_ref()
+                .unwrap()
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected Radius redirect prompt");
+            };
+            super::show_radius_redirect(&mut view, url.clone(), input);
+
+            // Full-screen mode renders these dialog rows in place of the transcript.
+            let render = |dialog: &crate::ui::dialog::Dialog| -> String {
+                dialog
+                    .render(&theme, 80, 20, &keys)
+                    .into_iter()
+                    .flat_map(|line| line.spans.into_iter().map(|span| span.text))
+                    .collect()
+            };
+            let dialog = view.dialog_mut().unwrap();
+            let rendered = render(dialog);
+            assert!(rendered.contains(url.as_str()));
+            assert!(rendered.contains(super::radius_auth::MANUAL_REDIRECT_PROMPT));
+            let pasted = "http://127.0.0.1:1456/oauth/callback?code=fixture-code&state=fixture";
+            dialog.paste(pasted);
+            let rendered = render(dialog);
+            assert!(rendered.contains(url.as_str()));
+            assert!(rendered.contains(&"•".repeat(pasted.len())));
+            assert!(!rendered.contains("fixture-code"));
+
+            super::interrupt_remote_task(&mut view);
+            assert!(view.dialog().is_none());
+            assert!(view.remote_task.is_none());
+            assert!(matches!(view.lines.last(), Some(super::Entry::Notice(text))
+                if text == "Radius login cancelled"));
+        }
+    }
+
+    #[test]
+    fn radius_login_escape_preserves_the_result_after_commit_begins() {
+        for fails in [false, true] {
+            let (started, committing) = std::sync::mpsc::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let task = super::radius_login_task(move |control, _| async move {
+                control.begin_commit()?;
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                if fails {
+                    Err(pi_rs::Error::Config("fixture save failed".into()))
+                } else {
+                    Ok(())
+                }
+            });
+            let mut view = super::View {
+                remote_task: Some(task),
+                ..Default::default()
+            };
+
+            committing
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let (input, _manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(
+                &mut view,
+                reqwest::Url::parse("https://radius.example/authorize").unwrap(),
+                input,
+            );
+            super::interrupt_remote_task(&mut view);
+            assert!(view.dialog().is_none());
+            assert!(matches!(view.lines.last(), Some(super::Entry::Notice(text))
+                if text == "Radius sign-in is completing and will report its result"));
+            let task = view
+                .remote_task
+                .as_ref()
+                .expect("committing task must stay observed");
+            release.send(()).unwrap();
+            let super::RemoteEvent::Finished(result) = task
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected final Radius result");
+            };
+            super::finish_remote_task(&mut view, result);
+            assert!(view.remote_task.is_none());
+            let expected = if fails {
+                "fixture save failed"
+            } else {
+                "Signed in to Radius"
+            };
+            assert!(matches!(view.lines.last(), Some(super::Entry::Notice(text))
+                if text.contains(expected)));
         }
     }
 

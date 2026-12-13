@@ -17,6 +17,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::meta_auth::LoginControl;
+
 pub(super) const DEFAULT_GATEWAY: &str = "https://radius.pi.dev/";
 pub(super) const DEFAULT_MODEL_ENDPOINT: &str = "https://radius.pi.dev/v1/messages";
 const CALLBACK_PORT: u16 = 1456;
@@ -202,7 +204,7 @@ impl Gateway {
         let Some(entry) = value.get("radius").filter(|entry| entry["type"] == "oauth") else {
             return Ok(None);
         };
-        if entry["gateway"] != self.origin.as_str() {
+        if !self.matches_gateway(entry["gateway"].as_str()) {
             return Ok(None);
         }
         let credential: Credential = serde_json::from_value(entry.clone())
@@ -213,16 +215,25 @@ impl Gateway {
         Ok(Some(credential))
     }
 
+    fn issuer(&self) -> &str {
+        let origin = self.origin.as_str();
+        origin.strip_suffix('/').unwrap_or(origin)
+    }
+
+    fn matches_gateway(&self, gateway: Option<&str>) -> bool {
+        gateway.is_some_and(|gateway| gateway == self.issuer() || gateway == self.origin.as_str())
+    }
+
     fn pending_for_gateway(&self, entry: &Value) -> Result<bool> {
         match entry.get(REFRESH_PENDING) {
             None | Some(Value::Bool(false)) => Ok(false),
-            Some(Value::Bool(true)) => Ok(entry["gateway"] == self.origin.as_str()),
+            Some(Value::Bool(true)) => Ok(self.matches_gateway(entry["gateway"].as_str())),
             Some(Value::Object(marker)) => {
                 let gateway = marker
                     .get("gateway")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::Config("Invalid pending Radius refresh".into()))?;
-                Ok(gateway == self.origin.as_str())
+                Ok(self.matches_gateway(Some(gateway)))
             }
             Some(_) => Err(Error::Config("Invalid pending Radius refresh".into())),
         }
@@ -260,22 +271,30 @@ impl Gateway {
         Ok(self.credential()?.map(|credential| credential.login_id()))
     }
 
-    pub(super) async fn login(&self, method: Method, announce: impl FnOnce(Notice)) -> Result<()> {
+    pub(super) async fn login(
+        &self,
+        method: Method,
+        control: LoginControl,
+        announce: impl FnOnce(Notice),
+    ) -> Result<()> {
         match method {
             Method::Browser => {
                 self.login_browser(CALLBACK_PORT, true, announce, async |token| {
-                    self.save_login(token).await
+                    self.save_login(token, &control).await
                 })
                 .await
             }
-            Method::Device => self.save_login(self.login_device(announce).await?).await,
+            Method::Device => {
+                let token = self.login_device(announce).await?;
+                self.save_login(token, &control).await
+            }
         }
     }
 
-    async fn save_login(&self, token: Token) -> Result<()> {
+    async fn save_login(&self, token: Token, control: &LoginControl) -> Result<()> {
         let credential = self.credential_from_token(token, None)?;
         let _guard = auth_lock().await?;
-        save_at(&auth_path(), &credential).await
+        save_at(&auth_path(), &credential, control).await
     }
 
     pub(super) async fn logout(&self) -> Result<bool> {
@@ -288,7 +307,7 @@ impl Gateway {
         super::config::update_auth_object(path, |data| {
             let entry = data.get("radius").unwrap_or(&Value::Null);
             if self.pending_for_gateway(entry)?
-                || (entry["type"] == "oauth" && entry["gateway"] == self.origin.as_str())
+                || (entry["type"] == "oauth" && self.matches_gateway(entry["gateway"].as_str()))
             {
                 data.remove("radius");
                 removed = true;
@@ -663,7 +682,7 @@ impl Gateway {
         }
         Ok(Credential {
             kind: "oauth".into(),
-            gateway: self.origin.to_string(),
+            gateway: self.issuer().into(),
             access: token.access_token,
             refresh,
             expires: now()
@@ -847,12 +866,19 @@ async fn auth_lock_at(directory: &std::path::Path) -> Result<std::fs::File> {
         .map_err(|_| Error::Config("Radius credential storage is busy".into()))?
 }
 
-async fn save_at(path: &std::path::Path, credential: &Credential) -> Result<()> {
-    super::config::update_auth_object(path, |data| {
+async fn save_at(
+    path: &std::path::Path,
+    credential: &Credential,
+    control: &LoginControl,
+) -> Result<()> {
+    let guard = super::auth_lock::acquire_async(path).await?;
+    // The synchronous writer can block on its file lock. Keep the UI
+    // observing the task once cancellation can no longer stop the write.
+    control.begin_commit().map_err(|_| Error::Cancelled)?;
+    super::config::update_object_locked(path, Some(&guard), |data| {
         data.insert("radius".into(), serde_json::to_value(credential)?);
         Ok(())
     })
-    .await
 }
 
 fn valid_secret(value: &str) -> bool {
@@ -1042,6 +1068,66 @@ mod tests {
             wait_for_browser_redirect(&listener, &callback, "expected", manual).await,
             Err(Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn radius_credentials_match_only_the_issuer_and_its_legacy_root_slash() {
+        let issuer = "https://radius.example:8443";
+        let origin = Url::parse(issuer).unwrap();
+        let gateway = Gateway::build(origin, &[], None).unwrap();
+        let credential = gateway
+            .credential_from_token(
+                Token {
+                    access_token: "fixture-access".into(),
+                    refresh_token: Some("fixture-refresh".into()),
+                    expires_in: 3600,
+                    scope: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(credential.gateway, issuer);
+
+        for (saved, matches) in [
+            (Some(issuer), true),
+            (Some("https://radius.example:8443/"), true),
+            (Some("https://radius.example:8443//"), false),
+            (Some("https://radius.example:8443/tenant"), false),
+            (Some("https://radius.example:8443/?tenant=other"), false),
+            (Some("https://radius.example:8443/#fragment"), false),
+            (Some("https://user@radius.example:8443"), false),
+            (Some("https://radius.example"), false),
+            (Some("http://radius.example:8443"), false),
+            (Some("https://other.example:8443"), false),
+            (None, false),
+        ] {
+            let mut entry = serde_json::to_value(&credential).unwrap();
+            if let Some(saved) = saved {
+                entry["gateway"] = Value::String(saved.into());
+            } else {
+                entry.as_object_mut().unwrap().remove("gateway");
+            }
+            assert_eq!(
+                gateway
+                    .credential_from_value(&serde_json::json!({"radius":entry}))
+                    .unwrap()
+                    .is_some(),
+                matches,
+                "{saved:?}",
+            );
+
+            if let Some(saved) = saved {
+                let pending = serde_json::json!({
+                    "type": "api_key",
+                    (REFRESH_PENDING): {"attempt": "fixture", "gateway": saved},
+                });
+                assert_eq!(
+                    gateway.pending_for_gateway(&pending).unwrap(),
+                    matches,
+                    "{saved}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1316,7 +1402,7 @@ mod tests {
                 let credential: Credential = serde_json::from_value(serde_json::json!({
                 "type":"oauth", "gateway":"https://radius.example/", "access":"new", "refresh":"new-refresh", "expires":123
             })).unwrap();
-                save_at(&path, &credential).await
+                save_at(&path, &credential, &LoginControl::default()).await
             }
         });
         assert!(
@@ -1329,6 +1415,30 @@ mod tests {
         let value = super::super::config::read_auth_object(&path).await.unwrap();
         assert_eq!(value["radius"]["refresh"], "new-refresh");
         assert_eq!(value["other"]["key"], "keep");
+    }
+
+    #[tokio::test]
+    async fn cancelled_login_waiting_for_auth_lock_preserves_saved_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let initial = r#"{"radius":{"type":"oauth","gateway":"https://radius.example/","access":"old","refresh":"old-refresh","expires":123}}"#;
+        std::fs::write(&path, initial).unwrap();
+        let held = super::super::auth_lock::acquire_async(&path).await.unwrap();
+        let replacement: Credential = serde_json::from_value(serde_json::json!({
+            "type":"oauth", "gateway":"https://radius.example", "access":"new", "refresh":"new-refresh", "expires":123
+        })).unwrap();
+        let control = LoginControl::default();
+        let save = save_at(&path, &replacement, &control);
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            result = &mut save => panic!("save finished while the auth lock was held: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(control.cancel_before_commit());
+        drop(held);
+        assert!(matches!(save.await, Err(Error::Cancelled)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
     }
 
     #[tokio::test]
@@ -1533,7 +1643,9 @@ mod tests {
             scope: None,
             login_id: None,
         };
-        save_at(&path, &fresh).await.unwrap();
+        save_at(&path, &fresh, &LoginControl::default())
+            .await
+            .unwrap();
         assert_eq!(
             gateway
                 .access_with_login_at(path.clone(), Duration::ZERO)

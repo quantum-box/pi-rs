@@ -246,20 +246,24 @@ pub(super) async fn oauth(
         };
         let mut prompt = None;
         gateway
-            .login(method, |notice| match notice {
-                radius_auth::Notice::Browser(url, input) => {
-                    eprintln!("Continue in your browser: {url}");
-                    if options.interactive || io::stdin().is_terminal() {
-                        prompt = Some(RedirectPrompt::start(
-                            radius_auth::MANUAL_REDIRECT_PROMPT,
-                            input,
-                        ));
+            .login(
+                method,
+                meta_auth::LoginControl::default(),
+                |notice| match notice {
+                    radius_auth::Notice::Browser(url, input) => {
+                        eprintln!("Continue in your browser: {url}");
+                        if options.interactive || io::stdin().is_terminal() {
+                            prompt = Some(RedirectPrompt::start(
+                                radius_auth::MANUAL_REDIRECT_PROMPT,
+                                input,
+                            ));
+                        }
                     }
-                }
-                radius_auth::Notice::Device { verification, code } => {
-                    announce_device(&verification, &code)
-                }
-            })
+                    radius_auth::Notice::Device { verification, code } => {
+                        announce_device(&verification, &code)
+                    }
+                },
+            )
             .await
     } else {
         Err(Error::Config("unsupported account sign-in provider".into()))
