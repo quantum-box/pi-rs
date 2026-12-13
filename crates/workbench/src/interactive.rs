@@ -2068,6 +2068,30 @@ impl View {
         let request: pi_rs::UiRequest = serde_json::from_value(value.clone())?;
         request.validate().map_err(Error::Config)?;
         crate::ui::dialog::Dialog::validate_keys(&request)?;
+        if let Some(keys) = value.get("mcp_option_keys") {
+            let keys: Vec<String> = serde_json::from_value(keys.clone())?;
+            let valid = match &request {
+                pi_rs::UiRequest::Select { options, .. } => {
+                    keys.is_empty() || keys.len() == options.len()
+                }
+                pi_rs::UiRequest::Custom { .. } => keys.is_empty(),
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::Config("invalid MCP manager dialog update".into()));
+            }
+            if value["update"] == true {
+                if let Some(dialog) = self.dialogs.iter_mut().find(|dialog| dialog.id == id) {
+                    dialog.update_manager(request, keys);
+                }
+            } else {
+                let mut dialog = crate::ui::dialog::Dialog::new(id, request.clone());
+                dialog.update_manager(request, keys);
+                self.search = None;
+                self.dialogs.push_back(dialog);
+            }
+            return Ok(None);
+        }
         match request {
             pi_rs::UiRequest::Notify { message, .. } => self.append(&message),
             pi_rs::UiRequest::SetStatus { key, text } => {

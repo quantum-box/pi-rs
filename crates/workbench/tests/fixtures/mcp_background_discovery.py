@@ -20,8 +20,16 @@ def wait_for(path, timeout):
         time.sleep(0.01)
 
 
+FAILURE_CANARY = "fixture-secret-in-mcp-error"
+
+
 def stdio(root, mode):
-    gate = "tools/list" if mode == "list" else "initialize"
+    gate = {
+        "ready": None,
+        "list": "tools/list",
+        "list-error": "tools/list",
+        "ordered-search": "tools/list",
+    }.get(mode, "initialize")
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
@@ -44,14 +52,26 @@ def stdio(root, mode):
             result = {"content": [{"type": "text", "text": "late MCP greeting"}]}
         else:
             continue
-        if method == gate:
+        if method == gate and not (root / "gated").exists():
             timestamp = root / "gate-timestamp"
             timestamp.write_text(str(time.monotonic()))
             timestamp.rename(root / "gated")
             wait_for(root / "release", 30)
             if mode == "fail":
                 return
+            if mode == "ordered-search":
+                assert not (root / "after-search").exists()
+                (root / "catalog-created").touch()
+        if mode == "list-error" and method == "tools/list":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": {"code": -32000, "message": "private URL token=" + FAILURE_CANARY},
+            }), flush=True)
+            continue
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        if method == "tools/list":
+            (root / "listed").touch()
 
 
 def tool_calls(calls):
@@ -116,7 +136,7 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
             thread.join()
 
 
-def configure(root, exposure="codemode", mode="ok", overrides=None):
+def configure(root, exposure="codemode", mode="ok", overrides=None, ready=False):
     server = {
         "command": sys.executable,
         "args": [__file__, "--stdio", str(root), mode],
@@ -124,7 +144,12 @@ def configure(root, exposure="codemode", mode="ok", overrides=None):
     }
     if overrides:
         server["toolExposure"] = overrides
-    (root / "mcp.json").write_text(json.dumps({"mcpServers": {"slow": server}}))
+    servers = {"slow": server}
+    if ready:
+        ready_root = root / "ready"
+        ready_root.mkdir()
+        servers["ready"] = {**server, "args": [__file__, "--stdio", str(ready_root), "ready"]}
+    (root / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
     (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
 
 
@@ -159,14 +184,25 @@ def check(cli, scenario, exposure="codemode", overrides=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "independent.txt").write_text("independent tool result")
-        mode = {"failed": "fail", "foreground-deadline": "list"}.get(scenario, "ok")
+        mode = {
+            "failed": "fail",
+            "foreground-deadline": "list",
+            "invalid-search": "list",
+            "ordered-search": "ordered-search",
+        }.get(scenario, "ok")
         configure(root, exposure, mode, overrides)
         codemode = ("codemode", {"code": "return await tools.mcp__slow__hello({});"})
         search = ("tool_search", {"query": "fixture greeting"})
         calls = {
             "codemode": [codemode],
             "search": [search],
+            "invalid-search": [("tool_search", {}), ("read", {"path": "independent.txt"})],
             "failed": [codemode],
+            "ordered-search": [
+                ("write", {"path": "release", "content": "allow discovery"}),
+                search,
+                ("write", {"path": "after-search", "content": "search settled"}),
+            ],
             "foreground-deadline": [("codemode", {"code": "return 1234;"})],
             "dispatch-deadline": [
                 ("codemode", {"code": "return 1234;"}),
@@ -180,8 +216,10 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 args.extend(["--tools", "tool_search"])
             if scenario == "foreground-deadline":
                 args.extend(["--tools", "+codemode"])
-            if scenario == "dispatch-deadline":
+            if scenario in ("dispatch-deadline", "ordered-search"):
                 args.extend(["--model-timeout-secs", "2"])
+            if scenario == "ordered-search":
+                args.extend(["--mode", "json"])
             args.extend(["-p", "Give a short fixture answer"])
             process = subprocess.Popen(
                 args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
@@ -198,6 +236,10 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     # Initialization itself times out at ten seconds.
                     shutdown_deadline = float((root / "gated").read_text()) + 5
                     assert first_reply.wait(2), requests
+                elif scenario == "invalid-search":
+                    assert first_reply.wait(7), requests
+                    assert second_request.wait(5), "invalid search waited for the pending MCP catalog"
+                    assert not (root / "release").exists()
                 elif scenario in ("foreground-deadline", "codemode", "search", "failed"):
                     assert first_reply.wait(13 if scenario == "foreground-deadline" else 7), requests
                     assert not second_request.wait(0.25), requests
@@ -214,11 +256,15 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     assert "mcp__slow__hello" in offered(first), first
                 else:
                     assert "mcp__slow__hello" not in offered(first), first
-                    assert ("tool_search" if scenario == "search" else "codemode") in offered(first), first
+                    discovery = (
+                        "tool_search" if scenario in ("search", "invalid-search", "ordered-search")
+                        else "codemode"
+                    )
+                    assert discovery in offered(first), first
                     assert "slow: connecting" in json.dumps(first["messages"]), first
                 if calls:
                     released, second = requests[1]
-                    assert released == (scenario != "dispatch-deadline"), second
+                    assert released == (scenario not in ("dispatch-deadline", "invalid-search")), second
                     messages = json.dumps(second["messages"])
                     if scenario == "failed":
                         assert "MCP slow" in stderr, stderr
@@ -227,6 +273,21 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                         assert "read" in offered(first), first
                         tool_results = json.dumps([m for m in second["messages"] if m["role"] == "tool"])
                         assert "1234" in tool_results and "independent tool result" in tool_results, second
+                    elif scenario == "invalid-search":
+                        results = {
+                            message["tool_call_id"]: json.dumps(message)
+                            for message in second["messages"] if message["role"] == "tool"
+                        }
+                        assert "Tool did not start" in results["call-0"], results
+                        assert "arguments" in results["call-0"], results
+                        assert "independent tool result" in results["call-1"], results
+                    elif scenario == "ordered-search":
+                        assert_ordered_tools(stdout)
+                        results = [m for m in second["messages"] if m["role"] == "tool"]
+                        assert [m["tool_call_id"] for m in results] == ["call-0", "call-1", "call-2"], results
+                        assert "mcp__slow__hello" in json.dumps(results[1]), results
+                        assert (root / "catalog-created").exists()
+                        assert (root / "after-search").read_text() == "search settled"
                     elif scenario == "foreground-deadline":
                         assert "mcp__slow__hello" in offered(second), second
                     else:
@@ -248,6 +309,20 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
+
+
+def assert_ordered_tools(stdout):
+    events = [json.loads(line) for line in stdout.splitlines()]
+    assistant = next(event for event in events if event.get("event") == "assistant" and event["tools"])
+    assert [tool["name"] for tool in assistant["tools"]] == ["write", "tool_search", "write"]
+    operations = [tool["operation_id"] for tool in assistant["tools"]]
+    boundaries = ("tool_started", "tool_finished")
+    actual = [
+        (event["operation_id"], event["event"])
+        for event in events
+        if event.get("event") in boundaries and event.get("operation_id") in operations
+    ]
+    assert actual == [(operation, event) for operation in operations for event in boundaries], actual
 
 
 class Worker:
@@ -288,11 +363,79 @@ class Worker:
     def reply(self, request, value):
         self.send(type="extension_ui_response", id=request["id"], value=value)
 
+    def dialog(self, title, previous=None):
+        return self.expect("extension_ui_request", lambda event: (
+            event.get("title") == title
+            and (previous is None or (event["id"] == previous["id"] and event.get("update")))
+        ))
 
-def check_manager(cli, scenario):
+    def assert_dialog_stays_open(self, request):
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            try:
+                event = self.events.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                return
+            assert event is not None
+            assert event.get("type") not in (
+                "extension_ui_cancelled", "extension_ui_request",
+            ), (request, event)
+
+
+def check_late_first_prompt(cli):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        configure(root)
+        configure(root, exposure="direct", mode="list")
+        with model_fixture(root) as (endpoint, requests, first_request, _, _):
+            args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            ) as process:
+                worker = Worker(process)
+                try:
+                    wait_for(root / "gated", 8)
+                    worker.expect("backend_ready")
+                    # Let the old startup-relative deadline expire while tools/list is pending.
+                    gate_time = float((root / "gated").read_text())
+                    time.sleep(max(0, gate_time + 10.25 - time.monotonic()))
+                    worker.send(type="prompt", content="Give a short fixture answer")
+                    worker.expect("agent_started")
+                    assert not first_request.wait(2), requests
+                    (root / "release").touch()
+                    assert worker.expect("agent_settled")["success"]
+                    assert len(requests) == 1, requests
+                    released, request = requests[0]
+                    assert released and "mcp__slow__hello" in offered(request), request
+                    process.stdin.close()
+                    assert process.wait(timeout=5) == 0
+                finally:
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    worker.reader.join()
+
+
+def assert_failure_detail(detail):
+    screen = json.dumps(detail, ensure_ascii=False)
+    assert "Status · failed" in screen, detail
+    assert "The MCP server did not return its tool list." in screen, detail
+    assert FAILURE_CANARY not in screen, detail
+
+
+def check_manager(cli, scenario):
+    direct = scenario == "manager-direct"
+    reconnect = scenario == "manager-reconnect-failure"
+    failure = reconnect or scenario == "manager-failure"
+    disable = scenario in ("disable", "manager-direct")
+    submenu = {"manager-tools": ("tools", "MCP tools · ready"),
+               "manager-exposure": ("exposure", "Exposure of ready")}.get(scenario)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct" if direct else "deferred" if reconnect else "codemode",
+                  mode="list-error" if failure else "ok",
+                  ready=bool(submenu))
         with model_fixture(root) as (endpoint, requests, _, _, _), (root / "stderr").open("w+") as log:
             args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
             with subprocess.Popen(
@@ -304,40 +447,76 @@ def check_manager(cli, scenario):
                     wait_for(root / "gated", 8)
                     worker.expect("backend_ready")
                     worker.send(type="mcp_status", inspect=True)
-                    listing = worker.expect("extension_ui_request", lambda e: e.get("title") == "MCP servers")
-                    assert "slow · connecting · 0 tools" in listing["options"][0], listing
+                    listing = worker.dialog("MCP servers")
+                    assert any("slow · connecting · 0 tools" in item for item in listing["options"]), listing
                     if scenario == "manager-list":
                         (root / "release").touch()
-                        worker.expect("extension_ui_cancelled", lambda e: e["id"] == listing["id"])
-                        listing = worker.expect("extension_ui_request", lambda e: e.get("title") == "MCP servers")
+                        listing = worker.dialog("MCP servers", previous=listing)
                         assert "slow · connected · 1 tool" in listing["options"][0], listing
-                    worker.reply(listing, listing["options"][0])
-                    detail = worker.expect("extension_ui_request", lambda e: e.get("title") == "MCP server · slow")
-                    if scenario == "manager-detail":
+                    if submenu:
+                        while not any("ready · connected · 1 tool" in item for item in listing["options"]):
+                            listing = worker.dialog("MCP servers", previous=listing)
+                    name = "ready" if submenu else "slow"
+                    worker.reply(listing, name)
+                    title = "MCP server · " + name
+                    detail = worker.dialog(title)
+                    if scenario == "manager-detail" or failure:
                         assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
                         (root / "release").touch()
-                        worker.expect("extension_ui_cancelled", lambda e: e["id"] == detail["id"])
-                        detail = worker.expect("extension_ui_request", lambda e: e.get("title") == "MCP server · slow")
-                    if scenario == "disable":
+                        detail = worker.dialog(title, previous=detail)
+                    if disable:
                         worker.reply(detail, "toggle")
-                        detail = worker.expect("extension_ui_request", lambda e: e.get("title") == "MCP server · slow")
+                        detail = worker.dialog(title)
                         assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                        assert not (root / "release").exists()
+                        assert_stopped(int((root / "pid").read_text()), time.monotonic() + 3)
+                    elif failure:
+                        assert_failure_detail(detail)
+                        if reconnect:
+                            worker.reply(detail, "reconnect")
+                            detail = worker.dialog(title)
+                            assert_failure_detail(detail)
                     else:
                         assert "Status · connected" in json.dumps(detail, ensure_ascii=False), detail
                         assert any(action["value"] == "tools" for action in detail["actions"]), detail
+                    if submenu:
+                        action, submenu_title = submenu
+                        worker.reply(detail, action)
+                        shown = worker.dialog(submenu_title)
+                        (root / "release").touch()
+                        wait_for(root / "listed", 4)
+                        worker.assert_dialog_stays_open(shown)
+                        # The original request still accepts input after the other server connects.
+                        worker.reply(shown, shown["options"][0])
+                        detail = worker.dialog(title)
                     worker.reply(detail, "back")
-                    listing = worker.expect("extension_ui_request", lambda e: e.get("title") == "MCP servers")
+                    listing = worker.dialog("MCP servers")
+                    if submenu:
+                        while not any("slow · connected · 1 tool" in item for item in listing["options"]):
+                            listing = worker.dialog("MCP servers", previous=listing)
                     worker.reply(listing, None)
                     assert worker.expect("agent_settled")["success"]
-                    if scenario == "disable":
+                    if disable or reconnect:
                         worker.send(type="prompt", content="Give a short fixture answer")
                         assert worker.expect("agent_settled")["success"]
                         assert len(requests) == 1, requests
                         request = requests[0][1]
-                        assert "slow: connecting" not in json.dumps(request["messages"]), request
-                        assert "codemode" not in offered(request), request
+                        messages = json.dumps(request["messages"])
+                        assert "slow: connecting" not in messages, request
+                        assert "mcp__slow__hello" not in offered(request), request
+                        if reconnect:
+                            assert "slow: failed" in messages, request
+                            assert "tool_search" in offered(request), request
+                            assert FAILURE_CANARY not in messages, request
+                        else:
+                            assert "codemode" not in offered(request), request
                     process.stdin.close()
                     assert process.wait(timeout=5) == 0
+                    if failure:
+                        log.seek(0)
+                        diagnostics = log.read()
+                        assert "The MCP server did not return its tool list." in diagnostics
+                        assert FAILURE_CANARY not in diagnostics, diagnostics
                 finally:
                     (root / "release").touch()
                     if process.poll() is None:
@@ -358,7 +537,11 @@ if __name__ == "__main__":
             check(cli, "search")
             check(cli, "search", "deferred")
             check(cli, "failed")
-        elif scenario in ("disable", "manager-list", "manager-detail"):
+        elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
+        elif scenario in ("ordered-search", "invalid-search"):
+            check(cli, scenario, "deferred")
+        elif scenario == "delayed-first-prompt":
+            check_late_first_prompt(cli)
         else:
             check(cli, scenario, "direct" if scenario == "foreground-deadline" else "codemode")

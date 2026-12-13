@@ -2503,17 +2503,20 @@ pub trait RegistryRefresher: Send + Sync {
         self.refresh(current).await
     }
 
-    /// Wait for optional discovery before refreshing the dispatch registry.
-    /// The host should proceed with the available catalog when the budget expires.
-    async fn wait_for_calls(&self, _current: &Registry, _calls: &[&str], _budget: Duration) {}
+    /// Wait for optional discovery before a model request.
+    async fn wait_for_model(&self, _budget: Duration) {}
 
-    /// Refresh the catalog for the calls the model was offered.
-    async fn refresh_for_calls(
+    /// Whether this call needs a new catalog at its position in the tool turn.
+    fn refreshes_before_call(&self, _current: &Registry, _name: &str) -> bool {
+        false
+    }
+
+    async fn refresh_before_call(
         &self,
-        current: &Registry,
-        _calls: &[&str],
+        _current: &Registry,
+        _budget: Duration,
     ) -> Result<Option<RegistryUpdate>> {
-        self.refresh_for_dispatch(current).await
+        Ok(None)
     }
 }
 
@@ -3705,18 +3708,31 @@ impl Registry {
         self.refresher.as_ref()
     }
 
-    pub(crate) async fn wait_for_dispatch(&self, calls: &[&str], budget: Duration) {
+    pub(crate) async fn wait_for_model(&self, budget: Duration) {
         if let Some(refresher) = &self.refresher {
-            refresher.wait_for_calls(self, calls, budget).await;
+            refresher.wait_for_model(budget).await;
         }
     }
 
-    pub(crate) async fn refreshed_for_dispatch(
+    pub(crate) async fn refreshed_for_dispatch(&self) -> Result<Option<RegistryUpdate>> {
+        match &self.refresher {
+            Some(refresher) => refresher.refresh_for_dispatch(self).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn refreshes_before_call(&self, name: &str) -> bool {
+        self.refresher
+            .as_ref()
+            .is_some_and(|refresher| refresher.refreshes_before_call(self, name))
+    }
+
+    pub(crate) async fn refreshed_before_call(
         &self,
-        calls: &[&str],
+        budget: Duration,
     ) -> Result<Option<RegistryUpdate>> {
         match &self.refresher {
-            Some(refresher) => refresher.refresh_for_calls(self, calls).await,
+            Some(refresher) => refresher.refresh_before_call(self, budget).await,
             None => Ok(None),
         }
     }

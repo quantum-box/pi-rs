@@ -1737,20 +1737,27 @@ stdio and streamable HTTP. It exposes namespaced server tools and resource
 listing/reading. Configuration can reference environment variables or bounded
 credential commands. Server processes are isolated into process groups/jobs,
 and the CLI closes connections after each run.
-For agent runs, Codemode and deferred servers connect in the background and
-enable their discovery tools from configuration. Startup waits up to ten
-seconds for regular servers with direct exposure, including direct per-tool
-overrides. Late tools appear on subsequent requests. Native extension
-dependencies, explicit CLI diagnostics, and Radius share preparation retain
-foreground discovery.
+For agent runs, MCP servers connect in the background and enable their
+discovery tools from configuration. The first prompt waits up to ten seconds
+for direct tools, including per-tool direct overrides. The MCP manager is
+available during startup. Late tools appear on subsequent requests.
+Native extension dependencies, explicit CLI diagnostics, and Radius share
+preparation retain foreground discovery.
 Model prompts and the open MCP manager reflect connecting and failed attempts.
-Disabling a pending server also removes it from the model's catalog. Native
-gives the outstanding catalog up to ten seconds (capped by the model timeout)
-before a model calls Codemode or `tool_search`. After this wait, the tool batch
-uses the available catalog. Upstream Codemode can wait for individual
-namespaces inside a script. Reconnect, reload, and shutdown discard superseded
-attempts. A background OAuth challenge is available in the manager and in
-the worker's next sign-in check.
+The manager retains the current screen and selection through discovery updates.
+Failure details identify the connection stage or local I/O issue without
+including transport URLs, credentials, or server-provided error bodies.
+The manager also shows the latest failure after a reconnect attempt.
+Disabling a pending server also removes it from the model's catalog. In model
+tool order, native gives the outstanding catalog up to ten seconds (capped by
+the model timeout) after validating the arguments to `tool_search` or
+Codemode's full-catalog discovery. Earlier calls settle before this wait, and
+following calls run after the discovery call. A Codemode tool that opts into
+the host's pending-namespace API can wait for individual namespaces within the
+script, following upstream Pi. Each wait uses the connection attempt captured
+for the script. Reconnect, reload, and shutdown discard superseded attempts.
+A background OAuth challenge is available in the manager and in the worker's
+next sign-in check.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the

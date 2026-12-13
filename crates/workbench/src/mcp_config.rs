@@ -585,7 +585,6 @@ pub(super) struct BackgroundDiscovery {
     pub namespace: pi_rs::PendingToolNamespace,
     pub config: ServerConfig,
     exposure_override: Option<String>,
-    foreground_deadline: tokio::time::Instant,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -604,7 +603,7 @@ impl BackgroundDiscovery {
             if let Err(error) = &result
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
             {
-                eprintln!("MCP {name}: {error}");
+                eprintln!("MCP {name}: {}", startup_diagnostic(&name, error));
             }
             sender.send_replace(Some(
                 result
@@ -616,7 +615,6 @@ impl BackgroundDiscovery {
             namespace,
             config,
             exposure_override: None,
-            foreground_deadline: tokio::time::Instant::now() + STARTUP_WAIT_LIMIT,
             outcome,
             task: Some(task),
         }
@@ -655,16 +653,9 @@ impl BackgroundDiscovery {
     }
 
     pub fn direct_readiness(&self) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
-        let deadline = self.foreground_deadline;
-        if !StartupExposure::from_config(&self.config).direct
-            || deadline <= tokio::time::Instant::now()
-        {
-            return None;
-        }
-        let ready = self.readiness();
-        Some(async move {
-            let _ = tokio::time::timeout_at(deadline, ready).await;
-        })
+        StartupExposure::from_config(&self.config)
+            .direct
+            .then(|| self.readiness())
     }
 
     pub fn abort(&mut self) -> tokio::task::JoinHandle<()> {
@@ -679,6 +670,42 @@ impl Drop for BackgroundDiscovery {
         if let Some(task) = &self.task {
             task.abort();
         }
+    }
+}
+
+// Keep transport URLs, credential values and server-supplied errors out of the manager.
+pub(super) fn startup_diagnostic(name: &str, error: &Error) -> &'static str {
+    match error {
+        Error::AuthorizationRequired { .. } => "MCP server requires sign-in.",
+        Error::Io(error) => match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                "The MCP executable or working directory was not found."
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "Permission denied while starting the MCP server."
+            }
+            _ => "An I/O error occurred while connecting to the MCP server.",
+        },
+        Error::Config(message) => {
+            let prefix = format!("MCP {name} ");
+            let stage = message.strip_prefix(&prefix).unwrap_or(message);
+            if stage.starts_with("initialization timed out") {
+                "MCP initialization timed out."
+            } else if stage.starts_with("initialization failed") {
+                "The MCP server could not complete initialization."
+            } else if stage.starts_with("tool discovery timed out") {
+                "MCP tool discovery timed out."
+            } else if stage.starts_with("tool discovery failed") {
+                "The MCP server did not return its tool list."
+            } else if stage.starts_with("OAuth connection failed")
+                || stage.starts_with("provider authentication failed")
+            {
+                "Authentication failed while connecting to the MCP server."
+            } else {
+                "MCP connection setup failed. Check the server configuration."
+            }
+        }
+        _ => "MCP server connection failed.",
     }
 }
 
@@ -1289,9 +1316,15 @@ impl Inspection {
         self.scope == InspectionScope::Extension
     }
 
-    pub(super) fn show_startup_status(&mut self, status: &'static str) {
+    pub(super) fn show_startup_status(&mut self, status: &'static str, diagnostic: Option<&str>) {
         if self.status == "disconnected" {
             self.status = status;
+            if let Some(diagnostic) = diagnostic {
+                if !self.description.is_empty() {
+                    self.description.push('\n');
+                }
+                self.description.push_str(diagnostic);
+            }
         }
     }
 }
@@ -1658,7 +1691,15 @@ pub(super) async fn edit_manager_config(
 #[derive(Default)]
 pub(super) struct ManagerView {
     page: usize,
+    list_order: Vec<String>,
     server: Option<String>,
+    submenu: Option<ManagerSubmenu>,
+    dialog: Option<super::extension_ui::LiveManagerDialog>,
+}
+
+enum ManagerSubmenu {
+    Tools(usize),
+    Exposure,
 }
 
 pub(super) async fn inspect_servers(
@@ -1668,7 +1709,7 @@ pub(super) async fn inspect_servers(
     pending: &BTreeMap<String, PendingSignIn>,
     selected: Option<(&str, &str)>,
     project_trusted: bool,
-    ui: &dyn ExtensionUi,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<Option<ManagerRequest>> {
     let mut entries = configured.to_vec();
@@ -1708,6 +1749,21 @@ pub(super) async fn inspect_servers(
             "disconnected" | "failed" | "invalid" | "needs sign-in"
         )
     });
+    // Keep each server on its current page until the user leaves the list.
+    if view.server.is_none() && view.dialog.is_some() {
+        let positions: BTreeMap<_, _> = view
+            .list_order
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.as_str(), index))
+            .collect();
+        entries.sort_by_key(|entry| {
+            positions
+                .get(entry.name.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
     let options = entries
         .iter()
         .map(|entry| {
@@ -1728,26 +1784,39 @@ pub(super) async fn inspect_servers(
             vec!["No MCP servers configured.".into()],
             None,
             false,
+            &mut view.dialog,
             ui,
             cancel,
         )
         .await?;
         return Ok(None);
     }
+    let names: Vec<_> = entries.iter().map(|entry| entry.name.clone()).collect();
     loop {
-        let index = match view
-            .server
-            .as_ref()
-            .and_then(|name| entries.iter().position(|entry| entry.name == *name))
+        let index = if let Some(name) = &view.server
+            && let Some(index) = names.iter().position(|entry| entry == name)
         {
-            Some(index) => index,
-            None => {
-                match select_inspection("MCP servers", &options, &mut view.page, ui, cancel).await?
-                {
-                    Some(index) => index,
-                    None => return Ok(None),
-                }
+            index
+        } else {
+            if view.server.take().is_some() {
+                view.dialog = None;
+                view.submenu = None;
             }
+            view.list_order.clone_from(&names);
+            let Some(index) = select_inspection(
+                "MCP servers",
+                &options,
+                &names,
+                &mut view.page,
+                &mut view.dialog,
+                ui,
+                cancel,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            index
         };
         let entry = &entries[index];
         view.server = Some(entry.name.clone());
@@ -1762,7 +1831,7 @@ pub(super) async fn inspect_servers(
             format!("Tools · {}", entry.tools.len()),
         ];
         if !entry.description.is_empty() {
-            lines.push(entry.description.clone());
+            lines.extend(entry.description.lines().map(str::to_owned));
         }
         if let Some((name, message)) = selected
             && entry.name == name
@@ -1770,24 +1839,59 @@ pub(super) async fn inspect_servers(
             lines.push(message.into());
         }
         loop {
+            let config = entry.config.as_ref();
+            if let Some(submenu) = &mut view.submenu {
+                match submenu {
+                    ManagerSubmenu::Tools(page) => {
+                        let title = format!("MCP tools · {}", entry.name);
+                        let _ = select_inspection(
+                            &title,
+                            &entry.tools,
+                            &[],
+                            page,
+                            &mut view.dialog,
+                            ui,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                    ManagerSubmenu::Exposure => {
+                        if let Some(config) = config
+                            && let Some(exposure) =
+                                choose_exposure(entry, &mut view.dialog, ui, cancel).await?
+                        {
+                            view.submenu = None;
+                            return Ok(Some(ManagerRequest {
+                                name: entry.name.clone(),
+                                config: config.clone(),
+                                scope: entry.scope,
+                                action: ManagerAction::SetExposure(exposure),
+                            }));
+                        }
+                    }
+                }
+                view.submenu = None;
+            }
             let action = show_inspection(
                 format!("MCP server · {}", entry.name),
                 lines.clone(),
                 Some(entry),
                 project_trusted && entry.scope == InspectionScope::Global,
+                &mut view.dialog,
                 ui,
                 cancel,
             )
             .await?;
             match (action.as_str(), entry.config.as_ref()) {
-                ("tools", _) => {
-                    let title = format!("MCP tools · {}", entry.name);
-                    let mut tool_page = 0;
-                    let _ =
-                        select_inspection(&title, &entry.tools, &mut tool_page, ui, cancel).await?;
-                }
-                ("oauth", Some(config)) => {
-                    if let Some(action) = entry.oauth {
+                ("tools", _) => view.submenu = Some(ManagerSubmenu::Tools(0)),
+                (value @ ("sign-in" | "sign-out"), Some(config)) => {
+                    if let Some(action) = entry.oauth
+                        && matches!(
+                            (value, action),
+                            ("sign-in", ManagerAction::SignIn)
+                                | ("sign-out", ManagerAction::SignOut)
+                        )
+                    {
                         return Ok(Some(ManagerRequest {
                             name: entry.name.clone(),
                             config: config.clone(),
@@ -1796,17 +1900,10 @@ pub(super) async fn inspect_servers(
                         }));
                     }
                 }
-                ("exposure", Some(config))
+                ("exposure", Some(_))
                     if enabled == Some(true) && entry.scope != InspectionScope::Extension =>
                 {
-                    if let Some(exposure) = choose_exposure(entry, ui, cancel).await? {
-                        return Ok(Some(ManagerRequest {
-                            name: entry.name.clone(),
-                            config: config.clone(),
-                            scope: entry.scope,
-                            action: ManagerAction::SetExposure(exposure),
-                        }));
-                    }
+                    view.submenu = Some(ManagerSubmenu::Exposure);
                 }
                 ("reconnect" | "toggle" | "toggle-project", Some(config))
                     if action == "reconnect" || entry.scope != InspectionScope::Extension =>
@@ -1835,7 +1932,8 @@ pub(super) async fn inspect_servers(
 
 async fn choose_exposure(
     entry: &Inspection,
-    ui: &dyn ExtensionUi,
+    dialog: &mut Option<super::extension_ui::LiveManagerDialog>,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<Option<&'static str>> {
     let mut choices = [
@@ -1851,7 +1949,8 @@ async fn choose_exposure(
         format!("{name}{current} · {description}")
     });
     let title = format!("Exposure of {}", entry.name);
-    let Some(index) = select_inspection(&title, &labels, &mut 0, ui, cancel).await? else {
+    let Some(index) = select_inspection(&title, &labels, &[], &mut 0, dialog, ui, cancel).await?
+    else {
         return Ok(None);
     };
     let chosen = choices[index].0;
@@ -1863,7 +1962,8 @@ async fn show_inspection(
     lines: Vec<String>,
     entry: Option<&Inspection>,
     project_toggle: bool,
-    ui: &dyn ExtensionUi,
+    dialog: &mut Option<super::extension_ui::LiveManagerDialog>,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let mut actions = vec![UiComponentAction {
@@ -1882,14 +1982,14 @@ async fn show_inspection(
         .and_then(|entry| entry.config.as_ref())
         .map(|config| config.enabled != Some(false));
     if let Some(action) = entry.and_then(|entry| entry.oauth) {
-        let (key, label) = if matches!(action, ManagerAction::SignIn) {
-            ("i", "Sign in")
+        let (key, value, label) = if matches!(action, ManagerAction::SignIn) {
+            ("i", "sign-in", "Sign in")
         } else {
-            ("o", "Sign out")
+            ("o", "sign-out", "Sign out")
         };
         actions.push(UiComponentAction {
             key: key.into(),
-            value: "oauth".into(),
+            value: value.into(),
             label: Some(label.into()),
         });
     }
@@ -1940,7 +2040,7 @@ async fn show_inspection(
         timeout: None,
     };
     let response = ui
-        .request(request, cancel.clone())
+        .manager_dialog(dialog, request, &[], cancel)
         .await
         .map_err(|error| Error::Config(format!("MCP inspector UI failed: {error}")))?;
     Ok(match response {
@@ -1952,8 +2052,10 @@ async fn show_inspection(
 async fn select_inspection(
     title: &str,
     items: &[String],
+    keys: &[String],
     page: &mut usize,
-    ui: &dyn ExtensionUi,
+    dialog: &mut Option<super::extension_ui::LiveManagerDialog>,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<Option<usize>> {
     // Leave room for both pagination actions in the native dialog.
@@ -1971,14 +2073,21 @@ async fn select_inspection(
         if end < items.len() {
             options.push(NEXT.into());
         }
+        let mut page_keys = Vec::new();
+        if !keys.is_empty() {
+            page_keys.extend_from_slice(&keys[start..end]);
+            page_keys.extend_from_slice(&options[end - start..]);
+        }
         let response = ui
-            .request(
+            .manager_dialog(
+                dialog,
                 UiRequest::Select {
                     title: title.into(),
                     options,
                     timeout: None,
                 },
-                cancel.clone(),
+                &page_keys,
+                cancel,
             )
             .await
             .map_err(|error| Error::Config(format!("MCP inspector UI failed: {error}")))?;
@@ -1986,7 +2095,8 @@ async fn select_inspection(
             UiResponse::Text(value) if value == PREVIOUS && *page > 0 => *page -= 1,
             UiResponse::Text(value) if value == NEXT && end < items.len() => *page += 1,
             UiResponse::Text(value) => {
-                return Ok(items[start..end]
+                let values = if keys.is_empty() { items } else { keys };
+                return Ok(values[start..end]
                     .iter()
                     .position(|item| item == &value)
                     .map(|index| start + index));

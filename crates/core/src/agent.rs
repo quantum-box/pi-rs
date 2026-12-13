@@ -2233,7 +2233,12 @@ impl Agent<'_> {
             let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
+                update = async {
+                    runtime_registry.wait_for_model(self.limits.model_timeout).await;
+                    platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed())
+                        .await
+                        .unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into())))
+                } => update,
             } }).await?;
             if let Some(update) = update {
                 runtime_registry = update.registry;
@@ -2991,30 +2996,20 @@ impl Agent<'_> {
             let dispatch_update = if invocations.is_empty() || truncated {
                 Ok(None)
             } else {
-                let calls = invocations
-                    .iter()
-                    .map(|invocation| invocation.call.name.as_str())
-                    .filter(|name| advertised.contains(*name))
-                    .collect::<Vec<_>>();
                 session
                     .wait_with_live_model(observer, async {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Err(Error::Cancelled),
-                            update = async {
-                                active.registry.wait_for_dispatch(&calls, active.limits.model_timeout).await;
-                                platform_time::timeout(
-                                    active.limits.model_timeout,
-                                    active.registry.refreshed_for_dispatch(&calls),
-                                )
-                                .await
-                                .unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into())))
-                            } => update,
+                            update = platform_time::timeout(
+                                active.limits.model_timeout,
+                                active.registry.refreshed_for_dispatch(),
+                            ) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
                         }
                     })
                     .await
             };
-            let dispatch_update = match dispatch_update {
+            let mut dispatch_update = match dispatch_update {
                 Ok(update) => update,
                 Err(error) => {
                     recover_unstarted(session, observer)?;
@@ -3041,6 +3036,7 @@ impl Agent<'_> {
                 dispatcher
                     .reject_truncated_tools(session, &invocations, &states, cancel, observer)
                     .await
+                    .map(|()| None)
             } else {
                 dispatcher
                     .dispatch_turn(
@@ -3058,10 +3054,23 @@ impl Agent<'_> {
                     )
                     .await
             };
-            if let Err(err) = dispatched {
-                recover_unstarted(session, observer)?;
-                return Err(err);
+            match dispatched {
+                Ok(Some(update)) => dispatch_update = Some(update),
+                Ok(None) => {}
+                Err(err) => {
+                    recover_unstarted(session, observer)?;
+                    return Err(err);
+                }
             }
+            let dispatcher = Agent {
+                registry: dispatch_update
+                    .as_ref()
+                    .map_or(active.registry, |update| &update.registry),
+                system_prompt: active.system_prompt,
+                model: active.model,
+                model_name: active.model_name,
+                limits: active.limits.clone(),
+            };
 
             let turn_messages =
                 lifecycle.then(|| crate::lifecycle::messages(session, |id| id >= assistant_record));
