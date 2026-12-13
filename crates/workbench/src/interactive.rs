@@ -7278,7 +7278,7 @@ fn slash(
 
 // Resolve each theme independently: a malformed resource should not hide a
 // valid selected theme or prevent opening a session.
-fn load_resolved_theme(
+pub(super) fn load_resolved_theme(
     name: &str,
     paths: &[PathBuf],
     workspace: &Path,

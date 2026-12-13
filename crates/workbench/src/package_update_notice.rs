@@ -130,7 +130,9 @@ fn installed_candidates(
                 .is_ok_and(|(manifest, _)| super::manifest_pi(&manifest).is_ok())
     };
     // Temporary -e sources do not shadow configured packages in the notice.
-    let Ok(declarations) = configured_resource_declarations(args, &[], available) else {
+    let Ok(declarations) =
+        configured_resource_declarations(args, args.trusted, &BTreeSet::new(), available)
+    else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();

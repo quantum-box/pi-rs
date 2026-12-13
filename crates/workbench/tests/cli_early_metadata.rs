@@ -11,6 +11,51 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
+fn package_config_is_reserved_when_stdio_is_redirected() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let help = run(&["config", "--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("config") && help.contains("--local"));
+
+    let agent = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let settings = agent.path().join("settings.json");
+    std::fs::write(&settings, r#"{"theme":"dark","packages":[]}"#).unwrap();
+    for args in [&["config"][..], &["--mode", "rpc", "config"][..]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .env("PI_RS_HOME", agent.path())
+            .current_dir(workspace.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // If the child exits before the pipe can be written, that's expected.
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"must not reach a model\n");
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("pi config requires a terminal"));
+    }
+    let unexpected = run(&["config", "unexpected"]);
+    assert!(!unexpected.status.success(), "{unexpected:?}");
+    assert!(String::from_utf8_lossy(&unexpected.stderr).contains("unexpected"));
+    assert!(!agent.path().join("sessions").exists());
+    assert_eq!(
+        std::fs::read_to_string(settings).unwrap(),
+        r#"{"theme":"dark","packages":[]}"#
+    );
+}
+
+#[test]
 fn version_takes_precedence_over_help_in_either_order() {
     let version = run(&["--version"]);
     assert!(version.status.success());

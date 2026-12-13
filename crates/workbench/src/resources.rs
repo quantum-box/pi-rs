@@ -272,12 +272,6 @@ impl Resources {
             .cloned()
             .chain(transient.prompts)
             .collect();
-        let explicit_themes: Vec<_> = args
-            .themes
-            .iter()
-            .cloned()
-            .chain(transient.themes)
-            .collect();
         let skill_roots = resource_paths::resolve(
             args,
             Kind::Skill,
@@ -316,11 +310,10 @@ impl Resources {
             .packages
             .extension_packages
             .extend(transient.extension_packages);
-        resources.themes = resource_paths::resolve(
+        resources.themes = resource_paths::resolve_themes(
             args,
-            Kind::Theme,
             &resources.packages.themes,
-            &explicit_themes,
+            transient.themes,
             &mut resources.warnings,
         )?;
         let project_config = workspace.join(".pi");

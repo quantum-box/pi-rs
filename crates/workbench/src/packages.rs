@@ -39,6 +39,8 @@ use serde_json::{Value, json};
 
 use super::{Cli, config, output};
 
+#[path = "package_config.rs"]
+pub(super) mod package_config;
 #[path = "package_diagnostic.rs"]
 mod package_diagnostic;
 
@@ -322,9 +324,35 @@ fn resources_for(args: &Cli, transient: bool) -> Result<PackageResources> {
     resolve_package_resources(args, transient, false)
 }
 
+#[derive(Clone)]
+struct ResourceVote {
+    path: PathBuf,
+    path_key: PathBuf,
+    enabled: bool,
+    identity: String,
+    location: ResourceLocation,
+}
+
+impl ResourceVote {
+    fn new(path: &Path, enabled: bool, identity: &str, root: &Path, extension: bool) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            path_key: super::resource_paths::path_key(path),
+            enabled,
+            identity: identity.to_owned(),
+            location: ResourceLocation::from_path(path, path.strip_prefix(root).ok(), extension),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.path_key == other.path_key
+            || (self.identity == other.identity && self.location == other.location)
+    }
+}
+
 #[derive(Default)]
 struct ResourceSelections {
-    entries: Vec<(PathBuf, bool, String, ResourceLocation)>,
+    entries: Vec<ResourceVote>,
 }
 impl ResourceSelections {
     fn insert(
@@ -335,24 +363,21 @@ impl ResourceSelections {
         root: &Path,
         extension: bool,
     ) -> bool {
-        let relative = ResourceLocation::from_path(path, path.strip_prefix(root).ok(), extension);
-        if !self
-            .entries
-            .iter()
-            .any(|(existing, _, prior_identity, prior_relative)| {
-                existing == path || (prior_identity == identity && prior_relative == &relative)
-            })
-        {
-            self.entries
-                .push((path.to_path_buf(), enabled, identity.to_owned(), relative));
-            return true;
-        }
-        false
+        self.insert_vote(ResourceVote::new(path, enabled, identity, root, extension))
     }
+
+    fn insert_vote(&mut self, vote: ResourceVote) -> bool {
+        if self.entries.iter().any(|prior| prior.overlaps(&vote)) {
+            return false;
+        }
+        self.entries.push(vote);
+        true
+    }
+
     fn enabled(self) -> Vec<PathBuf> {
         self.entries
             .into_iter()
-            .filter_map(|(path, enabled, _, _)| enabled.then_some(path))
+            .filter_map(|vote| vote.enabled.then_some(vote.path))
             .collect()
     }
 }
@@ -432,7 +457,8 @@ fn resolve_package_resources(
             {
                 continue;
             }
-            let filter = match ResourceFilter::new(&declaration.value, name) {
+            let filter = match ResourceFilter::for_package(&declaration.value, name, &declaration.source)
+            {
                 Ok(filter) => filter,
                 Err(_) if local && pi_package => break,
                 Err(error) => return Err(error),
@@ -703,6 +729,7 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
 struct ResourceFilter {
     patterns: Option<Vec<String>>,
     autoload: bool,
+    cargo_directory: Option<PathBuf>,
 }
 impl ResourceFilter {
     fn new(value: &Value, resource: &str) -> Result<Self> {
@@ -716,7 +743,16 @@ impl ResourceFilter {
         Ok(Self {
             patterns,
             autoload: value["autoload"] != false,
+            cargo_directory: None,
         })
+    }
+
+    fn for_package(value: &Value, resource: &str, source: &str) -> Result<Self> {
+        let mut filter = Self::new(value, resource)?;
+        if resource == "extensions" {
+            filter.cargo_directory = Some(package_cache_directory(source));
+        }
+        Ok(filter)
     }
 
     #[cfg(test)]
@@ -728,15 +764,65 @@ impl ResourceFilter {
     }
 
     fn states(&self, paths: &[PathBuf], root: &Path) -> Result<Vec<(usize, bool)>> {
-        package_filter::states(
+        self.states_with_patterns(paths, root, self.patterns.as_deref())
+    }
+
+    fn states_with_patterns(
+        &self,
+        paths: &[PathBuf],
+        root: &Path,
+        patterns: Option<&[String]>,
+    ) -> Result<Vec<(usize, bool)>> {
+        package_filter::states(paths, patterns, self.autoload, |path, pattern, exact| {
+            self.matches(path, root, pattern, exact)
+        })
+    }
+
+    fn votes(
+        &self,
+        paths: &[PathBuf],
+        root: &Path,
+    ) -> Result<Vec<(usize, package_filter::FilterVote)>> {
+        package_filter::votes(
             paths,
             self.patterns.as_deref(),
             self.autoload,
-            |path, pattern, exact| {
-                package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
-            },
+            |path, pattern, exact| self.matches(path, root, pattern, exact),
         )
     }
+
+    fn matches(&self, path: &Path, root: &Path, pattern: &str, exact: bool) -> Result<bool> {
+        if exact
+            && let Some(directory) = &self.cargo_directory
+            && let Some(name) = pattern.strip_prefix(CARGO_BINARY_PATTERN)
+        {
+            return Ok(cargo_binary_name(path, directory)
+                .is_some_and(|file| file == std::ffi::OsStr::new(name)));
+        }
+        package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
+    }
+}
+
+const CARGO_BINARY_PATTERN: &str = "cargo-bin:";
+
+fn cargo_binary_name<'a>(path: &'a Path, directory: &Path) -> Option<&'a std::ffi::OsStr> {
+    let bin = path.parent()?;
+    let mut generation = bin.parent()?;
+    if generation.file_name()? == "cargo" {
+        generation = generation.parent()?;
+    }
+    // Cargo registry installs use install-*/cargo/bin; local and Git builds
+    // use install-*/bin. A local package can contain its own package cache.
+    if bin.file_name()? != "bin" || !generation.file_name()?.to_str()?.starts_with("install-") {
+        return None;
+    }
+    let parent = generation.parent()?;
+    // A profile can also be opened through another spelling of its directory.
+    let managed = dunce::simplified(parent) == dunce::simplified(directory)
+        || (parent.file_name() == directory.file_name()
+            && parent.canonicalize().ok().zip(directory.canonicalize().ok())
+                .is_some_and(|(parent, directory)| parent == directory));
+    managed.then(|| path.file_name()).flatten()
 }
 
 pub(crate) fn selected(path: &Path, root: &Path, filters: &[String]) -> bool {
@@ -1028,19 +1114,26 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             .filter(|entry| entry.transient)
             .collect());
     }
+    let transient_identities = declarations(args)?
+        .into_iter()
+        .filter(|entry| entry.transient)
+        .map(|entry| source_identity(&entry.source))
+        .collect();
     let cached = index()?;
-    configured_resource_declarations(args, &args.extensions, |source| {
+    let available = |source: &str| {
         cached
             .get(&key(source))
             .and_then(|value| serde_json::from_value::<Installed>(value.clone()).ok())
             .and_then(revalidate_cached_package)
             .is_some()
-    })
+    };
+    configured_resource_declarations(args, args.trusted, &transient_identities, available)
 }
 
 fn configured_resource_declarations(
     args: &Cli,
-    extensions: &[String],
+    trusted: bool,
+    transient_identities: &BTreeSet<String>,
     available: impl Fn(&str) -> bool,
 ) -> Result<Vec<Declaration>> {
     let agent = config::agent_dir();
@@ -1070,17 +1163,11 @@ fn configured_resource_declarations(
             })
             .collect()
     };
-    let transient_identities: std::collections::BTreeSet<_> =
-        declarations_with_extensions(args, extensions)?
-            .into_iter()
-            .filter(|entry| entry.transient)
-            .map(|entry| source_identity(&entry.source))
-            .collect();
     let users: Vec<_> = read(&agent)?
         .into_iter()
         .filter(|entry| !transient_identities.contains(&source_identity(&entry.source)))
         .collect();
-    let projects = if args.trusted {
+    let projects = if trusted {
         read(&project)?
             .into_iter()
             .filter(|entry| !transient_identities.contains(&source_identity(&entry.source)))
@@ -1324,6 +1411,10 @@ fn remote(source: &str) -> bool {
     source.starts_with("cargo:") || source.starts_with("git:")
 }
 
+fn package_cache_directory(source: &str) -> PathBuf {
+    config::agent_dir().join("packages").join(key(source))
+}
+
 async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Result<Installed> {
     if offline && remote(source) {
         return Err(Error::Config(format!(
@@ -1336,7 +1427,7 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
             "local package source does not exist: {source}"
         )));
     }
-    let directory = config::agent_dir().join("packages").join(key(source));
+    let directory = package_cache_directory(source);
     let _lock = package_install::lock_source(&directory).await?;
     if !remote(source) && Path::new(source).is_file() {
         let executable = PathBuf::from(source);
@@ -1935,7 +2026,9 @@ mod tests {
         assert_eq!(launch.len(), 1);
         assert!(launch[0].transient);
         assert_eq!(launch[0].source, args.extensions[0]);
-        let updates = configured_resource_declarations(&args, &[], |_| false).unwrap();
+        let updates =
+            configured_resource_declarations(&args, args.trusted, &BTreeSet::new(), |_| false)
+                .unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].source, source);
         assert!(!updates[0].transient);
