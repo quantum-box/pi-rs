@@ -1,11 +1,9 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsString,
-    hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{BufRead, BufReader, Read},
-    ops::Range,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -14,7 +12,10 @@ use clap::Parser;
 use uuid::Uuid;
 
 use super::*;
-use crate::ui::input::{InputEvent, Reader};
+use crate::ui::{
+    editor::TrackedRange,
+    input::{InputEvent, Reader},
+};
 
 // The companion counts the whole UTF-8 RPC line, including its newline.
 const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -152,133 +153,128 @@ struct DeferredDraft {
     message: pi_rs::QueuedMessage,
 }
 
+const DRAFT_SEPARATOR: &str = "\n\n";
+
 #[derive(Default)]
 struct DeferredRestorations {
-    parts: BTreeMap<u64, RestoredPart>,
-    text_fingerprint: u64,
+    // The separator after each restored text, or an empty range at the end.
+    text_boundaries: BTreeMap<u64, TrackedRange>,
+    images: BTreeMap<u64, usize>,
     image_fingerprint: u64,
-    separate_tail: Option<(usize, u64)>,
-}
-
-struct RestoredPart {
-    text: Range<usize>,
-    images: usize,
 }
 
 impl DeferredRestorations {
-    fn restore(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
-        let text_bytes = self
-            .parts
+    fn restore(&mut self, view: &mut View, mut drafts: Vec<DeferredDraft>) {
+        drafts.sort_by_key(|draft| draft.order);
+        if drafts
+            .iter()
+            .any(|draft| !draft.message.input.content.is_empty())
+        {
+            self.restore_text(&mut view.editor, &drafts);
+        }
+        if drafts.iter().any(|draft| !draft.message.images.is_empty()) {
+            self.restore_images(view, drafts);
+        }
+    }
+
+    fn clear_text_boundaries(&mut self, editor: &mut Editor) {
+        for boundary in std::mem::take(&mut self.text_boundaries).into_values() {
+            editor.untrack_range(boundary);
+        }
+    }
+
+    fn restore_text(&mut self, editor: &mut Editor, drafts: &[DeferredDraft]) {
+        // If a separator was edited or the buffer was replaced, treat the
+        // current text as one draft and insert ahead of it.
+        if self
+            .text_boundaries
             .values()
-            .map(|part| part.text.end)
-            .max()
-            .unwrap_or(0);
-        let image_count = self.parts.values().map(|part| part.images).sum::<usize>();
-        // Only splice prefixes we can still identify. An edited prefix remains
-        // part of the user's draft and is never reconstructed from stale copies.
-        let old_text = view
-            .editor
-            .text
-            .get(..text_bytes)
-            .filter(|text| fingerprint(text) == self.text_fingerprint);
-        // Keep edits appended to a restored message with that message.
-        // Locate a pre-existing newer draft by its suffix, not a blank
-        // line that can also occur in the user's newly inserted paragraphs.
-        let old_text = old_text.map(|text| {
-            if text.is_empty() {
-                return text;
+            .any(|&marker| match editor.tracked_range(marker) {
+                Some(range) if range.is_empty() => range.end != editor.text.len(),
+                Some(range) => &editor.text[range] != DRAFT_SEPARATOR,
+                None => true,
+            })
+        {
+            self.clear_text_boundaries(editor);
+        }
+
+        let was_empty = editor.text.is_empty();
+        editor.edit_group(|editor| {
+            for draft in drafts {
+                let text = &draft.message.input.content;
+                if text.is_empty() {
+                    continue;
+                }
+                let previous = self
+                    .text_boundaries
+                    .range(..draft.order)
+                    .next_back()
+                    .map(|(&order, &marker)| (order, marker));
+                let (at, needs_leading_separator) = previous.map_or((0, false), |(_, marker)| {
+                    let range = editor
+                        .tracked_range(marker)
+                        .expect("validated draft boundary");
+                    (range.end, range.is_empty())
+                });
+                let leading = if needs_leading_separator {
+                    DRAFT_SEPARATOR
+                } else {
+                    ""
+                };
+                let trailing = if at < editor.text.len() {
+                    DRAFT_SEPARATOR
+                } else {
+                    ""
+                };
+                let inserted = format!("{leading}{text}{trailing}");
+                editor.edit(at..at, &inserted);
+                if editor.cursor > at || (editor.cursor == at && !needs_leading_separator) {
+                    editor.cursor += inserted.len();
+                }
+                if let Some((order, marker)) = previous.filter(|_| needs_leading_separator) {
+                    editor.untrack_range(marker);
+                    let separator = editor.track_range(at..at + leading.len());
+                    self.text_boundaries.insert(order, separator);
+                }
+                let end = at + leading.len() + text.len();
+                let separator = editor.track_range(end..end + trailing.len());
+                self.text_boundaries.insert(draft.order, separator);
             }
-            let tail = &view.editor.text[text.len()..];
-            let added = self.separate_tail.map_or(tail.len(), |(len, hash)| {
-                tail.len()
-                    .checked_sub(len)
-                    .filter(|&i| tail.get(i..).is_some_and(|suffix| fingerprint(suffix) == hash))
-                    // If the newer draft itself was edited, keep the existing
-                    // boundary when possible and never discard unknown text.
-                    .unwrap_or_else(|| if tail.starts_with("\n\n") { 0 } else { tail.len() })
-            });
-            let end = text.len() + added;
-            if let Some(last) = self.parts.values_mut().rfind(|part| !part.text.is_empty()) {
-                last.text.end = end;
+            if was_empty {
+                editor.cursor = editor.text.len();
             }
-            &view.editor.text[..end]
         });
-        let old_text_bytes = old_text.map_or(0, str::len);
-        let cursor_part = self.parts.iter().find_map(|(&order, part)| {
-            let range = &part.text;
-            (!range.is_empty() && (range.start..=range.end).contains(&view.editor.cursor))
-                .then(|| (order, view.editor.cursor - range.start))
-        });
-        let old_image_count = view
+    }
+
+    fn restore_images(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
+        let image_count = self.images.values().sum::<usize>();
+        let image_count = view
             .draft_images
             .get(..image_count)
             .filter(|images| image_fingerprint(images) == self.image_fingerprint)
             .map_or(0, <[_]>::len);
-        let mut old_images = view.draft_images.drain(..old_image_count);
         let mut ordered = BTreeMap::new();
-        for (order, part) in std::mem::take(&mut self.parts) {
-            let text = Cow::Borrowed(old_text.map_or("", |text| &text[part.text]));
-            let images = old_images.by_ref().take(part.images).collect::<Vec<_>>();
-            ordered.insert(order, (text, images));
+        {
+            let mut old_images = view.draft_images.drain(..image_count);
+            for (order, count) in std::mem::take(&mut self.images) {
+                ordered.insert(order, old_images.by_ref().take(count).collect::<Vec<_>>());
+            }
         }
-        drop(old_images);
         for draft in drafts {
-            ordered.insert(
-                draft.order,
-                (
-                    Cow::Owned(draft.message.input.content),
-                    draft.message.images,
-                ),
-            );
+            if !draft.message.images.is_empty() {
+                ordered.insert(draft.order, draft.message.images);
+            }
         }
 
-        let mut prefix = String::new();
         let mut images = Vec::new();
-        for (order, (text, attachments)) in ordered {
-            let range = if text.is_empty() {
-                0..0
-            } else {
-                if !prefix.is_empty() {
-                    prefix.push_str("\n\n");
-                }
-                let start = prefix.len();
-                prefix.push_str(&text);
-                start..prefix.len()
-            };
-            self.parts.insert(
-                order,
-                RestoredPart {
-                    text: range,
-                    images: attachments.len(),
-                },
-            );
+        for (order, attachments) in ordered {
+            self.images.insert(order, attachments.len());
             images.extend(attachments);
         }
-        let restored_bytes = prefix.len();
-        self.text_fingerprint = fingerprint(&prefix);
         self.image_fingerprint = image_fingerprint(&images);
-        if old_text.unwrap_or("") != prefix {
-            let tail = &view.editor.text[old_text_bytes..];
-            if !tail.is_empty() && old_text_bytes == 0 {
-                prefix.push_str("\n\n");
-            }
-            let cursor = cursor_part
-                .and_then(|(order, offset)| self.parts.get(&order)
-                    .filter(|part| !part.text.is_empty())
-                    .map(|part| part.text.start + offset))
-                .unwrap_or_else(|| prefix.len() + view.editor.cursor.saturating_sub(old_text_bytes));
-            view.editor.replace_range(0..old_text_bytes, &prefix);
-            view.editor.cursor = cursor;
-        }
-        let tail = &view.editor.text[restored_bytes..];
-        self.separate_tail = (!tail.is_empty()).then(|| (tail.len(), fingerprint(tail)));
         images.append(&mut view.draft_images);
         view.draft_images = images;
     }
-}
-
-fn fingerprint(value: impl Hash) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
 
 fn image_fingerprint(images: &[pi_rs::ImageContent]) -> u64 {
@@ -913,6 +909,8 @@ impl Conversation {
             self.deferred_restorations.restore(view, drafts);
         }
         if self.deferred_drafts.is_empty() {
+            self.deferred_restorations
+                .clear_text_boundaries(&mut view.editor);
             self.deferred_restorations = DeferredRestorations::default();
         }
     }
@@ -2262,25 +2260,54 @@ mod tests {
         .unwrap();
     }
 
+    fn restoration_draft(order: u64, text: &str) -> DeferredDraft {
+        DeferredDraft {
+            operation: Uuid::nil(),
+            submission: Uuid::new_v4(),
+            order,
+            size: 100,
+            acknowledged: false,
+            message: View::default().draft_message(text),
+        }
+    }
+
     #[test]
     fn deferred_restoration_keeps_edits_attached_to_their_draft() {
-        let operation = Uuid::new_v4();
-        for (newer, edit) in [("", " 修正版\n\n次の段落"), ("newer", " 修正版"), ("newer", " 修正版\n\n次の段落"), ("newer", "\n\n追記")] {
+        for (newer, edit, newer_edit) in [
+            ("", " 修正版\n\n次の段落", ""),
+            ("newer", " 修正版", ""),
+            ("newer", " 修正版\n\n次の段落", ""),
+            ("newer", "\n\n追記", ""),
+            ("newer", " 修正版", "も編集"),
+            ("newer\n\n下書きの次段落", "\n\n追記", "も編集"),
+        ] {
             let mut view = View::default();
-            let draft = |order, text| DeferredDraft {
-                operation,
-                submission: Uuid::new_v4(),
-                order,
-                size: 100,
-                acknowledged: false,
-                message: View::default().draft_message(text),
+            let image = |label: &str| pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: label.into(),
             };
+            let draft = |order, text: &str| {
+                let mut draft = restoration_draft(order, text);
+                draft.message.images.push(image(text));
+                draft
+            };
+            view.draft_images.push(image("later"));
             let mut restorations = DeferredRestorations::default();
             view.editor.replace(newer.into());
             restorations.restore(&mut view, vec![draft(2, "B")]);
             view.editor.cursor = 1;
             view.editor.insert(edit);
-            let tail = if newer.is_empty() { "" } else { "\n\nnewer" };
+            let edit_cursor = view.editor.cursor;
+            if !newer_edit.is_empty() {
+                view.editor.cursor = view.editor.text.len();
+                view.editor.paste(newer_edit);
+                view.editor.cursor = edit_cursor;
+            }
+            let tail = if newer.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n{newer}{newer_edit}")
+            };
             restorations.restore(&mut view, vec![draft(1, "A")]);
             assert_eq!(view.editor.text, format!("A\n\nB{edit}{tail}"));
             assert_eq!(view.editor.cursor, "A\n\nB".len() + edit.len());
@@ -2288,7 +2315,50 @@ mod tests {
             restorations.restore(&mut view, vec![draft(3, "C")]);
             assert_eq!(view.editor.text, format!("A\n\nB{edit}\n\nC{tail}"));
             assert_eq!(view.editor.cursor, "A\n\nB ".len());
+            assert_eq!(
+                view.draft_images,
+                [image("A"), image("B"), image("C"), image("later")]
+            );
         }
+    }
+
+    #[test]
+    fn deferred_restoration_keeps_pasted_text_and_the_later_draft_cursor() {
+        let mut view = View::default();
+        view.editor.replace("next".into());
+        let mut restorations = DeferredRestorations::default();
+        let draft = restoration_draft;
+        restorations.restore(&mut view, vec![draft(2, "B")]);
+        view.editor.cursor = 1;
+        let paste = "\n\n重複する段落\n".repeat(12);
+        view.editor.paste(&paste);
+        view.editor.cursor = view.editor.text.len();
+        view.editor.insert(" edit");
+        view.editor.cursor -= "edit".len();
+
+        restorations.restore(&mut view, vec![draft(3, "C"), draft(1, "A")]);
+        assert_eq!(view.editor.text, format!("A\n\nB{paste}\n\nC\n\nnext edit"));
+        assert_eq!(view.editor.cursor, view.editor.text.len() - "edit".len());
+        let (rows, _, _) = view.editor.visible_rows(80, 40);
+        assert!(rows.iter().any(|line| line.contains("[paste #1")));
+        assert!(view.editor.action("tui.editor.undo"));
+        assert_eq!(view.editor.text, format!("B{paste}\n\nnext edit"));
+    }
+
+    #[test]
+    fn deferred_restoration_preserves_text_across_a_deleted_separator() {
+        let mut view = View::default();
+        view.editor.replace("next".into());
+        let mut restorations = DeferredRestorations::default();
+        let draft = restoration_draft;
+        restorations.restore(&mut view, vec![draft(2, "B")]);
+        view.editor.cursor = 1;
+        view.editor.delete();
+        assert_eq!(view.editor.text, "B\nnext");
+
+        restorations.restore(&mut view, vec![draft(3, "C"), draft(1, "A")]);
+        assert_eq!(view.editor.text, "A\n\nC\n\nB\nnext");
+        assert_eq!(view.editor.cursor, "A\n\nC\n\nB".len());
     }
 
     #[test]
