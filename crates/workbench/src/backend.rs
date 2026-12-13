@@ -1428,6 +1428,7 @@ async fn run_worker(
         output(json!({"type":"backend_ready"}));
     }
     let mut continue_queue = false;
+    let mut resume_after_handled_prompt = false;
     let mut pending_discovery_trigger = None;
     // The regression test lets the idle worker clear the queue before it
     // selects the already scheduled continuation.
@@ -1469,9 +1470,13 @@ async fn run_worker(
                         let inputs = std::iter::once(input).chain(pending).inspect(|input| {
                             cache.observe_idle_input(&args.session, input);
                         });
-                        let result = apply_idle_inputs(&args, &snapshot, inputs);
+                        let result = apply_idle_inputs(&args, &snapshot, inputs, resume_after_handled_prompt);
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
+                            Ok((true, None)) if resume_after_handled_prompt => {
+                                continue_queue = true;
+                                continue;
+                            }
                             Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
                             Ok((false, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
@@ -1603,7 +1608,7 @@ async fn run_worker(
                                 Some(input) = queued.recv() => {
                                     let capacity = queued.max_capacity();
                                     let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                                    match apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending)) {
+                                    match apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending), resume_after_handled_prompt) {
                                         Ok((starts_run, trigger)) => {
                                             continue_queue |= starts_run;
                                             pending_discovery_trigger = trigger;
@@ -1731,6 +1736,11 @@ async fn run_worker(
             } => {
                 let result = apply_idle_queue(&args, &snapshot, AgentInput::from(message))
                     .map(|()| json!({"disposition":"queued"}));
+                // A prompt's queued input hook can finish after the worker
+                // has returned to idle, so its enqueue takes this path.
+                if resume_after_handled_prompt && command == "prompt" && result.is_ok() {
+                    continue_queue = true;
+                }
                 control_response(&command, id, result);
                 continue;
             }
@@ -1776,6 +1786,9 @@ async fn run_worker(
             _ => None,
         };
         let queued_prompt = matches!(&request, Request::Prompt { queued_only: true, .. });
+        if !queued_prompt {
+            resume_after_handled_prompt = false;
+        }
         let rpc_agent = prompt_response.is_some()
             || (args.mode == Some(super::OutputMode::Rpc)
                 && (queued_prompt || matches!(&request, Request::TriggerCustom { .. })));
@@ -2136,6 +2149,9 @@ async fn run_worker(
                         };
                         let Some(prepared) = prepared else {
                             pending_discovery_trigger = session.pending_custom_trigger();
+                            // Inputs sent to this busy prompt still need a turn
+                            // even though the hook handled the initial input.
+                            resume_after_handled_prompt = rpc;
                             return Ok(());
                         };
                         content = Some(prepared.text);
@@ -2561,6 +2577,9 @@ async fn run_worker(
             pending_discovery_trigger = run_session.as_ref().and_then(pending_worker_run);
         }
         drop(run_session);
+        if result.is_err() || cancel.is_cancelled() || shutdown_prompt.is_cancelled() {
+            resume_after_handled_prompt = false;
+        }
         if started && resume_queued && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
         {
             continue_queue = args
@@ -2698,7 +2717,7 @@ async fn finish_with_usage(
                 // Drop unread command inputs to release their journal waiters.
                 // Selection callbacks still need their usage writes acknowledged.
                 if matches!(input, AgentInput::AppendUsage { .. })
-                    && let Err(error) = apply_idle_inputs(args, snapshot, std::iter::once(input))
+                    && let Err(error) = apply_idle_inputs(args, snapshot, std::iter::once(input), false)
                 {
                     output(json!({"type":"error","message":error.to_string()}));
                 }
@@ -2711,6 +2730,7 @@ fn apply_idle_inputs(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
     inputs: impl IntoIterator<Item = AgentInput>,
+    resume_enqueued: bool,
 ) -> Result<(bool, Option<Uuid>)> {
     let mut replies = Vec::new();
     let result = args.open_session().and_then(|mut session| {
@@ -2724,6 +2744,7 @@ fn apply_idle_inputs(
             match input {
                 AgentInput::Enqueue { message, reply } => {
                     let result = AgentInput::from(message).apply(&mut session, &mut observer);
+                    starts_run |= resume_enqueued && result.is_ok();
                     replies.push((reply, result));
                 }
                 input => {

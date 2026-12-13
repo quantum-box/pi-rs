@@ -1698,9 +1698,17 @@ if r["type"] == "describe":
               "before_agent_start_hook":hook == "before_agent_start",
               "lifecycle_hook":hook in ("agent_end", "shutdown_trigger"),
               "lifecycle_host_calls":hook == "shutdown_trigger",
-              "input_hook":hook == "shutdown_trigger"}
+              "input_hook":hook in ("shutdown_trigger", "handled_prompt")}
 elif r["type"] == "input":
-    if r["event"]["text"] == "hold shutdown grace":
+    if hook == "handled_prompt":
+        text = r["event"]["text"]
+        if text == "follow-up":
+            with (root / "follow-up-calls").open("a") as calls:
+                calls.write("called\n")
+        if text in ("first", "follow-up"):
+            wait_for_release(text)
+        result = {"action":"continue" if text == "follow-up" else "handled"}
+    elif r["event"]["text"] == "hold shutdown grace":
         wait_for_release("steer")
         result = {"action":"handled"}
     else:
@@ -1761,6 +1769,105 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         ],
     );
     (rpc, requests, server)
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_resumes_follow_up_after_input_hook_handles_initial_prompt() {
+    use pi_rs::{Event, RunState};
+
+    for follow_up_prepared_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt");
+        rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+        wait_for_callback_file(
+            root,
+            "first input",
+            "first-started",
+            Duration::from_secs(20),
+        );
+        rpc.send(json!({
+            "type":"prompt","id":"follow-up","message":"follow-up","streamingBehavior":"followUp"
+        }));
+        wait_for_callback_file(
+            root,
+            "follow-up input",
+            "follow-up-started",
+            Duration::from_secs(20),
+        );
+        if follow_up_prepared_first {
+            std::fs::write(root.join("release-follow-up"), "").unwrap();
+            // The FIFO queue processor reaches this hook after it sends the
+            // prepared follow-up to the still-busy journal owner.
+            rpc.send(json!({"type":"steer","id":"barrier","message":"barrier"}));
+            assert_eq!(rpc.response("barrier")["data"]["disposition"], "handled");
+        }
+        std::fs::write(root.join("release-first"), "").unwrap();
+        assert_eq!(rpc.response("first")["data"]["disposition"], "handled");
+        if !follow_up_prepared_first {
+            std::fs::write(root.join("release-follow-up"), "").unwrap();
+        }
+        let request = requests
+            .recv_timeout(Duration::from_secs(20))
+            .expect("queued follow-up did not reach the model");
+        let users: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["follow-up"], "{request}");
+
+        let mut acknowledged = false;
+        let mut ended = false;
+        while !acknowledged || !ended {
+            let event = rpc.next();
+            if event["type"] == "response" && event["id"] == "follow-up" {
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                assert!(!acknowledged, "{event}");
+                acknowledged = true;
+            }
+            ended |= event["type"] == "agent_end";
+        }
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("follow-up-calls")).unwrap(),
+            "called\n"
+        );
+        let session = pi_rs::Session::snapshot(root.join("session.jsonl")).unwrap();
+        assert!(session.queued_inputs().is_empty());
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(
+                    record.event,
+                    Event::Run {
+                        state: RunState::Running,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::User { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["follow-up"]
+        );
+    }
 }
 
 #[cfg(unix)]
