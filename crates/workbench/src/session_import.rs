@@ -798,12 +798,10 @@ mod tests {
             extra["event"]["request_id"] = json!(Uuid::new_v4());
             insert_after(&mut duplicate, after, extra);
             rejects_before_summary(&path, &duplicate).await;
-            if after > usage {
-                let session = read(&path).unwrap();
-                assert!(session.validated_pi_conversion_counts().is_err());
-                assert_eq!(session.statistics().tokens.total, 3);
-                assert_eq!(session.branch_statistics().tokens.total, 3);
-            }
+            let session = read(&path).unwrap();
+            assert!(session.validated_pi_conversion_counts().is_err());
+            assert_eq!(session.statistics().tokens.total, 3);
+            assert_eq!(session.branch_statistics().tokens.total, 3);
         }
     }
 

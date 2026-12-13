@@ -131,7 +131,7 @@ fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage
 }
 
 /// A tool-result conversion puts any usage immediately before its result.
-/// A matching synthetic completion attached to the result is surplus.
+/// A matching synthetic completion immediately beside the result, before or after it, is surplus.
 /// Native requests have their own request record and may report the same usage.
 pub(crate) fn is_duplicate_imported_tool_usage(
     records: &[crate::Record],
@@ -148,23 +148,26 @@ pub(crate) fn is_duplicate_imported_tool_usage(
         let parent = record.parent?;
         records.get(parent.checked_sub(1)? as usize)
     };
-    let Some(result) = previous(candidate).filter(|result| {
-        result.run_id.is_none()
-            && result.timestamp == candidate.timestamp
-            && matches!(
-                result.event,
-                Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. }
-            )
-    }) else {
+    let Some(parent) = previous(candidate) else {
         return false;
     };
-    let Some(original) = previous(result).filter(|original| {
-        original.id + 1 == result.id
-            && original.run_id.is_none()
-            && original.timestamp == result.timestamp
-            && matches!(original.event, Event::ModelFinished { .. })
-    }) else {
+    if parent.run_id.is_some() || parent.timestamp != candidate.timestamp {
         return false;
+    }
+    let original = match parent.event {
+        Event::ModelFinished { .. } => parent,
+        Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. } => {
+            let Some(original) = previous(parent).filter(|original| {
+                original.id + 1 == parent.id
+                    && original.run_id.is_none()
+                    && original.timestamp == parent.timestamp
+                    && matches!(original.event, Event::ModelFinished { .. })
+            }) else {
+                return false;
+            };
+            original
+        }
+        _ => return false,
     };
     let Some(source) = previous(original).filter(|source| {
         source.id + 1 == original.id
