@@ -655,3 +655,46 @@ async fn an_older_registry_snapshot_cannot_override_the_virtual_binding() {
     );
     assert_eq!(*h.seen.lock().unwrap(), ["plan"]);
 }
+
+struct ReplaceToolRegistry;
+
+#[async_trait::async_trait]
+impl pi_rs_core::RegistryRefresher for ReplaceToolRegistry {
+    async fn refresh(
+        &self,
+        _: &pi_rs_core::Registry,
+    ) -> Result<Option<pi_rs_core::RegistryUpdate>> {
+        Ok(Some(pi_rs_core::RegistryUpdate {
+            registry: pi_rs_core::Registry::default(),
+            system_prompt: None,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn refreshing_tools_keeps_the_registered_virtual_route() {
+    let h = Harness::new();
+    let mut registry = pi_rs_core::Registry::default();
+    registry.set_refresher(Arc::new(ReplaceToolRegistry));
+    let mut session = h
+        .builder()
+        .registry(registry)
+        .extension(Arc::new(RouterExtension(h.router.clone())))
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    Harness::select(&mut session).await;
+    h.plan
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Response::Say("routed"));
+    assert_eq!(
+        session
+            .prompt("refresh tools before routing")
+            .await
+            .unwrap(),
+        "routed"
+    );
+    assert_eq!(*h.seen.lock().unwrap(), ["plan"]);
+}

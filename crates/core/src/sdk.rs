@@ -2932,6 +2932,7 @@ impl SessionBuilder {
         let input = Arc::new(tokio::sync::Mutex::new(input));
         let mut registry = self.registry;
         registry.isolate_mcp_runtime();
+        registry.isolate_tool_runtime();
         let registry = Arc::new(registry);
         let owner = Arc::new(SessionOwner {
             id: Uuid::new_v4(),
@@ -5983,6 +5984,7 @@ impl AgentSession {
         );
         let mut fork_registry = self.registry.as_ref().clone();
         fork_registry.isolate_mcp_runtime();
+        fork_registry.clear_dynamic_tools();
         fork.registry = Arc::new(fork_registry);
         fork.extension_registration_scope = self.extension_registration_scope.clone();
         fork.exclusive_extensions = self.exclusive_extensions;
