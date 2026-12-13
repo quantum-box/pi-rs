@@ -6906,6 +6906,7 @@ if event['type'] == 'session_start':
         {'value':'/nested/status', 'label':'Catalog command'},
         {'value':'/fixture.command', 'label':'Catalog dotted command'},
         {'value':'/name Review Q4', 'label':'Catalog review name'},
+        {'value':'/compact Keep decisions', 'label':'Catalog compact instructions'},
     ]}) is None
     assert ui('setAutocompleteCallback', key='next', extension='slash-catalog', triggers=['/']) is True
     assert ui('notify', message='Slash catalog ready') is None
@@ -7024,6 +7025,24 @@ print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
         };
         wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
         wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", "/hotkeys");
+
+        master.write_all(b"\x1b[200~/com\x1b[201~p").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Catalog compact instructions",
+        );
+        master.write_all(b"\r").unwrap();
+        // The empty session reaches the compaction handler without a model request.
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Nothing to compact");
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "selected-value",
+            "compact Keep decisions",
+        );
     }
 }
 
@@ -7090,6 +7109,54 @@ def autocomplete(request):
             "Scroll to bottom"
         };
         wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
+    }
+}
+
+fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/quit', 'label':'Catalog quit path'},
+        {'value':'/help', 'label':'Catalog help command'},
+    ]}) is None
+    assert ui('setAutocompleteCallback', key='save-path', extension='theme-extension', triggers=['/']) is True
+    notify('Retained path ready')
+"#,
+            r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '/qu':
+        assert not call['force']
+        return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+    if call['method'] == 'afterDelegate':
+        if call['delegatedCall']['force']:
+            assert call['result'] == {'type':'suggestions', 'prefix':'/qu', 'items':[
+                {'value':'/quit', 'label':'Catalog quit path'},
+            ]}
+            return {
+                'type':'delegate',
+                'call':dict(call['call'], draft={'text':'/he', 'cursor':3}),
+                'state':call['result'],
+            }
+        assert call['result'] == {'type':'suggestions', 'prefix':'/he', 'items':[
+            {'value':'help', 'label':'Catalog help command'},
+        ]}
+        saved = call['state']
+        saved['items'][0]['label'] = 'Retained quit path'
+        return saved
+    return None
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Retained path ready");
+        master.write_all(b"\x1b[200~/q\x1b[201~u").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Retained quit path");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");
     }
 }
 
@@ -14251,6 +14318,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         slash_catalog_next_and_force_delegate_keep_one_slash_in_both_modes,
         slash_catalog_next_keeps_absolute_paths_editable_in_both_modes,
         discarded_forced_slash_lookup_keeps_callback_command_executable_in_both_modes,
+        retained_forced_slash_lookup_keeps_quit_editable_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
         delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes,

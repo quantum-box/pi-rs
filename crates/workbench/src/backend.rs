@@ -2885,11 +2885,6 @@ type AutocompleteFallback = (
     oneshot::Sender<Option<(pi_rs::AutocompleteReply, bool)>>,
 );
 
-struct AutocompleteFallbackSource {
-    native_files: Option<pi_rs::AutocompleteReply>,
-    forced_slash_values: Vec<String>,
-}
-
 struct AutocompleteTask {
     id: Uuid,
     task: tokio::task::JoinHandle<()>,
@@ -2909,7 +2904,7 @@ async fn resolve_terminal_autocomplete<F, Fut, P>(
     providers: &[pi_rs::AutocompleteCallback],
     call: &pi_rs::AutocompleteCall,
     fallback: F,
-) -> Option<(pi_rs::AutocompleteResolution, Vec<pi_rs::AutocompleteSource<P>>)>
+) -> Option<(pi_rs::AutocompleteResolution, pi_rs::AutocompleteProvenance<P>)>
 where
     F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Option<(pi_rs::AutocompleteReply, P)>> + Send,
@@ -2957,7 +2952,7 @@ where
 
 fn native_file_suggestions(
     reply: &pi_rs::AutocompleteReply,
-    sources: &[pi_rs::AutocompleteSource<AutocompleteFallbackSource>],
+    sources: &[pi_rs::AutocompleteSource<Option<pi_rs::AutocompleteReply>>],
 ) -> Option<pi_rs::AutocompleteReply> {
     use pi_rs::AutocompleteReply::Suggestions;
 
@@ -2968,7 +2963,7 @@ fn native_file_suggestions(
     for source in sources
         .iter()
         .filter(|source| source.from_original_draft)
-        .filter_map(|source| source.metadata.native_files.as_ref())
+        .filter_map(|source| source.metadata.as_ref())
     {
         if let Suggestions { prefix: searched, items: rows } = source
             && searched == prefix
@@ -3291,10 +3286,6 @@ fn read_requests(
                     let task = runtime.spawn(async move {
                         let fallback_for = |delegated: pi_rs::AutocompleteCall| {
                             let same = delegated == call;
-                            let forced = matches!(
-                                &delegated,
-                                pi_rs::AutocompleteCall::GetSuggestions { force: true, .. }
-                            );
                             let fallback = same
                                 .then(|| fallback.clone().map(|reply| (reply, fallback_is_native_files)))
                                 .flatten();
@@ -3310,18 +3301,7 @@ fn read_requests(
                                     receive.await.ok().flatten()
                                 };
                                 response.map(|(reply, native_files)| {
-                                    let forced_slash_values = match &reply {
-                                        pi_rs::AutocompleteReply::Suggestions { items, .. } if forced => items
-                                            .iter()
-                                            .filter(|item| item.value.starts_with('/'))
-                                            .map(|item| item.value.clone())
-                                            .collect(),
-                                        _ => Vec::new(),
-                                    };
-                                    let source = AutocompleteFallbackSource {
-                                        native_files: native_files.then(|| reply.clone()),
-                                        forced_slash_values,
-                                    };
+                                    let source = native_files.then(|| reply.clone());
                                     (reply, source)
                                 })
                             }
@@ -3333,11 +3313,8 @@ fn read_requests(
                             "type":"autocomplete_result", "id":id,
                             "reply":reply.as_ref().map(|(result, _)| &result.reply),
                             "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
-                            "native_file_suggestions":reply.as_ref().and_then(|(result, sources)| native_file_suggestions(&result.reply, sources)),
-                            "forced_slash_values":reply.as_ref().and_then(|(_, sources)| {
-                                sources.iter().find(|source| source.in_final_branch)
-                                    .map(|source| &source.metadata.forced_slash_values)
-                            }),
+                            "native_file_suggestions":reply.as_ref().and_then(|(result, provenance)| native_file_suggestions(&result.reply, &provenance.sources)),
+                            "forced_slash_values":reply.as_ref().map(|(_, provenance)| &provenance.forced_slash_values),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });

@@ -8107,10 +8107,11 @@ absolute path, including a root-level file such as `/report.txt` or
 delegation and stays in the editor after confirmation. In a command-name
 lookup, catalog entries for known commands are passed to callbacks without
 the leading slash and keep supported arguments. Enter also runs known
-slash-led commands returned by a callback in this context. A selected
-literal value from the final forced lookup stays in the editor after
-confirmation. Tab inserts the selected completion, and Escape keeps the
-original draft.
+slash-led commands returned by a callback in this context. A literal value
+returned from a forced lookup stays in the editor after confirmation, even
+when the callback saves it and makes another lookup. If a later normal
+reply returns the same value, its command can run on confirmation. Tab
+inserts the selected completion, and Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a

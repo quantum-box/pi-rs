@@ -899,6 +899,7 @@ impl View {
                 name,
                 "bug"
                     | "checkout"
+                    | "compact"
                     | "context-delete"
                     | "context-edit"
                     | "export"

@@ -1,4 +1,6 @@
 //! Native main-editor autocomplete requests and results.
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -266,7 +268,13 @@ pub struct AutocompleteResolution {
 pub struct AutocompleteSource<P> {
     pub metadata: P,
     pub from_original_draft: bool,
-    pub in_final_branch: bool,
+}
+
+/// Host metadata for suggestion values and native fallbacks.
+#[doc(hidden)]
+pub struct AutocompleteProvenance<P> {
+    pub sources: Vec<AutocompleteSource<P>>,
+    pub forced_slash_values: BTreeSet<String>,
 }
 
 struct Chain<'a, F> {
@@ -307,7 +315,7 @@ where
         use_fallback: bool,
     ) -> futures_util::future::BoxFuture<
         'a,
-        Option<(AutocompleteResolution, Vec<AutocompleteSource<P>>)>,
+        Option<(AutocompleteResolution, AutocompleteProvenance<P>)>,
     >
     where
         P: 'a,
@@ -318,12 +326,24 @@ where
                     providers = lower;
                     continue;
                 };
-                let mut provenance = Vec::new();
+                let mut provenance = AutocompleteProvenance {
+                    sources: Vec::new(),
+                    forced_slash_values: BTreeSet::new(),
+                };
                 loop {
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => (call.clone(), None),
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
                         reply => {
+                            provenance.forced_slash_values = match &reply {
+                                AutocompleteReply::Suggestions { items, .. } => items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        provenance.forced_slash_values.take(&item.value)
+                                    })
+                                    .collect(),
+                                _ => BTreeSet::new(),
+                            };
                             return Some((
                                 AutocompleteResolution {
                                     reply,
@@ -335,7 +355,13 @@ where
                     };
                     let (downstream, mut source) = match self.run(lower, &forwarded, true).await {
                         Some((resolution, source)) => (Some(resolution), source),
-                        None => (None, Vec::new()),
+                        None => (
+                            None,
+                            AutocompleteProvenance {
+                                sources: Vec::new(),
+                                forced_slash_values: BTreeSet::new(),
+                            },
+                        ),
                     };
                     let forwarded_result = downstream
                         .as_ref()
@@ -358,17 +384,21 @@ where
                     };
                     match self.invoke(provider, &continuation).await {
                         Some(next) => {
-                            // Wrappers can reuse rows from earlier lookups for presentation.
-                            // A new lookup supersedes the previous branch for confirmation.
-                            if matches!(
-                                &next,
-                                AutocompleteReply::Next | AutocompleteReply::Delegate { .. }
-                            ) {
-                                for entry in &mut source {
-                                    entry.in_final_branch = false;
+                            // A wrapper can save rows across lookups and change their labels
+                            // or prefix. A later reply supersedes only values it returns.
+                            if let Some(AutocompleteResolution {
+                                reply: AutocompleteReply::Suggestions { items, .. },
+                                ..
+                            }) = &downstream
+                            {
+                                for item in items {
+                                    provenance.forced_slash_values.remove(&item.value);
                                 }
                             }
-                            provenance.append(&mut source);
+                            provenance
+                                .forced_slash_values
+                                .append(&mut source.forced_slash_values);
+                            provenance.sources.append(&mut source.sources);
                             reply = next;
                         }
                         None => {
@@ -415,17 +445,30 @@ where
                 (self.fallback)(call.clone())
                     .await
                     .filter(|(reply, _)| final_reply(reply, call))
-                    .map(|(reply, provenance)| {
+                    .map(|(reply, metadata)| {
+                        let forced_slash_values = match (&reply, call) {
+                            (
+                                AutocompleteReply::Suggestions { items, .. },
+                                AutocompleteCall::GetSuggestions { force: true, .. },
+                            ) => items
+                                .iter()
+                                .filter(|item| item.value.starts_with('/'))
+                                .map(|item| item.value.clone())
+                                .collect(),
+                            _ => BTreeSet::new(),
+                        };
                         (
                             AutocompleteResolution {
                                 reply,
                                 used_original_fallback: true,
                             },
-                            vec![AutocompleteSource {
-                                metadata: provenance,
-                                from_original_draft: matches_original,
-                                in_final_branch: true,
-                            }],
+                            AutocompleteProvenance {
+                                sources: vec![AutocompleteSource {
+                                    metadata,
+                                    from_original_draft: matches_original,
+                                }],
+                                forced_slash_values,
+                            },
                         )
                     })
             } else {
@@ -541,8 +584,8 @@ impl Registry {
     }
 
     /// Preserve host metadata from fallbacks the wrapper can return or decorate.
-    /// Record which sources match the original draft and caret and which remain
-    /// in the branch that produced the final reply.
+    /// Record which fallbacks match the original draft and caret and which
+    /// returned slash values came from forced lookups.
     #[doc(hidden)]
     pub async fn autocomplete_resolution_with_provenance<F, Fut, P>(
         &self,
@@ -550,7 +593,7 @@ impl Registry {
         call: &AutocompleteCall,
         fallback: F,
         callback_timeout: std::time::Duration,
-    ) -> Option<(AutocompleteResolution, Vec<AutocompleteSource<P>>)>
+    ) -> Option<(AutocompleteResolution, AutocompleteProvenance<P>)>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
@@ -965,7 +1008,7 @@ mod tests {
                     triggers: vec![],
                 })
                 .collect();
-            let (result, source) = registry
+            let (result, provenance) = registry
                 .autocomplete_resolution_with_provenance(
                     &providers,
                     &call,
@@ -983,7 +1026,8 @@ mod tests {
                 *force = true;
             }
             assert_eq!(
-                source
+                provenance
+                    .sources
                     .iter()
                     .filter(|entry| entry.from_original_draft)
                     .map(|entry| entry.metadata.clone())
