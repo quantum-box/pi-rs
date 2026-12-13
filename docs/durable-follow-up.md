@@ -63,6 +63,10 @@ CI のリンクは記載した変更の検証記録。各 PR の最新状況は�
 
 途中出力の API と現在の制限は[キャンセル設計書](durable-conversation-cancel-design.md)を参照。その他の詳細は[上流互換性の一覧](pi-durable-parity.md)と[Durable の設計](pi-durable-design.md)を参照。
 
+## SDK で履歴ツリーを読む
+
+`session_entries_start` で取得したカーソルを保存し、`session_tree` に渡す。親の ID、ラベル、選択中の末尾は、カーソルを取得した時点のものになる。リセットで古い経路も残り、空のリセット直後は選択中の末尾がない。同じコミット内の途中を指すページ送り用カーソルは使えない。
+
 ## 実験用テキスト CLI
 
 `OPENAI_API_KEY` を環境に設定してから、SQLite ファイル、Responses の送信先、モデルを指定する。 `pi-rs-durable` を `pi-rs` と同じディレクトリにインストールしている場合は、下の `cargo run … --` を `pi-rs --durable` に置き換えられる。

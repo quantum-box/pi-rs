@@ -30,6 +30,12 @@ if '--pi-rs-extension-v2' in sys.argv:
     if request['type'] == 'lifecycle':
         assert request['event']['type'] == 'session_start'
         assert register('echo_session') == {'Ok': None}
+        assert envelope['has_usage_records']
+        usage = {'kind':'classifier', 'provider':'fixture', 'model':'startup',
+                 'usage':{'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+                          'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}}
+        print(json.dumps({'type':'append_usage', 'record':usage}), flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok': None}
         value = None
     else:
         assert request['type'] == 'command_with_tool_registration_v1'
@@ -122,6 +128,20 @@ async fn executable_can_register_tools_at_startup_and_in_a_command() {
     assert!(session.tools().is_empty());
     session.start().await.unwrap();
     assert_eq!(session.active_tool_names(), ["echo_session"]);
+    {
+        let journal = session.journal().unwrap();
+        let usage = journal
+            .records()
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                pi_rs_core::Event::UsageRecorded { record } => Some(record),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].model, "startup");
+        assert_eq!(usage[0].usage.input, 1);
+    }
     let invalid = session
         .invoke_registered_command("add-echo-tool", "bad name")
         .await

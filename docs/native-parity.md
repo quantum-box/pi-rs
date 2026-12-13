@@ -1349,12 +1349,15 @@ type and format its details differently in collapsed and expanded views. The
 first registration in load order wins. The terminal supports themed rows and
 fallback rendering for missing, failed or slow callbacks. This presentation
 does not alter the messages stored in the journal or sent to the model. SDK
-hosts can reuse the callbacks with their own palette. Native inline images
-retain their existing rendering. The native API uses styled rows. Pi also
-supports arbitrary components, custom entry renderers and additional
-renderer hooks. A separately built extension was exercised in the fullscreen
-and regular macOS terminal modes for live delivery, expansion, fallback,
-journal preservation and restored history.
+hosts can reuse the callbacks with their own palette. In-process Rust
+renderers can read the displayed journal record's timestamp for both live
+and reopened messages. Older records without a timestamp pass `None`.
+Executable renderers continue to receive the message and layout options
+through the existing protocol. Native inline images retain their existing
+rendering. The native API uses styled rows. Pi also supports arbitrary
+components and additional renderer hooks. A separately built extension was
+exercised in the fullscreen and regular macOS terminal modes for live
+delivery, expansion, fallback, journal preservation and restored history.
 
 ### Native custom entry renderers
 
@@ -2279,9 +2282,18 @@ eligible route, and key commands remain outside this factory.
 `--tui-mode regular` (or `tuiMode` in settings) keeps completed messages and
 overflowing live text in normal terminal scrollback. If later Markdown
 changes a line above the viewport, regular mode rebuilds the transcript.
-Matching rows are retained when the turn completes. A complete image can
-move to scrollback with following live text. A partially visible image uses
-the active crop until all of its reserved rows leave the visible body.
+Matching rows are retained when the turn completes. The bounded Markdown
+fallback preserves blank runs from a top-level paragraph to the next visible
+block, including gaps with repeated or unused reference definitions and
+comment-only blocks. The fallback uses the comment ranges from the render
+parser, so long comments and gaps around display math preserve their spacing
+without reparsing the gaps. An indented comment immediately following
+paragraph text retains its line break in both paths.
+After the render deadline, those gaps keep their blank rows and display math
+uses its original source, including delimiters.
+A complete image can move to scrollback with following live text. A partially
+visible image uses the active crop until all of its reserved rows leave the
+visible body.
 iTerm2 history output uses screen-sized bands for images taller than the
 terminal. This path was checked with synthetic placement commands and crops.
 Resizing during a live turn rebuilds the transcript and composites any
@@ -2431,6 +2443,37 @@ ASCII or UTF-8 host input, and remains stricter than Node 22 for the mixed
 non-ASCII case. Valid Unicode host normalization still applies. Backends enforce access controls and search semantics,
 including matching, ignore rules, and ordering. A set is an `Extension` and can
 be registered directly with `Registry`; overlapping sets have duplicate tool names.
+
+### SDK virtual models
+
+Native extensions declare virtual models with `Extension::virtual_models`.
+Rust hosts list them through `AgentSession::virtual_models` and commit a
+provider-qualified selection and thinking level with
+`AgentSession::select_virtual_model`. The selected identity remains visible
+through tool continuations, retries, compaction, checkout, forks, and native
+reopen. Each agent request routes to a physical identity. The completion records
+that physical model and context checks use its capacity.
+
+The router receives the request reason, model-visible messages, the selected
+thinking level, the previous physical reply, retry information, and its JSON
+state on the current branch. A successful routing decision can update that
+state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+custom entries, so checkout restores older state and forks inherit only their
+ancestor state. Compaction and branch summaries route as direct requests and
+skip router state. A summary supplied by an extension requires no routing.
+When reopening interrupted compaction with extensions, the SDK settles
+recorded usage on the physical client before reporting that the existing
+extension reconciliation policy applies.
+
+A virtual declaration contains display metadata and a Rust router. The route
+names an exact physical model from the host's `ModelCatalog`; a host can
+also supply a resolver for per-request thinking levels. Opaque client
+construction and credentials remain entirely host-owned. The Rust entry
+points are available to embedded hosts using `AgentSession`, including a
+host-built Tauri session. The browser JavaScript facade and terminal model
+picker expose their existing host-specific catalog APIs.
+[Pi virtual model example](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/examples/extensions/jev-router.ts)
+[Pi virtual model regression tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/test/suite/virtual-models.test.ts)
 
 ### Persistent runtime checkpoint
 
@@ -3245,6 +3288,8 @@ is the compaction boundary, the export advances the boundary to the first
 emitted entry in the retained history, or to the compaction itself when none
 precede it. The export retains recorded summary billing and infers legacy
 model summary billing only from a matching completion on the selected branch.
+Extension usage entries on the selected branch carry their recorded provider,
+model, kind, token counts, cost and optional note.
 [Pi branch serializer](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/session-export.ts#L8-L44).
 
 `--export <input> [output]` exports native or imported Pi sessions to HTML and
@@ -3816,7 +3861,10 @@ Edit tool panels retain unified hunk information, show original and updated line
 numbers, and highlight changed words for one-line replacements. Added, removed
 and context lines use their dedicated theme colors. Tabs expand to three spaces,
 and word comparison follows Pi's `diffWords` token grouping and whitespace
-deduplication, including the first changed fragment's indentation treatment.
+deduplication. After tab expansion, the common leading whitespace is kept
+on both rows before the word comparison. This keeps the indentation visible
+and free of inverse styling when a word is inserted at the start of a line,
+matching [Pi at `9fc4b72cf`](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/modes/interactive/components/diff.ts#L25-L40).
 Numbered diff gutters use JavaScript's whitespace and line-terminator rules,
 including its treatment of BOM and U+0085.
 Completed edits show the full bounded numbered diff in the call panel,
@@ -3832,7 +3880,12 @@ word highlighting in fullscreen and regular mode.
 
 ### Terminal input and redraw checkpoint
 
-Editor history retains the 100 most recent distinct prompts. Repeating a prompt
+Prompt drafts and single-line editor inputs keep the newest 1,000 undo
+snapshots. After the limit, each new snapshot evicts the oldest. Undo restores
+the saved text and cursor in reverse order, including collapsed paste state
+where applicable. [Pinned Pi undo stack](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/undo-stack.ts#L1-L27).
+
+Submitted-prompt history retains the 100 most recent distinct prompts. Repeating a prompt
 moves it to the most recent position. Reopening a session or navigating the
 session tree re-adds the visible branch's prompts in order. Earlier entries
 remain available until the history reaches its limit, matching
@@ -7050,12 +7103,12 @@ request already dispatched when its callback ends can still commit; queued
 requests are rejected after closure.
 A trigger requested by a session shutdown callback remains queued for the next
 session start because the closing session cannot start another run.
-Command effects retain their existing return-value mechanism; custom message
-renderers are unsupported. The default terminal rendering uses Pi's `[type]`
-label, custom-message theme and Markdown, joining text blocks with newlines;
-both immediate and delivered queued messages appear live and on session reopen.
-Hidden messages and their details remain undisplayed. Native additionally keeps
-its existing inline-image display for image blocks when graphics are enabled.
+Command effects return their actions as before. Both immediate messages and
+delivered queued messages use the [native custom message renderer](#native-custom-message-renderers)
+live and on session reopen. The fallback uses Pi's `[type]` label and
+custom-message theme, with text blocks joined by newlines for Markdown
+rendering. Hidden messages and their details remain undisplayed. Native inline
+images appear when terminal graphics are enabled.
 
 ### Native system prompt model identity
 
@@ -7457,8 +7510,8 @@ final model's confirmed template settings. Unknown models on the same router
 receive no auto-detected thinking kwargs. Native discovery caps the template
 probe batch at two seconds and still publishes available
 model metadata when a probe fails or exceeds the time limit. Read-only
-refreshes retain the last known
-capability in memory for the same router, resolved credential, and model, with
+refreshes retain the last known capability in memory for the same router,
+resolved credential, and model, with
 the matching shared snapshot as a fallback. If the model list request fails,
 the matching in-memory catalog remains available. A newer matching shared
 snapshot takes precedence. A successful plain-template probe clears thinking
@@ -7471,7 +7524,68 @@ refreshing the selected router and reports the effective level back to the TUI.
 Routine
 refreshes keep the result in memory. Offline selection uses the
 credential-scoped cache without probing.
-Interactive router management remains separate.
+
+#### Interactive router management
+
+`/llama` appears in command completion as `Manage llama.cpp router models`.
+It opens a searchable picker for the router configured through
+`LLAMA_BASE_URL` or the saved llama.cpp entry in `auth.json`. The picker uses
+the configured prefix and bound bearer credential when present. Loaded and
+sleeping models appear first, followed by other states in source rank and ID
+order. The list includes unloaded and failed entries with the same preset,
+models-directory and Hugging Face cache labels as chat discovery.
+
+Selecting an unloaded row offers to load it. Selecting a loaded or sleeping
+row offers to unload it. Confirmation sends a single `POST /models/load` or
+`POST /models/unload` with the selected model ID. The router may evict models
+under its configured capacity or memory limits when loading the selected
+model. Workbench sends unload requests only for the explicitly confirmed model.
+
+A load completes when the catalog reports `loaded`, or when the selected
+model is absent from the catalog and its latest router status event reports
+`loaded`. An unload completes when the model is absent or `unloaded`.
+`--model-timeout-secs` bounds the change request and status polling together.
+The picker reports a timeout and refreshes the catalog. The router can still
+finish an accepted operation. Router failure status and exit codes appear in
+the picker. **Refresh status** and **Retry** fetch a fresh catalog. Escape
+before confirmation returns to the catalog. During a request it stops
+waiting locally. The native picker keeps its refresh, retry, and stop
+controls independent of the selected chat model.
+
+**Download GGUF by repository** accepts `owner/repo` or
+`owner/repo:quant`. **Search Hugging Face** submits a public GGUF search
+and opens the selected repository in the same editable input. A separate
+confirmation starts the router download with `POST /models` and the exact
+model ID. The picker follows selected-model SSE events and polls catalog status.
+Catalog polls update the displayed progress when the router provides it.
+Workbench records the catalog before starting the download and reloads it on
+completion. If a bare repository ID disappears, a single newly completed
+cache row for that repository can confirm completion. This includes a
+previously incomplete quantization that finished after the download resumed.
+An unchanged partial file or a sibling already downloading before the request
+cannot confirm it. For an explicit quantization, the repository must match
+exactly and the tag can differ in letter case.
+Only a single matching cache entry that became complete after the request
+can confirm a missing ID. Requests and SSE events use the original model ID.
+Escape opens a stop confirmation for the current download. Workbench checks
+the exact model ID in a fresh catalog and sends `POST /models/unload` only
+while that row is `downloading`.
+The router retains partial files when it pauses a download. Workbench
+recognizes the stopped SSE result or the `incomplete` row after a confirmed
+stop. An `incomplete` row on its own is reported as incomplete.
+
+The router uses its own Hub access to fetch files. The optional `HF_TOKEN`
+environment value authenticates search on `https://huggingface.co` and stays
+separate from router credentials. Native search runs on submit. Live search
+as you type, Hub token file discovery, repository details, quantization
+recommendations and sizes, and gated-repository prompts remain upstream-only.
+Enter a known quantization in the repository field.
+
+Like Pi, the explicit command can contact the router in offline mode. Public
+Hub searches require online mode. Plain HTTP loopback requests connect directly.
+HTTPS requests use the configured proxy settings. Redirects are disabled.
+
+[llama.cpp router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#router-mode)
 
 A llama-server 1.0.0 router run discovered an unloaded preset and exercised
 autoload and classification via Codemode. An authenticated run verified saved endpoint and
@@ -8634,8 +8748,9 @@ time until the next decision, an in-flight refresh, and the reason a
 refresh stopped. When pricing is available it shows the expected savings,
 refresh cost, cache miss penalty, and any extension override. The command
 can read the journal during model and tool execution and does not become
-a queued prompt. Changing the active journal head invalidates an idle
-status for the previous head.
+a queued prompt. Appending extension usage to the same branch preserves an
+idle refresh and its displayed status. Other changes at the active journal
+head invalidate the previous idle refresh.
 
 ### Compaction and branch summary billing checkpoint
 
@@ -9299,6 +9414,18 @@ unmodified imported blocks, including signed thinking, when restoring an empty
 normal reply after tool-call repair.
 [Pinned Pi assistant text selection](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/coding-agent/src/core/agent-session.ts#L4522-L4549)
 
+### SDK latest response model
+
+`AgentSession::last_response_model()` matches
+[Pi's latest successful response selection](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/virtual-models.ts)
+on the current branch. Successful tool-use and length-limited responses
+qualify alongside ordinary replies. The Rust query reads the recorded
+response provider and model for any selection, including a native server-side
+fallback. Pi's `routedModel` uses that response under a virtual selection and
+also exposes its thinking level. Rust returns `None` when the latest
+qualifying response has no matched, recorded identity. See the
+[SDK embedding guide](sdk-embedding.md#latest-response-model).
+
 ### SDK skill commands
 
 `SkillResources::expand_command` renders Pi-style `/skill:name` invocations
@@ -9692,3 +9819,29 @@ trimmed on submission, and a
 label that becomes empty is removed. The native login flow routes provider
 arguments directly and creates a fresh input for each credential or
 authorization prompt.
+
+### Extension usage records
+
+Upstream Pi's [`pi.appendUsage()`](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/docs/extensions.md#piappendusagerecord)
+records externally incurred model usage. The native API exposes the
+same record through [the extension host and command effects](native-extensions.md#recording-external-model-usage).
+A usage entry advances the branch, preserves provider, model, kind, usage and
+an optional note, and contributes to session statistics and the model
+breakdown across branches. It is excluded from model context and message
+counts. Pi-compatible entry streams expose its `usage` type and report the
+new entry through `entry_appended`. RPC dispatches startup hooks when its first
+worker-backed request starts the worker. Workbench input hooks can record usage
+for queued inputs and inputs submitted by extensions. Executable extensions that
+do not advertise support for usage entries receive a source-entry placeholder
+in tree and compaction hooks, with the journal IDs and parent links preserved.
+Lifecycle hooks can record usage during model and thinking
+selection or session shutdown. The native footer and `/session` include totals
+from all branches, including provider attempts recorded during retries.
+Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
+with the same note share a cache warming notice, including native and imported
+entries. Regular terminal mode starts a new notice once an earlier one is part
+of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+file-backed native journal writes the entry immediately, including before the
+first user or assistant message. Pi defers creating the session file until
+one of those messages exists. The terminal retains its native footer and
+session information layout.
