@@ -1338,7 +1338,22 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(next, first);
-            assert_eq!(next.deadline_millis().unwrap(), Some(125));
+            let rounds = pi_rs_core::CodeModeStart {
+                fingerprint: "bridge-script-with-rounds".into(),
+                ..next.clone()
+            };
+            assert!(host.code_mode_start(rounds.clone()).await.is_err());
+            assert!(
+                host.code_mode_start_compatible(rounds.clone(), Some("different-script".into()),)
+                    .await
+                    .is_err()
+            );
+            let resumed = host
+                .code_mode_start_compatible(rounds, Some(first.fingerprint.clone()))
+                .await
+                .unwrap();
+            assert_eq!(resumed, first);
+            assert_eq!(resumed.deadline_millis().unwrap(), Some(125));
             Outcome::Succeeded("bridged".into())
         }
     }

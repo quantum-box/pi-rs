@@ -1004,10 +1004,11 @@ async fn restore_script_start(
             .collect(),
         store,
     };
+    let legacy_fingerprint = rounds.then(|| script_fingerprint(code, false));
     let saved = tokio::select! {
         biased;
         _ = context.cancellation.cancelled() => return Err("Script cancelled during Code Mode startup".into()),
-        start = host.code_mode_start(candidate) => start?,
+        start = host.code_mode_start_compatible(candidate, legacy_fingerprint.clone()) => start?,
     };
     let rounds = if saved.fingerprint == fingerprint {
         rounds
@@ -1017,7 +1018,7 @@ async fn restore_script_start(
                 .tools
                 .iter()
                 .any(|tool| tool.name == "foreground_subagent"))
-        && saved.fingerprint == script_fingerprint(code, false)
+        && legacy_fingerprint.as_deref() == Some(saved.fingerprint.as_str())
     {
         // Older releases used live calls when a model operation or foreground
         // subagent was configured. Reuse that protocol and its original calls.
@@ -1637,7 +1638,7 @@ fn install_globals(
         let call: Function = install_model_call.call((queue.call,))?;
         globals.set("__call_model_operation", call)?;
     } else if rounds {
-        // No model-operation capability is registered on this replay host.
+        // The startup snapshot has no journalled model capability.
         // Its deterministic fallback must not introduce a Rust-backed Promise
         // into the VM's drain, which only handles QuickJS jobs.
         globals.set(
@@ -4293,7 +4294,22 @@ mod tests {
                 &self,
                 candidate: CodeModeStart,
             ) -> ExtensionResult<CodeModeStart> {
-                Ok(self.start.lock().unwrap().get_or_insert(candidate).clone())
+                self.code_mode_start_compatible(candidate, None).await
+            }
+
+            async fn code_mode_start_compatible(
+                &self,
+                candidate: CodeModeStart,
+                legacy_fingerprint: Option<String>,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut start = self.start.lock().unwrap();
+                if start.as_ref().is_some_and(|saved| {
+                    saved.fingerprint != candidate.fingerprint
+                        && legacy_fingerprint.as_deref() != Some(saved.fingerprint.as_str())
+                }) {
+                    return Err("Code Mode cannot resume a different script or VM".into());
+                }
+                Ok(start.get_or_insert(candidate).clone())
             }
 
             async fn call_with_cancellation(

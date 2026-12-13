@@ -8189,6 +8189,15 @@ impl AdmissionHandle<'_> {
         cancellation: &pi_rs_core::CancellationToken,
         candidate: Option<&pi_rs_core::CodeModeStart>,
     ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.code_mode_start_compatible(cancellation, candidate, None)
+    }
+
+    pub(crate) fn code_mode_start_compatible(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        candidate: Option<&pi_rs_core::CodeModeStart>,
+        legacy_fingerprint: Option<&str>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
         use crate::code_mode_journal::{START_KEY, start_definition, validate_start};
         let task = &self.running.task;
         if !task.replay_safe() || cancellation.is_cancelled() {
@@ -8207,7 +8216,9 @@ impl AdmissionHandle<'_> {
                     .value
                     .start
                     .ok_or("missing Code Mode startup snapshot")?;
-                if candidate.is_some_and(|candidate| start.fingerprint != candidate.fingerprint) {
+                if candidate.is_some_and(|candidate| start.fingerprint != candidate.fingerprint)
+                    && legacy_fingerprint != Some(start.fingerprint.as_str())
+                {
                     return Err("Code Mode cannot resume a different script or VM".into());
                 }
                 validate_start(&start)?;
