@@ -2591,7 +2591,9 @@ impl<'agent> Agent<'agent> {
         let scheduled_retry =
             pending_scheduled_retry(session).filter(|retry| retry.run_id == run_id);
         queue_inputs(session, followups, observer)?;
-        if pending.is_none() && !recovering_compaction {
+        // A restored response retry polls steering at the request boundary,
+        // where the uninterrupted retry polls it too.
+        if pending.is_none() && !recovering_compaction && scheduled_retry.is_none() {
             let accepted = self
                 .deliver_inputs(session, false, cancel, observer)
                 .await?;
@@ -2655,15 +2657,18 @@ impl<'agent> Agent<'agent> {
                     DriveReply::Advanced(answer)
                 });
             }
-        } else if !recovering_compaction && !session.branch().iter().any(|record| {
-            matches!(
-                record.event,
-                Event::User { .. }
-                    | Event::UserWithImages { .. }
-                    | Event::CustomMessage { .. }
-                    | Event::CustomMessageDelivered { .. }
-            ) && current_entries.contains(&record.id)
-        }) {
+        } else if !recovering_compaction
+            && scheduled_retry.is_none()
+            && !session.branch().iter().any(|record| {
+                matches!(
+                    record.event,
+                    Event::User { .. }
+                        | Event::UserWithImages { .. }
+                        | Event::CustomMessage { .. }
+                        | Event::CustomMessageDelivered { .. }
+                ) && current_entries.contains(&record.id)
+            })
+        {
             self.deliver_inputs(session, true, cancel, observer).await?;
         }
 
@@ -10760,10 +10765,11 @@ fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSe
 }
 
 fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option<[u64; 2]> {
-    // The old physical checkpoint has no request identity. Only recognize the
-    // uninterrupted suffix written when the first summary dispatch is cancelled
-    // after a validated response retry was scheduled. Extra dispatches, a new
-    // run start, and turn-partial markers make it unsafe to exempt any request.
+    // The old physical checkpoint has no request identity. Require a single
+    // request after a validated retry marker, with the completion adjacent to
+    // its request except for queue records. A turn-partial marker breaks the
+    // pair. Without partial text, a retryable failure could also be an old
+    // response failure that scheduled a retry without writing a marker.
     let mut records =
         branch
             .iter()
@@ -10786,14 +10792,16 @@ fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option
     let Event::ModelFinished {
         request_id,
         usage: UsageReport::Unconfirmed,
-        failure: Some(ModelFailure::Cancelled),
+        failure: Some(failure @ (ModelFailure::Cancelled | ModelFailure::Retryable)),
         reply: None,
+        ref partial,
         ..
     } = completion.event
     else {
         return None;
     };
-    (completion.run_id == Some(run_id)
+    ((failure == ModelFailure::Cancelled || !partial.is_empty())
+        && completion.run_id == Some(run_id)
         && request.run_id == Some(run_id)
         && matches!(request.event, Event::ModelRequested {
             request_id: Some(id), tools: 0, tool_decision: None, ..
