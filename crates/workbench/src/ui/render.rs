@@ -1012,10 +1012,23 @@ impl Entry {
                     Some(call) => {
                         // Reserve space for both change markers in the live frame.
                         // Ordinary scrollback and settled calls retain all custom rows.
-                        let limit = preview_height.map_or(usize::MAX, |height| {
-                            height.saturating_sub(2).max(1).min(height)
-                        });
-                        extension_rows_bounded(call, theme, inner, limit)
+                        let mut rows = extension_rows(call, theme, inner);
+                        if let Some(height) = preview_height {
+                            let limit = height.saturating_sub(2).max(1).min(height);
+                            if rows.len() > limit {
+                                // A spacer is not a heading. Keep the first nonblank
+                                // rendered row even when the extension added padding.
+                                let skip = rows
+                                    .iter()
+                                    .take_while(|row| {
+                                        row.spans.iter().all(|span| span.text.trim().is_empty())
+                                    })
+                                    .count();
+                                rows.drain(..skip);
+                                rows.truncate(limit);
+                            }
+                        }
+                        rows
                     }
                     None if *numbered_diff || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
@@ -8008,11 +8021,18 @@ mod tests {
                 rendered: Some(std::sync::Arc::new(pi_rs::RenderedTool {
                     shell,
                     call: Some(pi_rs::RenderedExtensionRows {
-                        lines: vec![vec![pi_rs::UiComponentSpan {
-                            text: "custom edit b.txt".into(),
-                            color: Some("accent".into()),
-                            ..Default::default()
-                        }]],
+                        lines: vec![
+                            vec![],
+                            vec![pi_rs::UiComponentSpan {
+                                text: "  ".into(),
+                                ..Default::default()
+                            }],
+                            vec![pi_rs::UiComponentSpan {
+                                text: "custom edit b.txt".into(),
+                                color: Some("accent".into()),
+                                ..Default::default()
+                            }],
+                        ],
                         ..Default::default()
                     }),
                     result: None,
@@ -8046,6 +8066,12 @@ mod tests {
                 .collect();
             assert_eq!(text.len(), 3, "{text:?}");
             assert_eq!(text[0].trim(), "custom edit b.txt");
+            let full = entry.render(&theme, 64, false, true, TranscriptOptions::default());
+            let title = full
+                .iter()
+                .position(|line| line.spans.iter().any(|span| span.text == "custom edit b.txt"))
+                .unwrap();
+            assert!(title >= 2, "the unconstrained call keeps its spacers");
             assert!(
                 text[1].contains("-1 old") && text[2].contains("+1 new"),
                 "{text:?}"

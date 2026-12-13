@@ -3841,7 +3841,8 @@ fullscreen transcript display, the frame shifts to an awaiting preview if
 later planned calls would otherwise push it out of view. The frame reserves
 transcript rows for the authorized heading together with the diff, diagnostic,
 or omission notice. When a custom call renderer supplies the heading, the
-live frame includes its first rows and leaves space for both change markers
+live frame skips leading spacers if needed to show the heading and makes
+room for both change markers
 when three or more rows fit. Settled calls use the full custom rendering.
 In a short frame the standard heading can show just the end of the
 authorized path, and the diagnostic or notice can be clipped to the rows below
