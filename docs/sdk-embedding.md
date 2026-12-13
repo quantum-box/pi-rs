@@ -396,6 +396,40 @@ The caller chooses whether to store the fork in memory or at a host-approved
 path. Listing choices makes no model calls and leaves the source journal
 untouched.
 
+### Cancelling branch navigation preparation
+
+Keep a clone of `SessionControl` outside the session mutex to expose a
+Tauri cancel command. Call `abort_branch_summary()` to cancel a pending tree
+preparation hook or branch summarization. The cancellation window closes when
+the branch transition starts committing. A cancelled navigation returns
+`Error::Cancelled` and preserves the current branch. Request accounting and
+extension messages already accepted during preparation remain in the journal.
+
+### Observe branch-summary retries
+
+Call `session.subscribe_branch_summary_retry()` before `navigate_tree()` to
+observe retries for a model-generated branch summary. The receiver yields
+`BranchSummaryRetryEvent::Scheduled` with the attempt, maximum attempts, delay
+and error, then `AttemptStarted` when backoff ends and retry preparation
+begins. Each sequence ends with one `Finished`, including failed attempts,
+preparation errors, cancellation and dropped navigation futures. A summary
+that schedules no retry produces an empty stream. The navigation result and
+committed record report the outcome.
+
+Tauri commands can serialize each event directly. The `type` values are
+`summarization_retry_scheduled`, `summarization_retry_attempt_start`, and
+`summarization_retry_finished`. Only the second event includes
+`source: "branchSummary"`. The scheduled event includes the provider's error
+message. Treat it as private when forwarding it to a WebView.
+
+Use `abort_retry()` during backoff to stop before the next request.
+`abort_branch_summary()` also covers tree preparation and a dispatched
+summary. Either cancellation during backoff preserves the selected branch.
+The stream retains up to 32 events, reports lag to slow receivers, and
+closes with the session. Hosts can continue to use `SessionEvent::Retry`
+for the existing generic notifications.
+[Pi branch-summary retry phases](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L3966-L3994)
+
 ## Model cycling
 
 Call `AgentSession::cycle_model` with the current ordered snapshot of models
@@ -448,6 +482,12 @@ new model to settings. See the
 for the reference ordering and scope behavior.
 
 ## Thinking level
+
+Use `AgentSession::thinking_level()` to restore the selected value in a host
+picker. It reads the effective level on the current branch, including after
+checkout, fork, or reopen, and returns `off` when no level is set. The
+call requires a resolved model binding and a ready journal and makes no model
+request. A Tauri command can call it while holding the host's session lock.
 
 `AgentSession::set_thinking_level` and `cycle_thinking_level` use
 `ThinkingLevelCapabilities` for the current registered provider and model.
@@ -719,6 +759,22 @@ The JavaScript browser SDK uses a separate `wasm-bindgen` wrapper around the cor
 session. Its prompt and resume methods return promises for completed answers,
 and its current bindings do not expose this subscription.
 
+## Read the committed input queue
+
+Use `control.queue_snapshot()` from a separate host command while a prompt
+owns the session. The same synchronous call works while idle and inside an
+extension callback. The snapshot includes IDs, text, images and both delivery
+modes in the selected branch's journal order.
+
+Inputs returned by `control.follow_up()` or `control.steer()` can still be
+buffered in the control channel. Wait for their committed queue event when the
+caller needs to see a specific input. A snapshot reads the latest published
+journal state and emits no event. The owned `AgentSession::queue_snapshot()`
+method reads the same state. If a host replaces the entire journal through a
+raw guard, a concurrent read can still see the prior journal's publication
+until the SDK next acquires the restored journal.
+[Pi's queue accessors](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L2657-L2680)
+
 ## Automatic retry controls
 
 Keep a clone of `SessionControl` in a Tauri command or another host task to
@@ -923,6 +979,17 @@ replacement snapshot off the UI thread. Under the app's session lock, confirm
 the session and settings revision still match before applying the replacement
 prompt and publishing the snapshot with its loaded-file records. A failed
 resource load leaves the previous snapshot usable.
+
+## Selected-branch Pi JSONL export
+
+Use `AgentSession::export_branch_jsonl()` to get a UTF-8 JSONL string for the
+committed selected branch. The Pi v3 header keeps the session ID and recorded
+working directory, with `.` as the fallback for sessions without a directory.
+The export includes entries before compaction and omits sibling branches,
+undelivered inputs and private native extension-state checkpoints. A busy,
+closed or managed session returns an error. The caller handles any display,
+download or filesystem write. `AgentSession::export_jsonl(path)` remains the
+complete native journal backup.
 
 ## Native HTML export
 
