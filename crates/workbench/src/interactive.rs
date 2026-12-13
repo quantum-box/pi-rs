@@ -11692,6 +11692,15 @@ fn settings_wheel_lines(value: &Value) -> Option<u64> {
         .map(|value| value.clamp(1.0, 100.0).floor() as u64)
 }
 
+fn project_sets_show_link_urls(args: &Cli) -> bool {
+    args.trusted
+        && args
+            .settings
+            .stored_layer(&args.workspace.join(".pi"))
+            .and_then(|layer| layer["markdown"]["showLinkUrls"].as_bool())
+            .is_some()
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -11936,7 +11945,15 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
             ),
         },
         Item {
-            label: format!("Show link URLs · {}", args.settings.show_link_urls()),
+            label: format!(
+                "Show link URLs · {}{}",
+                args.settings.show_link_urls(),
+                if project_sets_show_link_urls(args) {
+                    " (project)"
+                } else {
+                    ""
+                },
+            ),
             selection: Selection::Setting(
                 "markdown.showLinkUrls".into(),
                 json!(!args.settings.show_link_urls()),
@@ -12474,6 +12491,11 @@ fn select(
                 args.settings
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
+                if member == "showLinkUrls" && project_sets_show_link_urls(args) {
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
+                }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("warnings.") {

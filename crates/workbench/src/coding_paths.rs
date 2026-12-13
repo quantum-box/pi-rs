@@ -68,6 +68,11 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
 pub fn resolve_session_workspace(value: &str) -> Result<PathBuf> {
     let literal = Path::new(value);
     if literal.is_dir() {
+        // Resolve parent components through the filesystem before callers
+        // join paths lexically. A symlink followed by ".." can change the root.
+        if literal.components().any(|part| part == Component::ParentDir) {
+            return Ok(literal.canonicalize()?);
+        }
         return Ok(literal.to_owned());
     }
     if is_home_relative(value) {

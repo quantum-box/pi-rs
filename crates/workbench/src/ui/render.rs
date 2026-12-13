@@ -8214,13 +8214,27 @@ mod tests {
     #[test]
     fn markdown_links_encode_angle_bracket_email_local_parts() {
         let theme = Theme::system();
-        for (address, destination) in [
-            ("dev%2Bops@example.com", "mailto:dev%252Bops@example.com"),
-            ("dev#ops@example.com", "mailto:dev%23ops@example.com"),
-            ("dev?ops@local", "mailto:dev%3Fops@local"),
-            ("foo/bar@example.com", "mailto:foo%2Fbar@example.com"),
+        for (address, destination, struck) in [
+            (
+                "dev%2Bops@example.com",
+                "mailto:dev%252Bops@example.com",
+                false,
+            ),
+            (
+                "dev%2Bops@example.com",
+                "mailto:dev%252Bops@example.com",
+                true,
+            ),
+            ("dev#ops@example.com", "mailto:dev%23ops@example.com", false),
+            ("dev?ops@local", "mailto:dev%3Fops@local", false),
+            ("foo/bar@example.com", "mailto:foo%2Fbar@example.com", false),
         ] {
-            let entry = Entry::Assistant(format!("<{address}>"));
+            let source = if struck {
+                format!("~~<{address}>~~")
+            } else {
+                format!("<{address}>")
+            };
+            let entry = Entry::Assistant(source.into());
             for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
                 let rows = entry.render(
                     &theme,
@@ -8242,13 +8256,14 @@ mod tests {
                     address
                 );
                 assert!(
-                    spans
-                        .iter()
-                        .all(|span| span.underline && span.color == theme.color("mdLink"))
+                    spans.iter().all(|span| {
+                        span.underline
+                            && span.color == theme.color("mdLink")
+                            && span.strikethrough == struck
+                            && span.hyperlink.as_deref() == hyperlinks.then_some(destination)
+                    }),
+                    "{address}: {spans:?}"
                 );
-                assert!(spans.iter().all(|span| {
-                    span.hyperlink.as_deref() == hyperlinks.then_some(destination)
-                }));
             }
         }
     }
@@ -8256,22 +8271,27 @@ mod tests {
     #[test]
     fn markdown_links_preserve_explicit_mailto_destinations() {
         let href = "mailto:dev%2Bops@example.com";
-        let entry = Entry::Assistant(format!("[Contact]({href})"));
-        let rows = entry.render(
-            &Theme::system(),
-            100,
-            false,
-            true,
-            TranscriptOptions {
-                hyperlinks: true,
-                ..Default::default()
-            },
-        );
-        assert!(
-            rows.iter()
-                .flat_map(|line| &line.spans)
-                .any(|span| { span.text == "Contact" && span.hyperlink.as_deref() == Some(href) })
-        );
+        for (source, label) in [
+            (format!("[Contact]({href})"), "Contact"),
+            (format!("~~[Contact]({href})~~"), "Contact"),
+            (format!("~~<{href}>~~"), href),
+        ] {
+            let rows = Entry::Assistant(source.into()).render(
+                &Theme::system(),
+                100,
+                false,
+                true,
+                TranscriptOptions {
+                    hyperlinks: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                rows.iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| { span.text == label && span.hyperlink.as_deref() == Some(href) })
+            );
+        }
     }
 
     #[test]

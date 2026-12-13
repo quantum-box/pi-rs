@@ -3232,6 +3232,57 @@ fn markdown_show_link_urls_redraws_saved_messages_in_both_modes() {
     }
 }
 
+fn markdown_show_link_urls_respects_trusted_project_override() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let home = workspace.join("home");
+    let project = workspace.join(".pi");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let user_settings = home.join("settings.json");
+    let project_settings = project.join("settings.json");
+    let user_contents = br#"{"radiusIntroShown":true,"terminal":{"hyperlinks":true}}"#;
+    let project_contents = br#"{"markdown":{"showLinkUrls":false}}"#;
+    std::fs::write(&user_settings, user_contents).unwrap();
+    std::fs::write(&project_settings, project_contents).unwrap();
+
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--session",
+            ])
+            .arg(workspace.join("session.jsonl")),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Settings"));
+    master.write_all(b"Show link URLs").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Show link URLs", "false (project)")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        strip_sgr(text).contains("Show link URLs is set by the project")
+    });
+    assert_eq!(
+        std::fs::read(user_settings).unwrap().as_slice(),
+        user_contents
+    );
+    assert_eq!(
+        std::fs::read(project_settings).unwrap().as_slice(),
+        project_contents
+    );
+}
+
 fn markdown_links_follow_restored_imported_session_workspaces() {
     use serde_json::json;
 
@@ -3247,12 +3298,17 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
     )
     .unwrap();
     let absolute = root.join("absolute");
+    let actual = root.join("actual");
+    std::fs::create_dir_all(actual.join("sub")).unwrap();
+    std::fs::create_dir(&launch).unwrap();
+    std::os::unix::fs::symlink("../actual/sub", launch.join("ref")).unwrap();
     let cases = [
         ("~/project", home.join("project")),
         ("~/missing/../project", home.join("project")),
         ("~/literal", launch.join("~/literal")),
         ("~literal", launch.join("~literal")),
         (".", launch.clone()),
+        ("ref/..", actual),
         ("relative", launch.join("relative")),
         (absolute.to_str().unwrap(), absolute.clone()),
     ];
@@ -11994,6 +12050,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,
+        markdown_show_link_urls_respects_trusted_project_override,
         markdown_links_follow_restored_imported_session_workspaces,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
         terminal_resume_prompts_again_for_a_shared_workspace,

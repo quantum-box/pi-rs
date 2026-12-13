@@ -7801,16 +7801,24 @@ label. Openable links use the theme's link styling. The
 `markdown.showLinkUrls` boolean defaults to `false`. Turning on **Show link
 URLs** in `/settings` redraws existing messages and prints the original
 target after clickable labels when the label does not already show it.
+A trusted project setting takes precedence over the user preference, as in Pi.
+When a trusted project defines `markdown.showLinkUrls`, pi-rs labels the
+effective value as project-controlled and the picker leaves both settings
+files untouched.
 Full built-in and extension changelogs use this setting and the same
 session-relative link resolver. Relative session directories are resolved
 against the host's current directory before converting paths to absolute file
 URLs. pi-rs gives an existing literal working directory precedence, including
-one whose name starts with a tilde. Otherwise it expands saved `~` and `~/...`
-working directories before checking whether the expanded directory exists.
+one whose name starts with a tilde. It resolves parent components in existing
+literal directories through the filesystem, preserving the restored directory
+when a symlink precedes `..`. If the literal directory does not exist, pi-rs
+expands saved `~` and `~/...` before checking the expanded directory.
 On Windows a drive-relative link on the same drive uses the session directory.
 Angle-bracketed and bare email links preserve the visible address and
 percent-encode characters such as a literal `%` in the opened address.
-Explicit `mailto:` destinations retain their existing encoding.
+The same encoding applies inside strikethrough. Explicit `mailto:`
+destinations retain their existing encoding.
+[Pinned Pi settings merge and persistence](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/settings-manager.ts#L645-L659).
 [Pinned Pi link rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/markdown.ts#L942-L960),
 [Markdown settings](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L1591-L1597),
 and [changelog rendering](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L2483-L2492).
