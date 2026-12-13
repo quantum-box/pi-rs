@@ -1,7 +1,7 @@
 //! JSONL control over the same subprocess and journal as the terminal UI.
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use pi_rs::JSON_DIAGNOSTIC_RETRY_LIMIT;
@@ -9,6 +9,8 @@ use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
 use super::{Cli, interactive, process::Worker, sessions};
+
+const SHUTDOWN_INPUT_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) fn run(
     mut args: Cli,
@@ -82,7 +84,7 @@ pub(super) fn run(
     let mut pending_bash: Option<Value> = None;
     let mut pending_compact: Option<Value> = None;
     let mut pending_queries: Vec<Value> = Vec::new();
-    let mut pending_inputs: Vec<Value> = Vec::new();
+    let mut pending_inputs = Vec::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
@@ -195,7 +197,7 @@ pub(super) fn run(
                     continue;
                 }
                 acknowledge(&mut pending_queries, &event);
-                acknowledge(&mut pending_inputs, &event);
+                acknowledge_input(&mut pending_inputs, &mut event);
                 match event["type"].as_str() {
                     Some("agent_preparing") => live_prompt = true,
                     Some("agent_settled") => live_prompt = false,
@@ -250,7 +252,7 @@ pub(super) fn run(
                         continue;
                     }
                     acknowledge(&mut pending_queries, &event);
-                    acknowledge(&mut pending_inputs, &event);
+                    acknowledge_input(&mut pending_inputs, &mut event);
                     forward_event(
                         event,
                         &mut finished.busy,
@@ -290,9 +292,9 @@ pub(super) fn run(
                         )),
                     )?;
                 }
-                for request in pending_inputs.drain(..) {
+                for pending in pending_inputs.drain(..) {
                     response(
-                        &request,
+                        &pending.request,
                         Err(Error::Config(
                             "input worker exited before acknowledging the request".into(),
                         )),
@@ -330,11 +332,19 @@ pub(super) fn run(
             }
         }
         if pending_aborts.is_empty()
-            && let Some(request) = pending_shutdown.take()
+            && let Some((request, deadline)) = &pending_shutdown
         {
-            drop(worker.take());
-            response(&request, Ok(None))?;
-            break;
+            if let Some(active) = &mut worker {
+                if pending_inputs.is_empty() || Instant::now() >= *deadline {
+                    // Reuse the bounded worker shutdown and let the exit path
+                    // forward buffered replies before failing any missing ones.
+                    active.stop();
+                    continue;
+                }
+            } else {
+                response(request, Ok(None))?;
+                break;
+            }
         }
         // Keep a following session change from replacing the discovery worker.
         if !pending_queries.is_empty() {
@@ -371,7 +381,8 @@ pub(super) fn run(
                         && deferred.is_empty()
                         && pending_modes.is_empty()
                         && pending_thinking.is_none()
-                        && pending_aborts.is_empty() =>
+                        && pending_aborts.is_empty()
+                        && pending_shutdown.is_none() =>
                 {
                     break;
                 }
@@ -577,25 +588,27 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            match submit_prompt(&request, &args, &mut worker, active_command) {
-                Ok(()) => pending_inputs.push(request),
-                Err(error) => response(&request, Err(error))?,
+            let pending = PendingInput::new(request);
+            match submit_prompt(&pending, &args, &mut worker, active_command) {
+                Ok(()) => pending_inputs.push(pending),
+                Err(error) => response(&pending.request, Err(error))?,
             }
             continue;
         }
         if request["type"] == "set_session_name" && busy(&worker) {
-            let result = session_name(&request).and_then(|name| {
+            let pending = PendingInput::new(request);
+            let result = session_name(&pending.request).and_then(|name| {
                 Worker::control(
                     &mut worker,
                     &args,
                     json!({
-                        "type":"set_session_name","name":name,"id":request.get("id")
+                        "type":"set_session_name","name":name,"id":pending.worker_id
                     }),
                 )
             });
             match result {
-                Ok(()) => pending_inputs.push(request),
-                Err(error) => response(&request, Err(error))?,
+                Ok(()) => pending_inputs.push(pending),
+                Err(error) => response(&pending.request, Err(error))?,
             }
             continue;
         }
@@ -796,14 +809,9 @@ pub(super) fn run(
             }
         }
         if request["type"] == "shutdown" {
-            if !pending_aborts.is_empty() {
-                shutdown_waiting = true;
-                pending_shutdown = Some(request);
-                continue;
-            }
-            drop(worker.take());
-            response(&request, Ok(None))?;
-            break;
+            shutdown_waiting = true;
+            pending_shutdown = Some((request, Instant::now() + SHUTDOWN_INPUT_GRACE));
+            continue;
         }
         if busy(&worker) && snapshot_command(request["type"].as_str().unwrap_or_default()) {
             let state = state_flags(&args, &worker)?;
@@ -1080,15 +1088,45 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
     }
 }
 
+struct PendingInput {
+    request: Value,
+    worker_id: Value,
+}
+
+impl PendingInput {
+    fn new(request: Value) -> Self {
+        Self {
+            request,
+            worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
+        }
+    }
+}
+
+fn acknowledge_input(pending: &mut Vec<PendingInput>, event: &mut Value) {
+    if event["type"] == "response"
+        && let Some(index) = pending.iter().position(|pending| {
+            pending.worker_id == event["id"] && pending.request["type"] == event["command"]
+        })
+    {
+        let request = pending.remove(index).request;
+        if let Some(id) = request.get("id") {
+            event["id"] = id.clone();
+        } else {
+            event.as_object_mut().expect("worker response").remove("id");
+        }
+    }
+}
+
 pub(super) const STREAMING_BEHAVIOR_REQUIRED: &str = "streamingBehavior is required while running";
 
 fn submit_prompt(
-    request: &Value,
+    pending: &PendingInput,
     args: &Cli,
     worker: &mut Option<Worker>,
     active_command: Option<super::process::RpcModelRun>,
 ) -> Result<()> {
     use pi_rs::{InputKind, QueuedInput, QueuedMessage};
+    let request = &pending.request;
     let name = request["type"].as_str().expect("prompt command");
     let images: Vec<pi_rs::ImageContent> = request
         .get("images")
@@ -1115,7 +1153,7 @@ fn submit_prompt(
                 args,
                 json!({
                     "type":"active_prompt","run":run,"content":message,
-                    "images":images,"kind":streaming_kind,"id":request.get("id")
+                    "images":images,"kind":streaming_kind,"id":pending.worker_id
                 }),
             );
     }
@@ -1143,14 +1181,14 @@ fn submit_prompt(
             worker,
             args,
             json!({
-                "type":"queue_input","message":queued,"command":name,"id":request.get("id")
+                "type":"queue_input","message":queued,"command":name,"id":pending.worker_id
             }),
         )
     } else {
         Worker::submit(
             worker,
             args,
-            json!({"type":"prompt","content":message,"images":images,"rpc":true,"id":request.get("id")}),
+            json!({"type":"prompt","content":message,"images":images,"rpc":true,"id":pending.worker_id}),
         )
     }
 }
@@ -2886,6 +2924,12 @@ fn forward_event(
     match event["type"].as_str() {
         Some("warning") => {
             eprintln!("{}", event["message"].as_str().unwrap_or_default());
+            Ok(())
+        }
+        Some("selection_shutdown_warning") => {
+            if let Some(message) = event["message"].as_str() {
+                eprintln!("Extension selection notifications: {message}");
+            }
             Ok(())
         }
         Some("response") if event["command"] == "get_commands" => emit_command_catalog(event),

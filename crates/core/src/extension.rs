@@ -1605,6 +1605,19 @@ pub trait Extension: Send + Sync {
             .map_err(CommandCallbackFailure::Callback)
     }
 
+    /// Invoke an active RPC command with its run's cancellation signal.
+    /// The default synchronous callback can finish after cancellation.
+    #[doc(hidden)]
+    fn command_effects_classified_with_cancellation(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        _cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
+        self.command_effects_classified(name, arguments, previous)
+    }
+
     /// Opt in to publishing tools from the session-start callback host.
     fn supports_tool_registration_on_start(&self) -> bool {
         false
@@ -2137,6 +2150,15 @@ pub trait Extension: Send + Sync {
         _previous: Option<&ExtensionState>,
     ) -> ExtensionResult<Option<ExtensionState>> {
         Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn migrate_with_cancellation(
+        &self,
+        previous: Option<&ExtensionState>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<ExtensionState>> {
+        self.migrate(previous)
     }
 
     fn context(
@@ -3711,7 +3733,7 @@ impl Registry {
         let Some((command, arguments)) = self.resolve_extension_command(input) else {
             return Ok(None);
         };
-        self.dispatch_active_input_command(&command, arguments, states, false)
+        self.dispatch_active_input_command(&command, arguments, states, false, None)
             .map_err(crate::CommandDispatchError::into_error)
     }
 
@@ -3737,6 +3759,7 @@ impl Registry {
         arguments: &str,
         states: &ExtensionStates,
         rpc: bool,
+        cancellation: Option<&CancellationToken>,
     ) -> std::result::Result<Option<Vec<InputEvent>>, crate::CommandDispatchError> {
         let Some(extension) = self.active_input_extension(command) else {
             return Ok(None);
@@ -3748,6 +3771,7 @@ impl Registry {
             states.get(&command.extension_id),
             rpc,
             None,
+            cancellation,
         )?;
         if effects.state.is_some() {
             return Err(Error::Config(

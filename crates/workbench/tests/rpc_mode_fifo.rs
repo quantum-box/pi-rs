@@ -1877,7 +1877,7 @@ fn rpc_active_command_does_not_execute_during_terminal_agent_end() {
 
 #[cfg(unix)]
 #[test]
-fn rpc_active_extension_command_on_resumed_queue_stops_at_aborted_migration() {
+fn rpc_abort_stops_executable_commands_and_migration_on_resumed_queue() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1903,6 +1903,16 @@ elif r["type"] == "migrate" and (root / "gate-migrate").exists():
 elif r["type"] == "command_effects_classified_v1":
     if r["arguments"] == "interrupted":
         (root / "unexpected-callback").touch()
+        result = {"Ok":{}}
+    elif r["arguments"] == "empty":
+        (root / "empty-pid").write_text(str(os.getpid()))
+        (root / "empty-started").touch()
+        deadline = time.monotonic() + 30
+        while not (root / "release-empty").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("callback gate timed out")
+            time.sleep(0.01)
+        (root / "unexpected-write").touch()
         result = {"Ok":{}}
     else:
         assert r["arguments"] == "resumed"
@@ -1984,6 +1994,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         matches!(&record.event, pi_rs::Event::CustomEntry { entry } if entry.custom_type == "resumed-command")
     }));
 
+    rpc.send(json!({"type":"prompt","id":"empty","message":"/probe empty"}));
+    wait_for_callback_file(root, "command", "empty-started", Duration::from_secs(20));
+    let pid: libc::pid_t = std::fs::read_to_string(root.join("empty-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+
     std::fs::write(root.join("gate-migrate"), "").unwrap();
     rpc.send(json!({"type":"prompt","id":"interrupted","message":"/probe interrupted"}));
     wait_for_callback_file(
@@ -1993,12 +2010,32 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         Duration::from_secs(20),
     );
     rpc.send(json!({"type":"abort","id":"second-abort"}));
-    assert_abort_response(&rpc.response("second-abort"), json!("second-abort"));
+    let mut pending = std::collections::BTreeSet::from(["second-abort", "interrupted", "empty"]);
+    while !pending.is_empty() {
+        let event = rpc.next();
+        assert_ne!(event["type"], "extension_error", "{event}");
+        if event["type"] == "response"
+            && let Some(id) = event["id"].as_str()
+            && pending.remove(id)
+        {
+            if id == "second-abort" {
+                assert_abort_response(&event, json!(id));
+            } else {
+                assert_eq!(event["command"], "prompt", "{event}");
+                assert_eq!(event["success"], false, "{event}");
+                assert_eq!(event["error"], "execution cancelled", "{event}");
+            }
+        }
+    }
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "callback is still alive");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
     std::fs::write(root.join("release-migrate"), "").unwrap();
-    let response = rpc.response("interrupted");
-    assert_eq!(response["success"], false, "{response}");
-    assert_eq!(response["error"], "execution cancelled");
+    std::fs::write(root.join("release-empty"), "").unwrap();
     assert!(!root.join("unexpected-callback").exists());
+    assert!(!root.join("unexpected-write").exists());
 
     release.send(()).unwrap();
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
@@ -2338,8 +2375,8 @@ elif r["type"] == "command_effects_classified_v1":
         result = {"Err":{"Transport":"fixture transport failure"}}
     elif argument == "state":
         result = {"Ok":{"state":{"version":1,"data":"unsafe tool-time state"}}}
-    elif argument == "late":
-        wait_for_release("late")
+    elif argument in ("late", "stalled"):
+        wait_for_release(argument)
         result = {"Ok":{"actions":[{"type":"entry","entry":{"customType":"late-command"}}]}}
     else:
         raise RuntimeError("unexpected command: " + argument)
@@ -2576,6 +2613,8 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     assert_eq!(queued["data"]["steeringMode"], "all", "{queued}");
     rpc.send(json!({"type":"prompt","id":"late","message":"/probe late"}));
     wait_file(&rpc, "late-started");
+    rpc.send(json!({"type":"prompt","id":"stalled","message":"/probe stalled"}));
+    wait_file(&rpc, "stalled-started");
 
     assert!(
         !events.iter().any(|event| {
@@ -2615,6 +2654,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .iter()
             .any(|event| { event["type"] == "agent_end" && event["success"] == true })
     );
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    rpc.send(json!({"type":"abort_bash","id":"shutdown-barrier"}));
+    assert_eq!(
+        response(&rpc, &mut events, "shutdown-barrier")["success"],
+        true
+    );
+    drop(rpc.input.take());
     release("release-late");
     let late = response(&rpc, &mut events, "late");
     assert_eq!(late["success"], false, "{late}");
@@ -2625,6 +2671,19 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .contains("model run has settled"),
         "{late}"
     );
+
+    // Leave the other callback blocked through the shutdown grace period.
+    let stalled = response(&rpc, &mut events, "stalled");
+    assert_eq!(stalled["success"], false, "{stalled}");
+    assert_eq!(
+        stalled["error"], "input worker exited before acknowledging the request",
+        "{stalled}"
+    );
+    assert!(
+        !events.iter().any(|event| event["id"] == "shutdown"),
+        "{events:?}"
+    );
+    assert_eq!(response(&rpc, &mut events, "shutdown")["success"], true);
 
     for id in [
         "start",
@@ -2637,6 +2696,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         "transport",
         "state",
         "late",
+        "stalled",
     ] {
         assert_eq!(
             events
@@ -2684,10 +2744,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             .lines()
             .map(|line| serde_json::from_str::<String>(line).unwrap())
             .collect::<Vec<_>>(),
-        ["model", "tool", "callback", "transport", "state", "late"]
+        [
+            "model",
+            "tool",
+            "callback",
+            "transport",
+            "state",
+            "late",
+            "stalled"
+        ]
     );
-    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    assert_eq!(response(&rpc, &mut events, "shutdown")["success"], true);
     assert!(rpc.child.wait().unwrap().success());
     server.join().unwrap();
 }

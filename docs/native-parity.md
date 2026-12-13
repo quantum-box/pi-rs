@@ -778,6 +778,9 @@ active at submission, including when one RPC operation drives multiple runs.
 It rechecks the run and compaction state after migration, before invoking the
 command callback, and rejects unapplied effects when the originating run
 has ended or was cancelled, or when the command overlaps session compaction.
+Aborting the run cancels an executable command's process and causes its RPC
+prompt to fail even if the command returned no effects. Synchronous Rust
+callbacks may finish after abort, and their results are discarded.
 State writes require settled tools and an unchanged extension state.
 Commands submitted during other busy operations retain the native admission
 rules. While manual compaction is pending, ordinary RPC prompts are rejected
@@ -916,6 +919,10 @@ responses are matched to the operation that produced them. Abort requests and
 cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
+An explicit RPC shutdown gives accepted inputs up to five seconds to reply
+before stopping the worker. It forwards replies received during worker
+shutdown and reports any missing replies as errors before acknowledging
+shutdown.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation

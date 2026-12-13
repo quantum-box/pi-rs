@@ -1285,8 +1285,8 @@ fn configuration(args: &Cli) -> Value {
     })
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    pub(super) fn stop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let force = self.prompt_shutdown
                 || TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
@@ -1311,6 +1311,12 @@ impl Drop for Worker {
             terminate_after_grace(&mut self.child, self.refresh_barrier.as_file(), deadline);
         }
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }

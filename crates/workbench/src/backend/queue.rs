@@ -196,6 +196,8 @@ impl Processor {
         let invocation = command.invocation_name.clone();
         runtime.spawn(async move {
             let _slot = slot;
+            let cancellation = admission.cancellation().clone();
+            let _cancel_on_drop = cancellation.clone().drop_guard();
             let result = if active_input {
                 processor.submit_active_input(PendingActiveInput {
                     run,
@@ -207,6 +209,7 @@ impl Processor {
                 processor.apply_rpc_command(run, admission, command, arguments).await
             };
             let result = match result {
+                _ if cancellation.is_cancelled() => Err(Error::Cancelled),
                 Err(CommandDispatchError::Callback { id, message }) => {
                     output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{invocation}"),"event":"command","message":message}));
                     Ok(())
@@ -294,7 +297,13 @@ impl Processor {
                 return Err(settled().into());
             }
             let events = registry
-                .dispatch_active_input_command(&command, &arguments, &states, rpc)?
+                .dispatch_active_input_command(
+                    &command,
+                    &arguments,
+                    &states,
+                    rpc,
+                    rpc.then(|| callback_admission.cancellation()),
+                )?
                 .ok_or_else(|| {
                     Error::Config("extension command does not accept active user input".into())
                 })?;

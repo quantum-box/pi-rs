@@ -1059,6 +1059,70 @@ impl ExecutableExtension {
     ) -> ExtensionResult<T> {
         self.endpoint.request_async(request).await
     }
+
+    fn request_command_output(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        cancellation: Option<&CancellationToken>,
+    ) -> ExtensionResult<pi_rs_core::ExtensionCommandOutput> {
+        if self.description.command_entries {
+            call(
+                &self.endpoint,
+                ProtocolRequest::CommandOutput {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                    state: previous.cloned(),
+                },
+                cancellation,
+            )
+        } else {
+            let state = call(
+                &self.endpoint,
+                ProtocolRequest::Command {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                    state: previous.cloned(),
+                },
+                cancellation,
+            )?;
+            Ok(pi_rs_core::ExtensionCommandOutput {
+                state: Some(state),
+                entries: Vec::new(),
+            })
+        }
+    }
+
+    fn request_command_effects(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        cancellation: Option<&CancellationToken>,
+    ) -> ExtensionResult<pi_rs_core::ExtensionCommandEffects> {
+        if self.description.command_effects {
+            call(
+                &self.endpoint,
+                ProtocolRequest::CommandEffects {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                    state: previous.cloned(),
+                },
+                cancellation,
+            )
+        } else {
+            self.request_command_output(name, arguments, previous, cancellation)
+                .map(|output| pi_rs_core::ExtensionCommandEffects {
+                    state: output.state,
+                    actions: output
+                        .entries
+                        .into_iter()
+                        .map(|entry| pi_rs_core::ExtensionCommandAction::Entry { entry })
+                        .collect(),
+                })
+        }
+    }
 }
 
 // Only detached v1 lifecycle requests translate reasons. Existing duplex
@@ -1863,6 +1927,19 @@ impl Extension for ExecutableExtension {
             state: previous.cloned(),
         })
     }
+    fn migrate_with_cancellation(
+        &self,
+        previous: Option<&ExtensionState>,
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<ExtensionState>> {
+        call(
+            &self.endpoint,
+            ProtocolRequest::Migrate {
+                state: previous.cloned(),
+            },
+            Some(cancellation),
+        )
+    }
     fn context(
         &self,
         request: &mut pi_rs_core::ContextRequest<'_>,
@@ -2180,20 +2257,7 @@ impl Extension for ExecutableExtension {
         arguments: &str,
         previous: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs_core::ExtensionCommandOutput> {
-        if self.description.command_entries {
-            self.request(ProtocolRequest::CommandOutput {
-                name: name.into(),
-                arguments: arguments.into(),
-                state: previous.cloned(),
-            })
-        } else {
-            self.command(name, arguments, previous).map(|state| {
-                pi_rs_core::ExtensionCommandOutput {
-                    state: Some(state),
-                    entries: Vec::new(),
-                }
-            })
-        }
+        self.request_command_output(name, arguments, previous, None)
     }
     fn supports_tool_registration_on_start(&self) -> bool {
         self.description.dynamic_tool_registration_v1 && self.description.lifecycle_host_calls
@@ -2256,23 +2320,7 @@ impl Extension for ExecutableExtension {
         arguments: &str,
         previous: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs_core::ExtensionCommandEffects> {
-        if self.description.command_effects {
-            self.request(ProtocolRequest::CommandEffects {
-                name: name.into(),
-                arguments: arguments.into(),
-                state: previous.cloned(),
-            })
-        } else {
-            self.command_output(name, arguments, previous)
-                .map(|output| pi_rs_core::ExtensionCommandEffects {
-                    state: output.state,
-                    actions: output
-                        .entries
-                        .into_iter()
-                        .map(|entry| pi_rs_core::ExtensionCommandAction::Entry { entry })
-                        .collect(),
-                })
-        }
+        self.request_command_effects(name, arguments, previous, None)
     }
     fn command_effects_classified(
         &self,
@@ -2281,21 +2329,31 @@ impl Extension for ExecutableExtension {
         previous: Option<&ExtensionState>,
     ) -> std::result::Result<pi_rs_core::ExtensionCommandEffects, pi_rs_core::CommandCallbackFailure>
     {
+        self.command_effects_classified_with_cancellation(name, arguments, previous, None)
+    }
+    fn command_effects_classified_with_cancellation(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<pi_rs_core::ExtensionCommandEffects, pi_rs_core::CommandCallbackFailure>
+    {
+        use pi_rs_core::CommandCallbackFailure::Transport;
         if self.description.command_failure_classification_v1 {
-            let response: std::result::Result<
-                pi_rs_core::ExtensionCommandEffects,
-                pi_rs_core::CommandCallbackFailure,
-            > = self
-                .request(ProtocolRequest::CommandEffectsClassifiedV1 {
+            call(
+                &self.endpoint,
+                ProtocolRequest::CommandEffectsClassifiedV1 {
                     name: name.into(),
                     arguments: arguments.into(),
                     state: previous.cloned(),
-                })
-                .map_err(pi_rs_core::CommandCallbackFailure::Transport)?;
-            response
+                },
+                cancellation,
+            )
+            .map_err(Transport)?
         } else {
-            self.command_effects(name, arguments, previous)
-                .map_err(pi_rs_core::CommandCallbackFailure::Transport)
+            self.request_command_effects(name, arguments, previous, cancellation)
+                .map_err(Transport)
         }
     }
     async fn before_tool(

@@ -79,6 +79,7 @@ pub struct ActiveExtensionCommandAdmission {
     scope: ActiveExtensionCommandScope,
     run_id: Uuid,
     compaction_revision: usize,
+    cancellation: CancellationToken,
 }
 
 impl Session {
@@ -101,6 +102,7 @@ impl ActiveExtensionCommandScope {
             scope: self.clone(),
             run_id,
             compaction_revision: self.compaction.revision(),
+            cancellation: self.cancellation.child_token(),
         };
         admission.check()?;
         Ok(admission)
@@ -110,12 +112,12 @@ impl ActiveExtensionCommandScope {
 impl ActiveExtensionCommandAdmission {
     #[doc(hidden)]
     pub fn cancellation(&self) -> &CancellationToken {
-        &self.scope.cancellation
+        &self.cancellation
     }
 
     #[doc(hidden)]
     pub fn check(&self) -> Result<()> {
-        if self.scope.cancellation.is_cancelled() {
+        if self.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let compaction = &self.scope.compaction;
@@ -170,7 +172,8 @@ impl Registry {
         };
         check()?;
         let extension = command_extension(self, &command.extension_id, &command.name)?;
-        let migrated = extension.migrate(previous.as_ref());
+        let migrated =
+            extension.migrate_with_cancellation(previous.as_ref(), admission.cancellation());
         // Migration can block while the command's run is cancelled or settles.
         check()?;
         let migrated = hook(extension, migrated)?;
@@ -181,6 +184,7 @@ impl Registry {
             migrated.as_ref().or(previous.as_ref()),
             true,
             None,
+            Some(admission.cancellation()),
         )?;
         effects.state = effects.state.or(migrated);
         if effects.state.is_none() && effects.actions.is_empty() {
@@ -226,8 +230,22 @@ pub(crate) fn command_effects_for_host(
     state: Option<&crate::ExtensionState>,
     rpc: bool,
     registration: Option<crate::extension::RegistrationScope>,
+    cancellation: Option<&CancellationToken>,
 ) -> std::result::Result<crate::ExtensionCommandEffects, CommandDispatchError> {
-    let result = if let Some(registration) = registration {
+    let result = if let Some(cancellation) = cancellation {
+        let result = extension.command_effects_classified_with_cancellation(
+            name,
+            arguments,
+            state,
+            Some(cancellation),
+        );
+        // Synchronous callbacks may finish after the run was aborted. Discard
+        // their result before classifying it or accepting even an empty reply.
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        result
+    } else if let Some(registration) = registration {
         extension.command_effects_with_tool_registration(
             name,
             arguments,
@@ -6031,6 +6049,7 @@ impl Agent<'_> {
             states.get(extension_id),
             rpc,
             registration,
+            None,
         )?;
         let submission = validate_command_effects(&effects, invocation)?;
         apply_command_effects(session, extension_id.into(), effects, observer, false)?;
@@ -14580,6 +14599,56 @@ mod tree_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn rpc_active_extension_command_discards_callback_results_after_abort() {
+        struct AbortInsideCommand(CancellationToken);
+
+        impl crate::Extension for AbortInsideCommand {
+            fn id(&self) -> &str {
+                "cancel-command"
+            }
+
+            fn commands(&self) -> &[&str] {
+                &["cancel-command"]
+            }
+
+            fn command_effects(
+                &self,
+                _: &str,
+                arguments: &str,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+                self.0.cancel();
+                if arguments == "error" {
+                    return Err("fixture callback error".into());
+                }
+                Ok(crate::ExtensionCommandEffects::default())
+            }
+        }
+
+        let session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        for input in ["/cancel-command empty", "/cancel-command error"] {
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let mut registry = Registry::default();
+            registry
+                .register(Arc::new(AbortInsideCommand(cancel)))
+                .unwrap();
+            let (command, arguments) = registry.resolve_extension_command(input).unwrap();
+            let result = registry.active_extension_command(
+                &command,
+                arguments,
+                scope.admit(Uuid::new_v4()).unwrap(),
+                None,
+                || true,
+            );
+            assert!(matches!(
+                result,
+                Err(CommandDispatchError::Other(Error::Cancelled))
+            ));
+        }
     }
 
     #[test]
