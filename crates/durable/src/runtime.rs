@@ -6558,11 +6558,9 @@ impl Harness {
                     .map_err(|error| {
                         Error::Invalid(format!("invalid checkpointable raw result: {error}"))
                     })?;
-            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(
-                outcome @ (Outcome::Structured { .. } | Outcome::StructuredWithDetails { .. }),
-            ) = evidence
-                && let (Outcome::Structured { ref data, .. }
-                | Outcome::StructuredWithDetails { ref data, .. }) = outcome
+            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome) = evidence
+                && let Outcome::Structured { ref data, .. }
+                | Outcome::StructuredWithDetails { ref data, .. } = outcome
                 && (!local_schema_references(schema)
                     || jsonschema::validator_for(schema)
                         .map_or(true, |validator| !validator.is_valid(data)))
