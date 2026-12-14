@@ -39,6 +39,7 @@ pub struct GrepMatch {
 /// backend; each channel message is owned and can otherwise be arbitrarily large.
 #[async_trait::async_trait]
 pub trait GrepOperations: Send + Sync {
+    /// Return false for a file. Only an I/O NotFound error permits trying another path spelling.
     async fn is_directory(&self, path: &Path) -> Result<bool>;
     async fn search(
         &self,
@@ -112,14 +113,6 @@ struct RemoteGrep {
 }
 
 fn normalize(value: &str, remote_home: Option<&Path>) -> Result<PathBuf> {
-    let value: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
-            ch => ch,
-        })
-        .collect();
-    let value = value.as_str();
     #[cfg(windows)]
     let windows_value = windows_shell_path(value);
     #[cfg(windows)]
@@ -496,24 +489,55 @@ impl Tool for RemoteGrep {
                     .as_u64()
                     .ok_or_else(|| Error::Config("context must be a nonnegative integer".into()))?,
             };
-            let path = checked_resolve(
-                &self.root,
-                &normalize(requested, self.options.remote_home.as_deref())?,
-            )?;
+            let mut candidates = Vec::new();
+            for spelling in pi_rs_file_url::tool_spellings(requested) {
+                let path = checked_resolve(
+                    &self.root,
+                    &normalize(&spelling, self.options.remote_home.as_deref())?,
+                )?;
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+            let ignore_case = optional_bool(&args, "ignoreCase")?;
+            let literal = optional_bool(&args, "literal")?;
+            let missing = || Error::Config(format!("Path not found: {}", candidates[0].display()));
+            let mut found = None;
+            for candidate in &candidates {
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let probe = self.operations.is_directory(candidate).await;
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match probe {
+                    Ok(directory) => {
+                        found = Some((candidate.clone(), directory));
+                        break;
+                    }
+                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    // Keep the existing diagnostic when there is only one resolved spelling.
+                    Err(_) if candidates.len() == 1 => return Err(missing()),
+                    Err(error) => {
+                        return Err(Error::Config(format!(
+                            "Could not check {}: {error}",
+                            candidate.display()
+                        )));
+                    }
+                }
+            }
+            let (path, directory) = found.ok_or_else(missing)?;
             let request = GrepRequest {
                 path: path.clone(),
                 pattern,
                 glob,
-                ignore_case: optional_bool(&args, "ignoreCase")?,
-                literal: optional_bool(&args, "literal")?,
+                ignore_case,
+                literal,
                 context,
                 limit,
             };
-            let directory = self
-                .operations
-                .is_directory(&path)
-                .await
-                .map_err(|_| Error::Config(format!("Path not found: {}", path.display())))?;
             let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
             let backend_cancel = cancellation.child_token();
             let _backend_guard = backend_cancel.clone().drop_guard();

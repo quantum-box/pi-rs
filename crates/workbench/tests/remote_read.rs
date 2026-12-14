@@ -410,6 +410,8 @@ async fn backend_filename_variants_use_exact_priority_and_stop_on_denial() {
     for (requested, actual) in [
         ("Capture d'écran.txt", "Capture d’e\u{301}cran.txt"),
         ("Screen 12.00 PM.png", "Screen 12.00\u{202f}PM.png"),
+        ("Screen 12.00\u{202f}AM.png", "Screen 12.00 AM.png"),
+        ("my\u{a0}notes.md", "my notes.md"),
     ] {
         let backend = Arc::new(VariantBackend {
             files: vec![root.path().join(actual)],
@@ -431,24 +433,33 @@ async fn backend_filename_variants_use_exact_priority_and_stop_on_denial() {
         assert_eq!(calls.first().unwrap(), &root.path().join(requested));
         assert_eq!(calls.last().unwrap(), &root.path().join(actual));
     }
+    for (requested, sibling) in [
+        ("d'ecran.txt", "d’ecran.txt"),
+        ("会議\u{3000}メモ.md", "会議 メモ.md"),
+        ("my\u{a0}notes.md", "my notes.md"),
+    ] {
+        let backend = Arc::new(VariantBackend {
+            files: vec![root.path().join(requested), root.path().join(sibling)],
+            calls: Mutex::new(vec![]),
+            deny: false,
+        });
+        let tool = create_read_tool(root.path(), backend.clone()).unwrap();
+        let result = tool
+            .invoke(
+                json!({"path":requested}),
+                ToolContext {
+                    operation_id: uuid::Uuid::new_v4(),
+                    cancellation: CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(matches!(result, Outcome::Succeeded(text) if text == requested));
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            vec![root.path().join(requested)]
+        );
+    }
     let requested = "d'ecran.txt";
-    let backend = Arc::new(VariantBackend {
-        files: vec![root.path().join(requested), root.path().join("d’ecran.txt")],
-        calls: Mutex::new(vec![]),
-        deny: false,
-    });
-    let tool = create_read_tool(root.path(), backend.clone()).unwrap();
-    let result = tool
-        .invoke(
-            json!({"path":requested}),
-            ToolContext {
-                operation_id: uuid::Uuid::new_v4(),
-                cancellation: CancellationToken::new(),
-            },
-        )
-        .await;
-    assert!(matches!(result, Outcome::Succeeded(text) if text == requested));
-    assert_eq!(backend.calls.lock().unwrap().len(), 1);
     let denied = Arc::new(VariantBackend {
         files: vec![],
         calls: Mutex::new(vec![]),
@@ -467,4 +478,60 @@ async fn backend_filename_variants_use_exact_priority_and_stop_on_denial() {
         Outcome::Failed(_)
     ));
     assert_eq!(denied.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn remote_read_varies_only_input_and_probes_each_resolved_path_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("O'Brien\u{a0}root");
+    let backend = Arc::new(VariantBackend {
+        files: vec![root.join("my notes.md")],
+        calls: Mutex::new(vec![]),
+        deny: false,
+    });
+    let tool = create_read_tool(&root, backend.clone()).unwrap();
+    let outcome = tool
+        .invoke(
+            json!({"path":"discard d'écran\u{3000}dir/../my\u{a0}notes.md"}),
+            ToolContext {
+                operation_id: uuid::Uuid::new_v4(),
+                cancellation: CancellationToken::new(),
+            },
+        )
+        .await;
+
+    assert!(matches!(outcome, Outcome::Succeeded(text) if text == "my notes.md"));
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        vec![root.join("my\u{a0}notes.md"), root.join("my notes.md")]
+    );
+}
+
+#[tokio::test]
+async fn remote_read_preserves_url_escapes_in_fallback_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let requested = root.path().join("Q%20#A 10 AM.txt");
+    let actual = "Q%20#A 10\u{202f}AM.txt";
+    let backend = Arc::new(VariantBackend {
+        files: vec![root.path().join(actual)],
+        calls: Mutex::new(vec![]),
+        deny: false,
+    });
+    let tool = create_read_tool(root.path(), backend.clone()).unwrap();
+    let url = reqwest::Url::from_file_path(&requested).unwrap();
+    let outcome = tool
+        .invoke(
+            json!({"path":url.as_str()}),
+            ToolContext {
+                operation_id: uuid::Uuid::new_v4(),
+                cancellation: CancellationToken::new(),
+            },
+        )
+        .await;
+
+    assert!(matches!(outcome, Outcome::Succeeded(text) if text == actual));
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        vec![requested, root.path().join(actual)]
+    );
 }

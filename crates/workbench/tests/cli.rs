@@ -12338,14 +12338,20 @@ fn rpc_discovered_prompt_reports_extension_source() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let extension = root.path().join("fixture.js");
-    let prompt = root.path().join("discovered.md");
+    let extension_path = "native\u{3000}extensions/fixture.js";
+    let extension = root.path().join(extension_path);
+    let prompt = root.path().join("my\u{3000}prompts/discovered.md");
+    let other_prompt = root.path().join("my prompts/discovered.md");
+    for path in [&extension, &prompt, &other_prompt] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
     std::fs::write(&prompt, "---\ndescription: discovered prompt\n---\nHello").unwrap();
+    std::fs::write(&other_prompt, "Different prompt").unwrap();
     std::fs::write(&extension, r##"#!/usr/bin/env python3
 import json, sys
 request=json.load(sys.stdin)
 if request['type']=='describe': result={'id':'fixture','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True}
-elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['discovered.md'],'themePaths':[]}
+elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['my\u3000prompts/discovered.md'],'themePaths':[]}
 else: result=None
 print(json.dumps({'version':1,'response':{'Ok':result}}))
 "##).unwrap();
@@ -12362,7 +12368,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 "--offline",
                 "--extension",
             ])
-            .arg(&extension)
+            .arg(extension_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -12402,7 +12408,8 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         command["sourceInfo"],
         json!({
             "path":prompt.canonicalize().unwrap(), "source":"extension:fixture",
-            "scope":"temporary", "origin":"top-level", "baseDir":root.path().canonicalize().unwrap()
+            "scope":"temporary", "origin":"top-level",
+            "baseDir":extension.parent().unwrap().canonicalize().unwrap()
         })
     );
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();

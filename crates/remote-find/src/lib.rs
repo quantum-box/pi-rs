@@ -96,14 +96,6 @@ struct RemoteFind {
 }
 
 fn normalize(value: &str, remote_home: Option<&Path>) -> Result<PathBuf> {
-    let value: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
-            ch => ch,
-        })
-        .collect();
-    let value = value.as_str();
     #[cfg(windows)]
     let windows_value = windows_shell_path(value);
     #[cfg(windows)]
@@ -407,13 +399,33 @@ impl Tool for RemoteFind {
                         Error::Config("limit must be an integer between 1 and 100000".into())
                     })? as usize,
             };
-            let path = checked_resolve(
-                &self.root,
-                &normalize(requested, self.options.remote_home.as_deref())?,
-            )?;
-            if !self.operations.exists(&path).await? {
-                return Err(Error::Config(format!("Path not found: {}", path.display())));
+            let mut candidates = Vec::new();
+            for spelling in pi_rs_file_url::tool_spellings(requested) {
+                let path = checked_resolve(
+                    &self.root,
+                    &normalize(&spelling, self.options.remote_home.as_deref())?,
+                )?;
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
             }
+            let mut found = None;
+            for candidate in &candidates {
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let exists = self.operations.exists(candidate).await;
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if exists? {
+                    found = Some(candidate.clone());
+                    break;
+                }
+            }
+            let path = found.ok_or_else(|| {
+                Error::Config(format!("Path not found: {}", candidates[0].display()))
+            })?;
             let results = self
                 .operations
                 .glob(
@@ -424,7 +436,11 @@ impl Tool for RemoteFind {
                         limit,
                     },
                 )
-                .await?;
+                .await;
+            if cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let results = results?;
             if results.is_empty() {
                 return Ok(Outcome::Succeeded("No files found matching pattern".into()));
             }

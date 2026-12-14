@@ -2,7 +2,6 @@
 use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Result};
-use unicode_normalization::UnicodeNormalization;
 
 pub(super) fn normalize(value: &str) -> Result<PathBuf> {
     input(value, home().as_deref().map(Path::new))
@@ -118,22 +117,11 @@ fn home() -> Option<std::ffi::OsString> {
 }
 
 pub(super) fn input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
-    input_with_policy(value, home, false)
+    plain_input(value, home)
 }
 
 pub(super) fn remote_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
-    input_with_policy(value, home, true)
-}
-
-fn input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Result<PathBuf> {
-    let value: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
-            ch => ch,
-        })
-        .collect();
-    plain_input_with_policy(&value, home, remote)
+    plain_input_with_policy(value, home, true)
 }
 
 pub(super) fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
@@ -215,31 +203,40 @@ pub(super) fn resolve_remote(root: &Path, input: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn read_candidates(path: &Path) -> Vec<PathBuf> {
-    let value = path.to_string_lossy();
-    static AM_PM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let am_pm = AM_PM.get_or_init(|| regex::Regex::new(r" (?i:(AM|PM))\.").expect("AM/PM pattern"));
-    let decomposed: String = value.nfd().collect();
-    let mut candidates = vec![path.to_owned()];
-    for candidate in [
-        am_pm.replace_all(&value, "\u{202f}$1.").into_owned(),
-        decomposed.clone(),
-        value.replace('\'', "\u{2019}"),
-        decomposed.replace('\'', "\u{2019}"),
-    ] {
-        let candidate = PathBuf::from(candidate);
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    }
-    candidates
+/// Resolve only the spelling supplied to the tool. Do not vary a workspace
+/// or home directory that happens to contain a matching quote or space.
+pub(super) fn existing(root: &Path, value: &str) -> Result<(String, PathBuf)> {
+    lookup(root, value, None)
 }
 
-pub(super) fn read_variant(path: PathBuf) -> PathBuf {
-    read_candidates(&path)
-        .into_iter()
-        .find(|candidate| candidate.exists())
-        .unwrap_or(path)
+pub(super) fn lookup(
+    root: &Path,
+    value: &str,
+    cancellation: Option<&pi_rs::CancellationToken>,
+) -> Result<(String, PathBuf)> {
+    let mut tried = Vec::new();
+    let spellings = pi_rs_file_url::tool_spellings(value);
+    for spelling in spellings {
+        if cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        let path = resolve(root, &normalize(&spelling)?);
+        if tried.contains(&path) {
+            continue;
+        }
+        // A dangling symlink is an entry too. On any other error keep this
+        // spelling so the calling tool can report its own access diagnostic.
+        let missing = matches!(std::fs::symlink_metadata(&path), Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound);
+        if cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        if !missing {
+            return Ok((spelling, path));
+        }
+        tried.push(path);
+    }
+    Ok((value.to_owned(), tried.swap_remove(0)))
 }
 
 #[cfg(any(windows, test))]
@@ -364,7 +361,7 @@ mod tests {
         let home = Path::new("/home/example");
         assert_eq!(
             input("@some\u{202f}file", Some(home)).unwrap(),
-            Path::new("@some file")
+            Path::new("@some\u{202f}file")
         );
         assert_eq!(
             input("@@literal", Some(home)).unwrap(),
@@ -427,11 +424,56 @@ mod tests {
     fn local_tool_input_normalizes_mixed_case_shell_prefixes() {
         assert_eq!(
             input("/MnT/c/notes\u{202f}file.txt", None).unwrap(),
-            Path::new("C:\\notes file.txt")
+            Path::new("C:\\notes\u{202f}file.txt")
         );
         assert_eq!(
             input("/CYGDRIVE/d/notes.txt", None).unwrap(),
             Path::new("D:\\notes.txt")
+        );
+    }
+
+    #[test]
+    fn variants_are_scoped_to_the_input_and_fallback_preserves_its_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("work's　copy");
+        let other = directory.path().join("work’s copy");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes file"), "other root").unwrap();
+        let requested = "notes\u{a0}file";
+        assert_eq!(
+            existing(&root, requested).unwrap(),
+            (requested.to_owned(), root.join(requested))
+        );
+        std::fs::write(root.join("notes file"), "plain").unwrap();
+        assert_eq!(
+            existing(&root, requested).unwrap(),
+            ("notes file".to_owned(), root.join("notes file"))
+        );
+        std::fs::write(root.join(requested), "exact").unwrap();
+        assert_eq!(existing(&root, requested).unwrap().1, root.join(requested));
+        let token = pi_rs::CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            lookup(&root, requested, Some(&token)),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_or_non_directory_blocks_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a b"), "plain").unwrap();
+        let link = root.path().join("a　b");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        assert_eq!(existing(root.path(), "a　b").unwrap().1, link);
+        std::fs::create_dir(root.path().join("some dir")).unwrap();
+        std::fs::write(root.path().join("some dir/file"), "plain").unwrap();
+        std::fs::write(root.path().join("some　dir"), "file").unwrap();
+        assert_eq!(
+            existing(root.path(), "some　dir/file").unwrap().1,
+            root.path().join("some　dir/file")
         );
     }
 
@@ -442,18 +484,16 @@ mod tests {
         let curly = directory.path().join("Capture d’ecran.png");
         std::fs::write(&exact, "exact").unwrap();
         std::fs::write(&curly, "curly").unwrap();
-        assert_eq!(read_variant(exact.clone()), exact);
+        let find = |name: &str| existing(directory.path(), name).unwrap().1;
+        assert_eq!(find("Capture d'ecran.png"), exact);
         std::fs::remove_file(&exact).unwrap();
-        assert_eq!(read_variant(exact), curly);
+        assert_eq!(find("Capture d'ecran.png"), curly);
         let screenshot = directory.path().join("Screenshot 10.00.00\u{202f}PM.png");
         std::fs::write(&screenshot, "screenshot").unwrap();
-        assert_eq!(
-            read_variant(directory.path().join("Screenshot 10.00.00 PM.png")),
-            screenshot
-        );
+        assert_eq!(find("Screenshot 10.00.00 PM.png"), screenshot);
         let decomposed = directory.path().join("Capture d’e\u{301}cran.png");
         std::fs::write(&decomposed, "decomposed").unwrap();
-        let result = read_variant(directory.path().join("Capture d'écran.png"));
+        let result = find("Capture d'écran.png");
         assert_eq!(std::fs::read_to_string(result).unwrap(), "decomposed");
     }
 }

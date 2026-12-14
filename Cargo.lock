@@ -3095,6 +3095,9 @@ name = "pi-rs-file-url"
 version = "0.1.0"
 dependencies = [
  "idna",
+ "percent-encoding",
+ "regex",
+ "unicode-normalization",
  "url",
 ]
 

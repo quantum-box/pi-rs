@@ -942,6 +942,35 @@ pub struct RemotePathOptions {
     pub remote_home: Option<PathBuf>,
 }
 
+fn remote_file_path(root: &Path, home: Option<&Path>, spelling: &str) -> Result<PathBuf> {
+    let input = crate::coding_paths::remote_input(spelling, home)?;
+    crate::coding_paths::resolve_remote(root, &input)
+}
+
+struct RemoteFileCandidate {
+    spelling: String,
+    path: PathBuf,
+}
+
+fn remote_file_candidates(
+    root: &Path,
+    home: Option<&Path>,
+    name: &str,
+) -> Result<Vec<RemoteFileCandidate>> {
+    let mut candidates: Vec<RemoteFileCandidate> = Vec::new();
+    for spelling in pi_rs_file_url::tool_spellings(name) {
+        let path = remote_file_path(root, home, &spelling)?;
+        if !candidates.iter().any(|candidate| candidate.path == path) {
+            candidates.push(RemoteFileCandidate { spelling, path });
+        }
+    }
+    Ok(candidates)
+}
+
+fn remote_path_missing(error: &Error) -> bool {
+    matches!(error, Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn validate_remote_home(home: Option<&Path>) -> Result<()> {
     if home.is_some_and(|home| !home.is_absolute()) {
         return Err(Error::Config(
@@ -1020,6 +1049,31 @@ struct RemoteReadTool {
     operations: Arc<dyn ReadOperations>,
     shell_outputs: ShellOutputStore,
     remote_home: Option<PathBuf>,
+}
+
+async fn accessible_remote_read_path(
+    operations: &dyn ReadOperations,
+    candidates: Vec<RemoteFileCandidate>,
+    cancellation: &pi_rs::CancellationToken,
+) -> Result<PathBuf> {
+    let mut missing = None;
+    for candidate in candidates {
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let access = operations.access(&candidate.path).await;
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match access {
+            Ok(()) => return Ok(candidate.path),
+            Err(error) if remote_path_missing(&error) => {
+                missing.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(missing.expect("at least the path as written was checked"))
 }
 
 // A blocking read cannot be interrupted in progress, but no further backend
@@ -1113,15 +1167,17 @@ impl Tool for RemoteReadTool {
         let _guard = cancellation.clone().drop_guard();
         let operation = async {
             let name = string(&args, "path")?.to_owned();
-            let input = crate::coding_paths::remote_input(&name, self.remote_home.as_deref())?;
-            let requested = crate::coding_paths::resolve_remote(&self.tool.root, &input)?;
+            let candidates =
+                remote_file_candidates(&self.tool.root, self.remote_home.as_deref(), &name)?;
+            let requested = &candidates[0].path;
             let transcript = self
                 .shell_outputs
                 .0
                 .lock()
                 .map_err(|_| Error::Config("shell output store poisoned".into()))?
-                .contains(&requested);
+                .contains(requested);
             if transcript {
+                let requested = requested.clone();
                 let token = cancellation.clone();
                 let offset =
                     usize::try_from(args["offset"].as_u64().unwrap_or(1).saturating_sub(1))
@@ -1135,21 +1191,9 @@ impl Tool for RemoteReadTool {
                 .await
                 .map_err(|error| Error::Config(error.to_string()))?;
             }
-            let mut candidates = crate::coding_paths::read_candidates(&requested).into_iter();
-            let mut path = candidates.next().expect("exact candidate");
-            loop {
-                match self.operations.access(&path).await {
-                    Ok(()) => break,
-                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if let Some(next) = candidates.next() {
-                            path = next;
-                        } else {
-                            return Err(Error::Io(error));
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            let path =
+                accessible_remote_read_path(self.operations.as_ref(), candidates, &cancellation)
+                    .await?;
             let mime = self.operations.detect_image_mime_type(&path).await?;
             let source: Box<dyn ReadSeek> = match self.operations.open_file(&path).await? {
                 Some(reader) => reader,
@@ -1517,10 +1561,7 @@ impl Tool for RemoteWriteTool {
         let result = async {
             let display = string(&args, "path")?.to_owned();
             let content = string(&args, "content")?.to_owned();
-            let path = crate::coding_paths::resolve_remote(
-                &self.tool.root,
-                &crate::coding_paths::remote_input(&display, self.remote_home.as_deref())?,
-            )?;
+            let path = remote_file_path(&self.tool.root, self.remote_home.as_deref(), &display)?;
             let cancellation = context.cancellation.child_token();
             let _guard = cancellation.clone().drop_guard();
             let operations = self.operations.clone();
@@ -1588,6 +1629,8 @@ pub trait EditOperations: Send + Sync {
     fn uses_local_filesystem(&self) -> bool {
         false
     }
+    /// Return `Error::Io` with `NotFound` to allow filename fallback probing.
+    /// Other errors stop resolution immediately.
     async fn access(&self, path: &Path) -> Result<()>;
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>>;
     async fn write_file(&self, path: &Path, content: &str) -> Result<()>;
@@ -1754,6 +1797,59 @@ struct RemoteEditTool {
     options: EditToolOptions,
     remote_home: Option<PathBuf>,
 }
+
+async fn lock_remote_edit_path<'a>(
+    operations: &Arc<dyn EditOperations>,
+    candidates: &'a [RemoteFileCandidate],
+    cancellation: &pi_rs::CancellationToken,
+) -> Result<(&'a RemoteFileCandidate, InjectedWriteGuard)> {
+    let local = operations.uses_local_filesystem();
+    let identity = Arc::as_ptr(operations) as *const () as usize;
+    let mut missing = None;
+    // Probe under the same lock used by writes. Keep the chosen lock through
+    // the whole edit, and release an absent candidate before locking the next.
+    for candidate in candidates {
+        check_mutation_cancelled(cancellation)?;
+        let path = &candidate.path;
+        let resource = if local {
+            path.clone()
+        } else {
+            operations.resource_identity(path).await?
+        };
+        check_mutation_cancelled(cancellation)?;
+        let lock = injected_mutation_lock(identity, local, path, resource, cancellation).await?;
+        check_mutation_cancelled(cancellation)?;
+        let access = operations
+            .access(lock.local_target.as_deref().unwrap_or(path))
+            .await;
+        check_mutation_cancelled(cancellation)?;
+        match access {
+            Ok(()) => return Ok((candidate, lock)),
+            Err(error) if remote_path_missing(&error) => {
+                missing.get_or_insert(error);
+            }
+            Err(error) => return Err(remote_edit_access_error(&candidate.spelling, error)),
+        }
+    }
+    Err(remote_edit_access_error(
+        &candidates[0].spelling,
+        missing.expect("at least the path as written was checked"),
+    ))
+}
+
+fn remote_edit_access_error(spelling: &str, error: Error) -> Error {
+    let message = match &error {
+        Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+            "Error code: ENOENT".to_owned()
+        }
+        Error::Io(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
+            "Error code: EACCES".to_owned()
+        }
+        _ => error.to_string(),
+    };
+    Error::Config(format!("Could not edit file: {spelling}. {message}."))
+}
+
 #[async_trait::async_trait]
 impl Tool for RemoteEditTool {
     fn spec(&self) -> ToolSpec {
@@ -1774,51 +1870,16 @@ impl Tool for RemoteEditTool {
     async fn invoke(&self, args: Value, context: ToolContext) -> Outcome {
         let result = async {
             let display = string(&args, "path")?.to_owned();
-            let path = crate::coding_paths::resolve_remote(
-                &self.tool.root,
-                &crate::coding_paths::remote_input(&display, self.remote_home.as_deref())?,
-            )?;
+            let candidates =
+                remote_file_candidates(&self.tool.root, self.remote_home.as_deref(), &display)?;
             let cancellation = context.cancellation.child_token();
             let _guard = cancellation.clone().drop_guard();
             let operations = self.operations.clone();
             let options = self.options;
             let worker = tokio::spawn(async move {
-                let local = operations.uses_local_filesystem();
-                check_mutation_cancelled(&cancellation)?;
-                let resource = if local {
-                    path.clone()
-                } else {
-                    operations.resource_identity(&path).await?
-                };
-                check_mutation_cancelled(&cancellation)?;
-                let _lock = injected_mutation_lock(
-                    Arc::as_ptr(&operations) as *const () as usize,
-                    local,
-                    &path,
-                    resource,
-                    &cancellation,
-                )
-                .await?;
-                check_mutation_cancelled(&cancellation)?;
-                let path = _lock.local_target.as_deref().unwrap_or(&path);
-                if let Err(error) = operations.access(path).await {
-                    check_mutation_cancelled(&cancellation)?;
-                    let message = match &error {
-                        Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
-                            "Error code: ENOENT".to_owned()
-                        }
-                        Error::Io(cause)
-                            if cause.kind() == std::io::ErrorKind::PermissionDenied =>
-                        {
-                            "Error code: EACCES".to_owned()
-                        }
-                        _ => error.to_string(),
-                    };
-                    return Err(Error::Config(format!(
-                        "Could not edit file: {display}. {message}."
-                    )));
-                }
-                check_mutation_cancelled(&cancellation)?;
+                let (candidate, lock) =
+                    lock_remote_edit_path(&operations, &candidates, &cancellation).await?;
+                let path = lock.local_target.as_deref().unwrap_or(&candidate.path);
                 let bytes = operations.read_file(path).await?;
                 check_mutation_cancelled(&cancellation)?;
                 let original =
@@ -1858,6 +1919,7 @@ impl Tool for RemoteEditTool {
                         check_mutation_cancelled(&cancellation)?;
                     }
                 }
+                let display = candidate.spelling.clone();
                 tokio::task::spawn_blocking(move || {
                     edit_success(&display, &original, &output, count)
                 })
@@ -2657,19 +2719,8 @@ impl Tool for CodingTool {
                 }
             }
             Kind::Write | Kind::Edit => {
-                let tool = self.clone();
-                let cancellation = context.cancellation.child_token();
-                let _guard = cancellation.clone().drop_guard();
-                tokio::task::spawn_blocking(move || {
-                    if matches!(tool.kind, Kind::Write) {
-                        tool.write_cancellable(&args, &cancellation)
-                            .map(Outcome::Succeeded)
-                    } else {
-                        tool.edit_cancellable(&args, &cancellation)
-                    }
-                })
-                .await
-                .unwrap_or_else(|error| Err(Error::Config(error.to_string())))
+                self.invoke_local_mutation(args, &context.cancellation)
+                    .await
             }
             Kind::Bash | Kind::PowerShell => {
                 return self
@@ -3083,20 +3134,28 @@ impl CodingTool {
     }
 
     fn input_path(&self, root: &Path, value: &str) -> Result<PathBuf> {
-        let input = crate::coding_paths::normalize(value)?;
+        self.check_input(value)?;
+        crate::coding_paths::existing(root, value).map(|(_, path)| path)
+    }
+
+    fn check_input(&self, value: &str) -> Result<()> {
         if !self.unrestricted
-            && input
+            && crate::coding_paths::normalize(value)?
                 .components()
                 .any(|part| matches!(part, Component::ParentDir))
         {
             return Err(Error::Config("parent traversal is not supported".into()));
         }
-        let path = crate::coding_paths::resolve(root, &input);
-        Ok(if matches!(self.kind, Kind::Read { .. }) {
-            crate::coding_paths::read_variant(path)
-        } else {
-            path
-        })
+        Ok(())
+    }
+
+    fn existing_input(
+        &self,
+        value: &str,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<(String, PathBuf)> {
+        self.check_input(value)?;
+        crate::coding_paths::lookup(&self.root, value, Some(cancellation))
     }
 
     fn canonical_path(&self, path: &Path) -> Result<PathBuf> {
@@ -3378,8 +3437,9 @@ impl CodingTool {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let display_path = string(args, "path")?;
-        let path = self.path(display_path)?;
+        let (spelling, requested) = self.existing_input(string(args, "path")?, cancellation)?;
+        let display_path = spelling.as_str();
+        let path = self.canonical_path(&requested)?;
         #[cfg(unix)]
         if self.unrestricted {
             use std::os::unix::ffi::OsStrExt;
@@ -3388,11 +3448,6 @@ impl CodingTool {
             if unsafe { libc::access(access_path.as_ptr(), libc::R_OK) } != 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::EACCES) {
-                    let requested =
-                        crate::coding_paths::read_variant(crate::coding_paths::resolve(
-                            &self.root,
-                            &crate::coding_paths::normalize(display_path)?,
-                        ));
                     return Err(Error::Config(format!(
                         "EACCES: permission denied, access '{}'",
                         requested.display()
@@ -3467,32 +3522,108 @@ impl CodingTool {
         }
     }
 
+    async fn invoke_local_mutation(
+        &self,
+        args: Value,
+        parent_cancellation: &pi_rs::CancellationToken,
+    ) -> Result<Outcome> {
+        // Register in invocation order, even when resolving one request's keys takes longer.
+        static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let cancellation = parent_cancellation.child_token();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let registration = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+            registration = REGISTRATION.lock() => registration,
+        };
+        let tool = self.clone();
+        let (tool, args, target, keys) = tokio::task::spawn_blocking(move || {
+            let target = tool.local_mutation_path(&args)?;
+            let keys = tool.local_mutation_keys(string(&args, "path")?, &target);
+            Ok::<_, Error>((tool, args, target, keys))
+        })
+        .await
+        .map_err(|error| Error::Config(error.to_string()))??;
+
+        let turn = LocalMutationTurn::register(keys);
+        drop(registration);
+        turn.wait(&cancellation).await?;
+        tokio::task::spawn_blocking(move || {
+            // Keep our place until the filesystem work ends, even if the caller goes away.
+            let _turn = turn;
+            match tool.kind {
+                Kind::Write => tool
+                    .write_cancellable(&args, &target, &cancellation)
+                    .map(Outcome::Succeeded),
+                Kind::Edit => tool.edit_cancellable(args, &cancellation),
+                _ => unreachable!("only local mutations use the mutation queue"),
+            }
+        })
+        .await
+        .map_err(|error| Error::Config(error.to_string()))?
+    }
+
+    fn local_mutation_path(&self, args: &Value) -> Result<PathBuf> {
+        let writing = matches!(self.kind, Kind::Write);
+        if writing {
+            let content = string(args, "content")?;
+            if !self.unrestricted && content.len() as u64 > MAX_FILE_BYTES {
+                return Err(Error::Config("content exceeds 4 MiB".into()));
+            }
+        }
+        let input = crate::coding_paths::normalize(string(args, "path")?)?;
+        let target = crate::coding_paths::resolve(&self.root, &input);
+        if !self.unrestricted {
+            let traverses_parent = input.components().any(|part| part == Component::ParentDir);
+            if writing && (traverses_parent || !target.starts_with(&self.root)) {
+                return Err(Error::Config("path is outside the workspace".into()));
+            }
+            if traverses_parent {
+                return Err(Error::Config("parent traversal is not supported".into()));
+            }
+        }
+        Ok(target)
+    }
+
+    fn local_mutation_keys(&self, requested: &str, target: &Path) -> Vec<PathBuf> {
+        let mut places = std::collections::HashSet::from([target.to_owned()]);
+        if matches!(self.kind, Kind::Edit) {
+            // Include every place before the lookup, which may see files created by an earlier write.
+            for spelling in pi_rs_file_url::tool_spellings(requested)
+                .into_iter()
+                .skip(1)
+            {
+                if let Ok(input) = crate::coding_paths::normalize(&spelling) {
+                    places.insert(crate::coding_paths::resolve(&self.root, &input));
+                }
+            }
+        }
+        let mut keys = std::collections::HashSet::new();
+        for path in places {
+            // A candidate may be absent or unusable. Its queue key must not decide lookup errors.
+            let key = canonical_local_target(&path).unwrap_or(path);
+            #[cfg(windows)]
+            let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+            keys.insert(key);
+        }
+        keys.into_iter().collect()
+    }
+
     #[cfg(test)]
     fn write(&self, args: &Value) -> Result<String> {
-        self.write_cancellable(args, &pi_rs::CancellationToken::new())
+        let target = self.local_mutation_path(args)?;
+        self.write_cancellable(args, &target, &pi_rs::CancellationToken::new())
     }
 
     fn write_cancellable(
         &self,
         args: &Value,
+        target: &Path,
         cancellation: &pi_rs::CancellationToken,
     ) -> Result<String> {
         check_mutation_cancelled(cancellation)?;
         let content = string(args, "content")?;
-        if !self.unrestricted && content.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::Config("content exceeds 4 MiB".into()));
-        }
         let display_path = string(args, "path")?;
-        let input = crate::coding_paths::normalize(display_path)?;
-        let target = crate::coding_paths::resolve(&self.root, &input);
-        if !self.unrestricted
-            && (!target.starts_with(&self.root)
-                || input
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir)))
-        {
-            return Err(Error::Config("path is outside the workspace".into()));
-        }
         // Validate each existing ancestor before creating any missing directory.
         let parent = target
             .parent()
@@ -3544,17 +3675,12 @@ impl CodingTool {
 
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
-        self.edit_cancellable(args, &pi_rs::CancellationToken::new())
+        self.local_mutation_path(args)?;
+        self.edit_cancellable(args.clone(), &pi_rs::CancellationToken::new())
     }
 
-    fn edit_cancellable(
-        &self,
-        args: &Value,
-        cancellation: &pi_rs::CancellationToken,
-    ) -> Result<Outcome> {
-        check_mutation_cancelled(cancellation)?;
-        let display_path = string(args, "path")?;
-        let path = self.path(display_path).map_err(|error| match error {
+    fn edit_access_error(&self, error: Error, display_path: &str) -> Error {
+        match error {
             #[cfg(unix)]
             Error::Io(cause) if self.unrestricted => unix_edit_access_error(cause, display_path),
             #[cfg(windows)]
@@ -3567,18 +3693,32 @@ impl CodingTool {
                 ))
             }
             error => error,
-        })?;
+        }
+    }
+
+    fn edit_cancellable(
+        &self,
+        mut args: Value,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<Outcome> {
+        check_mutation_cancelled(cancellation)?;
+        let requested = string(&args, "path")?;
+        let (display_path, selected_path) = crate::coding_paths::existing(&self.root, requested)
+            .map_err(|error| self.edit_access_error(error, requested))?;
+        let path = self
+            .canonical_path(&selected_path)
+            .map_err(|error| self.edit_access_error(error, &display_path))?;
         let _lock = mutation_lock(&path, cancellation)?;
         check_mutation_cancelled(cancellation)?;
         #[cfg(unix)]
         if self.unrestricted {
             local_edit_access(&path)
-                .map_err(|error| unix_edit_access_error(error, display_path))?;
+                .map_err(|error| unix_edit_access_error(error, &display_path))?;
         }
         #[cfg(windows)]
         if self.unrestricted {
             let metadata = std::fs::metadata(&path)
-                .map_err(|error| windows_edit_access_error(error, display_path))?;
+                .map_err(|error| windows_edit_access_error(error, &display_path))?;
             if metadata.permissions().readonly() {
                 return Err(Error::Config(format!(
                     "Could not edit file: {display_path}. Error code: EPERM."
@@ -3586,10 +3726,12 @@ impl CodingTool {
             }
         }
         let original = self.text(&path)?;
-        let (output, count) = crate::text_edit::apply(&original, args)?;
+        args["path"] = json!(&display_path);
+        let (output, count) = crate::text_edit::apply(&original, &args)?;
         if !self.unrestricted && output.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::Config("edited file exceeds 4 MiB".into()));
         }
+        let outcome = edit_success(&display_path, &original, &output, count);
         if self.text(&path)? != original {
             return Err(Error::Config(
                 "file changed while preparing edits; read it again".into(),
@@ -3598,12 +3740,7 @@ impl CodingTool {
         check_mutation_cancelled(cancellation)?;
         atomic_write(&path, output.as_bytes(), cancellation)?;
         check_mutation_cancelled(cancellation)?;
-        Ok(edit_success(
-            args["path"].as_str().unwrap_or_default(),
-            &original,
-            &output,
-            count,
-        ))
+        Ok(outcome)
     }
 
     fn list(&self, args: &Value, cancellation: &pi_rs::CancellationToken) -> Result<Outcome> {
@@ -3611,11 +3748,8 @@ impl CodingTool {
             return Err(Error::Cancelled);
         }
         let requested_path = args["path"].as_str().unwrap_or(".");
-        let requested = crate::coding_paths::resolve(
-            &self.root,
-            &crate::coding_paths::normalize(requested_path)?,
-        );
-        let path = self.path(requested_path)?;
+        let (_, requested) = self.existing_input(requested_path, cancellation)?;
+        let path = self.canonical_path(&requested)?;
         let numeric_limit = local_numeric_limit(args, 500.0).floor().max(1.0);
         let limit = args["limit"].as_u64().unwrap_or(500).min(100_000) as usize;
         if !path.is_dir() {
@@ -3708,11 +3842,8 @@ impl CodingTool {
             None
         };
         let requested_path = args["path"].as_str().unwrap_or(".");
+        let (_, requested) = self.existing_input(requested_path, cancellation)?;
         let base = if is_find && self.unrestricted {
-            let requested = crate::coding_paths::resolve(
-                &self.root,
-                &crate::coding_paths::normalize(requested_path)?,
-            );
             requested
                 .canonicalize()
                 .ok()
@@ -3721,13 +3852,11 @@ impl CodingTool {
                     "[fd error]: Search path {requested:?} is not a directory.\n[fd error]: No valid search paths given."
                 )))?
         } else {
-            self.path(requested_path)?
+            self.canonical_path(&requested)?
         };
-        // Keep the requested name for a single-file grep, even when path()
-        // resolves a symlink to enforce workspace boundaries.
+        // Keep the matched name when following a symlink for single-file grep.
         let grep_file_name = if !is_find && base.is_file() {
-            let input = crate::coding_paths::normalize(requested_path)?;
-            crate::coding_paths::resolve(&self.root, &input)
+            requested
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         } else {
@@ -4531,6 +4660,72 @@ fn string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value[name]
         .as_str()
         .ok_or_else(|| Error::Config(format!("{name} must be a string")))
+}
+
+type LocalMutationQueues =
+    std::collections::HashMap<PathBuf, std::collections::VecDeque<Arc<tokio::sync::Notify>>>;
+static LOCAL_MUTATION_QUEUES: std::sync::LazyLock<std::sync::Mutex<LocalMutationQueues>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct LocalMutationTurn {
+    keys: Vec<PathBuf>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl LocalMutationTurn {
+    fn register(keys: Vec<PathBuf>) -> Self {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut queues = LOCAL_MUTATION_QUEUES.lock().expect("local mutation queues");
+        for key in &keys {
+            queues
+                .entry(key.clone())
+                .or_default()
+                .push_back(notify.clone());
+        }
+        Self { keys, notify }
+    }
+
+    async fn wait(&self, cancellation: &pi_rs::CancellationToken) -> Result<()> {
+        loop {
+            check_mutation_cancelled(cancellation)?;
+            let ready = {
+                let queues = LOCAL_MUTATION_QUEUES.lock().expect("local mutation queues");
+                self.keys.iter().all(|key| {
+                    Arc::ptr_eq(
+                        queues[key].front().expect("registered mutation"),
+                        &self.notify,
+                    )
+                })
+            };
+            if ready {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                _ = self.notify.notified() => {},
+            }
+        }
+    }
+}
+
+impl Drop for LocalMutationTurn {
+    fn drop(&mut self) {
+        let mut queues = LOCAL_MUTATION_QUEUES.lock().expect("local mutation queues");
+        for key in &self.keys {
+            let queue = queues.get_mut(key).expect("registered mutation queue");
+            if Arc::ptr_eq(queue.front().expect("registered mutation"), &self.notify) {
+                queue.pop_front();
+                if let Some(next) = queue.front() {
+                    next.notify_one();
+                } else {
+                    queues.remove(key);
+                }
+            } else {
+                queue.retain(|entry| !Arc::ptr_eq(entry, &self.notify));
+            }
+        }
+    }
 }
 
 fn mutation_lock(path: &Path, cancellation: &pi_rs::CancellationToken) -> Result<std::fs::File> {
@@ -7479,9 +7674,12 @@ mod tests {
             shell: ShellConfig::default(),
             kind: Kind::Write,
         };
+        let written = root.path().join("@nested/some\u{202f}file.txt");
         tool.write(&json!({"path":"@nested/some\u{202f}file.txt", "content":"hello"}))
             .unwrap();
-        let url = reqwest::Url::from_file_path(root.path().join("@nested/some file.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "hello");
+        assert!(!root.path().join("@nested/some file.txt").exists());
+        let url = reqwest::Url::from_file_path(written).unwrap();
         let reader = CodingTool {
             kind: Kind::Read {
                 auto_resize: true,
@@ -7523,11 +7721,197 @@ mod tests {
             kind: Kind::Edit,
             ..reader
         };
-        assert!(
-            editor
-                .edit(&json!({"path":"Capture d'ecran.txt", "oldText":"curly", "newText":"other"}))
-                .is_err()
+        let outcome = editor
+            .edit(&json!({"path":"Capture d'ecran.txt", "oldText":"curly", "newText":"other"}))
+            .unwrap();
+        assert_eq!(
+            outcome.tool_content(),
+            "Successfully replaced 1 block(s) in Capture d’ecran.txt."
         );
+    }
+
+    #[test]
+    fn local_edit_names_the_selected_file_url_in_the_result_and_patch() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = CodingTool {
+            root: root.path().canonicalize().unwrap(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let actual = root.path().join("100% #notes.md");
+        let written = root.path().join("100%\u{3000}#notes.md");
+        std::fs::write(&actual, "before\n").unwrap();
+        let given = reqwest::Url::from_file_path(&written).unwrap();
+        let chosen = reqwest::Url::from_file_path(&actual).unwrap();
+        let missing_text =
+            tool.edit(&json!({"path":given.as_str(),"oldText":"missing","newText":"after"}));
+        assert!(matches!(missing_text, Err(Error::Config(message))
+                if message.starts_with(&format!("Could not find the exact text in {chosen}."))));
+        let result = tool
+            .edit(&json!({"path":given.as_str(),"oldText":"before","newText":"after"}))
+            .unwrap();
+        let Outcome::SucceededWithDetails { output, details } = result else {
+            panic!("expected edit details, got {result:?}");
+        };
+        assert_eq!(
+            output,
+            format!("Successfully replaced 1 block(s) in {chosen}.")
+        );
+        assert!(
+            details["patch"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("--- {chosen}\n+++ {chosen}\n"))
+        );
+        assert_eq!(std::fs::read_to_string(actual).unwrap(), "after\n");
+        assert!(!written.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_edit_keeps_the_written_entry_even_with_an_unusable_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = CodingTool {
+            root: root.path().canonicalize().unwrap(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let given = "meeting\u{3000}notes.md";
+        let plain = "meeting notes.md";
+        std::fs::write(tool.root.join(given), "before").unwrap();
+        std::os::unix::fs::symlink(plain, tool.root.join(plain)).unwrap();
+
+        let args = json!({"path":given,"oldText":"before","newText":"after"});
+        let target = tool.local_mutation_path(&args).unwrap();
+        let keys = tool.local_mutation_keys(given, &target);
+        assert!(keys.contains(&tool.root.join(plain)));
+        let outcome = tool
+            .invoke(
+                args.clone(),
+                ToolContext {
+                    operation_id: uuid::Uuid::new_v4(),
+                    cancellation: pi_rs::CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!outcome.is_error(), "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_file(tool.root.join(plain)).unwrap();
+        std::os::unix::fs::symlink("missing", &target).unwrap();
+        std::fs::write(tool.root.join(plain), "before").unwrap();
+        assert!(tool.edit(&args).is_err());
+        assert_eq!(
+            std::fs::read_to_string(tool.root.join(plain)).unwrap(),
+            "before"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_local_edit_checks_parent_traversal_and_the_selected_symlink_target() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("notes.md");
+        std::fs::write(&outside_file, "before").unwrap();
+        let tool = CodingTool {
+            root: root.path().canonicalize().unwrap(),
+            unrestricted: false,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        std::os::unix::fs::symlink(&outside_file, tool.root.join("meeting notes.md")).unwrap();
+        let mut args = json!({
+            "path":"x/../meeting\u{3000}notes.md", "oldText":"before", "newText":"after"
+        });
+        assert!(matches!(tool.edit(&args), Err(Error::Config(message))
+                if message == "parent traversal is not supported"));
+        args["path"] = json!("meeting\u{3000}notes.md");
+        assert!(matches!(tool.edit(&args), Err(Error::Config(message))
+                if message == "path is outside the workspace"));
+        assert_eq!(std::fs::read_to_string(outside_file).unwrap(), "before");
+    }
+
+    #[tokio::test]
+    async fn local_edit_and_write_take_turns_before_looking_up_spellings() {
+        let root = tempfile::tempdir().unwrap();
+        let editor = CodingTool {
+            root: root.path().canonicalize().unwrap(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let writer = CodingTool {
+            kind: Kind::Write,
+            ..editor.clone()
+        };
+        let context = || ToolContext {
+            operation_id: uuid::Uuid::new_v4(),
+            cancellation: pi_rs::CancellationToken::new(),
+        };
+        let given = "meeting\u{3000}notes.md";
+        let plain = "meeting notes.md";
+        std::fs::write(editor.root.join(plain), "before").unwrap();
+        let edit = json!({"path":given,"oldText":"before","newText":"after"});
+        let (edited, written) = tokio::join!(
+            biased;
+            editor.invoke(edit.clone(), context()),
+            writer.invoke(json!({"path":plain,"content":"before replacement"}), context()),
+        );
+        assert!(!edited.is_error(), "{edited:?}");
+        assert!(!written.is_error(), "{written:?}");
+        assert_eq!(
+            std::fs::read_to_string(editor.root.join(plain)).unwrap(),
+            "before replacement"
+        );
+        assert!(!editor.root.join(given).exists());
+
+        // A write of the original spelling can create it before the edit chooses its target.
+        let (written, edited) = tokio::join!(
+            biased;
+            writer.invoke(json!({"path":given,"content":"before"}), context()),
+            editor.invoke(edit, context()),
+        );
+        assert!(!written.is_error(), "{written:?}");
+        assert!(!edited.is_error(), "{edited:?}");
+        assert_eq!(
+            std::fs::read_to_string(editor.root.join(given)).unwrap(),
+            "after"
+        );
+        assert_eq!(
+            std::fs::read_to_string(editor.root.join(plain)).unwrap(),
+            "before replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_mutation_queue_orders_overlaps_and_releases_cancelled_turns() {
+        let root = tempfile::tempdir().unwrap();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| root.path().join(name));
+        let token = pi_rs::CancellationToken::new();
+        let first = LocalMutationTurn::register(vec![a.clone(), b.clone()]);
+        let second = LocalMutationTurn::register(vec![b, c.clone()]);
+        let third = LocalMutationTurn::register(vec![a, c]);
+        let disjoint = LocalMutationTurn::register(vec![d]);
+
+        first.wait(&token).await.unwrap();
+        disjoint.wait(&token).await.unwrap();
+        assert!(futures_util::poll!(Box::pin(second.wait(&token))).is_pending());
+        assert!(futures_util::poll!(Box::pin(third.wait(&token))).is_pending());
+
+        let cancelled = pi_rs::CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            second.wait(&cancelled).await,
+            Err(Error::Cancelled)
+        ));
+        drop(second);
+        assert!(futures_util::poll!(Box::pin(third.wait(&token))).is_pending());
+        drop(first);
+        third.wait(&token).await.unwrap();
     }
 
     #[tokio::test]

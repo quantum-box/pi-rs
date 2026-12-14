@@ -1,6 +1,9 @@
 //! Validated file URL conversion for native local and injected tools.
 use std::path::PathBuf;
 
+mod spellings;
+pub use spellings::tool_spellings;
+
 /// Match Node's path validation before handing a path to a local or remote backend.
 pub fn to_file_path(input: &str) -> Result<PathBuf, String> {
     let parsed = url::Url::parse(input);

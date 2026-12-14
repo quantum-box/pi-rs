@@ -123,6 +123,46 @@ fn configured_package_layers_drive_the_filtered_snapshot() {
 }
 
 #[test]
+fn package_settings_and_manifest_preserve_unicode_spaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let root = base.join("local\u{3000}package");
+    let leading_space_root = base.join("\u{3000}local\u{3000}package");
+    let ascii_root = base.join("local package");
+    for other in [&leading_space_root, &ascii_root] {
+        fs::create_dir(other).unwrap();
+    }
+    let kept = write(&root, "prompts/keep\u{3000}this.md", "selected");
+    write(&root, "prompts/keep this.md", "different file");
+    write(&root, "prompts/missing name.md", "no fallback");
+    let manifest = json!({
+        "pi": {"prompts": ["prompts/keep\u{3000}this.md", "prompts/missing\u{3000}name.md"]}
+    });
+    write(&root, "package.json", &manifest.to_string());
+
+    let plan = resolve_local_package_grants(
+        PackageSettingsLayer {
+            base,
+            packages: &[json!("\u{3000}local\u{3000}package\u{3000}")],
+        },
+        None,
+        None,
+        &[root.clone(), leading_space_root, ascii_root],
+    )
+    .unwrap();
+    assert!(plan.excluded.is_empty());
+    assert_eq!(plan.grants.len(), 1);
+    assert_eq!(plan.grants[0].directory, root);
+
+    let (snapshot, provenance) = ResourceFactory::default()
+        .load_with_package_filters(&ResourceReadGrants::default(), &[], &plan.grants, None)
+        .unwrap();
+    assert_eq!(provenance.prompts, [package_selection(&kept, &root)]);
+    assert_eq!(snapshot.resources.templates.len(), 1);
+    assert_eq!(snapshot.resources.templates[0].body, "selected");
+}
+
+#[test]
 fn configured_absolute_filters_match_a_dotted_approved_root() {
     let temp = tempfile::tempdir().unwrap();
     let base = dunce::simplified(temp.path());

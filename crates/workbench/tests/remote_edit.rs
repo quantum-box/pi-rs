@@ -6,7 +6,9 @@ use pi_rs_workbench::coding::{
 };
 use serde_json::json;
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -353,15 +355,19 @@ impl EditOperations for Missing {
 async fn edit_reports_missing_file_before_reading() {
     let root = tempfile::tempdir().unwrap();
     let tool = create_edit_tool(root.path(), Arc::new(Missing)).unwrap();
-    let result = tool
-        .invoke(
-            json!({"path":"missing", "edits":[{"oldText":"one", "newText":"two"}]}),
-            context(CancellationToken::new()),
-        )
-        .await;
-    assert!(
-        matches!(result, Outcome::Failed(text) if text.contains("Could not edit file: missing. Error code: ENOENT."))
-    );
+    for name in ["missing", "missing\u{3000}notes.md"] {
+        let result = tool
+            .invoke(
+                json!({"path":name, "edits":[{"oldText":"one", "newText":"two"}]}),
+                context(CancellationToken::new()),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Outcome::Failed(text)
+                if text == format!("Could not edit file: {name}. Error code: ENOENT.")
+        ));
+    }
 }
 
 #[tokio::test]
@@ -378,6 +384,198 @@ async fn ambiguous_replacement_does_not_mutate_remote_file() {
     assert!(matches!(result, Outcome::Failed(text) if text.contains("occurrences")));
     assert_eq!(*store.value.lock().unwrap(), "one\none");
     assert!(!store.calls.lock().unwrap().contains(&"edit"));
+}
+
+#[derive(Default)]
+struct SpellingBackend {
+    files: Mutex<BTreeMap<PathBuf, String>>,
+    accesses: Mutex<Vec<PathBuf>>,
+    denied: Option<PathBuf>,
+    write_gate: Option<WriteGate>,
+}
+
+#[derive(Default)]
+struct WriteGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    edit_identity: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl EditOperations for SpellingBackend {
+    async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(gate) = &self.write_gate
+            && self.files.lock().unwrap().contains_key(path)
+        {
+            gate.edit_identity.notify_one();
+        }
+        Ok(path.to_owned())
+    }
+
+    async fn access(&self, path: &Path) -> Result<()> {
+        self.accesses.lock().unwrap().push(path.to_owned());
+        if self.denied.as_deref() == Some(path) {
+            return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
+        }
+        if !self.files.lock().unwrap().contains_key(path) {
+            return Err(std::io::Error::from(ErrorKind::NotFound).into());
+        }
+        Ok(())
+    }
+
+    async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        Ok(self.files.lock().unwrap()[path].as_bytes().to_vec())
+    }
+
+    async fn write_file(&self, path: &Path, content: &str) -> Result<()> {
+        *self.files.lock().unwrap().get_mut(path).unwrap() = content.to_owned();
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl WriteOperations for SpellingBackend {
+    async fn mkdir(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    async fn write_file(&self, path: &Path, content: &str) -> Result<()> {
+        if let Some(gate) = &self.write_gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), content.to_owned());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn remote_edit_prefers_the_written_name_and_reports_the_selected_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let plain = "meeting notes.md";
+    let written_path = root.path().join(written);
+    let plain_path = root.path().join(plain);
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([
+            (written_path.clone(), "before".into()),
+            (plain_path.clone(), "before".into()),
+        ])),
+        ..Default::default()
+    });
+    let tool = compatible_tool(root.path(), backend.clone()).unwrap();
+    let args = json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]});
+
+    for (selected, expected_accesses) in [
+        (written, vec![written_path.clone()]),
+        (plain, vec![written_path.clone(), plain_path.clone()]),
+    ] {
+        let result = tool
+            .invoke(args.clone(), context(CancellationToken::new()))
+            .await;
+        let Outcome::SucceededWithDetails { output, details } = result else {
+            panic!("expected edit to succeed: {result:?}");
+        };
+        assert_eq!(
+            output,
+            format!("Successfully replaced 1 block(s) in {selected}.")
+        );
+        assert!(
+            details["patch"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("--- {selected}\n+++ {selected}\n"))
+        );
+        assert_eq!(
+            std::mem::take(&mut *backend.accesses.lock().unwrap()),
+            expected_accesses
+        );
+        let mut files = backend.files.lock().unwrap();
+        assert_eq!(files[&root.path().join(selected)], "after");
+        if selected == written {
+            assert_eq!(files[&plain_path], "before");
+            files.remove(&written_path);
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_edit_stops_on_denial_and_names_the_failed_candidate() {
+    let root = tempfile::tempdir().unwrap();
+    let written = "Capture d'écran.txt";
+    let denied = "Capture d'e\u{301}cran.txt";
+    let sibling = root.path().join("Capture d’écran.txt");
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(sibling.clone(), "before".into())])),
+        denied: Some(root.path().join(denied)),
+        ..Default::default()
+    });
+    let tool = compatible_tool(root.path(), backend.clone()).unwrap();
+    let result = tool
+        .invoke(
+            json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]}),
+            context(CancellationToken::new()),
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Outcome::Failed(text) if text == format!("Could not edit file: {denied}. Error code: EACCES.")
+    ));
+    assert_eq!(
+        *backend.accesses.lock().unwrap(),
+        vec![root.path().join(written), root.path().join(denied)]
+    );
+    assert_eq!(backend.files.lock().unwrap()[&sibling], "before");
+}
+
+#[tokio::test]
+async fn remote_edit_waits_for_a_write_to_its_fallback_before_accessing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "meeting notes.md";
+    let path = root.path().join(name);
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(path.clone(), "before".into())])),
+        write_gate: Some(WriteGate::default()),
+        ..Default::default()
+    });
+    let write = create_write_tool(root.path(), backend.clone()).unwrap();
+    let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+    let gate = backend.write_gate.as_ref().unwrap();
+
+    let (write_result, edit_result) = tokio::time::timeout(Duration::from_secs(2), async {
+        let write_task = tokio::spawn(async move {
+            write
+                .invoke(
+                    json!({"path":name, "content":"written"}),
+                    context(CancellationToken::new()),
+                )
+                .await
+        });
+        gate.started.notified().await;
+        let edit_task = tokio::spawn(async move {
+            edit.invoke(
+                json!({"path":"meeting\u{3000}notes.md", "edits":[{"oldText":"written", "newText":"edited"}]}),
+                context(CancellationToken::new()),
+            )
+            .await
+        });
+
+        gate.edit_identity.notified().await;
+        let accessed_while_writing = backend.accesses.lock().unwrap().contains(&path);
+        gate.release.notify_one();
+        assert!(!accessed_while_writing);
+        (write_task.await.unwrap(), edit_task.await.unwrap())
+    })
+    .await
+    .expect("write and edit must settle");
+
+    assert!(matches!(write_result, Outcome::Succeeded(_)));
+    assert!(matches!(edit_result, Outcome::SucceededWithDetails { .. }));
+    assert_eq!(backend.files.lock().unwrap()[&path], "edited");
 }
 
 struct AliasedStore(Store);
