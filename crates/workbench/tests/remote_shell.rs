@@ -304,6 +304,23 @@ async fn remote_read_tries_published_transcripts_in_filename_order() {
     let variant_dir = Path::new("pi\u{a0}logs");
     let written = variant_dir.join(published.file_name().unwrap());
 
+    let denied_read =
+        create_read_tool_with_shell_outputs(&root, Arc::new(DenyRead), store.clone()).unwrap();
+    let page = denied_read
+        .invoke(json!({"path":published, "offset":2, "limit":1}), context())
+        .await;
+    assert!(
+        matches!(&page, Outcome::Succeeded(text) if text.starts_with("hello\n")),
+        "{page:?}"
+    );
+    let denied = denied_read
+        .invoke(json!({"path":root.join(&written)}), context())
+        .await;
+    assert!(
+        matches!(&denied, Outcome::Failed(text) if text.contains("remote access denied")),
+        "{denied:?}"
+    );
+
     let missing = Arc::new(TranscriptReadBackend {
         access_error: Some(NotFound),
         ..Default::default()

@@ -754,7 +754,7 @@ fn extension_selected(path: &Path, root: &Path, filters: &[String]) -> bool {
 }
 // Match Node's os.homedir(): the platform-specific environment variable takes
 // precedence even when empty; otherwise query the current account.
-fn filter_home_dir() -> Option<PathBuf> {
+pub(super) fn filter_home_dir() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -983,13 +983,14 @@ fn declarations(args: &Cli) -> Result<Vec<Declaration>> {
             }
         }
     }
-    for (position, entry) in args
+    for (position, source) in args
         .extensions
         .iter()
         .enumerate()
-        .filter(|(_, entry)| is_package_source(entry, &args.workspace))
+        .filter_map(|(position, entry)| {
+            cli_package_source(entry, &args.workspace).map(|source| (position, source))
+        })
     {
-        let source = normalize(entry, &args.workspace)?;
         let identity = source_identity(&source);
         if order.get(&identity).is_some_and(|(scope, _)| *scope == 2) {
             continue;
@@ -1111,9 +1112,24 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
 }
 
 pub fn is_package_source(source: &str, workspace: &Path) -> bool {
-    !super::resource_paths::named_extension(source)
-        && normalize(source, workspace)
-            .is_ok_and(|source| remote(&source) || Path::new(&source).is_dir())
+    cli_package_source(source, workspace).is_some()
+}
+
+fn cli_package_source(source: &str, workspace: &Path) -> Option<String> {
+    if super::resource_paths::named_extension(source) {
+        return None;
+    }
+    let trimmed = trim_ecmascript_whitespace(source);
+    if remote(trimmed) || git_transport(trimmed) || trimmed.starts_with("npm:") {
+        return normalize(source, workspace).ok();
+    }
+    let (path, allow_glob) = super::resource_paths::cli_path(workspace, Path::new(source)).ok()?;
+    if allow_glob || !path.is_dir() {
+        return None;
+    }
+    resolve_source_path(&path)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 fn git_transport(source: &str) -> bool {
@@ -3509,7 +3525,6 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             normalize(" \tnative package\n", directory.path()).unwrap(),
             expected
         );
-        assert!(is_package_source("\u{feff}native package ", directory.path()));
         assert!(matches_source(
             &json!("\u{feff}native package "),
             &expected,
@@ -3520,6 +3535,25 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             normalize(" ~/pi-package ", directory.path()).unwrap(),
             normalize("~/pi-package", directory.path()).unwrap()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_package_sources_keep_leading_bom_in_relative_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let plain = workspace.join("native package");
+        let with_bom = workspace.join("\u{feff}native package");
+        let source = "\u{feff}native package ";
+        std::fs::create_dir(&plain).unwrap();
+        assert!(!is_package_source(source, workspace));
+
+        std::fs::create_dir(&with_bom).unwrap();
+        assert!(is_package_source(source, workspace));
+        let selected = cli_package_source(source, workspace).unwrap();
+        assert_eq!(Path::new(&selected), with_bom.canonicalize().unwrap());
+        let configured = normalize(source, workspace).unwrap();
+        assert_eq!(Path::new(&configured), plain.canonicalize().unwrap());
     }
 
     #[test]

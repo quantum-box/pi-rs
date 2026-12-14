@@ -1167,7 +1167,7 @@ fn resolve_discovered_path(
             cwd.join(path)
         });
     };
-    let text = text.trim();
+    let text = pi_rs::trim_ecmascript_whitespace(text);
     if text.starts_with("file://") {
         let url = reqwest::Url::parse(text)
             .map_err(|error| pi_rs::Error::Config(format!("invalid resource URL: {error}")))?;
@@ -2733,6 +2733,22 @@ mod resource_origin_tests {
         assert!(
             resolve_discovered_path(std::path::Path::new("file://invalid-host/x"), cwd).is_err()
         );
+    }
+
+    #[test]
+    fn discovered_paths_trim_only_ecmascript_whitespace() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("review.md"), "plain").unwrap();
+        let named = cwd.join("\u{0085}review.md");
+        std::fs::write(&named, "with NEL").unwrap();
+
+        for spelling in ["\u{0085}review.md", " \u{feff}\u{0085}review.md "] {
+            let path = std::path::Path::new(spelling);
+            let resolved = resolve_discovered_path(path, cwd).unwrap();
+            assert_eq!(resolved, named);
+            assert_eq!(std::fs::read_to_string(resolved).unwrap(), "with NEL");
+        }
     }
 
     #[test]

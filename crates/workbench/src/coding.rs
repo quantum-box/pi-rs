@@ -1308,7 +1308,8 @@ pub trait WriteOperations: Send + Sync {
     }
     /// Stable identity for aliases of the same remote resource. Implementations
     /// must use the same identity across their read/write/edit interfaces.
-    /// This read-only lookup may be dropped on cancellation.
+    /// This read-only lookup may be dropped on cancellation. On NotFound,
+    /// the write can create the file and reserves its path while it runs.
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
         Ok(path.to_owned())
     }
@@ -1610,14 +1611,33 @@ impl RemoteMutationRegistration {
 
     async fn wait(
         self,
-        resources: impl IntoIterator<Item = PathBuf>,
+        resources: impl IntoIterator<Item = (PathBuf, Option<PathBuf>)>,
         cancellation: &pi_rs::CancellationToken,
     ) -> Result<MutationGuard> {
-        let turn = MutationTurn::register(
-            resources
-                .into_iter()
-                .map(|path| MutationKey::Remote(self.backend, path)),
-        );
+        let mut keys = Vec::new();
+        for (path, identity) in resources {
+            // The backend's casing rules can differ from the host's. Keep a
+            // comparison key even when identity resolves, so either side can
+            // have looked up the file before its creation. Known identities can
+            // share this spelling key while their exact keys stay exclusive.
+            let mode = if identity.is_some() {
+                MutationMode::Shared
+            } else {
+                MutationMode::Exclusive
+            };
+            keys.push((MutationKey::remote_spelling(self.backend, &path), mode));
+            keys.push((
+                MutationKey::Remote(self.backend, path),
+                MutationMode::Exclusive,
+            ));
+            if let Some(identity) = identity {
+                keys.push((
+                    MutationKey::Remote(self.backend, identity),
+                    MutationMode::Exclusive,
+                ));
+            }
+        }
+        let turn = MutationTurn::register_with_modes(keys);
         drop(self);
         turn.wait(cancellation).await?;
         Ok(MutationGuard {
@@ -1663,13 +1683,18 @@ impl Tool for RemoteWriteTool {
                 let mut guard = match registration {
                     MutationRegistration::Local(guard) => guard,
                     MutationRegistration::Remote(registration) => {
-                        let resource = tokio::select! {
+                        let identity = tokio::select! {
                             biased;
                             _ = cancellation.cancelled() => return Err(Error::Cancelled),
-                            result = operations.resource_identity(&path) => result?,
+                            result = operations.resource_identity(&path) => result,
+                        };
+                        let identity = match identity {
+                            Ok(identity) => Some(identity),
+                            Err(error) if remote_path_missing(&error) => None,
+                            Err(error) => return Err(error),
                         };
                         registration
-                            .wait([path.clone(), resource], &cancellation)
+                            .wait([(path.clone(), identity)], &cancellation)
                             .await?
                     }
                 };
@@ -1714,6 +1739,8 @@ pub trait EditOperations: Send + Sync {
     /// Return the same stable identity for all aliases of one backend resource.
     /// This read-only lookup may be dropped on cancellation. On NotFound
     /// the supplied path is reserved and access is checked once it is our turn.
+    /// Case variants of the same path are reserved together if either lookup
+    /// has no identity. Other aliases require a shared identity.
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
         Ok(path.to_owned())
     }
@@ -1754,8 +1781,8 @@ fn local_edit_access(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn unix_edit_access_error(error: std::io::Error, display_path: &str) -> Error {
-    let code = match error.raw_os_error() {
+fn unix_edit_access_code(error: &std::io::Error) -> Option<&'static str> {
+    Some(match error.raw_os_error() {
         Some(libc::EACCES) => "EACCES",
         Some(libc::ENOENT) => "ENOENT",
         Some(libc::ENOTDIR) => "ENOTDIR",
@@ -1763,7 +1790,14 @@ fn unix_edit_access_error(error: std::io::Error, display_path: &str) -> Error {
         Some(libc::EROFS) => "EROFS",
         Some(libc::EPERM) => "EPERM",
         Some(libc::ENAMETOOLONG) => "ENAMETOOLONG",
-        _ => return error.into(),
+        _ => return None,
+    })
+}
+
+#[cfg(unix)]
+fn unix_edit_access_error(error: std::io::Error, display_path: &str) -> Error {
+    let Some(code) = unix_edit_access_code(&error) else {
+        return error.into();
     };
     Error::Config(format!(
         "Could not edit file: {display_path}. Error code: {code}."
@@ -1910,16 +1944,13 @@ async fn lock_remote_edit_path<'a>(
                 // An earlier write can create an entry while we wait. Reserve
                 // the spelling as well as its known alias, and let access()
                 // decide whether it still names nothing after taking our turn.
-                resources.push(candidate.path.clone());
-                let error = match identity {
-                    Ok(resource) => {
-                        resources.push(resource);
-                        None
-                    }
-                    Err(error) if remote_path_missing(&error) => None,
+                let (identity, error) = match identity {
+                    Ok(identity) => (Some(identity), None),
+                    Err(error) if remote_path_missing(&error) => (None, None),
                     Err(error) if identity_errors.is_empty() => return Err(error),
-                    Err(error) => Some(error),
+                    Err(error) => (None, Some(error)),
                 };
+                resources.push((candidate.path.clone(), identity));
                 identity_errors.push(error);
             }
             registration.wait(resources, cancellation).await?
@@ -1933,7 +1964,10 @@ async fn lock_remote_edit_path<'a>(
         if let Some(error) = identity_errors.next().flatten() {
             return Err(error);
         }
-        guard.lock_candidate(&candidate.path, cancellation).await?;
+        guard
+            .lock_candidate(&candidate.path, cancellation)
+            .await
+            .map_err(|error| remote_edit_access_error(&candidate.spelling, error))?;
         check_mutation_cancelled(cancellation)?;
         let access = operations.access(guard.target(&candidate.path)).await;
         check_mutation_cancelled(cancellation)?;
@@ -1953,15 +1987,17 @@ async fn lock_remote_edit_path<'a>(
 }
 
 fn remote_edit_access_error(spelling: &str, error: Error) -> Error {
-    let message = match &error {
-        Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
-            "Error code: ENOENT".to_owned()
-        }
-        Error::Io(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
-            "Error code: EACCES".to_owned()
-        }
-        _ => error.to_string(),
+    if matches!(error, Error::Cancelled) {
+        return error;
+    }
+    let code = match &error {
+        Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => Some("ENOENT"),
+        Error::Io(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => Some("EACCES"),
+        #[cfg(unix)]
+        Error::Io(cause) => unix_edit_access_code(cause),
+        _ => None,
     };
+    let message = code.map_or_else(|| error.to_string(), |code| format!("Error code: {code}"));
     Error::Config(format!("Could not edit file: {spelling}. {message}."))
 }
 
@@ -4783,6 +4819,7 @@ fn string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
 enum MutationKey {
     Local(PathBuf),
     Remote(usize, PathBuf),
+    RemoteSpelling(usize, PathBuf),
 }
 
 impl MutationKey {
@@ -4793,30 +4830,65 @@ impl MutationKey {
         let key = path.to_owned();
         Self::Local(key)
     }
+
+    fn remote_spelling(backend: usize, path: &Path) -> Self {
+        let key = match path.to_str() {
+            Some(path) => PathBuf::from(path.to_lowercase()),
+            None => PathBuf::from(path.as_os_str().to_ascii_lowercase()),
+        };
+        Self::RemoteSpelling(backend, key)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MutationMode {
+    Shared,
+    Exclusive,
+}
+
+struct MutationQueueEntry {
+    notify: Arc<tokio::sync::Notify>,
+    mode: MutationMode,
 }
 
 type MutationQueues =
-    std::collections::HashMap<MutationKey, std::collections::VecDeque<Arc<tokio::sync::Notify>>>;
+    std::collections::HashMap<MutationKey, std::collections::VecDeque<MutationQueueEntry>>;
 static MUTATION_QUEUES: std::sync::LazyLock<std::sync::Mutex<MutationQueues>> =
     std::sync::LazyLock::new(Default::default);
 
 struct MutationTurn {
-    keys: std::collections::HashSet<MutationKey>,
+    keys: std::collections::HashMap<MutationKey, MutationMode>,
     notify: Arc<tokio::sync::Notify>,
 }
 
 impl MutationTurn {
     fn register(keys: impl IntoIterator<Item = MutationKey>) -> Self {
-        let keys: std::collections::HashSet<_> = keys.into_iter().collect();
+        Self::register_with_modes(keys.into_iter().map(|key| (key, MutationMode::Exclusive)))
+    }
+
+    fn register_with_modes(keys: impl IntoIterator<Item = (MutationKey, MutationMode)>) -> Self {
+        let mut modes = std::collections::HashMap::new();
+        for (key, mode) in keys {
+            modes
+                .entry(key)
+                .and_modify(|current: &mut MutationMode| *current = (*current).max(mode))
+                .or_insert(mode);
+        }
         let notify = Arc::new(tokio::sync::Notify::new());
         let mut queues = MUTATION_QUEUES.lock().expect("mutation queues");
-        for key in &keys {
+        for (key, mode) in &modes {
             queues
                 .entry(key.clone())
                 .or_default()
-                .push_back(notify.clone());
+                .push_back(MutationQueueEntry {
+                    notify: notify.clone(),
+                    mode: *mode,
+                });
         }
-        Self { keys, notify }
+        Self {
+            keys: modes,
+            notify,
+        }
     }
 
     async fn wait(&self, cancellation: &pi_rs::CancellationToken) -> Result<()> {
@@ -4824,11 +4896,13 @@ impl MutationTurn {
             check_mutation_cancelled(cancellation)?;
             let ready = {
                 let queues = MUTATION_QUEUES.lock().expect("mutation queues");
-                self.keys.iter().all(|key| {
-                    Arc::ptr_eq(
-                        queues[key].front().expect("registered mutation"),
-                        &self.notify,
-                    )
+                self.keys.iter().all(|(key, mode)| {
+                    queues[key]
+                        .iter()
+                        .take_while(|entry| !Arc::ptr_eq(&entry.notify, &self.notify))
+                        .all(|entry| {
+                            *mode == MutationMode::Shared && entry.mode == MutationMode::Shared
+                        })
                 })
             };
             if ready {
@@ -4846,17 +4920,27 @@ impl MutationTurn {
 impl Drop for MutationTurn {
     fn drop(&mut self) {
         let mut queues = MUTATION_QUEUES.lock().expect("mutation queues");
-        for key in &self.keys {
+        for key in self.keys.keys() {
             let queue = queues.get_mut(key).expect("registered mutation queue");
-            if Arc::ptr_eq(queue.front().expect("registered mutation"), &self.notify) {
+            let first = queue.front().expect("registered mutation");
+            if Arc::ptr_eq(&first.notify, &self.notify) {
                 queue.pop_front();
-                if let Some(next) = queue.front() {
-                    next.notify_one();
-                } else {
-                    queues.remove(key);
+            } else {
+                queue.retain(|entry| !Arc::ptr_eq(&entry.notify, &self.notify));
+            }
+            if let Some(first) = queue.front() {
+                first.notify.notify_one();
+                if first.mode == MutationMode::Shared {
+                    for entry in queue
+                        .iter()
+                        .skip(1)
+                        .take_while(|entry| entry.mode == MutationMode::Shared)
+                    {
+                        entry.notify.notify_one();
+                    }
                 }
             } else {
-                queue.retain(|entry| !Arc::ptr_eq(entry, &self.notify));
+                queues.remove(key);
             }
         }
     }
@@ -8262,6 +8346,35 @@ mod tests {
         assert!(futures_util::poll!(Box::pin(third.wait(&token))).is_pending());
         drop(first);
         third.wait(&token).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_mutation_spelling_waits_for_an_unresolved_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = MutationKey::remote_spelling(0, &root.path().join("file.txt"));
+        let upper = MutationKey::remote_spelling(0, &root.path().join("File.txt"));
+        let other = MutationKey::remote_spelling(0, &root.path().join("other.txt"));
+        let token = pi_rs::CancellationToken::new();
+
+        let known_lower =
+            MutationTurn::register_with_modes([(lower.clone(), MutationMode::Shared)]);
+        let known_upper =
+            MutationTurn::register_with_modes([(upper.clone(), MutationMode::Shared)]);
+        let unresolved = MutationTurn::register_with_modes([(lower, MutationMode::Exclusive)]);
+        let later_known = MutationTurn::register_with_modes([(upper, MutationMode::Shared)]);
+        let disjoint = MutationTurn::register_with_modes([(other, MutationMode::Exclusive)]);
+
+        known_lower.wait(&token).await.unwrap();
+        known_upper.wait(&token).await.unwrap();
+        disjoint.wait(&token).await.unwrap();
+        assert!(futures_util::poll!(Box::pin(unresolved.wait(&token))).is_pending());
+        drop(known_lower);
+        drop(known_upper);
+
+        unresolved.wait(&token).await.unwrap();
+        assert!(futures_util::poll!(Box::pin(later_known.wait(&token))).is_pending());
+        drop(unresolved);
+        later_known.wait(&token).await.unwrap();
     }
 
     #[tokio::test]

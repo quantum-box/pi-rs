@@ -1,8 +1,8 @@
 use futures_util::stream;
 use pi_rs::*;
 use pi_rs_workbench::coding::{
-    CodingTools, EditOperations, EditToolOptions, WriteOperations, create_edit_tool,
-    create_edit_tool_with_options, create_write_tool,
+    CodingTools, EditOperations, EditToolOptions, LocalEditOperations, WriteOperations,
+    create_edit_tool, create_edit_tool_with_options, create_write_tool,
 };
 use serde_json::json;
 use std::{
@@ -327,7 +327,7 @@ async fn local_edit_adapter_rejects_fifo_without_waiting() {
     let path = root.path().join("pipe");
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    let ops = pi_rs_workbench::coding::LocalEditOperations;
+    let ops = LocalEditOperations;
     let checks = async {
         assert!(ops.access(&path).await.is_err());
         assert!(ops.read_file(&path).await.is_err());
@@ -336,6 +336,27 @@ async fn local_edit_adapter_rejects_fifo_without_waiting() {
     tokio::time::timeout(Duration::from_secs(2), checks)
         .await
         .expect("FIFO must not block edit adapter");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn injected_local_edit_names_a_fallback_with_a_symlink_loop() {
+    let root = tempfile::tempdir().unwrap();
+    let fallback = "meeting notes.md";
+    std::os::unix::fs::symlink(fallback, root.path().join(fallback)).unwrap();
+    let edit = create_edit_tool(root.path(), Arc::new(LocalEditOperations)).unwrap();
+    let outcome = edit
+        .invoke(
+            json!({"path":"meeting\u{3000}notes.md", "edits":[{"oldText":"before", "newText":"after"}]}),
+            context(CancellationToken::new()),
+        )
+        .await;
+
+    assert!(matches!(
+        outcome,
+        Outcome::Failed(text)
+            if text == format!("Could not edit file: {fallback}. Error code: ELOOP.")
+    ));
 }
 
 struct Missing;
@@ -392,8 +413,20 @@ struct SpellingBackend {
     accesses: Mutex<Vec<PathBuf>>,
     denied: Option<PathBuf>,
     edit_identity_requires_existing_file: bool,
-    write_gate: Option<WriteGate>,
+    write_identity_requires_existing_file: bool,
+    ignore_filename_case: bool,
+    write_gate: Option<(PathBuf, WriteGate)>,
     lookup_gate: Option<(PathBuf, LookupGate)>,
+}
+
+impl SpellingBackend {
+    fn file_key(&self, path: &Path) -> PathBuf {
+        if self.ignore_filename_case {
+            path.with_file_name(path.file_name().unwrap().to_str().unwrap().to_lowercase())
+        } else {
+            path.to_owned()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -421,17 +454,17 @@ impl EditOperations for SpellingBackend {
             gate.identity_started.notify_one();
             gate.resume_identity.notified().await;
         }
-        if let Some(gate) = &self.write_gate
-            && self.files.lock().unwrap().contains_key(path)
+        let key = self.file_key(path);
+        let exists = self.files.lock().unwrap().contains_key(&key);
+        if let Some((_, gate)) = &self.write_gate
+            && exists
         {
             gate.edit_identity.notify_one();
         }
-        if self.edit_identity_requires_existing_file
-            && !self.files.lock().unwrap().contains_key(path)
-        {
+        if self.edit_identity_requires_existing_file && !exists {
             return Err(std::io::Error::from(ErrorKind::NotFound).into());
         }
-        Ok(path.to_owned())
+        Ok(key)
     }
 
     async fn access(&self, path: &Path) -> Result<()> {
@@ -445,18 +478,26 @@ impl EditOperations for SpellingBackend {
         if self.denied.as_deref() == Some(path) {
             return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
         }
-        if !self.files.lock().unwrap().contains_key(path) {
+        if !self
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&self.file_key(path))
+        {
             return Err(std::io::Error::from(ErrorKind::NotFound).into());
         }
         Ok(())
     }
 
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
-        Ok(self.files.lock().unwrap()[path].as_bytes().to_vec())
+        Ok(self.files.lock().unwrap()[&self.file_key(path)]
+            .as_bytes()
+            .to_vec())
     }
 
     async fn write_file(&self, path: &Path, content: &str) -> Result<()> {
-        *self.files.lock().unwrap().get_mut(path).unwrap() = content.to_owned();
+        let key = self.file_key(path);
+        *self.files.lock().unwrap().get_mut(&key).unwrap() = content.to_owned();
         Ok(())
     }
 }
@@ -472,7 +513,13 @@ impl WriteOperations for SpellingBackend {
                 gate.write_identity.notify_one();
             }
         }
-        Ok(path.to_owned())
+        let key = self.file_key(path);
+        if self.write_identity_requires_existing_file
+            && !self.files.lock().unwrap().contains_key(&key)
+        {
+            return Err(std::io::Error::from(ErrorKind::NotFound).into());
+        }
+        Ok(key)
     }
 
     async fn mkdir(&self, _: &Path) -> Result<()> {
@@ -480,14 +527,14 @@ impl WriteOperations for SpellingBackend {
     }
 
     async fn write_file(&self, path: &Path, content: &str) -> Result<()> {
-        if let Some(gate) = &self.write_gate {
+        let key = self.file_key(path);
+        if let Some((blocked, gate)) = &self.write_gate
+            && key == *blocked
+        {
             gate.started.notify_one();
             gate.release.notified().await;
         }
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_owned(), content.to_owned());
+        self.files.lock().unwrap().insert(key, content.to_owned());
         Ok(())
     }
 }
@@ -666,12 +713,12 @@ async fn check_write_then_edit(create_exact: bool) {
             },
         )])),
         edit_identity_requires_existing_file: create_exact,
-        write_gate: Some(WriteGate::default()),
+        write_gate: Some((path.clone(), WriteGate::default())),
         ..Default::default()
     });
     let write = create_write_tool(root.path(), backend.clone()).unwrap();
     let edit = compatible_tool(root.path(), backend.clone()).unwrap();
-    let gate = backend.write_gate.as_ref().unwrap();
+    let (_, gate) = backend.write_gate.as_ref().unwrap();
 
     let (write_result, edit_result) = tokio::time::timeout(Duration::from_secs(2), async {
         let write_task = tokio::spawn(async move {
@@ -706,6 +753,76 @@ async fn check_write_then_edit(create_exact: bool) {
     if create_exact {
         assert_eq!(backend.files.lock().unwrap()[&fallback], "written");
         assert_eq!(*backend.accesses.lock().unwrap(), vec![path]);
+    }
+}
+
+#[tokio::test]
+async fn remote_edit_waits_for_a_preceding_write_to_a_case_alias() {
+    let root = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let alias = "Meeting\u{3000}notes.md";
+    let path = root.path().join(written);
+    let fallback = root.path().join("meeting notes.md");
+    let disjoint = root.path().join("other.md");
+    let ctx = || context(CancellationToken::new());
+
+    for write_identity_requires_existing_file in [false, true] {
+        let backend = Arc::new(SpellingBackend {
+            files: Mutex::new(BTreeMap::from([(fallback.clone(), "before".into())])),
+            edit_identity_requires_existing_file: true,
+            write_identity_requires_existing_file,
+            ignore_filename_case: true,
+            write_gate: Some((path.clone(), WriteGate::default())),
+            ..Default::default()
+        });
+        let write = create_write_tool(root.path(), backend.clone()).unwrap();
+        let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+        let (_, gate) = backend.write_gate.as_ref().unwrap();
+
+        let edit_result = tokio::time::timeout(Duration::from_secs(2), async {
+            let first_write = write.clone();
+            let write_task = tokio::spawn(async move {
+                first_write
+                    .invoke(json!({"path":written, "content":"before"}), ctx())
+                    .await
+            });
+            gate.started.notified().await;
+            let edit_task = tokio::spawn(async move {
+                edit.invoke(
+                    json!({"path":alias, "edits":[{"oldText":"before", "newText":"after"}]}),
+                    ctx(),
+                )
+                .await
+            });
+
+            // The existing fallback is looked up only after the alias was missing.
+            gate.edit_identity.notified().await;
+            let other = write
+                .invoke(json!({"path":"other.md", "content":"independent"}), ctx())
+                .await;
+            assert!(matches!(other, Outcome::Succeeded(_)));
+            assert!(backend.accesses.lock().unwrap().is_empty());
+            gate.release.notify_one();
+
+            assert!(matches!(write_task.await.unwrap(), Outcome::Succeeded(_)));
+            edit_task.await.unwrap()
+        })
+        .await
+        .expect("a disjoint write must finish while the first write is held");
+
+        assert!(matches!(
+            edit_result,
+            Outcome::SucceededWithDetails { output, .. }
+                if output == format!("Successfully replaced 1 block(s) in {alias}.")
+        ));
+        let files = backend.files.lock().unwrap();
+        assert_eq!(files[&path], "after");
+        assert_eq!(files[&fallback], "before");
+        assert_eq!(files[&disjoint], "independent");
+        assert_eq!(
+            *backend.accesses.lock().unwrap(),
+            vec![root.path().join(alias)]
+        );
     }
 }
 

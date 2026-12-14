@@ -5109,11 +5109,21 @@ A missing entry permits a fallback. An inaccessible entry, an invalid parent
 or a dangling local symlink stops the search. The tool reports the selected
 name or the original spelling if none exists. `write` uses the supplied name.
 
+Remote edits reserve candidate names before choosing a target. While a
+backend cannot yet supply a resource identity, case variants on that backend
+wait for each other. Aliases with different names require a shared identity.
+A published shell log is readable by its exact path. If the injected reader
+denies access to another spelling, the denial stops the search.
+
 Plain settings paths and configured package sources trim surrounding
-ECMAScript whitespace and preserve internal spaces. Direct CLI resource paths
-retain leading spaces in relative filenames. Settings and CLI paths can use
-local file URLs. Project checks and resource loading cover the same literal
-path. Native resource globs preserve their spelling when no literal exists.
+ECMAScript whitespace before resolving paths, including lexical parent segments.
+The CLI resolves local resource paths, including extension package paths, before
+trimming the resulting absolute paths. Leading whitespace in relative filenames
+is preserved, and trailing whitespace decoded from CLI file URLs is trimmed.
+Settings file URLs retain whitespace decoded from their path. Paths returned
+by extension resource discovery trim ECMAScript whitespace. Project checks and
+resource loading cover the same settings literal. Native resource globs
+preserve their spelling when no literal exists.
 Explicit SDK grants and significant trailing spaces in Windows verbatim SDK
 package sources retain their spelling. Resources and package manifests do
 not use the tools' fallback search.

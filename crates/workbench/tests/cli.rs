@@ -1020,6 +1020,13 @@ fn offline_package_update_is_a_noop_but_checks_requested_source() {
 fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     let root = tempfile::tempdir().unwrap();
     let prompts = root.path().join("custom");
+    let prompts_url = format!("{}%20", reqwest::Url::from_file_path(&prompts).unwrap());
+    #[cfg(unix)]
+    {
+        let decoy = root.path().join("custom ");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("space-decoy.md"), "Wrong directory").unwrap();
+    }
     std::fs::create_dir_all(prompts.join("nested")).unwrap();
     std::fs::write(prompts.join("nested/deep.md"), "Nested").unwrap();
     std::fs::write(prompts.join("top.md"), "Top level").unwrap();
@@ -1080,7 +1087,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
             "--no-prompt-templates",
             "--prompt-template",
         ])
-        .arg(&prompts)
+        .arg(&prompts_url)
         .args([
             "--prompt-template",
             "review.md ",
@@ -1165,7 +1172,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         !commands.iter().any(|command| {
             matches!(
                 command["name"].as_str(),
-                Some("deep" | "review1" | "missing1")
+                Some("deep" | "review1" | "missing1" | "space-decoy")
             )
         }),
         "{response}"
