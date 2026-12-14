@@ -1898,8 +1898,9 @@ Native hosts can inject asynchronous `ReadOperations` through
 model-facing tool with `create_read_tool`. Access, optional image detection,
 and file bytes come from the backend. Filename variants are probed in order
 only when access returns an `Error::Io` with `NotFound`; other failures stop
-resolution. Model read pagination, image conversion,
-output limits, and cancellation remain host-owned. Backends may provide a
+resolution. When the first selected line exceeds the output byte limit, the
+shell hint uses the selected candidate's spelling. Model read pagination, image
+conversion, output limits, and cancellation remain host-owned. Backends may provide a
 seekable reader through `open_file` to avoid buffering the complete file; the
 local operations adapter uses this path and checks image size before decoding.
 Backends that provide only `read_file` still return a complete in-memory buffer.
@@ -5106,9 +5107,11 @@ A missing entry permits a fallback. An inaccessible entry, an invalid parent
 or a dangling local symlink stops the search. The tool reports the selected
 name or the original spelling if none exists. `write` uses the supplied name.
 
-Configured resource paths follow Pi's settings rules. Plain entries lose
-surrounding ECMAScript whitespace but preserve internal spaces. Native
-resource globs and explicit SDK grants keep their own spelling.
+Plain settings paths, direct CLI resource paths and configured package sources
+trim surrounding ECMAScript whitespace and preserve internal spaces. Settings
+entries can use local file URLs. Discovery and project protection use the same
+decoded literal path. Native resource globs, explicit SDK grants and significant
+trailing spaces in Windows verbatim SDK package sources retain their spelling.
 Package manifests do not use the tools' fallback search.
 
 Tests cover exact and alternate names, file URLs, Windows drive forms,

@@ -55,12 +55,19 @@ struct Frontmatter {
     argument_hint: Option<String>,
     manual: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceLoad {
+    Cli,
+    Startup,
+    Discovered,
+}
+
 impl Resources {
     pub fn load_with_discovered(
         args: &Cli,
         discovered: &pi_rs::DiscoveredResources,
     ) -> Result<Self> {
-        let mut resources = Self::load_inner(args, false)?;
+        let mut resources = Self::load_inner(args, ResourceLoad::Cli)?;
         if discovered.skill_paths.is_empty()
             && discovered.prompt_paths.is_empty()
             && discovered.theme_paths.is_empty()
@@ -82,7 +89,7 @@ impl Resources {
             .collect();
         augmented.prompt_template = discovered.prompt_paths.clone();
         augmented.themes = discovered.theme_paths.clone();
-        let additions = match Self::load_inner(&augmented, false) {
+        let additions = match Self::load_inner(&augmented, ResourceLoad::Discovered) {
             Ok(additional) => vec![additional],
             Err(_) => {
                 // A resource can disappear or become unreadable between the
@@ -105,7 +112,7 @@ impl Resources {
                             1 => one.prompt_template.push(path.clone()),
                             _ => one.themes.push(path.clone()),
                         }
-                        match Self::load_inner(&one, false) {
+                        match Self::load_inner(&one, ResourceLoad::Discovered) {
                             Ok(additional) => loaded.push(additional),
                             Err(error) => resources.warnings.push(format!(
                                 "Could not load discovered resource {}: {error}",
@@ -176,13 +183,13 @@ impl Resources {
     }
 
     pub fn load(args: &Cli) -> Result<Self> {
-        let mut resources = Self::load_inner(args, false)?;
+        let mut resources = Self::load_inner(args, ResourceLoad::Cli)?;
         resources.finish_collisions();
         Ok(resources)
     }
 
     pub(super) fn load_for_startup(args: &Cli) -> Result<Self> {
-        let mut resources = Self::load_inner(args, true)?;
+        let mut resources = Self::load_inner(args, ResourceLoad::Startup)?;
         resources.finish_collisions();
         Ok(resources)
     }
@@ -220,7 +227,8 @@ impl Resources {
         }
     }
 
-    fn load_inner(args: &Cli, startup: bool) -> Result<Self> {
+    fn load_inner(args: &Cli, load: ResourceLoad) -> Result<Self> {
+        let startup = load == ResourceLoad::Startup;
         let mut resources = Self {
             packages: super::packages::resources(args)?,
             ..Self::default()
@@ -259,10 +267,21 @@ impl Resources {
             }
         }
         use super::resource_paths::{self, Kind};
+        // Apply input trimming before merging in paths supplied by packages or extensions.
+        let explicit_path = |path: &Path| match (load, path.to_str()) {
+            (ResourceLoad::Discovered, _) | (_, None) => path.to_path_buf(),
+            (_, Some(value)) => PathBuf::from(resource_paths::trim_cli_path(value)),
+        };
         let explicit_skills: Vec<_> = args
             .skill
             .iter()
-            .filter_map(|path| resource_paths::skill_path(args, path))
+            .filter_map(|path| {
+                if load == ResourceLoad::Discovered {
+                    resource_paths::skill_source_path(args, path)
+                } else {
+                    resource_paths::skill_path(args, path)
+                }
+            })
             .collect();
         let mut transient = super::packages::transient_resources(args)?;
         if startup {
@@ -275,13 +294,13 @@ impl Resources {
         let explicit_prompts: Vec<_> = args
             .prompt_template
             .iter()
-            .cloned()
+            .map(|path| explicit_path(path))
             .chain(transient.prompts)
             .collect();
         let explicit_themes: Vec<_> = args
             .themes
             .iter()
-            .cloned()
+            .map(|path| explicit_path(path))
             .chain(transient.themes)
             .collect();
         let skill_roots = resource_paths::resolve(
@@ -305,7 +324,7 @@ impl Resources {
                 !resource_paths::named_extension(entry)
                     && !super::packages::is_package_source(entry, &workspace)
             })
-            .map(PathBuf::from)
+            .map(|entry| explicit_path(Path::new(entry)))
             .chain(transient.extensions)
             .collect();
         resources.extensions = resource_paths::resolve(
@@ -797,6 +816,8 @@ mod tests {
         let skill = directory.path().join("skills/example/SKILL.md");
         let prompt = directory.path().join("prompts/greet.md");
         let theme = directory.path().join("themes/example.json");
+        #[cfg(unix)]
+        let (theme, other_theme) = (theme.with_file_name("example.json "), theme);
         let original = directory.path().join("existing/greet.md");
         for path in [&skill, &prompt, &theme, &original] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -809,6 +830,8 @@ mod tests {
         std::fs::write(&prompt, "Say hello to $ARGUMENTS").unwrap();
         std::fs::write(&original, "Existing prompt: $ARGUMENTS").unwrap();
         std::fs::write(&theme, "{}").unwrap();
+        #[cfg(unix)]
+        std::fs::write(other_theme, "{}").unwrap();
         let mut args =
             super::Cli::parse_from(["pi", "--no-skills", "--no-prompt-templates", "--no-themes"]);
         args.workspace = directory.path().into();

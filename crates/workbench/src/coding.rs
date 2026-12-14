@@ -1055,7 +1055,7 @@ async fn accessible_remote_read_path(
     operations: &dyn ReadOperations,
     candidates: Vec<RemoteFileCandidate>,
     cancellation: &pi_rs::CancellationToken,
-) -> Result<PathBuf> {
+) -> Result<RemoteFileCandidate> {
     let mut missing = None;
     for candidate in candidates {
         if cancellation.is_cancelled() {
@@ -1066,7 +1066,7 @@ async fn accessible_remote_read_path(
             return Err(Error::Cancelled);
         }
         match access {
-            Ok(()) => return Ok(candidate.path),
+            Ok(()) => return Ok(candidate),
             Err(error) if remote_path_missing(&error) => {
                 missing.get_or_insert(error);
             }
@@ -1191,7 +1191,7 @@ impl Tool for RemoteReadTool {
                 .await
                 .map_err(|error| Error::Config(error.to_string()))?;
             }
-            let path =
+            let RemoteFileCandidate { spelling, path } =
                 accessible_remote_read_path(self.operations.as_ref(), candidates, &cancellation)
                     .await?;
             let mime = self.operations.detect_image_mime_type(&path).await?;
@@ -1230,7 +1230,7 @@ impl Tool for RemoteReadTool {
                         .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
                     crate::text_page::read_from(
                         std::io::BufReader::new(source),
-                        &name,
+                        &spelling,
                         offset,
                         limit,
                         &token,
@@ -1304,6 +1304,7 @@ pub trait WriteOperations: Send + Sync {
     }
     /// Stable identity for aliases of the same remote resource. Implementations
     /// must use the same identity across their read/write/edit interfaces.
+    /// This read-only lookup may be dropped on cancellation.
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
         Ok(path.to_owned())
     }
@@ -1429,17 +1430,84 @@ struct RemoteWriteTool {
     remote_home: Option<PathBuf>,
 }
 
-#[derive(Default)]
-struct InjectedMutationGuard {
+struct MutationGuard {
+    _turn: MutationTurn,
     local: Option<(std::fs::File, PathBuf)>,
-    _remote: Option<MutationTurn>,
+    targets: std::vec::IntoIter<Result<PathBuf>>,
 }
 
-impl InjectedMutationGuard {
+impl MutationGuard {
     fn target<'a>(&'a self, path: &'a Path) -> &'a Path {
         self.local
             .as_ref()
             .map_or(path, |(_, target)| target.as_path())
+    }
+
+    // Built-in tools and injected local operations register in the same
+    // queue before the first access check. Release the short registration
+    // lock before waiting for the preceding mutation to finish.
+    async fn reserve_local(
+        paths: Vec<PathBuf>,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<Self> {
+        static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let registration = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+            registration = REGISTRATION.lock() => registration,
+        };
+        let (keys, targets) = tokio::task::spawn_blocking(move || {
+            let mut keys = Vec::with_capacity(paths.len());
+            let mut targets = Vec::with_capacity(paths.len());
+            for path in paths {
+                // A failed alternate is relevant only if lookup gets to it.
+                let target = canonical_local_target(&path);
+                let key = target.as_ref().unwrap_or(&path);
+                #[cfg(windows)]
+                let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+                #[cfg(not(windows))]
+                let key = key.clone();
+                keys.push(MutationKey::Local(key));
+                targets.push(target);
+            }
+            (keys, targets)
+        })
+        .await
+        .map_err(|error| Error::Config(error.to_string()))?;
+        let turn = MutationTurn::register(keys);
+        drop(registration);
+        turn.wait(cancellation).await?;
+        Ok(Self {
+            _turn: turn,
+            local: None,
+            targets: targets.into_iter(),
+        })
+    }
+
+    // Injected local operations must use the same target that was reserved,
+    // even if a symlink is redirected while waiting. Remote operations
+    // already hold their backend's reservation and need no filesystem lock.
+    async fn lock_candidate(
+        &mut self,
+        _path: &Path,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<()> {
+        let Some(target) = self.targets.next() else {
+            return Ok(());
+        };
+        let target = target?;
+        #[cfg(test)]
+        notify_local_lock_resolved(_path);
+        let token = cancellation.clone();
+        self.local = Some(
+            tokio::task::spawn_blocking(move || {
+                let file = mutation_lock(&target, &token)?;
+                Ok::<_, Error>((file, target))
+            })
+            .await
+            .map_err(|error| Error::Config(error.to_string()))??,
+        );
+        Ok(())
     }
 }
 
@@ -1490,21 +1558,9 @@ fn notify_local_lock_resolved(path: &Path) {
     }
 }
 
-async fn injected_local_mutation_lock(
-    path: &Path,
-    cancellation: &pi_rs::CancellationToken,
-) -> Result<(std::fs::File, PathBuf)> {
-    let path = path.to_owned();
-    let token = cancellation.clone();
-    tokio::task::spawn_blocking(move || {
-        let target = canonical_local_target(&path)?;
-        #[cfg(test)]
-        notify_local_lock_resolved(&path);
-        let file = mutation_lock(&target, &token)?;
-        Ok((file, target))
-    })
-    .await
-    .map_err(|error| Error::Config(error.to_string()))?
+enum MutationRegistration {
+    Local(MutationGuard),
+    Remote(RemoteMutationRegistration),
 }
 
 struct RemoteMutationRegistration {
@@ -1516,10 +1572,13 @@ impl RemoteMutationRegistration {
     async fn acquire<T: ?Sized>(
         operations: &Arc<T>,
         local: bool,
+        paths: impl FnOnce() -> Vec<PathBuf>,
         cancellation: &pi_rs::CancellationToken,
-    ) -> Result<Option<Self>> {
+    ) -> Result<MutationRegistration> {
         if local {
-            return Ok(None);
+            return Ok(MutationRegistration::Local(
+                MutationGuard::reserve_local(paths(), cancellation).await?,
+            ));
         }
 
         // Acquire before spawning the worker to preserve invocation order on this backend.
@@ -1544,7 +1603,7 @@ impl RemoteMutationRegistration {
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             guard = lock.lock_owned() => guard,
         };
-        Ok(Some(Self {
+        Ok(MutationRegistration::Remote(Self {
             backend,
             _guard: guard,
         }))
@@ -1554,7 +1613,7 @@ impl RemoteMutationRegistration {
         self,
         resources: impl IntoIterator<Item = PathBuf>,
         cancellation: &pi_rs::CancellationToken,
-    ) -> Result<MutationTurn> {
+    ) -> Result<MutationGuard> {
         let turn = MutationTurn::register(
             resources
                 .into_iter()
@@ -1562,7 +1621,11 @@ impl RemoteMutationRegistration {
         );
         drop(self);
         turn.wait(cancellation).await?;
-        Ok(turn)
+        Ok(MutationGuard {
+            _turn: turn,
+            local: None,
+            targets: Vec::new().into_iter(),
+        })
     }
 }
 
@@ -1591,19 +1654,25 @@ impl Tool for RemoteWriteTool {
             let registration = RemoteMutationRegistration::acquire(
                 &operations,
                 operations.uses_local_filesystem(),
+                || vec![path.clone()],
                 &cancellation,
             )
             .await?;
             // The detached worker holds the mutation guard until in-flight operations settle.
             let worker = tokio::spawn(async move {
                 check_mutation_cancelled(&cancellation)?;
-                let mut guard = InjectedMutationGuard::default();
-                if let Some(registration) = registration {
-                    let resource = operations.resource_identity(&path).await?;
-                    guard._remote = Some(registration.wait([resource], &cancellation).await?);
-                } else {
-                    guard.local = Some(injected_local_mutation_lock(&path, &cancellation).await?);
-                }
+                let mut guard = match registration {
+                    MutationRegistration::Local(guard) => guard,
+                    MutationRegistration::Remote(registration) => {
+                        let resource = tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                            result = operations.resource_identity(&path) => result?,
+                        };
+                        registration.wait([resource], &cancellation).await?
+                    }
+                };
+                guard.lock_candidate(&path, &cancellation).await?;
                 check_mutation_cancelled(&cancellation)?;
                 let path = guard.target(&path);
                 let parent = path
@@ -1642,6 +1711,8 @@ pub enum ConditionalEdit {
 #[async_trait::async_trait]
 pub trait EditOperations: Send + Sync {
     /// Return the same stable identity for all aliases of one backend resource.
+    /// This read-only lookup may be dropped on cancellation. A NotFound I/O
+    /// error marks this spelling absent and lets edit try the next candidate.
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
         Ok(path.to_owned())
     }
@@ -1821,38 +1892,48 @@ struct RemoteEditTool {
 async fn lock_remote_edit_path<'a>(
     operations: &dyn EditOperations,
     candidates: &'a [RemoteFileCandidate],
-    registration: Option<RemoteMutationRegistration>,
+    registration: MutationRegistration,
     cancellation: &pi_rs::CancellationToken,
-) -> Result<(&'a RemoteFileCandidate, InjectedMutationGuard)> {
-    let local = registration.is_none();
-    let mut guard = InjectedMutationGuard::default();
+) -> Result<(&'a RemoteFileCandidate, MutationGuard)> {
     let mut identity_errors = Vec::new();
-    if let Some(registration) = registration {
-        let mut resources = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            check_mutation_cancelled(cancellation)?;
-            let (resource, error) = match operations.resource_identity(&candidate.path).await {
-                Ok(resource) => (resource, None),
-                Err(error) if resources.is_empty() => return Err(error),
-                // A failed alternate identity only matters if the lookup reaches it.
-                Err(error) => (candidate.path.clone(), Some(error)),
-            };
-            resources.push(resource);
-            identity_errors.push(error);
+    let mut guard = match registration {
+        MutationRegistration::Local(guard) => guard,
+        MutationRegistration::Remote(registration) => {
+            let mut resources = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                let identity = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                    result = operations.resource_identity(&candidate.path) => result,
+                };
+                let (resource, error) = match identity {
+                    Ok(resource) => (resource, None),
+                    Err(error) if resources.is_empty() && !remote_path_missing(&error) => {
+                        return Err(error);
+                    }
+                    // Reserve the spelling even if its identity could not be resolved.
+                    Err(error) => (candidate.path.clone(), Some(error)),
+                };
+                resources.push(resource);
+                identity_errors.push(error);
+            }
+            registration.wait(resources, cancellation).await?
         }
-        guard._remote = Some(registration.wait(resources, cancellation).await?);
-    }
+    };
 
     let mut identity_errors = identity_errors.into_iter();
     let mut missing = None;
     for candidate in candidates {
         check_mutation_cancelled(cancellation)?;
-        if let Some(error) = identity_errors.next().flatten() {
-            return Err(error);
+        match identity_errors.next().flatten() {
+            Some(error) if remote_path_missing(&error) => {
+                missing.get_or_insert(error);
+                continue;
+            }
+            Some(error) => return Err(error),
+            None => {}
         }
-        if local {
-            guard.local = Some(injected_local_mutation_lock(&candidate.path, cancellation).await?);
-        }
+        guard.lock_candidate(&candidate.path, cancellation).await?;
         check_mutation_cancelled(cancellation)?;
         let access = operations.access(guard.target(&candidate.path)).await;
         check_mutation_cancelled(cancellation)?;
@@ -1901,7 +1982,7 @@ impl Tool for RemoteEditTool {
     async fn prepare_arguments(&self, arguments: Value) -> pi_rs::ExtensionResult<Value> {
         crate::text_edit::prepare_arguments(arguments).map_err(edit_error_text)
     }
-    async fn invoke(&self, args: Value, context: ToolContext) -> Outcome {
+    async fn invoke(&self, mut args: Value, context: ToolContext) -> Outcome {
         let result = async {
             let display = string(&args, "path")?.to_owned();
             let candidates =
@@ -1913,6 +1994,7 @@ impl Tool for RemoteEditTool {
             let registration = RemoteMutationRegistration::acquire(
                 &operations,
                 operations.uses_local_filesystem(),
+                || candidates.iter().map(|c|c.path.clone()).collect(),
                 &cancellation,
             )
             .await?;
@@ -1929,6 +2011,8 @@ impl Tool for RemoteEditTool {
                 check_mutation_cancelled(&cancellation)?;
                 let original =
                     String::from_utf8(bytes).map_err(|error| Error::Config(error.to_string()))?;
+                let display = candidate.spelling.clone();
+                args["path"] = json!(&display);
                 let before = original.clone();
                 let edit_token = cancellation.clone();
                 let (output, count) = tokio::task::spawn_blocking(move || {
@@ -1964,7 +2048,6 @@ impl Tool for RemoteEditTool {
                         check_mutation_cancelled(&cancellation)?;
                     }
                 }
-                let display = candidate.spelling.clone();
                 tokio::task::spawn_blocking(move || {
                     edit_success(&display, &original, &output, count)
                 })
@@ -3237,6 +3320,11 @@ impl CodingTool {
                     "EACCES: permission denied, access '{}'",
                     path.display()
                 ))
+            } else if self.unrestricted
+                && matches!(self.kind, Kind::Grep)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                crate::coding_paths::lookup_failure(path, &error, "stat")
             } else if matches!(self.kind, Kind::Grep | Kind::List)
                 && (self.unrestricted || error.kind() == std::io::ErrorKind::NotFound)
             {
@@ -3579,27 +3667,12 @@ impl CodingTool {
         args: Value,
         parent_cancellation: &pi_rs::CancellationToken,
     ) -> Result<Outcome> {
-        // Register in invocation order, even when resolving one request's keys takes longer.
-        static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let cancellation = parent_cancellation.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();
-        let registration = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(Error::Cancelled),
-            registration = REGISTRATION.lock() => registration,
-        };
         let tool = self.clone();
-        let (tool, args, target, keys) = tokio::task::spawn_blocking(move || {
-            let target = tool.local_mutation_path(&args)?;
-            let keys = tool.local_mutation_keys(string(&args, "path")?, &target);
-            Ok::<_, Error>((tool, args, target, keys))
-        })
-        .await
-        .map_err(|error| Error::Config(error.to_string()))??;
-
-        let turn = MutationTurn::register(keys.into_iter().map(MutationKey::Local));
-        drop(registration);
-        turn.wait(&cancellation).await?;
+        let target = tool.local_mutation_path(&args)?;
+        let paths = tool.local_mutation_paths(string(&args, "path")?, &target);
+        let turn = MutationGuard::reserve_local(paths, &cancellation).await?;
         tokio::task::spawn_blocking(move || {
             // Keep our place until the filesystem work ends, even if the caller goes away.
             let _turn = turn;
@@ -3637,7 +3710,7 @@ impl CodingTool {
         Ok(target)
     }
 
-    fn local_mutation_keys(&self, requested: &str, target: &Path) -> Vec<PathBuf> {
+    fn local_mutation_paths(&self, requested: &str, target: &Path) -> Vec<PathBuf> {
         let mut places = std::collections::HashSet::from([target.to_owned()]);
         if matches!(self.kind, Kind::Edit) {
             // Include every place before the lookup, which may see files created by an earlier write.
@@ -3650,15 +3723,7 @@ impl CodingTool {
                 }
             }
         }
-        let mut keys = std::collections::HashSet::new();
-        for path in places {
-            // A candidate may be absent or unusable. Its queue key must not decide lookup errors.
-            let key = canonical_local_target(&path).unwrap_or(path);
-            #[cfg(windows)]
-            let key = PathBuf::from(key.to_string_lossy().to_lowercase());
-            keys.insert(key);
-        }
-        keys.into_iter().collect()
+        places.into_iter().collect()
     }
 
     #[cfg(test)]
@@ -6313,8 +6378,14 @@ mod tests {
                     args["pattern"] = json!("match");
                 }
                 let output = tool.invoke(args, context()).await;
-                assert!(matches!(output, Outcome::Failed(message)
+                if cfg!(unix) && matches!(tool.kind, Kind::Grep) && path == "file.txt/child" {
+                    let absolute = root.join(path);
+                    assert!(matches!(output, Outcome::Failed(message)
+                        if message == format!("Could not check {0}: ENOTDIR: not a directory, stat '{0}'", absolute.display())));
+                } else {
+                    assert!(matches!(output, Outcome::Failed(message)
                         if message == format!("Path not found: {}", root.join(path).display())));
+                }
             }
         }
         tool.kind = Kind::Read {
@@ -7788,7 +7859,9 @@ mod tests {
                 for (name, args) in &calls {
                     let result = call(name, args).await;
                     if unrestricted && *name != "read" {
-                        let detail = result.tool_content();
+                        let Outcome::Failed(detail) = &result else {
+                            panic!("{name}: {result:?}");
+                        };
                         assert!(
                             detail.starts_with("Could not check ")
                                 && detail.contains(written_dir)
@@ -8025,6 +8098,137 @@ mod tests {
             std::fs::read_to_string(editor.root.join(plain)).unwrap(),
             "before replacement"
         );
+    }
+
+    struct LocalEditProbeGate {
+        first_candidate: PathBuf,
+        probe_started: tokio::sync::Notify,
+        resume_probe: tokio::sync::Mutex<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl EditOperations for LocalEditProbeGate {
+        fn uses_local_filesystem(&self) -> bool {
+            true
+        }
+
+        async fn access(&self, path: &Path) -> Result<()> {
+            if path == self.first_candidate {
+                self.probe_started.notify_one();
+                let _resume = self.resume_probe.lock().await;
+            }
+            LocalEditOperations.access(path).await
+        }
+
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+            LocalEditOperations.read_file(path).await
+        }
+
+        async fn write_file(&self, path: &Path, content: &str) -> Result<()> {
+            LocalEditOperations.write_file(path, content).await
+        }
+    }
+
+    async fn assert_injected_edit_precedes_local_write(injected_write: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let given = "meeting\u{3000}notes.md";
+        let plain = "meeting notes.md";
+        let fallback = root.join(plain);
+        std::fs::write(&fallback, "before").unwrap();
+
+        let operations = Arc::new(LocalEditProbeGate {
+            first_candidate: root.join(given),
+            probe_started: tokio::sync::Notify::new(),
+            resume_probe: tokio::sync::Mutex::new(()),
+        });
+        let editor = create_edit_tool_with_options(
+            &root,
+            operations.clone(),
+            EditToolOptions {
+                allow_non_atomic_fallback: true,
+            },
+        )
+        .unwrap();
+        let builtin_writer = CodingTool {
+            root: root.clone(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Write,
+        };
+        let fallback_key = MutationKey::Local(
+            builtin_writer
+                .local_mutation_keys(plain, &fallback)
+                .pop()
+                .unwrap(),
+        );
+        let writer: Arc<dyn Tool> = if injected_write {
+            create_write_tool(&root, Arc::new(LocalWriteOperations)).unwrap()
+        } else {
+            Arc::new(builtin_writer)
+        };
+        let context = || ToolContext {
+            operation_id: uuid::Uuid::new_v4(),
+            cancellation: pi_rs::CancellationToken::new(),
+        };
+        let (edited, written) = tokio::time::timeout(Duration::from_secs(5), async {
+            let pause = operations.resume_probe.lock().await;
+            let mut edit = std::pin::pin!(editor.invoke(
+                json!({"path":given,"edits":[{"oldText":"before","newText":"after"}]}),
+                context(),
+            ));
+            tokio::select! {
+                () = operations.probe_started.notified() => {},
+                outcome = &mut edit => panic!("edit finished before probing its first candidate: {outcome:?}"),
+            }
+
+            let mut write = std::pin::pin!(writer.invoke(
+                json!({"path":plain,"content":"before replacement"}),
+                context(),
+            ));
+            // Release the edit only after the write queues behind it or actually overtakes it.
+            let written = tokio::select! {
+                outcome = &mut write => Some(outcome),
+                () = async {
+                    loop {
+                        if MUTATION_QUEUES
+                            .lock()
+                            .unwrap()
+                            .get(&fallback_key)
+                            .is_some_and(|queue| queue.len() == 2)
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } => None,
+            };
+            drop(pause);
+            match written {
+                Some(written) => (edit.await, written),
+                None => tokio::join!(edit, write),
+            }
+        })
+        .await
+        .expect("edit and write should both finish");
+
+        assert!(!edited.is_error(), "{edited:?}");
+        assert!(!written.is_error(), "{written:?}");
+        assert_eq!(
+            std::fs::read_to_string(&fallback).unwrap(),
+            "before replacement"
+        );
+        assert!(!operations.first_candidate.exists());
+    }
+
+    #[tokio::test]
+    async fn injected_local_edit_precedes_injected_write_to_fallback() {
+        assert_injected_edit_precedes_local_write(true).await;
+    }
+
+    #[tokio::test]
+    async fn injected_local_edit_precedes_builtin_write_to_fallback() {
+        assert_injected_edit_precedes_local_write(false).await;
     }
 
     #[tokio::test]

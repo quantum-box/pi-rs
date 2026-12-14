@@ -391,6 +391,7 @@ struct SpellingBackend {
     files: Mutex<BTreeMap<PathBuf, String>>,
     accesses: Mutex<Vec<PathBuf>>,
     denied: Option<PathBuf>,
+    edit_identity_requires_existing_file: bool,
     write_gate: Option<WriteGate>,
     lookup_gate: Option<(PathBuf, LookupGate)>,
 }
@@ -425,6 +426,11 @@ impl EditOperations for SpellingBackend {
         {
             gate.edit_identity.notify_one();
         }
+        if self.edit_identity_requires_existing_file
+            && !self.files.lock().unwrap().contains_key(path)
+        {
+            return Err(std::io::Error::from(ErrorKind::NotFound).into());
+        }
         Ok(path.to_owned())
     }
 
@@ -458,10 +464,13 @@ impl EditOperations for SpellingBackend {
 #[async_trait::async_trait]
 impl WriteOperations for SpellingBackend {
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
-        if let Some((_, gate)) = &self.lookup_gate
-            && self.files.lock().unwrap().contains_key(path)
-        {
-            gate.write_identity.notify_one();
+        if let Some((blocked, gate)) = &self.lookup_gate {
+            if path == blocked.as_path() {
+                gate.identity_started.notify_one();
+                gate.resume_identity.notified().await;
+            } else if self.files.lock().unwrap().contains_key(path) {
+                gate.write_identity.notify_one();
+            }
         }
         Ok(path.to_owned())
     }
@@ -531,6 +540,62 @@ async fn remote_edit_prefers_the_written_name_and_reports_the_selected_spelling(
             files.remove(&written_path);
         }
     }
+}
+
+#[tokio::test]
+async fn remote_edit_falls_back_when_identity_reports_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let fallback = root.path().join("meeting notes.md");
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(fallback.clone(), "before".into())])),
+        edit_identity_requires_existing_file: true,
+        ..Default::default()
+    });
+    let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+    let args = json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]});
+
+    let outcome = edit
+        .invoke(args.clone(), context(CancellationToken::new()))
+        .await;
+    assert!(matches!(outcome, Outcome::SucceededWithDetails { .. }));
+    assert_eq!(
+        backend.files.lock().unwrap().remove(&fallback).unwrap(),
+        "after"
+    );
+
+    let outcome = edit.invoke(args, context(CancellationToken::new())).await;
+    assert!(matches!(
+        outcome,
+        Outcome::Failed(text)
+            if text == format!("Could not edit file: {written}. Error code: ENOENT.")
+    ));
+    assert_eq!(*backend.accesses.lock().unwrap(), vec![fallback]);
+}
+
+#[tokio::test]
+async fn remote_edit_match_error_names_the_fallback_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let fallback = "meeting notes.md";
+    let path = root.path().join(fallback);
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(path.clone(), "before".into())])),
+        ..Default::default()
+    });
+    let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+    let outcome = edit
+        .invoke(
+            json!({"path":"meeting\u{3000}notes.md", "edits":[{"oldText":"absent", "newText":"after"}]}),
+            context(CancellationToken::new()),
+        )
+        .await;
+
+    assert!(matches!(
+        outcome,
+        Outcome::Failed(text)
+            if text.starts_with(&format!("Could not find the exact text in {fallback}."))
+    ));
+    assert_eq!(backend.files.lock().unwrap()[&path], "before");
 }
 
 #[tokio::test]
@@ -664,6 +729,59 @@ async fn remote_edit_reserves_its_fallback_before_a_later_write() {
     assert!(matches!(written, Outcome::Succeeded(_)));
     assert_eq!(backend.files.lock().unwrap()[&path], "replacement");
     assert_eq!(other_backend.files.lock().unwrap()[&path], "isolated");
+}
+
+#[tokio::test]
+async fn cancelled_remote_edit_and_write_release_registration_during_identity_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let blocked = "blocked.md";
+    let blocked_path = root.path().join(blocked);
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(blocked_path.clone(), "before".into())])),
+        lookup_gate: Some((blocked_path.clone(), LookupGate::default())),
+        ..Default::default()
+    });
+    let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+    let write = create_write_tool(root.path(), backend.clone()).unwrap();
+    let (_, gate) = backend.lookup_gate.as_ref().unwrap();
+
+    for (operation, tool, args) in [
+        (
+            "edit",
+            edit,
+            json!({"path":blocked, "edits":[{"oldText":"before", "newText":"after"}]}),
+        ),
+        (
+            "write",
+            write.clone(),
+            json!({"path":blocked, "content":"after"}),
+        ),
+    ] {
+        let token = CancellationToken::new();
+        let invoke = tool.invoke(args, context(token.clone()));
+        let cancel_and_write = async {
+            gate.identity_started.notified().await;
+            token.cancel();
+            write
+                .invoke(
+                    json!({"path":"other.md", "content":operation}),
+                    context(CancellationToken::new()),
+                )
+                .await
+        };
+        let (cancelled, disjoint) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(invoke, cancel_and_write)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{operation} kept the backend registration after cancellation"));
+
+        assert!(matches!(cancelled, Outcome::Failed(text) if text == "Operation aborted"));
+        assert!(matches!(disjoint, Outcome::Succeeded(_)));
+        let files = backend.files.lock().unwrap();
+        assert_eq!(files[&blocked_path], "before");
+        assert_eq!(files[&root.path().join("other.md")], operation);
+    }
+    assert!(backend.accesses.lock().unwrap().is_empty());
 }
 
 struct AliasedStore(Store);

@@ -1023,6 +1023,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     std::fs::create_dir_all(prompts.join("nested")).unwrap();
     std::fs::write(prompts.join("nested/deep.md"), "Nested").unwrap();
     std::fs::write(prompts.join("top.md"), "Top level").unwrap();
+    std::fs::write(root.path().join("review.md"), "Explicit file").unwrap();
     std::fs::write(
         prompts.join("unicode-space.md"),
         "---\nother: value\n---\n\u{0085}\nvisible",
@@ -1069,7 +1070,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
             "--prompt-template",
         ])
         .arg(&prompts)
-        .args(["--mode", "rpc"])
+        .args(["--prompt-template", "review.md ", "--mode", "rpc"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1124,7 +1125,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         .expect("builtin plan command provenance");
     assert_eq!(builtin["sourceInfo"]["source"], "builtin");
     assert_eq!(builtin["sourceInfo"]["scope"], "user");
-    for name in ["top", ".hidden", "ignored"] {
+    for name in ["top", ".hidden", "ignored", "review"] {
         assert!(
             commands
                 .iter()

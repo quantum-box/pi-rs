@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pi_rs_workbench::package_resources::{
-    ExcludedPackageSource, PackageReadGrant, PackageResourceFilters, PackageResourcePaths,
-    PackageSettingsLayer, PackageSettingsScope, PackageSourceExclusion, ResourcePathOrigin,
-    ResourcePathSelection, resolve_local_package_grants,
+    ConfiguredPackageTarget, ExcludedPackageSource, PackageReadGrant, PackageResourceFilters,
+    PackageResourcePaths, PackageSettingsLayer, PackageSettingsScope, PackageSourceExclusion,
+    ResourcePathOrigin, ResourcePathSelection, plan_configured_packages,
+    resolve_local_package_grants,
 };
 use pi_rs_workbench::resource_factory::{ResourceFactory, ResourceReadGrants};
 use serde_json::{Value, json};
@@ -141,19 +142,34 @@ fn package_settings_and_manifest_preserve_unicode_spaces() {
     // The SDK reads prompt declarations from the native package manifest.
     write(&root, "pi-package.json", &manifest.to_string());
 
-    let plan = resolve_local_package_grants(
-        PackageSettingsLayer {
-            base,
-            packages: &[json!("\u{3000}local\u{3000}package\u{3000}")],
-        },
-        None,
-        None,
-        &[root.clone(), leading_space_root, ascii_root],
-    )
-    .unwrap();
-    assert!(plan.excluded.is_empty());
+    let declarations = [
+        json!("\u{feff}\u{3000}local\u{3000}package\u{3000}"),
+        json!("\u{0085}local\u{3000}package"),
+        json!("\u{feff}unapproved"),
+    ];
+    let layer = PackageSettingsLayer {
+        base,
+        packages: &declarations,
+    };
+    let approved = [root.clone(), leading_space_root, ascii_root];
+    let plan = resolve_local_package_grants(layer, None, None, &approved).unwrap();
+    assert_eq!(
+        plan.excluded,
+        [1, 2].map(|index| ExcludedPackageSource {
+            scope: PackageSettingsScope::User,
+            index,
+            reason: PackageSourceExclusion::UnapprovedRoot,
+        })
+    );
     assert_eq!(plan.grants.len(), 1);
     assert_eq!(plan.grants[0].directory, root);
+    let configured = plan_configured_packages(layer, None, None, &approved, &[]).unwrap();
+    assert_eq!(configured.excluded, plan.excluded);
+    assert_eq!(configured.slots.len(), 1);
+    assert_eq!(
+        configured.slots[0].target,
+        ConfiguredPackageTarget::LocalRoot(root.clone())
+    );
 
     let (snapshot, provenance) = ResourceFactory::default()
         .load_with_package_filters(&ResourceReadGrants::default(), &[], &plan.grants, None)
@@ -470,7 +486,7 @@ fn configured_package_plan_keeps_verbatim_only_paths_as_exact_names() {
     let raw_base = Path::new(r"\\?\C:\Packages\Base ");
     let packages = [
         json!(r"C:\Packages\Name"),
-        json!(r"\\?\C:\Packages\Name "),
+        json!(concat!("\u{feff}", r"\\?\C:\Packages\Name ")),
         json!(r"\\?\C:\Packages\Name  "),
         json!(r"\\?\C:\Packages\Alias\..\Name"),
         json!(r"\\?\C:\Packages\\Name"),

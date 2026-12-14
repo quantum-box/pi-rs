@@ -481,6 +481,35 @@ async fn backend_filename_variants_use_exact_priority_and_stop_on_denial() {
 }
 
 #[tokio::test]
+async fn remote_read_truncation_hint_uses_selected_filename_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note file.md"), vec![b'x'; 51_201]).unwrap();
+    let tool = create_read_tool(
+        root.path(),
+        Arc::new(pi_rs_workbench::coding::LocalReadOperations),
+    )
+    .unwrap();
+    let outcome = tool
+        .invoke(
+            json!({"path": "note\u{a0}file.md"}),
+            ToolContext {
+                operation_id: uuid::Uuid::new_v4(),
+                cancellation: CancellationToken::new(),
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::SucceededWithDetails { output, .. }
+                if output.contains("sed -n '1p' 'note file.md' | head -c 51200")
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
 async fn remote_read_varies_only_input_and_probes_each_resolved_path_once() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("O'Brien\u{a0}root");

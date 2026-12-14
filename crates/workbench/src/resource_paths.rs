@@ -59,7 +59,7 @@ pub(super) fn project_protection_roots(
             {
                 continue;
             }
-            let path = configured_path(project, entry);
+            let (path, allow_glob) = configured_path(project, entry).ok()?;
             let path = if kind == Kind::Skill {
                 normalize_resource_path(&path)
             } else {
@@ -67,9 +67,11 @@ pub(super) fn project_protection_roots(
             };
             // A missing literal can become a glob at load time. Check the
             // entire area the loader could search, including the literal.
-            let prefix = glob_root(&path);
-            if prefix != path {
-                roots.push(prefix);
+            if allow_glob {
+                let prefix = glob_root(&path);
+                if prefix != path {
+                    roots.push(prefix);
+                }
             }
             roots.push(path);
         }
@@ -126,6 +128,10 @@ fn wildcard_parent_path(path: &Path) -> bool {
     false
 }
 pub fn skill_path(args: &Cli, value: &str) -> Option<PathBuf> {
+    skill_source_path(args, trim_cli_path(value))
+}
+
+pub(super) fn skill_source_path(args: &Cli, value: &str) -> Option<PathBuf> {
     let workspace = args
         .workspace
         .canonicalize()
@@ -249,7 +255,12 @@ pub fn resolve(
                     || !named_extension(entry.trim_start_matches(['+', '-', '!']))
             })
             .collect();
-        packages::validate_patterns(&entries)?;
+        for entry in entries
+            .iter()
+            .filter(|entry| configured_file_url(entry).is_none())
+        {
+            packages::validate_patterns(std::slice::from_ref(entry))?;
+        }
         let patterns: Vec<_> = entries
             .iter()
             .filter(|entry| entry.starts_with(['+', '-', '!']))
@@ -260,11 +271,15 @@ pub fn resolve(
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
-            let path = configured_path(&base, entry);
+            let (path, allow_glob) = configured_path(&base, entry)?;
             if !skill_file_is_markdown(kind, &path, warnings) {
                 continue;
             }
-            let found = expand(&path, kind, false, warnings)?;
+            let found = if allow_glob {
+                expand(&path, kind, false, warnings)?
+            } else {
+                collect(&path, kind, false, warnings)?
+            };
             if found.is_empty() && !path.exists() {
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
@@ -412,15 +427,37 @@ fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
         }
     }
 }
-fn configured_path(base: &Path, entry: &str) -> PathBuf {
-    // Pi trims plain settings paths after classifying the entry. Keep native
-    // positive glob spellings as configured.
-    let path = if has_pattern(entry) {
-        entry
+fn configured_file_url(entry: &str) -> Option<&str> {
+    let entry = trim_ecmascript_whitespace(entry);
+    entry.starts_with("file://").then_some(entry)
+}
+
+fn configured_path(base: &Path, entry: &str) -> Result<(PathBuf, bool)> {
+    if let Some(url) = configured_file_url(entry) {
+        // Decoded URL paths are literal, even when the filename contains glob characters.
+        let path = pi_rs_file_url::to_file_path(url).map_err(Error::Config)?;
+        return Ok((path, false));
+    }
+    Ok((absolute(base, trim_plain_path(entry)), true))
+}
+
+pub(super) fn trim_cli_path(value: &str) -> &str {
+    let trimmed = trim_plain_path(value);
+    if trimmed.is_empty() {
+        // Keep an all-whitespace input from resolving to the working directory.
+        value
     } else {
-        trim_ecmascript_whitespace(entry)
-    };
-    absolute(base, path)
+        trimmed
+    }
+}
+
+fn trim_plain_path(value: &str) -> &str {
+    // Preserve the spelling of native positive globs.
+    if has_pattern(value) {
+        value
+    } else {
+        trim_ecmascript_whitespace(value)
+    }
 }
 fn absolute(base: &Path, value: &str) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
@@ -693,6 +730,16 @@ mod glob_tests {
             std::fs::write(project.join(name), "fixture").unwrap();
         }
         std::fs::write(user.join("user.md"), "fixture").unwrap();
+        let url_prompt = root.join("review notes.md");
+        std::fs::write(&url_prompt, "fixture").unwrap();
+        std::fs::write(root.join("missing1.md"), "must not load as a glob match").unwrap();
+        let file_url = |path: &Path| {
+            reqwest::Url::from_file_path(dunce::simplified(path))
+                .unwrap()
+                .to_string()
+        };
+        let review_url = file_url(&url_prompt);
+        let missing_url = file_url(&root.join("missing[1].md"));
         let user_settings = user.join("settings.json");
         std::fs::write(
             &user_settings,
@@ -706,6 +753,8 @@ mod glob_tests {
                 "meeting\u{3000}notes.md ",
                 "\u{0085}preserved.md",
                 "\u{3000}native-glob/*.md",
+                format!(" \u{feff}{review_url}?ignored=[%2F#fixture "),
+                missing_url,
             ]})
             .to_string(),
         )
@@ -725,10 +774,25 @@ mod glob_tests {
                 project.join("meeting\u{3000}notes.md"),
                 project.join("\u{0085}preserved.md"),
                 project.join("\u{3000}native-glob/item.md"),
+                dunce::simplified(&url_prompt).to_owned(),
                 user.join("user.md"),
             ]
         );
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("missing[1].md"), "{warnings:?}");
+
+        let malformed_url = review_url.replace("review%20notes.md", "review%2Fnotes.md");
+        assert_ne!(review_url, malformed_url);
+        std::fs::write(
+            project.join("settings.json"),
+            json!({"prompts": [format!(" {malformed_url} ")]}).to_string(),
+        )
+        .unwrap();
+        args.settings =
+            super::super::config::Settings::load_from_paths(&args.workspace, true, &user_settings)
+                .unwrap();
+        let error = resolve(&args, Kind::Prompt, &[], &[], &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("encoded"), "{error}");
     }
 
     #[cfg(unix)]
@@ -737,7 +801,11 @@ mod glob_tests {
         let project = Path::new("/workspace/.pi");
         let settings = serde_json::json!({
             "extensions": ["notes", "todo", "builtin:mcp", "-builtin:mcp", " notes "],
-            "prompts": ["\u{3000}custom/review.md ", "!ignored.md"],
+            "prompts": [
+                "\u{3000}custom/review.md ",
+                " file:///outside/review%20notes%5B1%5D.md?ignored=%2F ",
+                "!ignored.md"
+            ],
         });
         assert_eq!(
             project_protection_roots(&settings, project).unwrap(),
@@ -747,9 +815,12 @@ mod glob_tests {
                 project.join("skills"),
                 project.join("prompts"),
                 project.join("custom/review.md"),
+                PathBuf::from("/outside/review notes[1].md"),
                 project.join("themes"),
             ]
         );
+        let invalid = serde_json::json!({"prompts": [" file:///outside/review%2Fnotes.md "]});
+        assert!(project_protection_roots(&invalid, project).is_none());
     }
 
     #[test]

@@ -33,7 +33,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Subcommand;
-use pi_rs::{Error, Result};
+use pi_rs::{Error, Result, trim_ecmascript_whitespace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1123,7 +1123,7 @@ fn git_transport(source: &str) -> bool {
 }
 
 fn normalize(source: &str, base: &Path) -> Result<String> {
-    let trimmed = source.trim();
+    let trimmed = trim_ecmascript_whitespace(source);
     if trimmed.is_empty() {
         return Err(Error::Config("package source is empty".into()));
     }
@@ -3509,12 +3509,13 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             normalize(" \tnative package\n", directory.path()).unwrap(),
             expected
         );
-        assert!(is_package_source(" native package ", directory.path()));
+        assert!(is_package_source("\u{feff}native package ", directory.path()));
         assert!(matches_source(
-            &json!(" native package "),
+            &json!("\u{feff}native package "),
             &expected,
             directory.path()
         ));
+        assert!(!is_package_source("\u{0085}native package", directory.path()));
         assert_eq!(
             normalize(" ~/pi-package ", directory.path()).unwrap(),
             normalize("~/pi-package", directory.path()).unwrap()

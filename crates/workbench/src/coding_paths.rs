@@ -216,42 +216,52 @@ pub(super) fn lookup(
 ) -> Result<(String, PathBuf)> {
     let cancelled = || cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled);
     let spellings = pi_rs_file_url::tool_spellings(value);
-    let single_file = matches!(probe, Probe::File) && spellings.len() == 1;
-    let mut tried = Vec::new();
+    let mut candidates = Vec::with_capacity(spellings.len());
     for spelling in spellings {
         if cancelled() {
             return Err(Error::Cancelled);
         }
         let path = resolve(root, &normalize(&spelling)?);
-        if single_file {
-            return Ok((spelling, path));
-        }
-        if tried.contains(&path) {
-            continue;
-        }
-        // A dangling symlink is an entry too. Only ENOENT permits a fallback.
-        let result = std::fs::symlink_metadata(&path);
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        match result {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tried.push(path),
-            Err(e) if matches!(probe, Probe::Search) => return Err(lookup_failure(&path, e)),
-            _ => return Ok((spelling, path)),
+        if !candidates.iter().any(|(_, tried)| *tried == path) {
+            candidates.push((spelling, path));
         }
     }
-    // If every candidate was absent, name the original in the diagnostic.
-    Ok((value.to_owned(), resolve(root, &normalize(value)?)))
+    // A single resolved name goes directly to the tool's normal operation.
+    // For alternatives, a dangling symlink is an entry too. Only ENOENT
+    // permits trying another name.
+    if candidates.len() > 1 {
+        for (index, (_, path)) in candidates.iter().enumerate() {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let result = std::fs::symlink_metadata(path);
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if matches!(probe, Probe::Search) => {
+                    return Err(lookup_failure(path, &e, "lstat"));
+                }
+                _ => return Ok(candidates.swap_remove(index)),
+            }
+        }
+    }
+    // When nothing existed, name the original in the diagnostic.
+    candidates
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Config("empty path candidate list".into()))
 }
 
-fn lookup_failure(path: &Path, error: std::io::Error) -> Error {
+pub(super) fn lookup_failure(path: &Path, error: &std::io::Error, operation: &str) -> Error {
     let reason = match error.kind() {
         std::io::ErrorKind::NotADirectory => "ENOTDIR: not a directory",
         std::io::ErrorKind::PermissionDenied => "EACCES: permission denied",
         _ => return Error::Config(format!("Could not check {}: {error}", path.display())),
     };
     Error::Config(format!(
-        "Could not check {0}: {reason}, lstat '{0}'",
+        "Could not check {0}: {reason}, {operation} '{0}'",
         path.display()
     ))
 }
