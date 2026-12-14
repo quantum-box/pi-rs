@@ -805,15 +805,20 @@ impl Tool for ScriptTool {
             if let Some(progress) = progress {
                 let progress = progress.lock().await;
                 if progress.has_subject_metadata() {
-                    // An after hook can receive both the structured output and its text
-                    // projection. Leave room for both in the committed result envelope.
+                    // The after-hook checkpoint retains the input and the outcome.
+                    // The settled after-hook result can retain the outcome twice, once as
+                    // structured output and once as its serialized text projection.
                     let encoded = output.to_string();
                     let escaped = encoded
                         .bytes()
                         .filter(|byte| matches!(byte, b'"' | b'\\'))
                         .count();
-                    let output_bytes = encoded.len().saturating_mul(2).saturating_add(escaped);
-                    let remaining = (54usize * 1024).saturating_sub(output_bytes);
+                    let after_result_bytes =
+                        encoded.len().saturating_mul(2).saturating_add(escaped);
+                    let checkpoint_bytes =
+                        arguments.to_string().len().saturating_add(encoded.len());
+                    let remaining =
+                        (54usize * 1024).saturating_sub(checkpoint_bytes.max(after_result_bytes));
                     if remaining > 0 {
                         details = Some(
                             progress
@@ -7044,6 +7049,75 @@ mod tests {
                 .iter()
                 .all(|call| call["subject"] == json!(subject))
         );
+    }
+
+    #[tokio::test]
+    async fn codemode_subject_details_leave_room_for_script_arguments_in_after_checkpoint() {
+        struct SubjectHost;
+
+        #[async_trait::async_trait]
+        impl ToolHost for SubjectHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Host.tools()
+            }
+
+            fn supports_progress(&self) -> bool {
+                true
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("Code Mode should request subject metadata")
+            }
+
+            async fn call_with_subject(
+                &self,
+                _: &str,
+                _: Value,
+                _: pi_rs_core::CancellationToken,
+            ) -> pi_rs_core::NestedToolReply {
+                pi_rs_core::NestedToolReply {
+                    outcome: Outcome::Succeeded("done".into()),
+                    subject: Some(Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("界".repeat(950)),
+                    )]))),
+                }
+            }
+        }
+
+        let arguments = json!({"code": format!(
+            "/*{}*/\nfor (let i = 0; i < 32; i++) await tools.echo({{}}); text('finished');",
+            "x".repeat(40 * 1024)
+        )});
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(5)),
+        }
+        .invoke_transaction(
+            arguments.clone(),
+            ToolContext {
+                operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(SubjectHost),
+        )
+        .await;
+        let Outcome::StructuredWithDetails { data, details, .. } = &reply.outcome else {
+            panic!("expected bounded subject details: {:?}", reply.outcome);
+        };
+        assert!(data.to_string().contains("finished"));
+        let calls = details["calls"].as_array().unwrap();
+        assert!(!calls.is_empty());
+        assert_eq!(calls[0]["subject"], json!({"path":"界".repeat(950)}));
+        assert_eq!(details["omittedCalls"], 32 - calls.len());
+        let checkpoint = json!({
+            "version": 1,
+            "arguments": arguments,
+            "outcome": &reply.outcome,
+            "host_error": null,
+            "diagnostics": [],
+        });
+        assert!(checkpoint.to_string().len() <= 65_536);
     }
 
     #[tokio::test]
