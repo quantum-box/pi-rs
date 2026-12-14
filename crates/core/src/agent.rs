@@ -622,6 +622,51 @@ pub struct Limits {
     pub compaction_tokens: Option<CompactionTokens>,
 }
 
+impl Limits {
+    fn run_budget(
+        &self,
+        branch: &[&Record],
+        run_id: Uuid,
+        excluded: [Option<Uuid>; 2],
+    ) -> (usize, u32) {
+        let completions: HashMap<_, _> = branch
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::ModelFinished {
+                    request_id, usage, ..
+                } if record.run_id == Some(run_id) => Some((*request_id, usage)),
+                _ => None,
+            })
+            .collect();
+        let mut requests_used = 0usize;
+        let mut output_used = 0u64;
+        for record in branch.iter().filter(|record| record.run_id == Some(run_id)) {
+            if let Event::ModelRequested {
+                request_id,
+                max_output_tokens,
+                ..
+            } = &record.event
+            {
+                if request_id.is_some_and(|id| excluded.contains(&Some(id))) {
+                    continue;
+                }
+                requests_used = requests_used.saturating_add(1);
+                let usage = request_id.and_then(|id| completions.get(&id).copied());
+                let spent = match usage {
+                    Some(UsageReport::Measured { usage }) => usage.output_tokens,
+                    Some(UsageReport::Estimated { output_tokens }) => *output_tokens,
+                    Some(UsageReport::Unconfirmed) | None => u64::from(*max_output_tokens),
+                };
+                output_used = output_used.saturating_add(spent);
+            }
+        }
+        let budget = self
+            .output_tokens_per_run
+            .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
+        (requests_used, budget)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -853,6 +898,7 @@ type InitialInput = (String, Vec<crate::ImageContent>);
 struct DriveStart<'a> {
     migration_complete: &'a mut bool,
     input: Option<InitialInput>,
+    input_finalized: bool,
     force_request: bool,
     settled_previous_pass: bool,
     in_process_continuation: bool,
@@ -1672,38 +1718,66 @@ impl<'agent> Agent<'agent> {
             && recovered.is_none()
             && Box::pin(self.settle_interrupted_prestart_compaction(session, run_id, observer))
                 .await?;
-        let branch = session.branch();
-        let accepted = branch.iter().any(
-            |record| matches!(record.event, Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. } if id == run_id),
-        );
-        let initial = input.as_ref().map(|(text, _)| text.clone());
-        let mut effective_input = if input.is_some() || accepted {
-            input
-        } else if let Some(text) = branch.iter().find_map(|record| match &record.event {
-            Event::Run { initial, .. } if record.run_id == Some(run_id) => initial.clone(),
-            _ => None,
-        }) {
-            Some((
-                text,
-                crate::before_agent_start::initial_images(&branch, run_id)?,
-            ))
-        } else {
-            None
+        let (initial, mut effective_input, input_finalized) = match input {
+            Some((content, images)) if !images.is_empty() => {
+                self.resolve_prior_turn_end(session, run_id, cancel, observer)
+                    .await?;
+                session.set_run_id(Some(run_id));
+                // Finalize the image prompt before saving its preflight checkpoint.
+                // Delivery to the conversation still waits for host admission.
+                let event = Event::UserWithImages {
+                    content,
+                    images,
+                    input_id: Some(run_id),
+                };
+                let event = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    event = Box::pin(self.edit_input_event(session, event, observer)) => event,
+                };
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let Event::UserWithImages {
+                    content, images, ..
+                } = event
+                else {
+                    unreachable!("image prompt hooks preserve the user role and attachments");
+                };
+                commit(
+                    session,
+                    Event::SourceEntry {
+                        format: crate::before_agent_start::FINALIZED_INITIAL_IMAGES_FORMAT.into(),
+                        entry: serde_json::to_value(&images)?,
+                    },
+                    observer,
+                )?;
+                (Some(content.clone()), Some((content, images)), true)
+            }
+            Some(input) => (Some(input.0.clone()), Some(input), false),
+            None => {
+                let branch = session.branch();
+                let accepted = branch.iter().any(|record| {
+                    matches!(record.event, Event::User { input_id: Some(id), .. }
+                        | Event::UserWithImages { input_id: Some(id), .. } if id == run_id)
+                });
+                if !accepted
+                    && let Some(text) = branch.iter().find_map(|record| match &record.event {
+                        Event::Run { initial, .. } if record.run_id == Some(run_id) => {
+                            initial.clone()
+                        }
+                        _ => None,
+                    })
+                {
+                    let (images, finalized) =
+                        crate::before_agent_start::initial_images(&branch, run_id)?;
+                    (None, Some((text, images)), finalized)
+                } else {
+                    (None, None, false)
+                }
+            }
         };
-        if initial.is_some()
-            && let Some((_, images)) = &effective_input
-            && !images.is_empty()
-        {
-            // Save the images for preflight recovery without adding a conversation message.
-            commit(
-                session,
-                Event::SourceEntry {
-                    format: crate::before_agent_start::INITIAL_IMAGES_FORMAT.into(),
-                    entry: serde_json::to_value(images)?,
-                },
-                observer,
-            )?;
-        }
+        let prior_turn_resolved = initial.is_some() && input_finalized;
         commit(
             session,
             Event::Run {
@@ -1714,6 +1788,8 @@ impl<'agent> Agent<'agent> {
         )?;
         let mut prior_result = if recovered_summary_overrun {
             Err(Error::Budget)
+        } else if prior_turn_resolved {
+            Ok(())
         } else {
             self.resolve_prior_turn_end(session, run_id, cancel, observer)
                 .await
@@ -1823,6 +1899,7 @@ impl<'agent> Agent<'agent> {
                             DriveStart {
                                 migration_complete: &mut migration_complete,
                                 input: effective_input.take(),
+                                input_finalized,
                                 force_request,
                                 settled_previous_pass,
                                 in_process_continuation,
@@ -1869,7 +1946,7 @@ impl<'agent> Agent<'agent> {
             }
             // The final turn can finish its last queue poll before a command
             // returns. Continue for newly accepted steering only when this
-            // run still has a model request available.
+            // run can still issue a request with a nonempty output budget.
             if result.is_ok()
                 && settled
                 && !cancel.is_cancelled()
@@ -1891,15 +1968,12 @@ impl<'agent> Agent<'agent> {
                             && input.delivery == crate::CustomMessageDelivery::Steer
                     }))
             {
-                let requests_used = session
-                    .branch()
-                    .iter()
-                    .filter(|record| {
-                        record.run_id == Some(run_id)
-                            && matches!(record.event, Event::ModelRequested { .. })
-                    })
-                    .count();
-                if requests_used >= self.limits.model_requests {
+                let (requests_used, remaining) =
+                    self.limits.run_budget(&session.branch(), run_id, [None; 2]);
+                if requests_used >= self.limits.model_requests
+                    || remaining == 0
+                    || self.limits.output_tokens_per_request == 0
+                {
                     // Leave the accepted messages queued for a future run.
                     result = Err(Error::Budget);
                 } else {
@@ -2506,6 +2580,7 @@ impl<'agent> Agent<'agent> {
         let DriveStart {
             migration_complete,
             input,
+            input_finalized,
             force_request,
             settled_previous_pass,
             in_process_continuation,
@@ -2526,7 +2601,11 @@ impl<'agent> Agent<'agent> {
                         && !images.is_empty()
                     {
                         let event = Session::user_input_event(content, images, Some(run_id))?;
-                        let event = self.edit_input_event(session, event, observer).await;
+                        let event = if input_finalized {
+                            event
+                        } else {
+                            self.edit_input_event(session, event, observer).await
+                        };
                         commit(session, event, observer)?;
                     }
                     return Err(error);
@@ -2661,7 +2740,11 @@ impl<'agent> Agent<'agent> {
                         input_id: Some(run_id),
                     }
                 };
-                let event = self.edit_input_event(session, event, observer).await;
+                let event = if input_finalized {
+                    event
+                } else {
+                    self.edit_input_event(session, event, observer).await
+                };
                 commit(session, event, observer)?;
             }
             // Only messages queued before this run's initial user entry belong to it.
@@ -2839,41 +2922,7 @@ impl<'agent> Agent<'agent> {
         let saved_summary_id = saved_summary.as_ref().map(|(_, _, _, _, id, _, _)| *id);
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
-        let completions: HashMap<_, _> = branch
-            .iter()
-            .filter_map(|record| match &record.event {
-                Event::ModelFinished {
-                    request_id, usage, ..
-                } if record.run_id == Some(run_id) => Some((*request_id, usage)),
-                _ => None,
-            })
-            .collect();
-        let mut requests_used = 0usize;
-        let mut output_used = 0u64;
-        for record in branch.iter().filter(|record| record.run_id == Some(run_id)) {
-            if let Event::ModelRequested {
-                request_id,
-                max_output_tokens,
-                ..
-            } = &record.event
-            {
-                if request_id.is_some_and(|id| excluded.contains(&Some(id))) {
-                    continue;
-                }
-                requests_used = requests_used.saturating_add(1);
-                let usage = request_id.and_then(|id| completions.get(&id).copied());
-                let spent = match usage {
-                    Some(UsageReport::Measured { usage }) => usage.output_tokens,
-                    Some(UsageReport::Estimated { output_tokens }) => *output_tokens,
-                    Some(UsageReport::Unconfirmed) | None => u64::from(*max_output_tokens),
-                };
-                output_used = output_used.saturating_add(spent);
-            }
-        }
-        let mut budget = self
-            .limits
-            .output_tokens_per_run
-            .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
+        let (requests_used, mut budget) = self.limits.run_budget(&branch, run_id, excluded);
         // An interrupted pre-start attempt also spends this run's bounded
         // pre-request compaction attempt. It may already have called a provider.
         let mut compacted = crate::before_agent_start::compaction_start(&branch, run_id).is_some()
@@ -15524,17 +15573,28 @@ mod tree_tests {
     }
 
     #[tokio::test]
+    async fn rpc_final_input_drain_preserves_user_steering_at_the_output_limit() {
+        assert_rpc_final_input_drain_for_user_steering(2, 2).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_preserves_extension_steering_at_the_output_limit() {
+        assert_rpc_late_extension_trigger(2, 2).await;
+    }
+
+    #[tokio::test]
     async fn rpc_late_extension_trigger_is_delivered_in_the_same_run() {
-        assert_rpc_late_extension_trigger(2).await;
+        assert_rpc_late_extension_trigger(2, Limits::default().output_tokens_per_run).await;
     }
 
     #[tokio::test]
     async fn rpc_final_input_drain_preserves_steering_at_the_request_limit() {
-        assert_rpc_late_extension_trigger(1).await;
-        assert_rpc_final_input_drain_for_user_steering(1).await;
+        assert_rpc_late_extension_trigger(1, Limits::default().output_tokens_per_run).await;
+        assert_rpc_final_input_drain_for_user_steering(1, Limits::default().output_tokens_per_run)
+            .await;
     }
 
-    async fn assert_rpc_late_extension_trigger(model_requests: usize) {
+    async fn assert_rpc_late_extension_trigger(model_requests: usize, output_tokens_per_run: u32) {
         let model = LateCommandModel::default();
         let mut registry = Registry::default();
         registry
@@ -15548,6 +15608,7 @@ mod tree_tests {
             limits: Limits {
                 context_window: None,
                 model_requests,
+                output_tokens_per_run,
                 ..Limits::default()
             },
         };
@@ -15617,7 +15678,7 @@ mod tree_tests {
         .unwrap();
         acknowledgement.unwrap();
         let requests = model.requests.lock().unwrap();
-        if model_requests == 1 {
+        if model_requests == 1 || output_tokens_per_run == 2 {
             assert!(matches!(result, Err(Error::Budget)));
             assert_eq!(requests.len(), 1);
             let queued = session.queued_custom_messages();
@@ -15655,10 +15716,14 @@ mod tree_tests {
 
     #[tokio::test]
     async fn rpc_final_input_drain_continues_the_run_for_user_steering() {
-        assert_rpc_final_input_drain_for_user_steering(2).await;
+        assert_rpc_final_input_drain_for_user_steering(2, Limits::default().output_tokens_per_run)
+            .await;
     }
 
-    async fn assert_rpc_final_input_drain_for_user_steering(model_requests: usize) {
+    async fn assert_rpc_final_input_drain_for_user_steering(
+        model_requests: usize,
+        output_tokens_per_run: u32,
+    ) {
         for (kind, images) in [
             (InputKind::Steer, Vec::new()),
             (
@@ -15680,6 +15745,7 @@ mod tree_tests {
                 limits: Limits {
                     context_window: None,
                     model_requests,
+                    output_tokens_per_run,
                     ..Limits::default()
                 },
             };
@@ -15740,7 +15806,7 @@ mod tree_tests {
                 assert_eq!(session.queued_inputs(), [message]);
                 continue;
             }
-            if model_requests == 1 {
+            if model_requests == 1 || output_tokens_per_run == 2 {
                 assert!(matches!(result, Err(Error::Budget)));
                 assert_eq!(requests.len(), 1);
                 assert_eq!(session.queued_inputs(), [message]);

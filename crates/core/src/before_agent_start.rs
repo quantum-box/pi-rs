@@ -13,7 +13,8 @@ use crate::{
     Event, Notification, Observer, Record, Result, RunState, Session,
 };
 
-pub(crate) const INITIAL_IMAGES_FORMAT: &str = "pi-rs:initial-images-v1";
+const INITIAL_IMAGES_FORMAT: &str = "pi-rs:initial-images-v1";
+pub(crate) const FINALIZED_INITIAL_IMAGES_FORMAT: &str = "pi-rs:initial-images-v2";
 pub(crate) const COMPACTION_FORMAT: &str = "pi-rs:prestart-compaction-v1";
 const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
 type PromptSectionEdits = Vec<(String, Option<String>)>;
@@ -184,19 +185,25 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
     (user_run && !advanced).then_some(run_id)
 }
 
-pub(crate) fn initial_images(branch: &[&Record], run_id: Uuid) -> Result<Vec<crate::ImageContent>> {
-    let entry = branch.iter().find_map(|record| match &record.event {
-        Event::SourceEntry { format, entry }
-            if record.run_id == Some(run_id) && format == INITIAL_IMAGES_FORMAT =>
+// Version one checkpoints still need the delivery-time message hooks.
+pub(crate) fn initial_images(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Result<(Vec<crate::ImageContent>, bool)> {
+    for record in branch.iter().filter(|record| record.run_id == Some(run_id)) {
+        if let Event::SourceEntry { format, entry } = &record.event
+            && matches!(
+                format.as_str(),
+                INITIAL_IMAGES_FORMAT | FINALIZED_INITIAL_IMAGES_FORMAT
+            )
         {
-            Some(entry)
+            return Ok((
+                serde_json::from_value(entry.clone())?,
+                format == FINALIZED_INITIAL_IMAGES_FORMAT,
+            ));
         }
-        _ => None,
-    });
-    Ok(entry
-        .map(|entry| serde_json::from_value(entry.clone()))
-        .transpose()?
-        .unwrap_or_default())
+    }
+    Ok((Vec::new(), false))
 }
 
 fn starting_input(
@@ -463,6 +470,7 @@ mod tests {
         ContextContent, Extension, ExtensionResult, ExtensionState, Message, Model, ModelEvent,
         ModelRequest, ModelStream, Registry, SessionBuilder,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct Capture(Arc<Mutex<Vec<Vec<Message>>>>);
@@ -477,6 +485,229 @@ mod tests {
                     usage: None,
                 },
             )])))
+        }
+    }
+
+    struct ImagePromptHook {
+        replacement: &'static str,
+        edits: Mutex<Vec<String>>,
+        triggers: Mutex<Vec<(String, Vec<crate::ImageContent>)>>,
+        pause_start: AtomicBool,
+        start_entered: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for ImagePromptHook {
+        fn id(&self) -> &str {
+            "image-prompt-fixture"
+        }
+
+        fn handles_message_lifecycle(&self) -> bool {
+            true
+        }
+
+        async fn message_lifecycle(
+            &self,
+            event: &crate::MessageLifecycleEvent,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<Option<Message>> {
+            if let crate::MessageLifecycleEvent::End {
+                message: Message::UserWithImages { content, images },
+                ..
+            } = event
+            {
+                self.edits.lock().unwrap().push(content.clone());
+                return Ok(Some(Message::UserWithImages {
+                    content: self.replacement.into(),
+                    images: images.clone(),
+                }));
+            }
+            Ok(None)
+        }
+
+        fn handles_before_agent_start(&self) -> bool {
+            true
+        }
+
+        async fn before_agent_start(
+            &self,
+            event: &BeforeAgentStartEvent,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<crate::BeforeAgentStartResult> {
+            let AgentStartTrigger::User { prompt, images } = &event.trigger else {
+                panic!("expected an image prompt");
+            };
+            self.triggers
+                .lock()
+                .unwrap()
+                .push((prompt.clone(), images.clone()));
+            Ok(Default::default())
+        }
+
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+
+        async fn lifecycle(
+            &self,
+            event: &crate::LifecycleEvent,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<()> {
+            if matches!(event, crate::LifecycleEvent::AgentStart { .. })
+                && self.pause_start.swap(false, Ordering::Relaxed)
+            {
+                self.start_entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn image_prompt_checkpoint_uses_edited_input_for_preflight_and_recovery() {
+        enum Finish {
+            Complete,
+            Recover,
+            Abort,
+        }
+
+        for (original, edited, finish) in [
+            ("RAW", "REDACTED", Finish::Complete),
+            ("", "image caption", Finish::Complete),
+            ("RAW", "REDACTED", Finish::Recover),
+            ("", "", Finish::Recover),
+            ("RAW", "REDACTED", Finish::Abort),
+        ] {
+            let images = vec![crate::ImageContent {
+                data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+                mime_type: "image/png".into(),
+            }];
+            let model = Capture(Arc::default());
+            let hook = Arc::new(ImagePromptHook {
+                replacement: edited,
+                edits: Mutex::default(),
+                triggers: Mutex::default(),
+                pause_start: AtomicBool::new(!matches!(finish, Finish::Complete)),
+                start_entered: tokio::sync::Notify::new(),
+            });
+            let mut registry = Registry::default();
+            registry.register(hook.clone()).unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: crate::Limits::default(),
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("session.jsonl");
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let (_sender, mut inputs) = mpsc::channel::<String>(1);
+            let mut session = Session::open(&path).unwrap();
+            let mut starts = 0;
+            {
+                let mut on_started = |_| {
+                    starts += 1;
+                    Ok(())
+                };
+                let mut observe = |_: crate::AgentEvent<'_>| {};
+                let run = agent.run_correlated_with_prompt_start(
+                    &mut session,
+                    run_id,
+                    Some((original.into(), images.clone())),
+                    &mut inputs,
+                    &cancel,
+                    &mut on_started,
+                    &mut observe,
+                );
+                tokio::pin!(run);
+                if matches!(finish, Finish::Complete) {
+                    run.await.unwrap();
+                } else {
+                    tokio::select! {
+                        () = hook.start_entered.notified() => {},
+                        result = &mut run => panic!("run finished before admission: {result:?}"),
+                        () = tokio::time::sleep(Duration::from_secs(5)) => {
+                            panic!("agent_start was not reached");
+                        }
+                    }
+                    if matches!(finish, Finish::Abort) {
+                        cancel.cancel();
+                        assert!(matches!(run.await, Err(Error::Cancelled)));
+                    }
+                }
+            }
+            assert_eq!(starts, usize::from(matches!(finish, Finish::Complete)));
+            if !matches!(finish, Finish::Complete) {
+                assert!(session.current_messages().is_empty());
+                assert!(model.0.lock().unwrap().is_empty());
+            }
+            drop(session);
+
+            let mut session = Session::open(&path).unwrap();
+            if matches!(finish, Finish::Recover) {
+                assert_eq!(pending_run(&session), Some(run_id));
+                agent
+                    .run_correlated_with_prompt_start(
+                        &mut session,
+                        run_id,
+                        None,
+                        &mut inputs,
+                        &cancel,
+                        &mut |_| Ok(()),
+                        &mut |_| {},
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(pending_run(&session), None);
+            let initial = session
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::Run { initial, .. } if record.run_id == Some(run_id) => {
+                        initial.as_deref()
+                    }
+                    _ => None,
+                });
+            assert_eq!(initial.collect::<Vec<_>>(), [edited]);
+            assert!(!std::fs::read_to_string(path).unwrap().contains("RAW"));
+            assert_eq!(*hook.edits.lock().unwrap(), [original]);
+            assert_eq!(
+                *hook.triggers.lock().unwrap(),
+                [(edited.to_owned(), images.clone())]
+            );
+
+            if matches!(finish, Finish::Abort) {
+                assert!(session.current_messages().is_empty());
+                assert!(matches!(
+                    session.records().last().unwrap().event,
+                    Event::Run {
+                        state: RunState::Cancelled,
+                        ..
+                    }
+                ));
+            } else {
+                let expected = Message::UserWithImages {
+                    content: edited.into(),
+                    images,
+                };
+                let requests = model.0.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].last(), Some(&expected));
+                assert_eq!(
+                    session
+                        .records()
+                        .iter()
+                        .filter(|record| {
+                            matches!(&record.event, Event::UserWithImages { input_id, .. }
+                                if *input_id == Some(run_id))
+                        })
+                        .count(),
+                    1
+                );
+            }
         }
     }
 

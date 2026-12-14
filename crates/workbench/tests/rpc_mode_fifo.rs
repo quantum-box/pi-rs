@@ -2186,6 +2186,17 @@ fn clear_concurrent_prompt(concurrent_hook_finishes_first: bool) {
 #[cfg(unix)]
 #[test]
 fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
+    rpc_startup_steering(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_abort_during_before_agent_start_resumes_accepted_steering() {
+    rpc_startup_steering(true);
+}
+
+#[cfg(unix)]
+fn rpc_startup_steering(abort: bool) {
     use pi_rs::{Event, InputKind, RunState};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2241,13 +2252,27 @@ fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
             .any(|record| matches!(record.event, Event::ModelRequested { .. }))
     );
 
+    if abort {
+        rpc.send(json!({"type":"abort","id":"abort"}));
+        let start = rpc.response("start");
+        assert_eq!(start["success"], false, "{start}");
+        assert!(
+            start["error"].as_str().unwrap().contains("cancel"),
+            "{start}"
+        );
+        assert_abort_response(&rpc.response("abort"), json!("abort"));
+    }
+
     std::fs::write(root.join("release-hook"), "").unwrap();
-    assert_eq!(rpc.response("start")["data"]["disposition"], "started");
-    let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert!(
-        request["messages"].to_string().contains("startup steering"),
-        "{request}"
-    );
+    if !abort {
+        assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+    }
+    let request = requests
+        .recv_timeout(Duration::from_secs(20))
+        .expect("startup steering did not reach the model");
+    let messages = request["messages"].to_string();
+    assert_eq!(messages.matches("startup steering").count(), 1, "{request}");
+    assert_eq!(messages.contains("initial prompt"), !abort, "{request}");
     while rpc.next()["type"] != "agent_settled" {}
     assert!(!root.join("ordinary-called").exists());
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
@@ -2273,6 +2298,19 @@ fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
             .count(),
         1
     );
+    assert!(session.queued_inputs().is_empty());
+    if abort {
+        assert!(session.records().iter().any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(
+                    record.event,
+                    Event::Run {
+                        state: RunState::Cancelled,
+                        ..
+                    }
+                )
+        }));
+    }
 }
 
 #[cfg(unix)]
@@ -3965,7 +4003,7 @@ fn shutdown_rejects_text_and_image_prompts_during_startup_hooks() {
 
 #[cfg(unix)]
 #[test]
-fn shutdown_retains_an_accepted_image_prompt() {
+fn shutdown_rejects_an_image_prompt_during_message_end() {
     shutdown_during_run_hook("message_end", true);
 }
 
@@ -3992,7 +4030,6 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
-    let accepted = migrating || hook == "message_end";
     std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
         &script,
@@ -4016,7 +4053,7 @@ if request["type"] == "describe":
               "before_agent_start_hook":gate == "before_agent_start",
               "lifecycle_hook":gate == "agent_start" or gate.startswith("migrate"),
               "agent_before_settle_hook":gate == "migrate_error_continue",
-              "message_lifecycle_hook":gate == "message_end",
+              "message_lifecycle_hook":gate == "message_end" or gate.startswith("migrate"),
               "input_hook":True}
 elif request["type"] == "input":
     if request["event"]["text"] == "hold shutdown grace":
@@ -4048,7 +4085,10 @@ elif request["type"] in ("context", "before_request"):
 elif request["type"] == "message_lifecycle":
     event = request["event"]
     if event["type"] == "message_end" and event["message"]["role"] == "user_with_images":
-        wait_for_release("prompt")
+        if gate == "message_end":
+            wait_for_release("prompt")
+        else:
+            result = dict(event["message"], content="redacted image prompt")
 print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
     )
@@ -4080,7 +4120,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
     rpc.send(prompt);
     wait_for_callback_file(root, hook, "prompt-entered", Duration::from_secs(20));
-    if accepted {
+    if migrating {
         let started = rpc.response("prompt");
         assert_eq!(started["data"]["disposition"], "started", "{started}");
         let event = rpc.next();
@@ -4114,19 +4154,19 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         rpc.send(json!({"type":"shutdown","id":"shutdown"}));
         assert_eq!(rpc.response("shutdown")["success"], true);
     } else {
+        if hook == "before_agent_start" {
+            rpc.send(json!({"type":"steer","id":"saved","message":"save startup steering"}));
+            let saved = rpc.response("saved");
+            assert_eq!(saved["data"]["disposition"], "queued", "{saved}");
+        }
         // Keep a separate input response pending so shutdown stays in its grace
         // period while the worker processes the barrier and the gated callbacks.
         rpc.send(json!({"type":"steer","id":"steer","message":"hold shutdown grace"}));
         wait_for_callback_file(root, "steer", "steer-entered", Duration::from_secs(20));
         rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-        if accepted {
-            // Cancel the accepted run explicitly while its callback is held.
-            rpc.send(json!({"type":"abort","id":"abort"}));
-        }
         rpc.send(json!({"type":"abort_retry","id":"barrier"}));
-        let mut prompt_seen = accepted;
+        let mut prompt_seen = false;
         let mut steer_seen = false;
-        let mut abort_seen = !accepted;
         loop {
             let event = rpc.next();
             assert_ne!(event["type"], "agent_start", "{event}");
@@ -4151,12 +4191,8 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     assert_eq!(event["data"]["disposition"], "handled", "{event}");
                     steer_seen = true;
                 }
-                Some("abort") => {
-                    assert_eq!(event["success"], true, "{event}");
-                    abort_seen = true;
-                }
                 Some("shutdown") => {
-                    assert!(prompt_seen && steer_seen && abort_seen, "{event}");
+                    assert!(prompt_seen && steer_seen, "{event}");
                     assert_eq!(event["success"], true, "{event}");
                     break;
                 }
@@ -4171,6 +4207,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         std::io::ErrorKind::WouldBlock
     );
     model.set_nonblocking(false).unwrap();
+    if hook == "before_agent_start" {
+        let session = pi_rs::Session::snapshot(&journal).unwrap();
+        let queued = session.queued_inputs();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].input.kind, pi_rs::InputKind::Steer);
+        assert_eq!(queued[0].input.content, "save startup steering");
+    }
 
     let (send_request, requests) = mpsc::channel();
     let server = std::thread::spawn(move || {
@@ -4194,12 +4237,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
     let messages = request["messages"].to_string();
     assert!(messages.contains("next prompt"), "{request}");
+    assert!(!messages.contains("gated prompt"), "{request}");
     assert_eq!(
-        messages.matches("gated prompt").count(),
-        usize::from(accepted),
+        messages.matches("redacted image prompt").count(),
+        usize::from(migrating),
         "{request}"
     );
-    assert_eq!(messages.contains("image_url"), accepted, "{request}");
+    assert_eq!(messages.contains("image_url"), migrating, "{request}");
     while resumed.next()["type"] != "agent_settled" {}
     resumed.send(json!({"type":"shutdown","id":"shutdown"}));
     assert_eq!(resumed.response("shutdown")["success"], true);

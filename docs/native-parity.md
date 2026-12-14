@@ -918,10 +918,13 @@ message's start and end in queue order after `agent_start`, with one
 If cancellation precedes the start of a resumed run, RPC delivers the
 messages already committed to the session before `agent_settled`.
 Steering accepted during the final input drain continues the current run
-while a model request remains available. Reaching the request limit leaves
-that input queued. Follow-up input remains queued for the next run.
+while another model request has both a request slot and an output allowance.
+If either budget is exhausted, steering stays queued for the next run.
+Follow-up input also stays queued for the next run.
 Cancelling a resume after its first message commits still lets the next
-queued input resume. An aborted preflight with no new message is not retried.
+queued input resume. An explicit abort during prompt preparation can resume
+newly accepted steering without retrying the interrupted prompt. Shutdown
+leaves that steering in the queue.
 
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
@@ -950,8 +953,12 @@ during that grace period. A pending input hook can still acknowledge a handled
 prompt. Shutdown cancels preparation before RPC acknowledges a prompt as
 started or emits `agent_start`. RPC delivers the initial text or image message
 after that start, and a delivered message remains in the session if the run is
-later cancelled. Cancellation during extension state migration also retains a
-started image prompt. A trigger queued by a finishing run stays pending during
+later cancelled. For image prompts, message hooks finalize the text before the
+initial run checkpoint. Pi edits the message during the run. Native needs the
+edited text earlier to avoid persisting the original in the recovery journal.
+Preflight and recovery use this edited prompt with its original attachments.
+Resuming the checkpoint skips the completed edit. Cancellation during extension
+state migration also retains a started image prompt. A trigger queued by a finishing run stays pending during
 the shutdown grace period. On shutdown or stdin EOF the worker cancels
 unfinished command callbacks and drains replies for commands already handed to
 the journal owner. Both exit paths forward committed usage entries from
