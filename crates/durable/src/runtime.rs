@@ -905,6 +905,7 @@ impl StoredDeferredCompactionInput {
             content: input.content,
             image_notes,
             input_blocks,
+            input_entry: None,
             on_abort: OnAbort::Keep,
             status: Status::Queued,
         }
