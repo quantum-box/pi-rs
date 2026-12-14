@@ -1462,12 +1462,7 @@ impl MutationGuard {
             for path in paths {
                 // A failed alternate is relevant only if lookup gets to it.
                 let target = canonical_local_target(&path);
-                let key = target.as_ref().unwrap_or(&path);
-                #[cfg(windows)]
-                let key = PathBuf::from(key.to_string_lossy().to_lowercase());
-                #[cfg(not(windows))]
-                let key = key.clone();
-                keys.push(MutationKey::Local(key));
+                keys.push(MutationKey::local(target.as_ref().unwrap_or(&path)));
                 targets.push(target);
             }
             (keys, targets)
@@ -4785,6 +4780,16 @@ enum MutationKey {
     Remote(usize, PathBuf),
 }
 
+impl MutationKey {
+    fn local(path: &Path) -> Self {
+        #[cfg(windows)]
+        let key = PathBuf::from(path.to_string_lossy().to_lowercase());
+        #[cfg(not(windows))]
+        let key = path.to_owned();
+        Self::Local(key)
+    }
+}
+
 type MutationQueues =
     std::collections::HashMap<MutationKey, std::collections::VecDeque<Arc<tokio::sync::Notify>>>;
 static MUTATION_QUEUES: std::sync::LazyLock<std::sync::Mutex<MutationQueues>> =
@@ -7998,7 +8003,7 @@ mod tests {
 
         let args = json!({"path":given,"oldText":"before","newText":"after"});
         let target = tool.local_mutation_path(&args).unwrap();
-        let keys = tool.local_mutation_keys(given, &target);
+        let keys = tool.local_mutation_paths(given, &target);
         assert!(keys.contains(&tool.root.join(plain)));
         let outcome = tool
             .invoke(
@@ -8156,12 +8161,7 @@ mod tests {
             shell: ShellConfig::default(),
             kind: Kind::Write,
         };
-        let fallback_key = MutationKey::Local(
-            builtin_writer
-                .local_mutation_keys(plain, &fallback)
-                .pop()
-                .unwrap(),
-        );
+        let fallback_key = MutationKey::local(&canonical_local_target(&fallback).unwrap());
         let writer: Arc<dyn Tool> = if injected_write {
             create_write_tool(&root, Arc::new(LocalWriteOperations)).unwrap()
         } else {
