@@ -475,7 +475,7 @@ mod tests {
         let token = pi_rs::CancellationToken::new();
         token.cancel();
         assert!(matches!(
-            lookup(&root, requested, Some(&token)),
+            lookup(&root, requested, Some(&token), Probe::File),
             Err(Error::Cancelled)
         ));
     }
