@@ -110,11 +110,11 @@
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
-    const generatedAliases = [];
+    const generatedAliases = new Set();
     for (const [alias, original] of aliases) {
         if (alias in tools) continue;
         tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
-        generatedAliases.push(alias);
+        generatedAliases.add(alias);
     }
     const comparablePath = name => name.split("__").map(comparable).join("__");
     const checkEmbeddedNamespace = (parts, label, flatOwner) => {
@@ -332,7 +332,13 @@
         delete group.name;
         delete group.length;
         for (const key of keys) {
-            Object.defineProperty(group, key, { value: tools[prefix + "__" + key], enumerable: true });
+            const name = prefix + "__" + key;
+            // A script may keep the namespace while discovery publishes an exact
+            // tool over a generated alias. Look up its owner at member access.
+            const member = pending.size && generatedAliases.has(name)
+                ? { get: () => publishedTool(name) ?? tools[name] }
+                : { value: tools[name] };
+            Object.defineProperty(group, key, { ...member, enumerable: true });
         }
         const view = members(group, keys, label, prefix + "__");
         groups.set(prefix, view);
@@ -352,9 +358,8 @@
             if (flatTools === tools) flatTools = Object.assign(Object.create(null), tools);
             flatTools[key] = flatPrefix(key, tools[key]);
         }
-        // Startup arrivals are own properties of the flat view. Namespace
-        // views still use the original registered members and aliases.
-        if ((publishedOwners.size || generatedAliases.length) && flatTools === tools) {
+        // Startup arrivals are own properties of the flat view.
+        if ((publishedOwners.size || generatedAliases.size) && flatTools === tools) {
             flatTools = Object.assign(Object.create(null), tools);
         }
         for (const key of publishedOwners.keys()) flatTools[key] = publishedTool(key);

@@ -1566,10 +1566,15 @@ mod tests {
         host.run(
             r#"
             const key = "mcp__docs__v2__up_date";
-            if (await tools[key]() !== "static") throw Error("missing alias before discovery");
+            const docs = tools.mcp.docs;
+            if (await tools[key]() !== "static" || await docs.v2.up_date() !== "static") {
+                throw Error("missing alias before discovery");
+            }
             const answer = await api("docs");
             if (!answer.includes("tools." + key)) throw Error(answer);
             if (await tools[key]() !== "arrived") throw Error("alias shadowed discovery");
+            if (await docs.v2.up_date() !== "arrived") throw Error("cached namespace shadowed discovery");
+            if (await tools.mcp.docs.v2__up_date() !== "arrived") throw Error("nested alias shadowed discovery");
             if (await tools["mcp--docs--v2--up_date"]() !== "static") throw Error("lost exact extension key");
             if (!Object.isFrozen(tools)) throw Error("unfrozen tools");
         "#,
@@ -1580,12 +1585,13 @@ mod tests {
             const key = "mcp__docs__v2__up_date";
             if (!ALL_TOOLS.some(tool => tool.name === key)) throw Error("missing arrival");
             if (await tools[key]() !== "arrived") throw Error("alias shadowed startup catalog");
+            if (await tools.mcp.docs.v2.up_date() !== "arrived") throw Error("alias shadowed startup namespace");
         "#,
         )
         .await;
         assert_eq!(
             *host.calls.lock().unwrap(),
-            vec![("mcp__docs".into(), "v2__up_date".into(), json!({})); 2]
+            vec![("mcp__docs".into(), "v2__up_date".into(), json!({})); 5]
         );
     }
 

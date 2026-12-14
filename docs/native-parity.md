@@ -1809,8 +1809,9 @@ available to nested calls without adding their schemas to model requests.
 An exact tool name listed in `ALL_TOOLS` or returned by discovery calls its
 registered owner without waiting for other possible owners. `describeTool` and
 `api` can also look up that exact name without waiting for another server.
-The exact name takes precedence over a generated alias. For an unresolved flat
-name such as
+The exact name takes precedence over a generated alias in both flat and
+dotted calls, including through a namespace obtained before discovery.
+For an unresolved flat name such as
 `mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
 checks the nested-call limits before waiting for either catalog, then compares
 the original declarations from both before dispatch. Renaming a duplicate
