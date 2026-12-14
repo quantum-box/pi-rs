@@ -34353,6 +34353,7 @@ mod scheduler_tests {
                 content: content.into(),
                 image_notes: vec![],
                 input_blocks: None,
+                input_entry: None,
                 on_abort: OnAbort::Withdraw,
                 status: Status::Queued,
             });

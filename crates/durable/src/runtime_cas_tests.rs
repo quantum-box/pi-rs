@@ -1287,6 +1287,7 @@ fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound()
         context_replacement: false,
         compaction: None,
         branch_summary: None,
+        input_entry: None,
     };
     let earlier = serde_json::json!({"call_id":"shared","operation_id":"old","is_error":true});
     let messages = [
