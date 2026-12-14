@@ -1962,7 +1962,9 @@ built-in local edit retains its existing behavior.
 Local adapters bind operations to the canonical target used for their shared
 filesystem lock, so retargeting the original symlink while waiting cannot redirect
 the mutation. Remote edits reserve all candidate resource identities before
-checking access. A later write to any of those identities waits for the edit.
+checking access. The existence check runs after preceding writes settle, even
+when a path had no identity during registration. A later write to any of those
+identities waits for the edit.
 The operations must use the same backend `Arc` allocation and map aliases to
 the same resource identity. Unrelated identities can proceed after the edit
 has registered its candidates. Distinct backend objects have separate queues. Locks remain held until in-flight
@@ -5107,12 +5109,14 @@ A missing entry permits a fallback. An inaccessible entry, an invalid parent
 or a dangling local symlink stops the search. The tool reports the selected
 name or the original spelling if none exists. `write` uses the supplied name.
 
-Plain settings paths, direct CLI resource paths and configured package sources
-trim surrounding ECMAScript whitespace and preserve internal spaces. Settings
-entries can use local file URLs. Discovery and project protection use the same
-decoded literal path. Native resource globs, explicit SDK grants and significant
-trailing spaces in Windows verbatim SDK package sources retain their spelling.
-Package manifests do not use the tools' fallback search.
+Plain settings paths and configured package sources trim surrounding
+ECMAScript whitespace and preserve internal spaces. Direct CLI resource paths
+retain leading spaces in relative filenames. Settings and CLI paths can use
+local file URLs. Project checks and resource loading cover the same literal
+path. Native resource globs preserve their spelling when no literal exists.
+Explicit SDK grants and significant trailing spaces in Windows verbatim SDK
+package sources retain their spelling. Resources and package manifests do
+not use the tools' fallback search.
 
 Tests cover exact and alternate names, file URLs, Windows drive forms,
 attachment resolution, injected operations and overlapping edits and writes.

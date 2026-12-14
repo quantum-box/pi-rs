@@ -266,42 +266,36 @@ impl Resources {
                 }
             }
         }
-        use super::resource_paths::{self, Kind};
-        // Apply input trimming before merging in paths supplied by packages or extensions.
-        let explicit_path = |path: &Path| match (load, path.to_str()) {
-            (ResourceLoad::Discovered, _) | (_, None) => path.to_path_buf(),
-            (_, Some(value)) => PathBuf::from(resource_paths::trim_cli_path(value)),
+        use super::resource_paths::{self, ExplicitPath, Kind};
+        let explicit_path = |path: &Path| match load {
+            ResourceLoad::Discovered => ExplicitPath::Resolved(path.to_owned()),
+            _ => ExplicitPath::Cli(path.to_owned()),
         };
-        let explicit_skills: Vec<_> = args
-            .skill
-            .iter()
-            .filter_map(|path| {
-                if load == ResourceLoad::Discovered {
-                    resource_paths::skill_source_path(args, path)
-                } else {
-                    resource_paths::skill_path(args, path)
-                }
-            })
-            .collect();
+        let explicit_skills = args.skill.iter().filter_map(|path| {
+            if load == ResourceLoad::Discovered {
+                resource_paths::skill_source_path(args, path).map(ExplicitPath::Resolved)
+            } else {
+                Some(ExplicitPath::Cli(PathBuf::from(path)))
+            }
+        });
         let mut transient = super::packages::transient_resources(args)?;
         if startup {
             transient.themes = super::packages::startup_themes(args, true)?;
         }
         let explicit_skills: Vec<_> = explicit_skills
-            .into_iter()
-            .chain(transient.skills)
+            .chain(transient.skills.into_iter().map(ExplicitPath::Resolved))
             .collect();
         let explicit_prompts: Vec<_> = args
             .prompt_template
             .iter()
             .map(|path| explicit_path(path))
-            .chain(transient.prompts)
+            .chain(transient.prompts.into_iter().map(ExplicitPath::Resolved))
             .collect();
         let explicit_themes: Vec<_> = args
             .themes
             .iter()
             .map(|path| explicit_path(path))
-            .chain(transient.themes)
+            .chain(transient.themes.into_iter().map(ExplicitPath::Resolved))
             .collect();
         let skill_roots = resource_paths::resolve(
             args,
@@ -325,7 +319,7 @@ impl Resources {
                     && !super::packages::is_package_source(entry, &workspace)
             })
             .map(|entry| explicit_path(Path::new(entry)))
-            .chain(transient.extensions)
+            .chain(transient.extensions.into_iter().map(ExplicitPath::Resolved))
             .collect();
         resources.extensions = resource_paths::resolve(
             args,

@@ -225,6 +225,134 @@ async fn paired_remote_read_can_page_only_its_shell_transcripts() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[derive(Default)]
+struct TranscriptReadBackend {
+    access_error: Option<std::io::ErrorKind>,
+    calls: Mutex<Vec<PathBuf>>,
+}
+
+#[async_trait::async_trait]
+impl ReadOperations for TranscriptReadBackend {
+    async fn access(&self, path: &Path) -> Result<()> {
+        self.calls.lock().unwrap().push(path.to_owned());
+        match self.access_error {
+            Some(kind) => Err(std::io::Error::from(kind).into()),
+            None => Ok(()),
+        }
+    }
+
+    async fn read_file(&self, _: &Path) -> Result<Vec<u8>> {
+        assert!(self.access_error.is_none());
+        Ok(b"backend content".to_vec())
+    }
+}
+
+#[tokio::test]
+async fn remote_read_tries_published_transcripts_in_filename_order() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+    const CHILD_ROOT: &str = "PI_RS_TEST_REMOTE_SHELL_VARIANT_ROOT";
+    // Give the shell spill directory a space without changing other tests' environment.
+    let Some(root) = std::env::var_os(CHILD_ROOT) else {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("pi logs");
+        std::fs::create_dir(&logs).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "remote_read_tries_published_transcripts_in_filename_order",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root.path())
+            .env("TMPDIR", &logs)
+            .env("TMP", &logs)
+            .env("TEMP", &logs)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let store = ShellOutputStore::default();
+    let bash = create_bash_tool_with_shell_outputs(
+        &root,
+        ShellConfig::default(),
+        Arc::new(Lines),
+        store.clone(),
+    )
+    .unwrap();
+    let context = || ToolContext {
+        operation_id: uuid::Uuid::new_v4(),
+        cancellation: CancellationToken::new(),
+    };
+    let result = bash.invoke(json!({"command":"large"}), context()).await;
+    let Outcome::TextResultWithStructuredContent {
+        details: Some(details),
+        ..
+    } = result
+    else {
+        panic!("unexpected result: {result:?}");
+    };
+    let published = Path::new(details["fullOutputPath"].as_str().unwrap());
+    let logs = root.join("pi logs");
+    assert_eq!(published.parent(), Some(logs.as_path()));
+    let variant_dir = Path::new("pi\u{a0}logs");
+    let written = variant_dir.join(published.file_name().unwrap());
+
+    let missing = Arc::new(TranscriptReadBackend {
+        access_error: Some(NotFound),
+        ..Default::default()
+    });
+    let read = create_read_tool_with_shell_outputs(&root, missing.clone(), store.clone()).unwrap();
+    let page = read
+        .invoke(json!({"path":written, "offset":2, "limit":1}), context())
+        .await;
+    assert!(
+        matches!(&page, Outcome::Succeeded(text) if text.starts_with("hello\n")),
+        "{page:?}"
+    );
+    assert_eq!(
+        std::mem::take(&mut *missing.calls.lock().unwrap()),
+        vec![root.join(&written)]
+    );
+
+    for access_error in [None, Some(PermissionDenied)] {
+        let backend = Arc::new(TranscriptReadBackend {
+            access_error,
+            ..Default::default()
+        });
+        let read =
+            create_read_tool_with_shell_outputs(&root, backend.clone(), store.clone()).unwrap();
+        let outcome = read.invoke(json!({"path":written}), context()).await;
+        match access_error {
+            None => {
+                assert!(matches!(&outcome, Outcome::Succeeded(text) if text == "backend content"));
+            }
+            Some(kind) => {
+                let error = std::io::Error::from(kind).to_string();
+                assert!(matches!(&outcome, Outcome::Failed(text) if text == &error));
+            }
+        }
+        assert_eq!(*backend.calls.lock().unwrap(), vec![root.join(&written)]);
+    }
+
+    let unpublished = logs.join("unpublished.log");
+    std::fs::write(&unpublished, "host-only content").unwrap();
+    let written = variant_dir.join("unpublished.log");
+    let outcome = read.invoke(json!({"path":written}), context()).await;
+    let error = std::io::Error::from(NotFound).to_string();
+    assert!(matches!(&outcome, Outcome::Failed(text) if text == &error));
+    assert_eq!(
+        *missing.calls.lock().unwrap(),
+        vec![root.join(written), unpublished]
+    );
+}
+
 #[tokio::test]
 async fn coding_tools_share_transcripts_between_injected_backends() {
     let root = tempfile::tempdir().unwrap();

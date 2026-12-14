@@ -5,6 +5,11 @@ use pi_rs::{Error, Result, trim_ecmascript_whitespace};
 
 use super::{Cli, packages};
 
+pub(super) enum ExplicitPath {
+    Cli(PathBuf),
+    Resolved(PathBuf),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Extension,
@@ -59,21 +64,27 @@ pub(super) fn project_protection_roots(
             {
                 continue;
             }
-            let (path, allow_glob) = configured_path(project, entry).ok()?;
-            let path = if kind == Kind::Skill {
-                normalize_resource_path(&path)
-            } else {
-                path
-            };
-            // A missing literal can become a glob at load time. Check the
-            // entire area the loader could search, including the literal.
-            if allow_glob {
-                let prefix = glob_root(&path);
-                if prefix != path {
+            let input = configured_input(project, entry).ok()?;
+            // A literal can appear or disappear between checking a project
+            // and loading resources. Check it and the native glob's root.
+            if let Some(pattern) = input.pattern {
+                let pattern = if kind == Kind::Skill { normalize_resource_path(&pattern) } else { pattern };
+                let prefix = glob_root(&pattern);
+                if prefix != pattern {
                     roots.push(prefix);
                 }
+                if !roots.contains(&pattern) {
+                    roots.push(pattern);
+                }
             }
-            roots.push(path);
+            let literal = if kind == Kind::Skill {
+                normalize_resource_path(&input.literal)
+            } else {
+                input.literal
+            };
+            if !roots.contains(&literal) {
+                roots.push(literal);
+            }
         }
     }
     Some(roots)
@@ -128,7 +139,12 @@ fn wildcard_parent_path(path: &Path) -> bool {
     false
 }
 pub fn skill_path(args: &Cli, value: &str) -> Option<PathBuf> {
-    skill_source_path(args, trim_cli_path(value))
+    let workspace = args
+        .workspace
+        .canonicalize()
+        .unwrap_or_else(|_| args.workspace.clone());
+    let (path, _) = cli_path(&workspace, Kind::Skill, Path::new(value)).ok()?;
+    is_skill_path(args, value, &path).then_some(path)
 }
 
 pub(super) fn skill_source_path(args: &Cli, value: &str) -> Option<PathBuf> {
@@ -137,8 +153,11 @@ pub(super) fn skill_source_path(args: &Cli, value: &str) -> Option<PathBuf> {
         .canonicalize()
         .unwrap_or_else(|_| args.workspace.clone());
     let path = absolute(&workspace, value);
-    (args.project.is_none() || path.exists() || has_pattern(value) || value.contains(['/', '\\']))
-        .then_some(path)
+    is_skill_path(args, value, &path).then_some(path)
+}
+
+fn is_skill_path(args: &Cli, value: &str, path: &Path) -> bool {
+    args.project.is_none() || path.exists() || has_pattern(value) || value.contains(['/', '\\'])
 }
 pub fn named_extension(value: &str) -> bool {
     value.starts_with("builtin:") || matches!(value, "notes" | "todo")
@@ -170,42 +189,33 @@ pub fn builtin_enabled(args: &Cli, name: &str) -> Result<bool> {
     }
     Ok(enabled)
 }
-pub fn resolve(
+pub(super) fn resolve(
     args: &Cli,
     kind: Kind,
     packaged: &[PathBuf],
-    explicit: &[PathBuf],
+    explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
     let workspace = args.workspace.canonicalize()?;
     let mut paths = Vec::new();
-    for path in explicit {
-        let path = absolute(&workspace, &path.to_string_lossy());
-        let pattern_path = path.strip_prefix(&workspace).unwrap_or(&path);
-        let patterned = pattern_path.components().any(|component| {
-            matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-        });
-        let path = if kind == Kind::Prompt
-            && (!patterned
-                || cfg!(windows) && pattern_before_parent(&path) && !wildcard_parent_path(&path))
-            && path
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            normalize_resource_path(&path)
-        } else {
-            path
+    for input in explicit {
+        let (path, allow_glob) = match input {
+            ExplicitPath::Cli(value) => {
+                let (path, allow_glob) = cli_path(&workspace, kind, value)?;
+                if kind == Kind::Skill && !is_skill_path(args, &value.to_string_lossy(), &path) {
+                    continue;
+                }
+                (path, allow_glob)
+            }
+            ExplicitPath::Resolved(path) => {
+                let path = absolute_path(&workspace, path);
+                (normalize_explicit_path(&workspace, kind, path, false), false)
+            }
         };
-        let pattern_path = path.strip_prefix(&workspace).unwrap_or(&path);
-        let patterned = pattern_path.components().any(|component| {
-            matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-        });
+        let patterned = allow_glob && path_has_pattern(&workspace, &path);
         if kind == Kind::Skill {
             let normalized = normalize_resource_path(&path);
-            let pattern_path = normalized.strip_prefix(&workspace).unwrap_or(&normalized);
-            let patterned = pattern_path.components().any(|component| {
-                matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-            });
+            let patterned = allow_glob && path_has_pattern(&workspace, &normalized);
             if !patterned && !normalized.exists() {
                 warnings.push(format!(
                     "{}: skill path does not exist",
@@ -224,7 +234,12 @@ pub fn resolve(
             append(&mut paths, vec![path]);
             continue;
         }
-        append(&mut paths, expand(&path, kind, true, warnings)?);
+        let found = if allow_glob {
+            expand(&path, kind, true, warnings)?
+        } else {
+            collect(&path, kind, true, warnings)?
+        };
+        append(&mut paths, found);
     }
     if kind.disabled(args) {
         return Ok(paths);
@@ -255,23 +270,18 @@ pub fn resolve(
                     || !named_extension(entry.trim_start_matches(['+', '-', '!']))
             })
             .collect();
-        for entry in entries
-            .iter()
-            .filter(|entry| configured_file_url(entry).is_none())
-        {
-            packages::validate_patterns(std::slice::from_ref(entry))?;
-        }
         let patterns: Vec<_> = entries
             .iter()
             .filter(|entry| entry.starts_with(['+', '-', '!']))
             .cloned()
             .collect();
+        packages::validate_patterns(&patterns)?;
         let mut configured = Vec::new();
         for entry in entries
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
-            let (path, allow_glob) = configured_path(&base, entry)?;
+            let (path, allow_glob) = configured_input(&base, entry)?.select(kind);
             if !skill_file_is_markdown(kind, &path, warnings) {
                 continue;
             }
@@ -427,36 +437,94 @@ fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
         }
     }
 }
-fn configured_file_url(entry: &str) -> Option<&str> {
-    let entry = trim_ecmascript_whitespace(entry);
-    entry.starts_with("file://").then_some(entry)
+// Pi treats resource names literally. Only file tools search alternate
+// spellings. Native positive globs retain the original input as a fallback.
+struct InputPaths {
+    literal: PathBuf,
+    pattern: Option<PathBuf>,
 }
 
-fn configured_path(base: &Path, entry: &str) -> Result<(PathBuf, bool)> {
-    if let Some(url) = configured_file_url(entry) {
-        // Decoded URL paths are literal, even when the filename contains glob characters.
-        let path = pi_rs_file_url::to_file_path(url).map_err(Error::Config)?;
-        return Ok((path, false));
+impl InputPaths {
+    fn new(base: &Path, input: &str, trimmed: &str) -> Result<Self> {
+        if trimmed.starts_with("file://") {
+            return Ok(Self {
+                literal: pi_rs_file_url::to_file_path(trimmed).map_err(Error::Config)?,
+                pattern: None,
+            });
+        }
+        Ok(Self {
+            literal: absolute(base, trimmed),
+            pattern: has_pattern(input).then(|| absolute(base, input)),
+        })
     }
-    Ok((absolute(base, trim_plain_path(entry)), true))
-}
 
-pub(super) fn trim_cli_path(value: &str) -> &str {
-    let trimmed = trim_plain_path(value);
-    if trimmed.is_empty() {
-        // Keep an all-whitespace input from resolving to the working directory.
-        value
-    } else {
-        trimmed
+    fn select(self, kind: Kind) -> (PathBuf, bool) {
+        if let Some(pattern) = self.pattern {
+            let normalized;
+            let path = if kind == Kind::Skill {
+                normalized = normalize_resource_path(&self.literal);
+                &normalized
+            } else {
+                &self.literal
+            };
+            if wildcard_parent_path(path) || !path.exists() {
+                return (pattern, true);
+            }
+        }
+        (self.literal, false)
     }
 }
 
-fn trim_plain_path(value: &str) -> &str {
-    // Preserve the spelling of native positive globs.
-    if has_pattern(value) {
-        value
+fn configured_input(base: &Path, entry: &str) -> Result<InputPaths> {
+    InputPaths::new(base, entry, trim_ecmascript_whitespace(entry))
+}
+
+fn cli_path(workspace: &Path, kind: Kind, value: &Path) -> Result<(PathBuf, bool)> {
+    let Some(text) = value.to_str() else {
+        return Ok((absolute_path(workspace, value), false));
+    };
+    // Pi resolves CLI paths before trimming. A leading space in a relative
+    // filename is inside the resulting absolute path.
+    let trimmed = text.trim_end_matches(super::resources::is_prompt_space);
+    let trimmed = if trimmed.is_empty() { text } else { trimmed };
+    let mut input = InputPaths::new(workspace, text, trimmed)?;
+    input.literal = normalize_explicit_path(workspace, kind, input.literal, false);
+    if let Some(pattern) = input.pattern {
+        input.pattern = Some(normalize_explicit_path(workspace, kind, pattern, true));
+    }
+    Ok(input.select(kind))
+}
+
+fn normalize_explicit_path(
+    workspace: &Path,
+    kind: Kind,
+    path: PathBuf,
+    allow_glob: bool,
+) -> PathBuf {
+    if kind == Kind::Prompt
+        && (!allow_glob
+            || !path_has_pattern(workspace, &path)
+            || cfg!(windows) && pattern_before_parent(&path) && !wildcard_parent_path(&path))
+        && path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        normalize_resource_path(&path)
     } else {
-        trim_ecmascript_whitespace(value)
+        path
+    }
+}
+
+fn path_has_pattern(base: &Path, path: &Path) -> bool {
+    path.strip_prefix(base).unwrap_or(path).components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
+    })
+}
+
+fn absolute_path(base: &Path, path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(value) => absolute(base, value),
+        None => join_resource_path(base, path),
     }
 }
 fn absolute(base: &Path, value: &str) -> PathBuf {
@@ -465,11 +533,11 @@ fn absolute(base: &Path, value: &str) -> PathBuf {
     {
         return join_resource_path(&PathBuf::from(home), Path::new(relative));
     }
-    let path = PathBuf::from(value);
+    let path = Path::new(value);
     if path.is_absolute() {
-        path
+        path.to_owned()
     } else {
-        join_resource_path(base, &path)
+        join_resource_path(base, path)
     }
 }
 fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
@@ -726,6 +794,9 @@ mod glob_tests {
             "meeting notes.md",
             "\u{0085}preserved.md",
             "\u{3000}native-glob/item.md",
+            "review[1].md",
+            "review1.md",
+            "unclosed[.md",
         ] {
             std::fs::write(project.join(name), "fixture").unwrap();
         }
@@ -739,6 +810,7 @@ mod glob_tests {
                 .to_string()
         };
         let review_url = file_url(&url_prompt);
+        let alternate_url = review_url.replace("review%20notes.md", "review%C2%A0notes.md");
         let missing_url = file_url(&root.join("missing[1].md"));
         let user_settings = user.join("settings.json");
         std::fs::write(
@@ -753,7 +825,10 @@ mod glob_tests {
                 "meeting\u{3000}notes.md ",
                 "\u{0085}preserved.md",
                 "\u{3000}native-glob/*.md",
-                format!(" \u{feff}{review_url}?ignored=[%2F#fixture "),
+                "review[1].md ",
+                "unclosed[.md ",
+                format!(" \u{feff}{alternate_url}?ignored=[%2F#fixture "),
+                review_url,
                 missing_url,
             ]})
             .to_string(),
@@ -774,12 +849,15 @@ mod glob_tests {
                 project.join("meeting\u{3000}notes.md"),
                 project.join("\u{0085}preserved.md"),
                 project.join("\u{3000}native-glob/item.md"),
+                project.join("review[1].md"),
+                project.join("unclosed[.md"),
                 dunce::simplified(&url_prompt).to_owned(),
                 user.join("user.md"),
             ]
         );
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("missing[1].md"), "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w|w.contains("missing[1].md")), "{warnings:?}");
+        assert!(warnings.iter().any(|w|w.contains("review\u{a0}notes.md")), "{warnings:?}");
 
         let malformed_url = review_url.replace("review%20notes.md", "review%2Fnotes.md");
         assert_ne!(review_url, malformed_url);
@@ -804,6 +882,8 @@ mod glob_tests {
             "prompts": [
                 "\u{3000}custom/review.md ",
                 " file:///outside/review%20notes%5B1%5D.md?ignored=%2F ",
+                "file:///scope%C2%A0name/review.md",
+                "custom[1]/review.md ",
                 "!ignored.md"
             ],
         });
@@ -816,6 +896,10 @@ mod glob_tests {
                 project.join("prompts"),
                 project.join("custom/review.md"),
                 PathBuf::from("/outside/review notes[1].md"),
+                PathBuf::from("/scope\u{a0}name/review.md"),
+                project.to_owned(),
+                project.join("custom[1]/review.md "),
+                project.join("custom[1]/review.md"),
                 project.join("themes"),
             ]
         );
@@ -909,7 +993,7 @@ mod glob_tests {
             &args,
             Kind::Theme,
             std::slice::from_ref(&ignored),
-            std::slice::from_ref(&nested),
+            &[ExplicitPath::Resolved(nested.clone())],
             &mut warnings,
         )
         .unwrap();

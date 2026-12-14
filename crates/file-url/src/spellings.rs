@@ -10,17 +10,26 @@ use unicode_normalization::UnicodeNormalization;
 /// Vary the input, never its resolved location. In particular, the workspace,
 /// home directory and a file URL's authority are not alternative names.
 pub fn tool_spellings(input: &str) -> Vec<String> {
+    tool_spellings_for_platform(input, cfg!(windows))
+}
+
+fn tool_spellings_for_platform(input: &str, windows: bool) -> Vec<String> {
     if input.is_ascii() && !input.contains([' ', '\'']) && !input.starts_with("file://") {
         return vec![input.to_owned()];
     }
     let mut candidates = vec![input.to_owned()];
     if input.starts_with("file://") {
-        let Ok(mut url) = url::Url::parse(input) else {
-            return candidates;
+        let (mut url, authority) = match url::Url::parse(input) {
+            Ok(url) => (url, None),
+            Err(_) if windows => match super::malformed_punycode_url(input) {
+                Some((url, authority, _)) => (url, Some(authority)),
+                None => return candidates,
+            },
+            Err(_) => return candidates,
         };
         // After rejecting encoded separators, every slash in the decoded
         // path is a real separator. Re-encode the other bytes exactly once.
-        if super::validate_path(url.path(), cfg!(windows)).is_err() {
+        if super::validate_path(url.path(), windows).is_err() {
             return candidates;
         }
         let Ok(decoded) = percent_decode_str(url.path()).decode_utf8() else {
@@ -28,11 +37,18 @@ pub fn tool_spellings(input: &str) -> Vec<String> {
         };
         let path = decoded.into_owned();
         for spelling in forms(&path) {
-            if spelling != path {
-                url.set_path(&utf8_percent_encode(&spelling, PATH_ENCODE).to_string());
-                if !candidates.iter().any(|s| s == url.as_str()) {
-                    candidates.push(url.to_string());
-                }
+            if spelling == path {
+                continue;
+            }
+            url.set_path(&utf8_percent_encode(&spelling, PATH_ENCODE).to_string());
+            // The fallback's parsed URL has a placeholder host.
+            let candidate = if let Some(authority) = authority {
+                format!("file://{authority}{}", &url[url::Position::BeforePath..])
+            } else {
+                url.to_string()
+            };
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
             }
         }
     } else {
@@ -144,6 +160,35 @@ mod tests {
         );
         for invalid in ["file:///a%2Fb%C2%A0x", "file:///a%ZZ%C2%A0x"] {
             assert_eq!(tool_spellings(invalid), [invalid]);
+        }
+    }
+
+    #[test]
+    fn windows_unc_spellings_preserve_accepted_malformed_ace_authorities() {
+        for authority in ["xn--bad-", "%78N--BAD-%2exn--n3h"] {
+            let input = format!("file://{authority}/share/10%20AM.txt?keep=%2f#%5c");
+            let alternate = format!("file://{authority}/share/10%E2%80%AFAM.txt?keep=%2f#%5c");
+            assert!(url::Url::parse(&input).is_err());
+            assert_eq!(
+                tool_spellings_for_platform(&input, true),
+                [input.as_str(), alternate.as_str()]
+            );
+            assert_eq!(tool_spellings_for_platform(&input, false), [input.as_str()]);
+        }
+    }
+
+    #[test]
+    fn windows_unc_spellings_keep_authority_and_path_validation() {
+        for invalid in [
+            "file://user@xn--bad-/share/10%20AM.txt",
+            "file://xn--bad-:99/share/10%20AM.txt",
+            "file://xn--bad-%2f/share/10%20AM.txt",
+            "file://xn--bad-.%E2%98%83/share/10%20AM.txt",
+            "file://xn--bad-/share/a%2Fb/10%20AM.txt",
+            "file://xn--bad-/share/a%5Cb/10%20AM.txt",
+            "file://xn--bad-/share/a%ZZ/10%20AM.txt",
+        ] {
+            assert_eq!(tool_spellings_for_platform(invalid, true), [invalid]);
         }
     }
 }

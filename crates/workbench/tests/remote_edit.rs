@@ -570,7 +570,15 @@ async fn remote_edit_falls_back_when_identity_reports_not_found() {
         Outcome::Failed(text)
             if text == format!("Could not edit file: {written}. Error code: ENOENT.")
     ));
-    assert_eq!(*backend.accesses.lock().unwrap(), vec![fallback]);
+    assert_eq!(
+        *backend.accesses.lock().unwrap(),
+        vec![
+            root.path().join(written),
+            fallback.clone(),
+            root.path().join(written),
+            fallback
+        ]
+    );
 }
 
 #[tokio::test]
@@ -630,11 +638,34 @@ async fn remote_edit_stops_on_denial_and_names_the_failed_candidate() {
 
 #[tokio::test]
 async fn remote_edit_waits_for_a_write_to_its_fallback_before_accessing_it() {
+    check_write_then_edit(false).await;
+}
+
+#[tokio::test]
+async fn remote_edit_uses_a_new_exact_file_after_a_preceding_write() {
+    check_write_then_edit(true).await;
+}
+
+async fn check_write_then_edit(create_exact: bool) {
     let root = tempfile::tempdir().unwrap();
-    let name = "meeting notes.md";
+    let plain = "meeting notes.md";
+    let name = if create_exact {
+        "meeting\u{3000}notes.md"
+    } else {
+        plain
+    };
     let path = root.path().join(name);
+    let fallback = root.path().join(plain);
     let backend = Arc::new(SpellingBackend {
-        files: Mutex::new(BTreeMap::from([(path.clone(), "before".into())])),
+        files: Mutex::new(BTreeMap::from([(
+            fallback.clone(),
+            if create_exact {
+                "written".into()
+            } else {
+                "before".into()
+            },
+        )])),
+        edit_identity_requires_existing_file: create_exact,
         write_gate: Some(WriteGate::default()),
         ..Default::default()
     });
@@ -672,6 +703,10 @@ async fn remote_edit_waits_for_a_write_to_its_fallback_before_accessing_it() {
     assert!(matches!(write_result, Outcome::Succeeded(_)));
     assert!(matches!(edit_result, Outcome::SucceededWithDetails { .. }));
     assert_eq!(backend.files.lock().unwrap()[&path], "edited");
+    if create_exact {
+        assert_eq!(backend.files.lock().unwrap()[&fallback], "written");
+        assert_eq!(*backend.accesses.lock().unwrap(), vec![path]);
+    }
 }
 
 #[tokio::test]

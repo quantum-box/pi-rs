@@ -1023,7 +1023,18 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     std::fs::create_dir_all(prompts.join("nested")).unwrap();
     std::fs::write(prompts.join("nested/deep.md"), "Nested").unwrap();
     std::fs::write(prompts.join("top.md"), "Top level").unwrap();
-    std::fs::write(root.path().join("review.md"), "Explicit file").unwrap();
+    for (name, content) in [
+        ("review.md", "Explicit file"),
+        (" review.md", "Leading space"),
+        ("review[1].md", "Literal brackets"),
+        ("review1.md", "Glob decoy"),
+        ("url[1] notes.md", "File URL"),
+        ("missing1.md", "Missing URL decoy"),
+    ] {
+        std::fs::write(root.path().join(name), content).unwrap();
+    }
+    let prompt_url = reqwest::Url::from_file_path(root.path().join("url[1] notes.md")).unwrap();
+    let missing_url = reqwest::Url::from_file_path(root.path().join("missing[1].md")).unwrap();
     std::fs::write(
         prompts.join("unicode-space.md"),
         "---\nother: value\n---\n\u{0085}\nvisible",
@@ -1070,7 +1081,20 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
             "--prompt-template",
         ])
         .arg(&prompts)
-        .args(["--prompt-template", "review.md ", "--mode", "rpc"])
+        .args([
+            "--prompt-template",
+            "review.md ",
+            "--prompt-template",
+            " review.md ",
+            "--prompt-template",
+            "review[1].md ",
+            "--prompt-template",
+            prompt_url.as_str(),
+            "--prompt-template",
+            missing_url.as_str(),
+            "--mode",
+            "rpc",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1112,6 +1136,10 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         ("unicode-bom", "visible".to_owned()),
         ("unicode-cut", format!("{}�...", "x".repeat(59))),
         ("two-boms", "\u{feff}---".to_owned()),
+        ("review", "Explicit file".to_owned()),
+        (" review", "Leading space".to_owned()),
+        ("review[1]", "Literal brackets".to_owned()),
+        ("url[1] notes", "File URL".to_owned()),
     ] {
         let command = commands
             .iter()
@@ -1134,7 +1162,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         );
     }
     assert!(
-        !commands.iter().any(|command| command["name"] == "deep"),
+        !commands.iter().any(|command| {
+            matches!(
+                command["name"].as_str(),
+                Some("deep" | "review1" | "missing1")
+            )
+        }),
         "{response}"
     );
     #[cfg(unix)]

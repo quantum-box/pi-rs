@@ -1051,29 +1051,44 @@ struct RemoteReadTool {
     remote_home: Option<PathBuf>,
 }
 
-async fn accessible_remote_read_path(
-    operations: &dyn ReadOperations,
-    candidates: Vec<RemoteFileCandidate>,
-    cancellation: &pi_rs::CancellationToken,
-) -> Result<RemoteFileCandidate> {
-    let mut missing = None;
-    for candidate in candidates {
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let access = operations.access(&candidate.path).await;
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        match access {
-            Ok(()) => return Ok(candidate),
-            Err(error) if remote_path_missing(&error) => {
-                missing.get_or_insert(error);
+impl RemoteReadTool {
+    async fn resolve_read_path(
+        &self,
+        name: &str,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<(RemoteFileCandidate, bool)> {
+        let candidates =
+            remote_file_candidates(&self.tool.root, self.remote_home.as_deref(), name)?;
+        let mut missing = None;
+        for candidate in candidates {
+            if cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            Err(error) => return Err(error),
+            // A published transcript takes precedence at its own spelling.
+            // Other paths are checked solely through the backend.
+            let transcript = self
+                .shell_outputs
+                .0
+                .lock()
+                .map_err(|_| Error::Config("shell output store poisoned".into()))?
+                .contains(&candidate.path);
+            if transcript {
+                return Ok((candidate, true));
+            }
+            let access = self.operations.access(&candidate.path).await;
+            if cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match access {
+                Ok(()) => return Ok((candidate, false)),
+                Err(error) if remote_path_missing(&error) => {
+                    missing.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
+        Err(missing.expect("at least the path as written was checked"))
     }
-    Err(missing.expect("at least the path as written was checked"))
 }
 
 // A blocking read cannot be interrupted in progress, but no further backend
@@ -1166,18 +1181,10 @@ impl Tool for RemoteReadTool {
         let cancellation = context.cancellation.child_token();
         let _guard = cancellation.clone().drop_guard();
         let operation = async {
-            let name = string(&args, "path")?.to_owned();
-            let candidates =
-                remote_file_candidates(&self.tool.root, self.remote_home.as_deref(), &name)?;
-            let requested = &candidates[0].path;
-            let transcript = self
-                .shell_outputs
-                .0
-                .lock()
-                .map_err(|_| Error::Config("shell output store poisoned".into()))?
-                .contains(requested);
+            let name = string(&args, "path")?;
+            let (RemoteFileCandidate { spelling, path }, transcript) =
+                self.resolve_read_path(name, &cancellation).await?;
             if transcript {
-                let requested = requested.clone();
                 let token = cancellation.clone();
                 let offset =
                     usize::try_from(args["offset"].as_u64().unwrap_or(1).saturating_sub(1))
@@ -1186,14 +1193,11 @@ impl Tool for RemoteReadTool {
                     .as_u64()
                     .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
                 return tokio::task::spawn_blocking(move || {
-                    crate::text_page::read(&requested, &name, offset, limit, &token)
+                    crate::text_page::read(&path, &spelling, offset, limit, &token)
                 })
                 .await
                 .map_err(|error| Error::Config(error.to_string()))?;
             }
-            let RemoteFileCandidate { spelling, path } =
-                accessible_remote_read_path(self.operations.as_ref(), candidates, &cancellation)
-                    .await?;
             let mime = self.operations.detect_image_mime_type(&path).await?;
             let source: Box<dyn ReadSeek> = match self.operations.open_file(&path).await? {
                 Some(reader) => reader,
@@ -1664,7 +1668,9 @@ impl Tool for RemoteWriteTool {
                             _ = cancellation.cancelled() => return Err(Error::Cancelled),
                             result = operations.resource_identity(&path) => result?,
                         };
-                        registration.wait([resource], &cancellation).await?
+                        registration
+                            .wait([path.clone(), resource], &cancellation)
+                            .await?
                     }
                 };
                 guard.lock_candidate(&path, &cancellation).await?;
@@ -1706,8 +1712,8 @@ pub enum ConditionalEdit {
 #[async_trait::async_trait]
 pub trait EditOperations: Send + Sync {
     /// Return the same stable identity for all aliases of one backend resource.
-    /// This read-only lookup may be dropped on cancellation. A NotFound I/O
-    /// error marks this spelling absent and lets edit try the next candidate.
+    /// This read-only lookup may be dropped on cancellation. On NotFound
+    /// the supplied path is reserved and access is checked once it is our turn.
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
         Ok(path.to_owned())
     }
@@ -1901,15 +1907,19 @@ async fn lock_remote_edit_path<'a>(
                     _ = cancellation.cancelled() => return Err(Error::Cancelled),
                     result = operations.resource_identity(&candidate.path) => result,
                 };
-                let (resource, error) = match identity {
-                    Ok(resource) => (resource, None),
-                    Err(error) if resources.is_empty() && !remote_path_missing(&error) => {
-                        return Err(error);
+                // An earlier write can create an entry while we wait. Reserve
+                // the spelling as well as its known alias, and let access()
+                // decide whether it still names nothing after taking our turn.
+                resources.push(candidate.path.clone());
+                let error = match identity {
+                    Ok(resource) => {
+                        resources.push(resource);
+                        None
                     }
-                    // Reserve the spelling even if its identity could not be resolved.
-                    Err(error) => (candidate.path.clone(), Some(error)),
+                    Err(error) if remote_path_missing(&error) => None,
+                    Err(error) if identity_errors.is_empty() => return Err(error),
+                    Err(error) => Some(error),
                 };
-                resources.push(resource);
                 identity_errors.push(error);
             }
             registration.wait(resources, cancellation).await?
@@ -1920,13 +1930,8 @@ async fn lock_remote_edit_path<'a>(
     let mut missing = None;
     for candidate in candidates {
         check_mutation_cancelled(cancellation)?;
-        match identity_errors.next().flatten() {
-            Some(error) if remote_path_missing(&error) => {
-                missing.get_or_insert(error);
-                continue;
-            }
-            Some(error) => return Err(error),
-            None => {}
+        if let Some(error) = identity_errors.next().flatten() {
+            return Err(error);
         }
         guard.lock_candidate(&candidate.path, cancellation).await?;
         check_mutation_cancelled(cancellation)?;
