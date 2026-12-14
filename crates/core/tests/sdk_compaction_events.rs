@@ -15,6 +15,7 @@ struct Fixture {
     summary_failure: Option<&'static str>,
     retryable_overflow: Option<std::ops::Range<usize>>,
     transient_failure_at: Option<usize>,
+    length_limited_turn: Option<usize>,
     stream_partial_before_failure: bool,
     summary_settlement: Option<Arc<SummarySettlement>>,
     wait_for_summary: Option<Arc<tokio::sync::Notify>>,
@@ -41,6 +42,7 @@ impl Model for Fixture {
                 if content.starts_with("Summarize only this older conversation."))
         });
         let mut input_tokens = 10;
+        let mut length_limited = false;
         if summary {
             let attempt = self.summary_attempts.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = &self.wait_for_summary {
@@ -62,6 +64,7 @@ impl Model for Fixture {
         } else {
             self.turn_messages.lock().unwrap().push(request.messages);
             let attempt = self.turn_attempts.fetch_add(1, Ordering::SeqCst);
+            length_limited = self.length_limited_turn == Some(attempt);
             if let Some((index, gate)) = &self.wait_for_turn
                 && attempt == *index
             {
@@ -90,17 +93,28 @@ impl Model for Fixture {
                 ));
             }
         }
-        let response = if summary { "summary" } else { "response" };
-        Ok(Box::pin(futures_util::stream::iter([
-            Ok(ModelEvent::Text(response.into())),
-            Ok(ModelEvent::Complete {
-                calls: Vec::new(),
-                usage: Some(Usage {
-                    input_tokens,
-                    output_tokens: 2,
-                }),
+        let response = if summary {
+            "summary"
+        } else if length_limited {
+            "length-limited response"
+        } else {
+            "response"
+        };
+        let mut events = vec![Ok(ModelEvent::Text(response.into()))];
+        if length_limited {
+            events.push(Ok(ModelEvent::Metadata(pi_rs_core::ModelMetadata {
+                finish_reason: Some("length".into()),
+                ..Default::default()
+            })));
+        }
+        events.push(Ok(ModelEvent::Complete {
+            calls: Vec::new(),
+            usage: Some(Usage {
+                input_tokens,
+                output_tokens: if length_limited { 8 } else { 2 },
             }),
-        ])))
+        }));
+        Ok(Box::pin(futures_util::stream::iter(events)))
     }
     async fn record_usage_with_metadata(
         &self,
@@ -976,6 +990,85 @@ async fn resume_after_summary_backoff_preserves_steering_and_response_retry() {
         );
         assert!(journal.queued_inputs().is_empty(), "{format}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_after_settling_a_length_limited_retry_preserves_output_budget() {
+    let limits = Limits {
+        model_requests: 5,
+        compaction_tokens: Some(CompactionTokens {
+            reserve_tokens: Some(0),
+            keep_recent_tokens: None,
+        }),
+        ..physical_retry_limits(64)
+    };
+    let builder =
+        |fixture: Fixture| SessionBuilder::new(Arc::new(fixture), "fixture").limits(limits.clone());
+    let mut session = builder(Fixture {
+        transient_failure_at: Some(1),
+        stream_partial_before_failure: true,
+        ..Fixture::default()
+    })
+    .in_memory()
+    .unwrap();
+    session
+        .controls()
+        .set_retry_settings(RESPONSE_RETRY)
+        .unwrap();
+    session.prompt("older history").await.unwrap();
+    session.prompt("retry this request").await.unwrap();
+
+    let mut records = session.journal().unwrap().records().to_vec();
+    let scheduled = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:retry-scheduled")
+        })
+        .unwrap();
+    records.truncate(scheduled + 1);
+    let run_id = records[scheduled].run_id;
+    let Event::SourceEntry { entry, .. } = &mut records[scheduled].event else {
+        unreachable!();
+    };
+    entry.as_object_mut().unwrap().remove("attempt").unwrap();
+
+    let mut retried = builder(Fixture {
+        length_limited_turn: Some(0),
+        ..Fixture::default()
+    })
+    .build(Session::from_records(records).unwrap())
+    .unwrap();
+    assert_eq!(retried.resume().await.unwrap(), "response");
+
+    // Recreate a process exit immediately after settlement, before compaction.
+    let mut records = retried.journal().unwrap().records().to_vec();
+    let settled = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:length-reply-settled-v1")
+        })
+        .unwrap();
+    assert_eq!(records[settled].run_id, run_id);
+    records.truncate(settled + 1);
+
+    let mut resumed = builder(Fixture::default())
+        .build(Session::from_records(records).unwrap())
+        .unwrap();
+    assert_eq!(resumed.resume().await.unwrap(), "response");
+    let journal = resumed.journal().unwrap();
+    let requests: Vec<_> = journal.records()[settled + 1..]
+        .iter()
+        .filter_map(|record| match record.event {
+            Event::ModelRequested {
+                max_output_tokens, ..
+            } => Some((record.run_id, max_output_tokens)),
+            _ => None,
+        })
+        .collect();
+    // The retry spent 8 tokens and the summary spent 2 tokens.
+    assert_eq!(requests, [(run_id, 28), (run_id, 54)]);
 }
 
 #[tokio::test]

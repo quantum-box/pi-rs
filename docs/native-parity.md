@@ -463,8 +463,9 @@ empty, or oversized summary completions before deciding whether they can be
 reused; uncertain work still requires reconciliation rather than a resend.
 Saved silent-overflow recovery runs before checking the current auto-compaction
 setting or model window. A resumed run restores request and output limits from
-its journal; missing or unconfirmed usage reserves the request's full output
-allowance, while a replayed reply or summary is charged once.
+its journal. Missing or unconfirmed usage reserves the request's full output
+allowance, except for unconfirmed failures with a validated response retry
+marker. A replayed reply or summary is charged once.
 If cancellation arrives before silent recovery begins, it returns cancellation
 without delivering queued steering or marking the saved operation complete.
 Overflow recovery remains partial: when an
@@ -2551,7 +2552,9 @@ state on the current branch. When SDK resume finds a pending provider retry, the
 router receives the recorded failed target and failure classification.
 On resume, the SDK counts validated scheduled failures toward the model-request
 limit. For those failures, unconfirmed usage leaves the same output budget as
-an uninterrupted retry. After a recorded optional threshold compaction skip,
+an uninterrupted retry. This also applies after dispatch if the SDK reopens
+a saved length-limited response before compaction. Measured and estimated
+usage still count. After a recorded optional threshold compaction skip,
 SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
 in the same run before the resend. Resume polls steering at the retry request

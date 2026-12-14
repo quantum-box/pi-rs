@@ -939,14 +939,8 @@ impl<'agent> Agent<'agent> {
 
         // Replay excludes the saved reply from prior usage and consumes one
         // request slot for it before deciding whether it can retry the turn.
-        let (prior_requests, prior_output) = request_usage(
-            branch
-                .iter()
-                .copied()
-                .filter(|record| record.run_id == Some(run_id)),
-            &[Some(request_id)],
-            &HashSet::new(),
-        );
+        let (prior_requests, prior_output) =
+            recovered_request_usage(branch, run_id, &[Some(request_id)]);
         let budget =
             u64::from(self.limits.output_tokens_per_run).saturating_sub(prior_output) as u32;
         let (allowance, output_ceiling) =
@@ -2839,25 +2833,7 @@ impl<'agent> Agent<'agent> {
         let saved_summary_id = saved_summary.as_ref().map(|saved| saved.request_id);
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
-        // Retry scheduling follows settlement. Count each validated failure
-        // as a request while keeping its unconfirmed output allowance available.
-        let scheduled_retry_requests: HashSet<_> = if scheduled_retry.is_some() {
-            branch
-                .iter()
-                .enumerate()
-                .filter_map(|(index, _)| scheduled_retry_request(&branch, index, run_id))
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let (requests_used, output_used) = request_usage(
-            branch
-                .iter()
-                .copied()
-                .filter(|record| record.run_id == Some(run_id)),
-            &excluded,
-            &scheduled_retry_requests,
-        );
+        let (requests_used, output_used) = recovered_request_usage(&branch, run_id, &excluded);
         let mut budget = self
             .limits
             .output_tokens_per_run
@@ -8811,6 +8787,26 @@ fn overflow_recovery_attempted(session: &Session, run_id: Uuid) -> bool {
     let branch = session.branch();
     overflow_recovery_epoch(&branch, run_id).iter().any(|record| record.run_id == Some(run_id)
         && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery"))
+}
+
+fn recovered_request_usage(
+    branch: &[&Record],
+    run_id: Uuid,
+    excluded: &[Option<Uuid>],
+) -> (usize, u64) {
+    // A validated retry marker follows settlement. Even after dispatch, the
+    // failed request counts, but its unconfirmed output allowance stays free.
+    let released = (0..branch.len())
+        .filter_map(|index| scheduled_retry_request(branch, index, run_id))
+        .collect();
+    request_usage(
+        branch
+            .iter()
+            .copied()
+            .filter(|record| record.run_id == Some(run_id)),
+        excluded,
+        &released,
+    )
 }
 
 fn request_usage<'a>(
