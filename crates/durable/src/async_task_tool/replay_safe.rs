@@ -1280,13 +1280,13 @@ fn encode_tool_state(state: &pi_rs_core::ExtensionState) -> Result<serde_json::V
 }
 
 impl Host<'_, '_> {
-    fn load_tool_state(
+    async fn load_tool_state(
         &self,
     ) -> Result<(crate::document::Address, Option<pi_rs_core::ExtensionState>), String> {
         if !self.admission.is_conversation_checkpointable() {
             return Err("extension state requires a conversation tool".into());
         }
-        let mut docs = self.docs.lock().map_err(|_| "task documents unavailable")?;
+        let mut docs = self.docs.lock().await?;
         let conversation = docs.active_tool_conversation()?;
         let address = super::state_address(
             conversation,
@@ -3866,7 +3866,7 @@ impl Handler for Executor {
                 cancellation: cancellation.clone(),
             };
             let result = if let Some(ordinary) = &self.stateful {
-                let (address, state) = host.load_tool_state()?;
+                let (address, state) = host.load_tool_state().await?;
                 let reply = ordinary
                     .run_ordinary(
                         args.clone(),
