@@ -800,8 +800,13 @@ impl Tool for ScriptTool {
                 {
                     // An after hook can receive both the structured output and its text
                     // projection. Leave room for both in the committed result envelope.
-                    let output_bytes = output.to_string().len();
-                    let remaining = (54usize * 1024).saturating_sub(output_bytes.saturating_mul(2));
+                    let encoded = output.to_string();
+                    let escaped = encoded
+                        .bytes()
+                        .filter(|byte| matches!(byte, b'"' | b'\\'))
+                        .count();
+                    let output_bytes = encoded.len().saturating_mul(2).saturating_add(escaped);
+                    let remaining = (54usize * 1024).saturating_sub(output_bytes);
                     if remaining > 0 {
                         details = Some(
                             progress
