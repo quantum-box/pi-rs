@@ -119,6 +119,7 @@ struct Conversation {
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     tree: Option<TerminalTree>,
     tree_request: Option<Uuid>,
+    tree_leaf_check: Option<(Uuid, Uuid)>,
     fork_pending: bool,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
@@ -750,9 +751,9 @@ impl Conversation {
     fn pick_tree(
         &mut self,
         view: &mut View,
-        worker: &mut Companion,
         key: Option<KeyEvent>,
         keys: &Keys,
+        mut send: impl FnMut(Value) -> Result<()>,
     ) -> Result<bool> {
         let Some(tree) = &self.tree else {
             return Ok(false);
@@ -776,14 +777,16 @@ impl Conversation {
             Input::Select(Selection::Checkout(record)) => {
                 if let Some(row) = tree.row(record) {
                     if Some(row.id) == tree.leaf {
-                        self.tree = None;
-                        view.append("Already at this point");
-                        return Ok(true);
+                        // The picker can outlive the turn that produced its snapshot.
+                        let request = Uuid::new_v4();
+                        send(json!({"type":"get_entries","id":request,"since":row.id}))?;
+                        self.tree_leaf_check = Some((request, row.id));
+                        self.fork_pending = true;
                     } else if self.busy() {
                         picker
                             .show_feedback(Err("Wait for the current turn before forking".into()));
                     } else {
-                        worker.send(json!({"type":"fork_at_entry","entryId":row.id}))?;
+                        send(json!({"type":"fork_at_entry","entryId":row.id}))?;
                         self.fork_pending = true;
                     }
                 }
@@ -800,7 +803,7 @@ impl Conversation {
             Input::SetTreeLabel(record, label) => {
                 if let Some(row) = tree.row(record) {
                     let request = Uuid::new_v4();
-                    worker.send(json!({
+                    send(json!({
                         "type":"set_session_label","target":row.id,"label":label,"id":request
                     }))?;
                     picker.track_tree_label(request, record);
@@ -809,6 +812,45 @@ impl Conversation {
             _ => {}
         }
         view.picker = Some(picker);
+        Ok(true)
+    }
+
+    fn confirm_tree_pick(
+        &mut self,
+        view: &mut View,
+        response: &Value,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<bool> {
+        let Some((request, selected)) = self.tree_leaf_check else {
+            return Ok(false);
+        };
+        if response["type"] != "response"
+            || response["command"] != "get_entries"
+            || entry_id(&response["id"]) != Some(request)
+        {
+            return Ok(false);
+        }
+        self.tree_leaf_check = None;
+        self.fork_pending = false;
+        if response["success"] != true {
+            if let Some(picker) = view.picker.as_mut() {
+                picker.show_feedback(Err(response["error"]
+                    .as_str()
+                    .unwrap_or("Session tree unavailable")
+                    .into()));
+            }
+        } else if entry_id(&response["data"]["leafId"]) == Some(selected) {
+            self.tree = None;
+            view.picker = None;
+            view.append("Already at this point");
+        } else if self.busy() {
+            if let Some(picker) = view.picker.as_mut() {
+                picker.show_feedback(Err("Wait for the current turn before forking".into()));
+            }
+        } else {
+            send(json!({"type":"fork_at_entry","entryId":selected}))?;
+            self.fork_pending = true;
+        }
         Ok(true)
     }
 }
@@ -1274,7 +1316,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         loop {
             loop {
                 match worker.events.try_recv() {
-                    Ok(event) => conversation.event(&mut view, &mut args, event?),
+                    Ok(event) => {
+                        let event = event?;
+                        if !conversation
+                            .confirm_tree_pick(&mut view, &event, |request| worker.send(request))?
+                        {
+                            conversation.event(&mut view, &mut args, event);
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         let status = worker.child.wait()?;
@@ -1330,7 +1379,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     if key.code == KeyCode::Esc && conversation.tree_request.take().is_some() {
                         continue;
                     }
-                    if conversation.pick_tree(&mut view, &mut worker, Some(key), &keys)? {
+                    if conversation
+                        .pick_tree(&mut view, Some(key), &keys, |request| worker.send(request))?
+                    {
                         continue;
                     }
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
@@ -1421,7 +1472,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             usize::from(mouse.row).checked_sub(view.fullscreen_header_rows)
                     {
                         if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate) {
-                            conversation.pick_tree(&mut view, &mut worker, None, &keys)?;
+                            conversation.pick_tree(&mut view, None, &keys, |request| {
+                                worker.send(request)
+                            })?;
                         }
                     } else {
                         picker.clear_mouse_press();
@@ -2909,6 +2962,67 @@ for line in sys.stdin:
         assert_eq!(tree.row(1).unwrap().id, first);
         assert_eq!(tree.row(1).unwrap().text, "Earlier prompt");
         assert!(matches!(picker.selected(), Some(Selection::Checkout(1))));
+    }
+
+    #[test]
+    fn durable_tree_checks_the_current_leaf_when_the_picker_outlives_a_turn() {
+        let selected = Uuid::from_u128(1);
+        let next = Uuid::from_u128(2);
+        let snapshot = json!({"success":true,"data":{"leafId":selected,"entries":[
+            {"id":selected,"type":"message","message":{"role":"user","content":"Previous leaf"}}
+        ]}});
+        for leaf in [selected, next] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut view = View::default();
+            let mut conversation = Conversation {
+                active: true,
+                ..Default::default()
+            };
+            conversation.show_tree(&mut view, &args, &snapshot, None);
+            if leaf != selected {
+                conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+            }
+            let mut requests = Vec::new();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                conversation
+                    .pick_tree(&mut view, Some(enter), &Keys::default(), |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["type"], "get_entries");
+            assert_eq!(requests[0]["since"], json!(selected));
+            let response = json!({
+                "type":"response","command":"get_entries","id":requests[0]["id"],
+                "success":true,"data":{"leafId":leaf}
+            });
+            assert!(
+                conversation
+                    .confirm_tree_pick(&mut view, &response, |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            if leaf == selected {
+                assert_eq!(requests.len(), 1);
+                assert!(view.picker.is_none());
+                assert!(!conversation.fork_pending);
+                assert!(view.lines.iter().any(|entry| matches!(
+                    entry, Entry::Notice(text) if text == "Already at this point"
+                )));
+            } else {
+                assert_eq!(
+                    requests[1],
+                    json!({"type":"fork_at_entry","entryId":selected})
+                );
+                assert!(view.picker.is_some());
+                assert!(conversation.fork_pending);
+            }
+        }
     }
 
     #[test]
