@@ -1962,7 +1962,11 @@ and preserves permissions, but cannot provide atomic comparison. The default
 built-in local edit retains its existing behavior.
 Local adapters bind operations to the canonical target used for their shared
 filesystem lock, so retargeting the original symlink while waiting cannot redirect
-the mutation. Remote edits reserve candidate paths and any available resource
+the mutation. For missing files, native also queues possible case aliases on local
+volumes and remote backends. Each path component is compared independently,
+so an opaque parent directory does not change filename matching. Case folding
+is only for scheduling. The backend still selects the actual file.
+Remote edits reserve candidate paths and any available resource
 identities before checking access. If identity lookup fails for an alternative
 spelling, the edit still reserves its path and checks backend access in turn.
 A later write to a reserved path or identity waits for the edit.

@@ -1477,14 +1477,19 @@ impl MutationGuard {
             for path in paths {
                 // A failed alternate is relevant only if lookup gets to it.
                 let target = canonical_local_target(&path);
-                keys.push(MutationKey::local(target.as_ref().unwrap_or(&path)));
-                targets.push(target);
+                let (place, known) = match &target {
+                    Ok((resolved, exists)) => (resolved, *exists),
+                    Err(_) => (&path, false),
+                };
+                keys.push((MutationKey::local(place), MutationMode::Exclusive));
+                keys.extend(MutationKey::spellings(None, place, known));
+                targets.push(target.map(|(target, _)| target));
             }
             (keys, targets)
         })
         .await
         .map_err(|error| Error::Config(error.to_string()))?;
-        let turn = MutationTurn::register(keys);
+        let turn = MutationTurn::register_with_modes(keys);
         drop(registration);
         turn.wait(cancellation).await?;
         Ok(Self {
@@ -1521,7 +1526,8 @@ impl MutationGuard {
     }
 }
 
-fn canonical_local_target(path: &Path) -> Result<PathBuf> {
+// The flag distinguishes an existing canonical name from a missing suffix.
+fn canonical_local_target(path: &Path) -> Result<(PathBuf, bool)> {
     let mut ancestor = path;
     let mut missing = Vec::new();
     loop {
@@ -1530,7 +1536,7 @@ fn canonical_local_target(path: &Path) -> Result<PathBuf> {
                 for part in missing.iter().rev() {
                     resolved.push(part);
                 }
-                return Ok(resolved);
+                return Ok((resolved, missing.is_empty()));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Ok(metadata) = std::fs::symlink_metadata(ancestor)
@@ -1629,12 +1635,11 @@ impl RemoteMutationRegistration {
             // Keep spelling keys even when identity resolves, since either
             // side may have looked up the file before its creation. Known
             // identities share these keys while their exact keys stay exclusive.
-            let mode = if identity.is_some() {
-                MutationMode::Shared
-            } else {
-                MutationMode::Exclusive
-            };
-            keys.push((MutationKey::remote_spelling(self.backend, &path), mode));
+            keys.extend(MutationKey::spellings(
+                Some(self.backend),
+                &path,
+                identity.is_some(),
+            ));
             keys.push((
                 MutationKey::Remote(self.backend, path),
                 MutationMode::Exclusive,
@@ -4829,7 +4834,7 @@ fn string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
 enum MutationKey {
     Local(PathBuf),
     Remote(usize, PathBuf),
-    RemoteSpelling(usize, PathBuf),
+    Spelling(Option<usize>, PathBuf),
 }
 
 impl MutationKey {
@@ -4841,20 +4846,51 @@ impl MutationKey {
         Self::Local(key)
     }
 
-    fn remote_spelling(backend: usize, path: &Path) -> Self {
-        // Fold lowercase aliases such as ẞ and ß, then uppercase aliases
-        // such as σ and ς. Both can occur in the same spelling.
-        let key = match path.to_str() {
-            Some(path) => PathBuf::from(
-                path.nfd()
-                    .flat_map(char::to_lowercase)
-                    .flat_map(char::to_uppercase)
-                    .nfc()
-                    .collect::<String>(),
-            ),
-            None => PathBuf::from(path.as_os_str().to_ascii_uppercase()),
+    // An existing file has a stable identity. When one side has not been created
+    // yet, reserve possible aliases until the real access check can choose a file.
+    // These comparison keys are never used for I/O.
+    fn spellings(
+        backend: Option<usize>,
+        path: &Path,
+        known: bool,
+    ) -> impl Iterator<Item = (Self, MutationMode)> {
+        let mode = if known {
+            MutationMode::Shared
+        } else {
+            MutationMode::Exclusive
         };
-        Self::RemoteSpelling(backend, key)
+        // Some volumes normalize before folding case. Other backends fold the
+        // original spelling directly. In particular U+0345 changes under both.
+        [false, true].into_iter().map(move |normalize| {
+            let key: PathBuf = path
+                .iter()
+                .map(|part| {
+                    let Some(text) = part.to_str() else {
+                        // A non-UTF-8 ancestor must not disable folding in the filename.
+                        return part.to_ascii_uppercase();
+                    };
+                    if text.is_ascii() {
+                        return part.to_ascii_uppercase();
+                    }
+                    let decomposed;
+                    let text = if normalize {
+                        decomposed = text.nfd().collect::<String>();
+                        &decomposed
+                    } else {
+                        text
+                    };
+                    let folded = unicase::UniCase::unicode(text).to_folded_case();
+                    std::ffi::OsString::from(
+                        folded
+                            .chars()
+                            .flat_map(char::to_uppercase)
+                            .nfc()
+                            .collect::<String>(),
+                    )
+                })
+                .collect();
+            (Self::Spelling(backend, key), mode)
+        })
     }
 }
 
@@ -4880,6 +4916,7 @@ struct MutationTurn {
 }
 
 impl MutationTurn {
+    #[cfg(test)]
     fn register(keys: impl IntoIterator<Item = MutationKey>) -> Self {
         Self::register_with_modes(keys.into_iter().map(|key| (key, MutationMode::Exclusive)))
     }
@@ -8212,6 +8249,74 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_edit_waits_for_pending_write_through_case_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let editor = CodingTool {
+            root: root.join("notes"),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        std::fs::create_dir(&editor.root).unwrap();
+        let requested = "meeting\u{3000}notes.md";
+        let preferred = editor.root.join(requested);
+        let fallback = editor.root.join("meeting notes.md");
+        std::fs::write(&fallback, "fallback").unwrap();
+
+        let write_path = match std::fs::metadata(editor.root.join("Meeting notes.md")) {
+            Ok(_) => editor.root.join("Meeting\u{3000}notes.md"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Model two spellings of a missing file on a case-sensitive volume.
+                let alias = root.join("Notes");
+                std::os::unix::fs::symlink(&editor.root, &alias).unwrap();
+                alias.join(requested)
+            }
+            Err(error) => panic!("could not check the volume's case sensitivity: {error}"),
+        };
+        assert_ne!(write_path, preferred);
+        assert!(!write_path.exists());
+        assert!(!preferred.exists());
+        let fallback_key = MutationKey::local(&canonical_local_target(&fallback).unwrap().0);
+        let token = pi_rs::CancellationToken::new();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Hold the same reservation as an injected local write, before creating the file.
+            let write_turn = MutationGuard::reserve_local(vec![write_path.clone()], &token)
+                .await
+                .unwrap();
+            let mut edit = std::pin::pin!(MutationGuard::reserve_local(
+                editor.local_mutation_paths(requested, &preferred),
+                &token,
+            ));
+            tokio::select! {
+                biased;
+                result = &mut edit => {
+                    let _edit_turn = result.unwrap();
+                    let (_, selected) =
+                        crate::coding_paths::existing(&editor.root, requested).unwrap();
+                    panic!("edit reached {selected:?} before the earlier write created its file");
+                }
+                () = async {
+                    while !MUTATION_QUEUES.lock().unwrap().contains_key(&fallback_key) {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+
+            std::fs::write(&write_path, "written").unwrap();
+            drop(write_turn);
+            let _edit_turn = edit.await.unwrap();
+            let (_, selected) = crate::coding_paths::existing(&editor.root, requested).unwrap();
+            assert_eq!(selected, preferred);
+            assert_eq!(std::fs::read_to_string(selected).unwrap(), "written");
+        })
+        .await
+        .expect("edit should queue behind the write and proceed after it finishes");
+    }
+
     #[tokio::test]
     async fn local_edit_cancellation_stops_after_the_in_flight_candidate_probe() {
         use crate::coding_paths::LOOKUP_PROBE_HOOK;
@@ -8232,7 +8337,7 @@ mod tests {
         let first = editor.root.join(given);
         let fallback = editor.root.join(plain);
         std::fs::write(&fallback, "before").unwrap();
-        let key = MutationKey::local(&canonical_local_target(&fallback).unwrap());
+        let key = MutationKey::local(&canonical_local_target(&fallback).unwrap().0);
 
         let (probe_tx, mut probes) = tokio::sync::mpsc::unbounded_channel();
         let (resume_probe, paused_probe) = std::sync::mpsc::channel::<()>();
@@ -8267,11 +8372,11 @@ mod tests {
             tokio::select! {
                 outcome = &mut write => panic!("write overtook the in-flight edit: {outcome:?}"),
                 () = async {
-                    while !MUTATION_QUEUES
+                    while MUTATION_QUEUES
                         .lock()
                         .unwrap()
                         .get(&key)
-                        .is_some_and(|queue| queue.len() == 2)
+                        .is_none_or(|queue| queue.len() != 2)
                     {
                         tokio::task::yield_now().await;
                     }
@@ -8359,7 +8464,7 @@ mod tests {
             shell: ShellConfig::default(),
             kind: Kind::Write,
         };
-        let fallback_key = MutationKey::local(&canonical_local_target(&fallback).unwrap());
+        let fallback_key = MutationKey::local(&canonical_local_target(&fallback).unwrap().0);
         let writer: Arc<dyn Tool> = if injected_write {
             create_write_tool(&root, Arc::new(LocalWriteOperations)).unwrap()
         } else {
@@ -8462,10 +8567,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let token = pi_rs::CancellationToken::new();
         let register = |name, mode| {
-            MutationTurn::register_with_modes([(
-                MutationKey::remote_spelling(0, &root.path().join(name)),
-                mode,
-            )])
+            MutationTurn::register_with_modes(MutationKey::spellings(
+                Some(0),
+                &root.path().join(name),
+                mode == MutationMode::Shared,
+            ))
         };
         let lower = "ς-cafe\u{301}.txt";
         let upper = "Σ-CAFÉ.TXT";

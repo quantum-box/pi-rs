@@ -812,10 +812,39 @@ async fn remote_edit_waits_for_a_preceding_write_to_a_lowercase_alias() {
 
 #[tokio::test]
 async fn remote_edit_waits_for_a_preceding_write_to_a_mixed_unicode_case_alias() {
-    check_write_then_edit_case_alias("Σß\u{3000}notes.md", "ςẞ\u{3000}notes.md", |name| {
-        name.to_lowercase().replace('ς', "σ").replace('ß', "ss")
-    })
+    check_write_then_edit_case_alias("Σß\u{3000}notes.md", "ςẞ\u{3000}notes.md", fold_filename)
+        .await;
+}
+
+#[tokio::test]
+async fn remote_edit_waits_for_a_case_alias_when_folding_before_normalization_matters() {
+    // NFD moves the acute accent before U+0345, but case folding maps U+0345 to iota.
+    check_write_then_edit_case_alias(
+        "α\u{0345}\u{0301}\u{3000}notes.md",
+        "αι\u{0301}\u{3000}notes.md",
+        fold_filename,
+    )
     .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_edit_waits_for_a_unicode_case_alias_under_a_non_utf8_parent() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join(OsStr::from_bytes(b"\xff"));
+    check_write_then_edit_case_alias_at(
+        &parent,
+        "Σß\u{3000}notes.md",
+        "ςẞ\u{3000}notes.md",
+        fold_filename,
+    )
+    .await;
+}
+
+fn fold_filename(name: &str) -> String {
+    unicase::UniCase::unicode(name).to_folded_case()
 }
 
 async fn check_write_then_edit_case_alias(
@@ -824,11 +853,19 @@ async fn check_write_then_edit_case_alias(
     filename_case: fn(&str) -> String,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join(filename_case(written));
-    let fallback = root
-        .path()
-        .join(filename_case(&alias.replace('\u{3000}', " ")));
-    let disjoint = root.path().join(filename_case("other.md"));
+    check_write_then_edit_case_alias_at(root.path(), written, alias, filename_case).await;
+}
+
+async fn check_write_then_edit_case_alias_at(
+    root: &Path,
+    written: &'static str,
+    alias: &'static str,
+    filename_case: fn(&str) -> String,
+) {
+    let path = root.join(filename_case(written));
+    assert_eq!(path, root.join(filename_case(alias)));
+    let fallback = root.join(filename_case(&alias.replace('\u{3000}', " ")));
+    let disjoint = root.join(filename_case("other.md"));
     let ctx = || context(CancellationToken::new());
 
     for write_identity_requires_existing_file in [false, true] {
@@ -840,8 +877,8 @@ async fn check_write_then_edit_case_alias(
             write_gate: Some((path.clone(), WriteGate::default())),
             ..Default::default()
         });
-        let write = create_write_tool(root.path(), backend.clone()).unwrap();
-        let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+        let write = create_write_tool(root, backend.clone()).unwrap();
+        let edit = compatible_tool(root, backend.clone()).unwrap();
         let (_, gate) = backend.write_gate.as_ref().unwrap();
 
         let edit_result = tokio::time::timeout(Duration::from_secs(2), async {
@@ -884,10 +921,7 @@ async fn check_write_then_edit_case_alias(
         assert_eq!(files[&path], "after");
         assert_eq!(files[&fallback], "before");
         assert_eq!(files[&disjoint], "independent");
-        assert_eq!(
-            *backend.accesses.lock().unwrap(),
-            vec![root.path().join(alias)]
-        );
+        assert_eq!(*backend.accesses.lock().unwrap(), vec![root.join(alias)]);
     }
 }
 
