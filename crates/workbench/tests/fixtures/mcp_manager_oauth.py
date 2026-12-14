@@ -192,14 +192,18 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         raise AssertionError((patterns, data[-4500:].decode(errors="replace")))
     def send(keys):
         os.write(master, keys)
+    def expect_server_list():
+        # A previous frame can contain both "MCP servers need attention"
+        # and the fixture name before the selection dialog is ready.
+        expect("MCP servers", "› fixture ·", "Enter confirm")
     def manager():
         send(b"/mcp\r")
-        expect("MCP servers", "fixture")
+        expect_server_list()
         send(b"\r")
         expect("MCP server · fixture", "Exposure")
     def close_manager():
         send(b"\x1b")
-        expect("MCP servers")
+        expect_server_list()
         send(b"\x1b")
         expect("Enter to send")
         time.sleep(.15)
@@ -249,7 +253,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         assert OAuth.token_requests == 2
         OAuth.disconnected = True
         send(b"r")
-        expect("Status · disconnected", "Tools · 0")
+        expect("Status · failed", "Tools · 0")
     finally:
         try:
             os.killpg(process.pid, signal.SIGTERM)
