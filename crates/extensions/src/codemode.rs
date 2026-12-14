@@ -1380,6 +1380,7 @@ fn render_api(
     documents: &[SearchDocument],
     output_schemas: &BTreeMap<String, Arc<Value>>,
     selectors: &[Value],
+    record_name: &mut impl FnMut(&str),
 ) -> String {
     let mut types = NamedTypes::new();
     let mut blocks = Vec::new();
@@ -1439,6 +1440,10 @@ fn render_api(
             continue;
         }
 
+        // Both the signatures and the large-namespace index expose every matched name.
+        for document in &matches {
+            record_name(&document.tool.name);
+        }
         let start = types.len();
         let mut signatures = Vec::new();
         let mut length = 0;

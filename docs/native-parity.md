@@ -1808,9 +1808,10 @@ An exact tool name listed in `ALL_TOOLS` or returned by discovery calls its
 registered owner without waiting for other possible owners. It takes precedence
 over a generated alias. For an unresolved flat name such as
 `mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
-compares the original declarations from both catalogs before dispatch. Renaming
-a duplicate during registration cannot turn an ambiguous pending call into a
-unique one. Native rejects incomplete or ambiguous matches. Unresolved dotted
+checks the nested-call limits before waiting for either catalog, then compares
+the original declarations from both before dispatch. Renaming a duplicate
+during registration cannot turn an ambiguous pending call into a unique one.
+Native rejects incomplete or ambiguous matches. Unresolved dotted
 members appended to a flat tool prefix use the same comparison. Crossing an
 embedded `__` in a server name this way requires its exact spelling.
 Selecting a server namespace explicitly keeps that server for nested members.

@@ -172,14 +172,19 @@ impl Discovery {
         }
         // Dotted access and published exact names already have an owner.
         // Compare candidate catalogs only for unresolved flat paths.
-        let handle = if flat && owners.len() > 1 {
-            match self.flat_owner(name, &owners, &cancellation).await {
-                Ok(handle) => handle,
-                Err(error) => return pi_rs_core::Outcome::Skipped(error),
-            }
-        } else {
-            handle
-        };
+        if flat && owners.len() > 1 {
+            let resolve = async {
+                let handle = self.flat_owner(name, &owners, &cancellation).await?;
+                if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
+                    return Err("cancelled before nested dispatch".into());
+                }
+                Ok((handle, &name[handle.name.len() + 2..]))
+            };
+            return self
+                .host
+                .call_pending_tool_with_resolution(args, cancellation.clone(), Box::pin(resolve))
+                .await;
+        }
         if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
             return pi_rs_core::Outcome::Skipped("cancelled before nested dispatch".into());
         }
@@ -321,7 +326,7 @@ impl Discovery {
         let mut schemas = self.schemas.clone();
         let mut connecting = Vec::new();
         let mut known = BTreeSet::new();
-        let mut published_owners = BTreeMap::new();
+        let mut arrived_owners = BTreeMap::new();
         if !self.pending.is_empty() {
             known.extend(self.documents.iter().map(|doc| doc.tool.name.clone()));
         }
@@ -347,7 +352,7 @@ impl Discovery {
                 {
                     continue;
                 }
-                published_owners.insert(tool.name.clone(), ns.name.clone());
+                arrived_owners.insert(tool.name.clone(), ns.name.clone());
                 if let Some(schema) = catalog.output_schemas.get(&tool.name) {
                     Arc::make_mut(&mut schemas).insert(tool.name.clone(), schema.clone());
                 }
@@ -357,6 +362,13 @@ impl Discovery {
                 });
             }
         }
+        // Only names in the answer can take precedence over an unresolved flat path.
+        let mut published_owners = BTreeMap::new();
+        let mut record_owner = |name: &str| {
+            if let Some((name, owner)) = arrived_owners.remove_entry(name) {
+                published_owners.insert(name, owner);
+            }
+        };
         let namespace = |name: &str| match self.namespace(name) {
             Namespace::One(canonical) => canonical.to_owned(),
             // No exact name was found. Preserve the original spelling for
@@ -385,6 +397,7 @@ impl Discovery {
                     &schemas,
                     &selectors,
                     &connecting,
+                    &mut record_owner,
                 ))
             }
             "search" => {
@@ -398,19 +411,28 @@ impl Discovery {
                 Value::Array(
                     found
                         .into_iter()
-                        .map(|d| json!({"name":d.tool.name,"description":d.tool.description}))
+                        .map(|d| {
+                            record_owner(&d.tool.name);
+                            json!({"name":d.tool.name,"description":d.tool.description})
+                        })
                         .collect(),
                 )
             }
             "tool" => script_tool_by_name(&documents, text(0))
-                .map(|tool| describe_tool(tool, &schemas))
+                .map(|tool| {
+                    record_owner(&tool.name);
+                    describe_tool(tool, &schemas)
+                })
                 .unwrap_or(Value::Null),
             "namespace" => {
                 let name = namespace(text(0));
                 let tools: Vec<_> = documents
                     .iter()
                     .filter(|d| d.namespace == name)
-                    .map(|d| describe_tool(&d.tool, &schemas))
+                    .map(|d| {
+                        record_owner(&d.tool.name);
+                        describe_tool(&d.tool, &schemas)
+                    })
                     .collect();
                 if tools.is_empty() {
                     Value::Null
@@ -446,12 +468,13 @@ fn render_api_with_pending(
     schemas: &Schemas,
     selectors: &[Value],
     connecting: &[&str],
+    record_name: &mut impl FnMut(&str),
 ) -> String {
     if !selectors
         .iter()
         .any(|selector| selector["query"].is_string())
     {
-        return render_api(documents, schemas, selectors);
+        return render_api(documents, schemas, selectors, record_name);
     }
     let mut blocks = Vec::new();
     let mut previous = 0;
@@ -464,7 +487,12 @@ fn render_api_with_pending(
             continue;
         };
         if previous < i {
-            blocks.push(render_api(documents, schemas, &selectors[previous..i]));
+            blocks.push(render_api(
+                documents,
+                schemas,
+                &selectors[previous..i],
+                record_name,
+            ));
         }
         previous = i + 1;
         let within = selector["namespace"].as_str();
@@ -489,7 +517,7 @@ fn render_api_with_pending(
             blocks.push(format!(
                 "// best matches for {}{suffix}\n{}",
                 json!(query),
-                render_api(documents, schemas, &hits)
+                render_api(documents, schemas, &hits, record_name)
             ));
         }
         if !pending.is_empty() {
@@ -497,7 +525,12 @@ fn render_api_with_pending(
         }
     }
     if previous < selectors.len() {
-        blocks.push(render_api(documents, schemas, &selectors[previous..]));
+        blocks.push(render_api(
+            documents,
+            schemas,
+            &selectors[previous..],
+            record_name,
+        ));
     }
     blocks.join("\n\n")
 }
@@ -524,6 +557,7 @@ mod tests {
         servers: Vec<PendingToolNamespace>,
         ready_tool: Option<(&'static str, &'static str)>,
         renamed_tool: Option<(&'static str, &'static str)>,
+        arrived_on_read: Mutex<Option<String>>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
     }
@@ -553,6 +587,7 @@ mod tests {
                     .collect(),
                 ready_tool,
                 renamed_tool: None,
+                arrived_on_read: Mutex::default(),
                 waits: Mutex::default(),
                 calls: Mutex::default(),
             })
@@ -647,7 +682,9 @@ mod tests {
             ns: &PendingToolNamespace,
         ) -> ExtensionResult<Option<ScriptToolCatalog>> {
             assert!(self.servers.contains(ns));
-            if !self.waits.lock().unwrap().contains(&ns.name) {
+            if !self.waits.lock().unwrap().contains(&ns.name)
+                && self.arrived_on_read.lock().unwrap().as_ref() != Some(&ns.name)
+            {
                 return Ok(None);
             }
             if ns.name == "mcp__failed" {
@@ -709,8 +746,13 @@ mod tests {
                 is_error: false,
             }
         }
-        async fn call(&self, name: &str, _: Value) -> Outcome {
+        async fn call(&self, name: &str, args: Value) -> Outcome {
             assert!(name == "read" || self.ready_tool.is_some_and(|(tool, _)| tool == name));
+            if name == "read"
+                && let Some(owner) = args["arrive"].as_str()
+            {
+                *self.arrived_on_read.lock().unwrap() = Some(owner.to_owned());
+            }
             Outcome::TextResult {
                 output: "static".into(),
                 details: None,
@@ -811,6 +853,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_flat_pending_call_skips_catalog_resolution() {
+        let host = Late::with_servers(&["docs", "docs__v2"]);
+        host.run(
+            r#"
+            let error;
+            try {
+                await tools.mcp__docs__v2__update({value: "x".repeat(1048576)});
+            } catch (caught) {
+                error = caught;
+            }
+            if (error?.message !== "Tool did not start: nested tool arguments exceed size limit") {
+                throw Error("expected size rejection, got " + error);
+            }
+            "#,
+        )
+        .await;
+        assert!(host.waits.lock().unwrap().is_empty());
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_flat_pending_collision_survives_registration_renaming_in_either_order() {
         for renamed in [
             ("mcp__docs", "v2__update_01234567"),
@@ -869,6 +932,129 @@ mod tests {
                     .all(|name| name != "mcp__stalled")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unrelated_discovery_keeps_a_partly_arrived_flat_collision_unresolved() {
+        for (first, renamed) in [
+            ("mcp__docs", ("mcp__docs__v2", "update_01234567")),
+            ("mcp__docs__v2", ("mcp__docs", "v2__update_01234567")),
+        ] {
+            let mut host = Late::with_servers(&["docs", "docs__v2"]);
+            Arc::get_mut(&mut host).unwrap().renamed_tool = Some(renamed);
+            host.run(&format!(
+                r#"
+                const key = "mcp__docs__v2__update";
+                const checkEnumeration = () => {{
+                    if (ALL_TOOLS.some(tool => tool.name === key) || key in tools ||
+                        Object.keys(tools).includes(key)) throw Error("enumerated " + key);
+                }};
+                checkEnumeration();
+                await tools.read({{arrive: {first}}});
+                if ((await describeTool("read"))?.name !== "read") throw Error("read description");
+                if ((await describeNamespace("builtin"))?.tools[0]?.name !== "read")
+                    throw Error("builtin namespace");
+                const hits = await searchTools("read", {{limit: 1}});
+                if (hits[0]?.name !== "read") throw Error("search result");
+                if (!(await api("read", {{query: "read", limit: 1}})).includes("tools.read("))
+                    throw Error("API result");
+                checkEnumeration();
+                for (const call of [() => tools[key](), () => tools.mcp__docs__v2.update()]) {{
+                    let error;
+                    try {{ await call(); }} catch (caught) {{ error = caught; }}
+                    if (!error?.message.includes("ambiguous tool " + key)) {{
+                        throw Error("expected an ambiguous tool after " + {first} + ", got " + error);
+                    }}
+                }}
+                "#,
+                first = json!(first),
+            ))
+            .await;
+            assert_eq!(
+                *host.waits.lock().unwrap(),
+                ["mcp__docs", "mcp__docs__v2", "mcp__docs", "mcp__docs__v2"]
+            );
+            assert!(host.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn listed_and_discovered_names_bind_to_the_exact_arrived_owner() {
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                r#"if ((await describeNamespace("docs__v2"))?.tools[0]?.name !== key)
+                    throw Error("namespace did not list " + key);"#,
+                &["mcp__docs__v2"],
+            ),
+            (
+                r#"if (!(await api("docs__v2")).includes("tools." + key + "("))
+                    throw Error("API did not list " + key);"#,
+                &["mcp__docs__v2"],
+            ),
+            (
+                r#"if (!(await api({query: "update"})).includes("tools." + key + "("))
+                    throw Error("API query did not list " + key);"#,
+                &[],
+            ),
+            (
+                r#"if (!(await searchTools("update")).some(tool => tool.name === key))
+                    throw Error("search did not list " + key);"#,
+                &[],
+            ),
+            (
+                r#"if ((await describeTool(key))?.name !== key)
+                    throw Error("description did not name " + key);"#,
+                &["mcp__docs", "mcp__docs__v2"],
+            ),
+        ];
+        for (lookup, discovery_waits) in cases {
+            let mut host = Late::with_servers(&["docs", "docs__v2"]);
+            Arc::get_mut(&mut host).unwrap().renamed_tool =
+                Some(("mcp__docs", "v2__update_01234567"));
+            host.run(&format!(
+                r#"
+                const key = "mcp__docs__v2__update";
+                await tools.read({{arrive: "mcp__docs__v2"}});
+                {lookup}
+                if (ALL_TOOLS.some(tool => tool.name === key)) throw Error("changed snapshot");
+                await describeTool("read");
+                if (await tools[key]() !== "arrived") throw Error("wrong discovered owner");
+                "#,
+            ))
+            .await;
+            let expected_waits: Vec<_> = discovery_waits
+                .iter()
+                .copied()
+                .chain(["mcp__docs__v2"])
+                .collect();
+            assert_eq!(*host.waits.lock().unwrap(), expected_waits);
+            assert_eq!(
+                *host.calls.lock().unwrap(),
+                [("mcp__docs__v2".into(), "update".into(), json!({}))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_startup_listing_binds_an_arrived_tool_with_a_pending_competitor() {
+        let mut host = Late::with_servers(&["docs", "docs__v2"]);
+        Arc::get_mut(&mut host).unwrap().renamed_tool = Some(("mcp__docs", "v2__update_01234567"));
+        host.run(r#"await tools.read({arrive: "mcp__docs__v2"});"#)
+            .await;
+        host.run(
+            r#"
+            const key = "mcp__docs__v2__update";
+            if (!ALL_TOOLS.some(tool => tool.name === key)) throw Error("missing startup listing");
+            await describeTool("read");
+            if (await tools[key]() !== "arrived") throw Error("wrong listed owner");
+            "#,
+        )
+        .await;
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__docs__v2"]);
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__docs__v2".into(), "update".into(), json!({}))]
+        );
     }
 
     #[tokio::test]

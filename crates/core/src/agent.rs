@@ -18,7 +18,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::extension::{RegisteredTool, hook};
+use crate::extension::{
+    JsonSizeLimit, NESTED_ARGUMENT_SIZE_ERROR, PendingToolResolution, RegisteredTool, hook,
+    nested_tool_arguments_exceed_limit,
+};
 use crate::journal::{conversation_entries, ensure_settled};
 use crate::{
     AgentInput, CancellationToken, Compaction, Decision, EnrichedModelEvent, Error, Event,
@@ -9253,7 +9256,7 @@ impl ProgressReporter {
         };
         // Count the entire event, including escaped arguments and identifiers,
         // without allocating a second copy of its serialized representation.
-        serde_json::to_writer(ProgressSizeLimit(1024 * 1024 - counter_bytes), &event)
+        serde_json::to_writer(JsonSizeLimit(1024 * 1024 - counter_bytes), &event)
             .map_err(|_| "tool progress event exceeds size limit".to_owned())?;
         Ok(TurnProgress::Event(self.operation_id, Box::new(event)))
     }
@@ -9286,21 +9289,6 @@ impl ProgressReporter {
                 Err(mpsc::error::TrySendError::Closed(_)) => return Err("tool has finished".into()),
             },
         }
-        Ok(())
-    }
-}
-
-struct ProgressSizeLimit(usize);
-impl std::io::Write for ProgressSizeLimit {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or(std::io::ErrorKind::WriteZero)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -9338,8 +9326,8 @@ impl NestedHost {
     fn admit(&self, arguments: Option<&serde_json::Value>) -> Option<&'static str> {
         if self.depth >= 8 || self.call_count.fetch_add(1, Ordering::Relaxed) >= 4096 {
             Some("nested tool execution limit reached")
-        } else if arguments.is_none_or(|arguments| arguments.to_string().len() > 1024 * 1024) {
-            Some("nested tool arguments exceed size limit")
+        } else if arguments.is_none_or(nested_tool_arguments_exceed_limit) {
+            Some(NESTED_ARGUMENT_SIZE_ERROR)
         } else {
             None
         }
@@ -9412,6 +9400,85 @@ impl NestedHost {
             result = response => result.map_err(|_| "tool session write response lost".to_owned())?,
             _ = self.cancellation.cancelled() => Err("tool session write cancelled".into()),
         }
+    }
+
+    async fn call_pending<'a, F>(
+        &self,
+        arguments: serde_json::Value,
+        cancellation: CancellationToken,
+        resolve: F,
+    ) -> Outcome
+    where
+        F: Future<Output = crate::ExtensionResult<(&'a PendingToolNamespace, &'a str)>> + Send,
+    {
+        if let Some(error) = self.admit(Some(&arguments)) {
+            return Outcome::Skipped(error.into());
+        }
+        let (namespace, member) = match resolve.await {
+            Ok(target) => target,
+            Err(error) => return Outcome::Skipped(error),
+        };
+        if member.is_empty() {
+            return Outcome::Skipped("invalid pending tool member".into());
+        }
+        let resolved = async {
+            let scope = self.pending_scope(namespace)?;
+            let resolved = scope
+                .wait(namespace, &self.cancellation, &cancellation)
+                .await?;
+            let prefix = format!("{}__", namespace.name);
+            let tools = scope.tools(&resolved);
+            let exact = tools.iter().find(|tool| {
+                let name = tool.spec.name.as_str();
+                name.strip_prefix(&prefix).unwrap_or(name) == member
+            });
+            let tool = if let Some(exact) = exact {
+                exact
+            } else {
+                let mut aliases = tools.iter().filter(|tool| {
+                    tool.spec
+                        .name
+                        .strip_prefix(&prefix)
+                        .is_some_and(|candidate| {
+                            comparable_tool_member(candidate).eq(comparable_tool_member(member))
+                        })
+                });
+                let tool = aliases.next();
+                if aliases.next().is_some() {
+                    return Err(format!("ambiguous tool {}__{member}", namespace.name));
+                }
+                tool.ok_or_else(|| {
+                    format!("{} has no callable tool named {member}", namespace.name)
+                })?
+            };
+            let name = tool.spec.name.clone();
+            Ok::<_, String>((name, resolved.registry))
+        }
+        .await;
+        let (name, registry) = match resolved {
+            Ok(value) => value,
+            Err(error) => return Outcome::Skipped(error),
+        };
+        if self.cancellation.is_cancelled() || cancellation.is_cancelled() {
+            return Outcome::Skipped("cancelled before nested dispatch".into());
+        }
+        let scoped = Self {
+            cancellation: cancellation.child_token(),
+            ..self.clone()
+        };
+        let _cancel_on_drop = scoped.cancellation.clone().drop_guard();
+        let (request, reply) = scoped.request(name, arguments, Some(Arc::new(registry)));
+        let dispatch = scoped.dispatch_requests(vec![request], vec![reply]);
+        tokio::pin!(dispatch);
+        let mut outcomes = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => {
+                scoped.cancellation.cancel();
+                dispatch.await
+            }
+            outcomes = &mut dispatch => outcomes,
+        };
+        outcomes.remove(0)
     }
 }
 
@@ -9530,70 +9597,20 @@ impl ToolHost for NestedHost {
         arguments: serde_json::Value,
         cancellation: CancellationToken,
     ) -> Outcome {
-        if let Some(error) = self.admit(Some(&arguments)) {
-            return Outcome::Skipped(error.into());
-        }
-        if member.is_empty() {
-            return Outcome::Skipped("invalid pending tool member".into());
-        }
-        let resolved = async {
-            let scope = self.pending_scope(namespace)?;
-            let resolved = scope
-                .wait(namespace, &self.cancellation, &cancellation)
-                .await?;
-            let prefix = format!("{}__", namespace.name);
-            let tools = scope.tools(&resolved);
-            let exact = tools.iter().find(|tool| {
-                let name = tool.spec.name.as_str();
-                name.strip_prefix(&prefix).unwrap_or(name) == member
-            });
-            let tool = if let Some(exact) = exact {
-                exact
-            } else {
-                let mut aliases = tools.iter().filter(|tool| {
-                    tool.spec
-                        .name
-                        .strip_prefix(&prefix)
-                        .is_some_and(|candidate| {
-                            comparable_tool_member(candidate).eq(comparable_tool_member(member))
-                        })
-                });
-                let tool = aliases.next();
-                if aliases.next().is_some() {
-                    return Err(format!("ambiguous tool {}__{member}", namespace.name));
-                }
-                tool.ok_or_else(|| {
-                    format!("{} has no callable tool named {member}", namespace.name)
-                })?
-            };
-            let name = tool.spec.name.clone();
-            Ok::<_, String>((name, resolved.registry))
-        }
-        .await;
-        let (name, registry) = match resolved {
-            Ok(value) => value,
-            Err(error) => return Outcome::Skipped(error),
-        };
-        if self.cancellation.is_cancelled() || cancellation.is_cancelled() {
-            return Outcome::Skipped("cancelled before nested dispatch".into());
-        }
-        let scoped = Self {
-            cancellation: cancellation.child_token(),
-            ..self.clone()
-        };
-        let _cancel_on_drop = scoped.cancellation.clone().drop_guard();
-        let (request, reply) = scoped.request(name, arguments, Some(Arc::new(registry)));
-        let dispatch = scoped.dispatch_requests(vec![request], vec![reply]);
-        tokio::pin!(dispatch);
-        let mut outcomes = tokio::select! {
-            biased;
-            _ = self.cancellation.cancelled() => {
-                scoped.cancellation.cancel();
-                dispatch.await
-            }
-            outcomes = &mut dispatch => outcomes,
-        };
-        outcomes.remove(0)
+        self.call_pending(
+            arguments,
+            cancellation,
+            std::future::ready(Ok((namespace, member))),
+        )
+        .await
+    }
+    async fn call_pending_tool_with_resolution<'a>(
+        &self,
+        arguments: serde_json::Value,
+        cancellation: CancellationToken,
+        resolve: PendingToolResolution<'a>,
+    ) -> Outcome {
+        self.call_pending(arguments, cancellation, resolve).await
     }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
@@ -16023,11 +16040,10 @@ mod nested_host_tests {
             call_count: Arc::new(AtomicUsize::new(4093)),
         };
 
-        let pending = host.call_pending_tool(
-            &namespace,
-            "work",
+        let pending = host.call_pending_tool_with_resolution(
             serde_json::json!({}),
             invocation.clone(),
+            Box::pin(std::future::ready(Ok((&namespace, "work")))),
         );
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
@@ -16081,12 +16097,23 @@ mod nested_host_tests {
                 .call_pending_tool(
                     &namespace,
                     "work",
-                    serde_json::json!("x".repeat(1024 * 1024)),
+                    serde_json::json!("x".repeat(crate::MAX_NESTED_ARGUMENT_BYTES)),
                     parent
                 )
                 .await,
             Outcome::Skipped("nested tool arguments exceed size limit".into())
         );
+        assert_eq!(
+            fresh
+                .call_pending_tool_with_resolution(
+                    serde_json::json!("x".repeat(crate::MAX_NESTED_ARGUMENT_BYTES)),
+                    fresh.cancellation.clone(),
+                    Box::pin(async { panic!("oversized arguments reached namespace resolution") }),
+                )
+                .await,
+            Outcome::Skipped("nested tool arguments exceed size limit".into())
+        );
+        assert_eq!(fresh.call_count.load(Ordering::SeqCst), 2);
         assert_eq!(refresher.waits.load(Ordering::SeqCst), 2);
         assert!(incoming.try_recv().is_err());
     }

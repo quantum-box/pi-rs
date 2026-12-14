@@ -368,6 +368,7 @@
     const discover = async (operation, args) => {
         const reply = JSON.parse(await __discover(operation, JSON.stringify(args)));
         if (!reply.ok) throw new Error(reply.error);
+        // Exact routes are learned from names shown in this discovery reply.
         for (const [name, owner] of Object.entries(reply.publishedOwners)) {
             publishedOwners.set(name, owner);
         }

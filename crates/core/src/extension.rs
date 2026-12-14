@@ -715,6 +715,33 @@ pub struct ScriptToolCatalog {
     pub pre_registration_names: BTreeMap<String, String>,
 }
 
+#[doc(hidden)]
+pub const MAX_NESTED_ARGUMENT_BYTES: usize = 1024 * 1024;
+pub(crate) const NESTED_ARGUMENT_SIZE_ERROR: &str = "nested tool arguments exceed size limit";
+
+pub(crate) fn nested_tool_arguments_exceed_limit(arguments: &Value) -> bool {
+    serde_json::to_writer(JsonSizeLimit(MAX_NESTED_ARGUMENT_BYTES), arguments).is_err()
+}
+
+pub(crate) struct JsonSizeLimit(pub(crate) usize);
+impl std::io::Write for JsonSizeLimit {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub type PendingToolResolution<'a> =
+    futures_util::future::BoxFuture<'a, ExtensionResult<(&'a PendingToolNamespace, &'a str)>>;
+
 /// Mediates nested tool calls through the same journal and policies as model calls.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -781,6 +808,26 @@ pub trait ToolHost: Send + Sync {
         _cancellation: CancellationToken,
     ) -> Outcome {
         Outcome::Skipped("pending tool namespaces are unavailable".into())
+    }
+    /// Check argument size before polling namespace resolution. Hosts with a
+    /// shared attempt budget must admit the call once before polling.
+    #[doc(hidden)]
+    async fn call_pending_tool_with_resolution<'a>(
+        &self,
+        arguments: Value,
+        cancellation: CancellationToken,
+        resolve: PendingToolResolution<'a>,
+    ) -> Outcome {
+        if nested_tool_arguments_exceed_limit(&arguments) {
+            return Outcome::Skipped(NESTED_ARGUMENT_SIZE_ERROR.into());
+        }
+        match resolve.await {
+            Ok((namespace, member)) => {
+                self.call_pending_tool(namespace, member, arguments, cancellation)
+                    .await
+            }
+            Err(error) => Outcome::Skipped(error),
+        }
     }
     fn supports_progress(&self) -> bool {
         false
