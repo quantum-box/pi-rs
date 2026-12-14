@@ -94,8 +94,19 @@ impl NestedProgress {
     // Keep complete rows while leaving room for the Durable progress envelope.
     const CALLS_BUDGET_BYTES: usize = 30 * 1024;
 
+    fn has_subject_metadata(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|call| call.subject.is_some() || call.dropped_subject.is_some())
+    }
+
     fn snapshot(&self, settle: bool) -> Value {
-        json!({"content": [], "details": self.details(settle, Self::CALLS_BUDGET_BYTES)})
+        let budget = if self.has_subject_metadata() {
+            Self::CALLS_BUDGET_BYTES
+        } else {
+            usize::MAX
+        };
+        json!({"content": [], "details": self.details(settle, budget)})
     }
 
     fn details(&self, settle: bool, mut remaining: usize) -> Value {
@@ -793,11 +804,7 @@ impl Tool for ScriptTool {
             let mut details = None;
             if let Some(progress) = progress {
                 let progress = progress.lock().await;
-                if progress
-                    .calls
-                    .iter()
-                    .any(|call| call.subject.is_some() || call.dropped_subject.is_some())
-                {
+                if progress.has_subject_metadata() {
                     // An after hook can receive both the structured output and its text
                     // projection. Leave room for both in the committed result envelope.
                     let encoded = output.to_string();

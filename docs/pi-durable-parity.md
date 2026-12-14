@@ -513,8 +513,8 @@ A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
 JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/commit/0c67f9118fade7db71508ac7b15ff258e734a5f2).
 An oversized subject or callback error produces a `subject_dropped` warning
-in the call details. Call rows are omitted whole when the progress byte
-budget is exhausted and count toward `omittedCalls`. Existing task records
+in the call details. When subject metadata is present, call rows that exceed
+the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
 have no subject by default. Reporting through the separate extension report
 stream and subjects on terminal abort or interruption are follow-ups.
 
