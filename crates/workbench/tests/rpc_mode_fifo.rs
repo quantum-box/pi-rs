@@ -4009,6 +4009,18 @@ fn shutdown_rejects_an_image_prompt_during_message_end() {
 
 #[cfg(unix)]
 #[test]
+fn abort_during_agent_start_retains_an_accepted_image_prompt() {
+    shutdown_during_run_hook("agent_start", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_during_agent_start_retains_an_accepted_image_prompt() {
+    shutdown_during_run_hook("agent_start_shutdown", true);
+}
+
+#[cfg(unix)]
+#[test]
 fn abort_during_migration_retains_an_accepted_image_prompt() {
     shutdown_during_run_hook("migrate", true);
     shutdown_during_run_hook("migrate_error", true);
@@ -4030,6 +4042,7 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
+    let admitted_start = with_image && hook.starts_with("agent_start");
     std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
         &script,
@@ -4051,9 +4064,9 @@ result = None
 if request["type"] == "describe":
     result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
               "before_agent_start_hook":gate == "before_agent_start",
-              "lifecycle_hook":gate == "agent_start" or gate.startswith("migrate"),
+              "lifecycle_hook":gate.startswith(("agent_start", "migrate")),
               "agent_before_settle_hook":gate == "migrate_error_continue",
-              "message_lifecycle_hook":gate == "message_end" or gate.startswith("migrate"),
+              "message_lifecycle_hook":gate == "message_end" or gate.startswith(("agent_start", "migrate")),
               "input_hook":True}
 elif request["type"] == "input":
     if request["event"]["text"] == "hold shutdown grace":
@@ -4127,7 +4140,67 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert_eq!(event["type"], "agent_start", "{event}");
     }
 
-    if hook == "migrate_error_continue" {
+    if admitted_start {
+        let abort_run = hook == "agent_start";
+        let mut order = Vec::new();
+        loop {
+            let event = rpc.next();
+            let stage = match event["type"].as_str() {
+                Some("request") => panic!("model called during interrupted startup: {event}"),
+                Some("extension_error") if event["event"] == "agent_start" => {
+                    panic!("startup hook failed before interruption: {event}");
+                }
+                Some("response") if event["id"] == "prompt" => {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(event["data"]["disposition"], "started", "{event}");
+                    "started"
+                }
+                Some("agent_start") => {
+                    assert_eq!(order, ["started"]);
+                    // Keep the hook blocked so interruption must drop it.
+                    if abort_run {
+                        rpc.send(json!({"type":"abort","id":"abort"}));
+                    }
+                    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                    "agent_start"
+                }
+                Some(kind @ ("message_start" | "message_end")) => {
+                    let message = &event["message"];
+                    assert_eq!(message["role"], "user", "{event}");
+                    assert_eq!(
+                        message["content"][0]["text"], "redacted image prompt",
+                        "{event}"
+                    );
+                    assert_eq!(message["content"][1]["type"], "image", "{event}");
+                    assert_eq!(message["content"][1]["mimeType"], "image/png", "{event}");
+                    kind
+                }
+                Some("agent_settled") => {
+                    assert_eq!(event["aborted"], true, "{event}");
+                    "agent_settled"
+                }
+                Some("response") if event["id"] == "abort" => {
+                    assert_abort_response(&event, json!("abort"));
+                    "abort"
+                }
+                Some("response") if event["id"] == "shutdown" => {
+                    assert_eq!(event["success"], true, "{event}");
+                    break;
+                }
+                _ => continue,
+            };
+            order.push(stage.to_owned());
+        }
+        let mut expected = vec![
+            "started",
+            "agent_start",
+            "message_start",
+            "message_end",
+            "agent_settled",
+        ];
+        expected.extend(abort_run.then_some("abort"));
+        assert_eq!(order, expected);
+    } else if hook == "migrate_error_continue" {
         std::fs::write(root.join("release"), "").unwrap();
         loop {
             let event = rpc.next();
@@ -4238,12 +4311,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let messages = request["messages"].to_string();
     assert!(messages.contains("next prompt"), "{request}");
     assert!(!messages.contains("gated prompt"), "{request}");
+    let retained_image = migrating || admitted_start;
     assert_eq!(
         messages.matches("redacted image prompt").count(),
-        usize::from(migrating),
+        usize::from(retained_image),
         "{request}"
     );
-    assert_eq!(messages.contains("image_url"), migrating, "{request}");
+    assert_eq!(messages.contains("image_url"), retained_image, "{request}");
     while resumed.next()["type"] != "agent_settled" {}
     resumed.send(json!({"type":"shutdown","id":"shutdown"}));
     assert_eq!(resumed.response("shutdown")["success"], true);

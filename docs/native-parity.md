@@ -919,8 +919,10 @@ If cancellation precedes the start of a resumed run, RPC delivers the
 messages already committed to the session before `agent_settled`.
 Steering accepted during the final input drain continues the current run
 while another model request has both a request slot and an output allowance.
-If either budget is exhausted, steering stays queued for the next run.
-Follow-up input also stays queued for the next run.
+The usual post-response queue check also delivers follow-ups while both
+budgets permit another request. If either budget is exhausted, steering and
+follow-up input stay queued for the next run. Follow-ups accepted during the
+final input drain also stay queued for the next run.
 Cancelling a resume after its first message commits still lets the next
 queued input resume. An explicit abort during prompt preparation can resume
 newly accepted steering without retrying the interrupted prompt. Shutdown
@@ -950,16 +952,19 @@ An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
 commands up to five seconds to reply. It interrupts an outstanding MCP catalog
 refresh during prompt preparation so queued inputs can reach the journal owner
 during that grace period. A pending input hook can still acknowledge a handled
-prompt. Shutdown cancels preparation before RPC acknowledges a prompt as
-started or emits `agent_start`. RPC delivers the initial text or image message
-after that start, and a delivered message remains in the session if the run is
-later cancelled. For image prompts, message hooks finalize the text before the
-initial run checkpoint. Pi edits the message during the run. Native needs the
-edited text earlier to avoid persisting the original in the recovery journal.
-Preflight and recovery use this edited prompt with its original attachments.
-Resuming the checkpoint skips the completed edit. Cancellation during extension
-state migration also retains a started image prompt. A trigger queued by a finishing run stays pending during
-the shutdown grace period. On shutdown or stdin EOF the worker cancels
+prompt. Shutdown during preparation cancels the prompt before RPC acknowledges
+it as started or emits `agent_start`. For image prompts, message hooks finalize the
+text before the initial run checkpoint. Pi edits the message during the run.
+Native needs the edited text earlier to avoid persisting the original in the
+recovery journal. Preflight and recovery use this edited prompt with its original
+attachments. A run interrupted before its first model request can resume from
+this checkpoint even without a saved preflight plan or compaction record.
+Resuming the checkpoint skips the completed edit. RPC acknowledges
+a prepared image prompt before the `agent_start` hook and emits the initial
+message after the `agent_start` notification. The edited image prompt stays in
+the session if the hook or extension state migration is interrupted. A trigger
+queued by a finishing run stays pending during the shutdown grace period. On
+shutdown or stdin EOF the worker cancels
 unfinished command callbacks and drains replies for commands already handed to
 the journal owner. Both exit paths forward committed usage entries from
 shutdown hooks, including when stdin closes with no input replies outstanding
@@ -7212,10 +7217,11 @@ cancellation, an explicit adapter budget failure, or a summary that exceeds
 its allowance stops the run. If the cancelled summary was dispatched, usage
 settlement runs before preflight returns cancellation. Journal failures, including
 writes requested by the failed-compaction hook, and usage settlement failures
-also stop it. Cancelling preflight or the native agent-start hook stops the run
-before RPC emits `agent_start`. RPC reports a started prompt after compaction
-and the startup hooks complete,
-following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
+also stop it. Cancelling preflight stops the run before RPC emits
+`agent_start`. RPC acknowledges image prompts after compaction and
+`before_agent_start`, ahead of the native `agent_start` hook, following
+[Pi's pinned run startup](https://github.com/earendil-works/pi/blob/ffb491c4f7041999b8d01fed3483b2e57d4e5835/packages/coding-agent/src/core/agent-session.ts#L2017-L2033).
+Native text prompts still wait for the `agent_start` hook before acknowledgement.
 If a run is interrupted during pre-start compaction, recovery settles the latest
 dispatched summary attempt using its recorded usage and metadata. It compares
 measured output with that attempt's recorded allowance and fails the run on a

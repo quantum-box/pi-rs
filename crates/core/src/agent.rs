@@ -1328,7 +1328,8 @@ impl<'agent> Agent<'agent> {
     }
 
     /// Prepare a text or multimodal prompt, then ask the host to accept the start
-    /// before delivering the message to the conversation.
+    /// before delivering the message to the conversation. Image prompts whose
+    /// edits are checkpointed are accepted before the agent-start lifecycle hook.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_correlated_with_prompt_start<T: Into<AgentInput> + Send>(
         &self,
@@ -1812,7 +1813,16 @@ impl<'agent> Agent<'agent> {
         if prior_result.is_ok() && cancel.is_cancelled() {
             prior_result = Err(Error::Cancelled);
         }
+        let admit_image_before_hook = recovered.is_none()
+            && input_finalized
+            && effective_input
+                .as_ref()
+                .is_some_and(|(_, images)| !images.is_empty());
+        if admit_image_before_hook {
+            prior_result = prior_result.and_then(|()| on_started(run_id));
+        }
         let preflight_failed = prior_result.is_err();
+        let image_admitted = admit_image_before_hook && !preflight_failed;
         let mut check_turn_continuation =
             matches!(recovered, Some(RecoveredBoundary::TurnContinue));
         let mut force_request = matches!(recovered, Some(RecoveredBoundary::Continue { .. }));
@@ -1872,7 +1882,7 @@ impl<'agent> Agent<'agent> {
                 start
             };
 
-            let start = if in_process_continuation {
+            let start = if in_process_continuation || image_admitted {
                 start
             } else {
                 start.and_then(|()| on_started(run_id))
@@ -1916,7 +1926,22 @@ impl<'agent> Agent<'agent> {
                     ui_events.finish(&mut retry_observer).await;
                     result
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    // Admission succeeded before the hook. Deliver the saved edit
+                    // even if the hook was interrupted before drive could run.
+                    if image_admitted && let Some((content, images)) = effective_input.take() {
+                        commit(
+                            session,
+                            Event::UserWithImages {
+                                content,
+                                images,
+                                input_id: Some(run_id),
+                            },
+                            observer,
+                        )?;
+                    }
+                    Err(error)
+                }
             };
             if retry_attempt > 0 {
                 observer(Notification::Retry(crate::RetryEvent::End {
@@ -3177,13 +3202,13 @@ impl<'agent> Agent<'agent> {
                     allowance,
                 )
             } else {
-                active
-                    .deliver_inputs(session, false, cancel, observer)
-                    .await?;
                 let max_output_tokens = active.limits.output_tokens_per_request.min(budget);
                 if max_output_tokens == 0 {
                     return Err(Error::Budget);
                 }
+                active
+                    .deliver_inputs(session, false, cancel, observer)
+                    .await?;
                 observer(Notification::ModelContext {
                     system_prompt: active.system_prompt,
                     registry: active.registry,
@@ -3886,6 +3911,13 @@ impl<'agent> Agent<'agent> {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
+                let next_output_limit = session
+                    .live_model
+                    .as_ref()
+                    .and_then(crate::LiveModelControl::selection)
+                    .map_or(limits.output_tokens_per_request, |next| {
+                        next.selection.limits.output_tokens_per_request
+                    });
                 let current_agent = Agent {
                     registry: &runtime_registry,
                     system_prompt: &runtime_prompt,
@@ -3893,19 +3925,26 @@ impl<'agent> Agent<'agent> {
                     model_name,
                     limits,
                 };
-                if current_agent
+                // A delivery record consumes the input. Only deliver it when
+                // this run has budget for the request that will use it.
+                if next_request_index >= self.limits.model_requests
+                    || budget.min(next_output_limit) == 0
+                {
+                    if crate::extension_boundary::has_activity_queue(session) {
+                        return Err(Error::Budget);
+                    }
+                } else if current_agent
                     .deliver_inputs(session, false, cancel, observer)
                     .await?
+                    || current_agent
+                        .deliver_inputs(session, true, cancel, observer)
+                        .await?
                 {
                     continue;
                 }
-                if !current_agent
-                    .deliver_inputs(session, true, cancel, observer)
-                    .await?
-                    && !crate::extension_boundary::turn_continuation_is_runnable(
-                        session, requested, observer,
-                    )
-                {
+                if !crate::extension_boundary::turn_continuation_is_runnable(
+                    session, requested, observer,
+                ) {
                     current_agent
                         .compact_silent_overflow(
                             session, run_id, &states, cancel, observer, followups,
@@ -15485,6 +15524,9 @@ mod tree_tests {
     #[derive(Default)]
     struct LateCommandModel {
         requests: std::sync::Mutex<Vec<ModelRequest>>,
+        hold_first_response: bool,
+        first_response_started: tokio::sync::Notify,
+        release_first_response: tokio::sync::Notify,
         hold_capacity: std::sync::atomic::AtomicBool,
         capacity_started: tokio::sync::Notify,
         release_capacity: tokio::sync::Notify,
@@ -15493,7 +15535,15 @@ mod tree_tests {
     #[async_trait::async_trait]
     impl Model for LateCommandModel {
         async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
-            self.requests.lock().unwrap().push(request);
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len() == 1
+            };
+            if first && self.hold_first_response {
+                self.first_response_started.notify_one();
+                self.release_first_response.notified().await;
+            }
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(ModelEvent::Text("answer".into())),
                 Ok(ModelEvent::Complete {
@@ -15570,6 +15620,205 @@ mod tree_tests {
                 data: serde_json::json!({}),
             })]
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_post_response_queue_poll_preserves_accepted_input_when_budget_is_spent() {
+        use crate::CustomMessageDelivery;
+
+        for (kind, delivery) in [
+            (InputKind::Steer, CustomMessageDelivery::Steer),
+            (InputKind::FollowUp, CustomMessageDelivery::FollowUp),
+        ] {
+            for (model_requests, output_tokens_per_run) in [(1, 4), (2, 2), (2, 4)] {
+                let model = LateCommandModel {
+                    hold_first_response: true,
+                    ..Default::default()
+                };
+                let mut registry = Registry::default();
+                registry
+                    .register(Arc::new(CommandWritesState::default()))
+                    .unwrap();
+                let agent = Agent {
+                    model: &model,
+                    model_name: "fixture",
+                    registry: &registry,
+                    system_prompt: "",
+                    limits: Limits {
+                        model_requests,
+                        output_tokens_per_run,
+                        ..Limits::default()
+                    },
+                };
+                let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+                let run_id = Uuid::new_v4();
+                let cancel = CancellationToken::new();
+                let scope = session.active_extension_command_scope(cancel.clone());
+                let (sender, mut inputs) = mpsc::channel(1);
+                let images = vec![crate::ImageContent {
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+                    mime_type: "image/png".into(),
+                }];
+                let users = [("queued text", vec![]), ("queued image", images.clone())].map(
+                    |(content, images)| QueuedMessage {
+                        input: crate::QueuedInput {
+                            id: Uuid::new_v4(),
+                            kind,
+                            content: content.into(),
+                        },
+                        images,
+                    },
+                );
+                let custom_text = "queued custom";
+                let custom = crate::CustomMessage {
+                    custom_type: "queue-budget-fixture".into(),
+                    content: crate::ContextContent::Text(custom_text.into()),
+                    display: false,
+                    details: None,
+                };
+
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut observer = |_: crate::Notification<'_>| {};
+                    tokio::join!(
+                        agent.run_correlated(
+                            &mut session,
+                            run_id,
+                            Some("initial prompt".into()),
+                            &mut inputs,
+                            &cancel,
+                            &mut observer,
+                        ),
+                        async {
+                            model.first_response_started.notified().await;
+                            for message in &users {
+                                let (reply, acknowledgement) = oneshot::channel();
+                                sender
+                                    .send(AgentInput::Enqueue {
+                                        message: message.clone(),
+                                        reply,
+                                    })
+                                    .await
+                                    .unwrap();
+                                acknowledgement.await.unwrap().unwrap();
+                            }
+                            let acknowledgement = if kind == InputKind::Steer {
+                                let (registered, arguments) =
+                                    registry.resolve_extension_command("/write").unwrap();
+                                let mut command = registry
+                                    .active_extension_command(
+                                        &registered,
+                                        arguments,
+                                        scope.admit(run_id).unwrap(),
+                                        None,
+                                        || true,
+                                    )
+                                    .unwrap()
+                                    .unwrap();
+                                let ActiveCommandPayload::Effects { effects, .. } =
+                                    &mut command.payload
+                                else {
+                                    panic!("expected ordinary command effects");
+                                };
+                                effects.actions.push(
+                                    crate::ExtensionCommandAction::TriggerMessage {
+                                        message: custom.clone(),
+                                    },
+                                );
+                                buffer_extension_command(&sender, command)
+                            } else {
+                                let (reply, acknowledgement) = oneshot::channel();
+                                sender
+                                    .send(AgentInput::EnqueueCustom {
+                                        message: crate::QueuedCustomMessage {
+                                            id: Uuid::new_v4(),
+                                            delivery,
+                                            message: custom.clone(),
+                                        },
+                                        reply,
+                                    })
+                                    .await
+                                    .unwrap();
+                                acknowledgement
+                            };
+                            // All inputs were acknowledged before the normal queue poll.
+                            acknowledgement.await.unwrap().unwrap();
+                            model.release_first_response.notify_one();
+                        }
+                    )
+                })
+                .await
+                .unwrap();
+
+                let delivery_run = if model_requests == 1 || output_tokens_per_run == 2 {
+                    assert!(matches!(result, Err(Error::Budget)));
+                    assert_eq!(model.requests.lock().unwrap().len(), 1);
+                    session = Session::from_records(session.records().to_vec()).unwrap();
+                    assert_eq!(session.queued_inputs(), users);
+                    let queued = session.queued_custom_messages();
+                    assert_eq!(queued.len(), 1);
+                    assert_eq!(queued[0].1.delivery, delivery);
+                    assert_eq!(queued[0].1.message.custom_type, custom.custom_type);
+                    assert_eq!(queued[0].1.message.content, custom.content);
+
+                    let next_run = Uuid::new_v4();
+                    let next_agent = Agent {
+                        limits: Limits::default(),
+                        ..agent
+                    };
+                    assert_eq!(
+                        next_agent
+                            .run_correlated(
+                                &mut session,
+                                next_run,
+                                None,
+                                &mut inputs,
+                                &cancel,
+                                &mut |_| {},
+                            )
+                            .await
+                            .unwrap(),
+                        "answer"
+                    );
+                    next_run
+                } else {
+                    assert_eq!(result.unwrap(), "answer");
+                    run_id
+                };
+                assert!(session.queued_inputs().is_empty());
+                assert!(session.queued_custom_messages().is_empty());
+                let expected = [
+                    Message::User {
+                        content: users[0].input.content.clone(),
+                    },
+                    Message::UserWithImages {
+                        content: users[1].input.content.clone(),
+                        images,
+                    },
+                    Message::User {
+                        content: custom_text.into(),
+                    },
+                ];
+                let requests = model.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(
+                    requests[1]
+                        .messages
+                        .iter()
+                        .filter(|message| expected.contains(message))
+                        .collect::<Vec<_>>(),
+                    expected.iter().collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    session
+                        .records()
+                        .iter()
+                        .rfind(|record| matches!(record.event, Event::ModelRequested { .. }))
+                        .unwrap()
+                        .run_id,
+                    Some(delivery_run)
+                );
+            }
+        }
     }
 
     #[tokio::test]

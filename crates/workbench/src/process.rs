@@ -170,7 +170,7 @@ pub(super) struct RpcModelRun {
 /// boundary without waiting for its stdout reader to deliver an event.
 /// The first word stores the current operation and its phase. The second
 /// allocates unique operation and model run IDs. The third identifies the
-/// model run accepting commands and whether it has passed its start hooks.
+/// model run accepting commands and whether the host has accepted its start.
 /// The fourth publishes the immutable command names written after the mapped prefix.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
@@ -1097,7 +1097,10 @@ impl Worker {
                 event["type"] == "entry_appended" && event["entry"]["type"] == "usage"
             };
             let shutdown_events = retiring.finish().filter(is_usage);
-            for event in pending_events.extract_if(.., |event| is_usage(event)).chain(shutdown_events) {
+            for event in pending_events
+                .extract_if(.., |event| is_usage(event))
+                .chain(shutdown_events)
+            {
                 super::rpc::emit(event)?;
             }
         }
@@ -1456,7 +1459,10 @@ mod tests {
 
         assert_eq!(controller.model_run().generation, generation);
         let commands = controller.extension_commands().unwrap().unwrap();
-        assert_eq!(commands, std::collections::BTreeSet::from(["send".to_owned()]));
+        assert_eq!(
+            commands,
+            std::collections::BTreeSet::from(["send".to_owned()])
+        );
     }
 
     #[test]

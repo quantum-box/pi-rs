@@ -157,7 +157,25 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
         return None;
     }
     let plan_id = recorded_plan(&branch, run_id).map(|(id, _)| id);
-    let preflight_id = plan_id.or_else(|| compaction_start(&branch, run_id))?;
+    let compaction_id = compaction_start(&branch, run_id);
+    let preflight_id = plan_id.or(compaction_id).or_else(|| {
+        let (checkpoint, _, finalized) = initial_image_checkpoint(&branch, run_id)?;
+        (finalized
+            && branch.iter().any(|record| {
+                record.id > checkpoint
+                    && record.run_id == Some(run_id)
+                    && matches!(
+                        record.event,
+                        Event::Run {
+                            initial: Some(_),
+                            ..
+                        }
+                    )
+            }))
+        .then_some(checkpoint)
+    })?;
+    // A compaction without a plan can already have requested a summary.
+    let stop_at_model_request = plan_id.is_some() || compaction_id.is_none();
     // A custom trigger already has its own recovery protocol, including branch
     // handoff. Provider dispatch and tool recovery likewise have their own rules.
     let user_run = branch.iter().any(|record| match &record.event {
@@ -173,7 +191,7 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
         .iter()
         .any(|record| {
             record.run_id == Some(run_id)
-                && (plan_id.is_some() && matches!(record.event, Event::ModelRequested { .. })
+                && (stop_at_model_request && matches!(record.event, Event::ModelRequested { .. })
                     || matches!(
                         record.event,
                         Event::Run {
@@ -185,11 +203,10 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
     (user_run && !advanced).then_some(run_id)
 }
 
-// Version one checkpoints still need the delivery-time message hooks.
-pub(crate) fn initial_images(
-    branch: &[&Record],
+fn initial_image_checkpoint<'a>(
+    branch: &[&'a Record],
     run_id: Uuid,
-) -> Result<(Vec<crate::ImageContent>, bool)> {
+) -> Option<(u64, &'a Value, bool)> {
     for record in branch.iter().filter(|record| record.run_id == Some(run_id)) {
         if let Event::SourceEntry { format, entry } = &record.event
             && matches!(
@@ -197,13 +214,21 @@ pub(crate) fn initial_images(
                 INITIAL_IMAGES_FORMAT | FINALIZED_INITIAL_IMAGES_FORMAT
             )
         {
-            return Ok((
-                serde_json::from_value(entry.clone())?,
-                format == FINALIZED_INITIAL_IMAGES_FORMAT,
-            ));
+            return Some((record.id, entry, format == FINALIZED_INITIAL_IMAGES_FORMAT));
         }
     }
-    Ok((Vec::new(), false))
+    None
+}
+
+// Version one checkpoints still need the delivery-time message hooks.
+pub(crate) fn initial_images(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Result<(Vec<crate::ImageContent>, bool)> {
+    let Some((_, entry, finalized)) = initial_image_checkpoint(branch, run_id) else {
+        return Ok((Vec::new(), false));
+    };
+    Ok((serde_json::from_value(entry.clone())?, finalized))
 }
 
 fn starting_input(
@@ -488,6 +513,135 @@ mod tests {
         }
     }
 
+    fn seed_finalized_image_start(
+        session: &mut Session,
+        run_id: Uuid,
+        content: &str,
+        images: &[crate::ImageContent],
+    ) -> u64 {
+        session.set_run_id(Some(run_id));
+        session
+            .append(Event::SourceEntry {
+                format: FINALIZED_INITIAL_IMAGES_FORMAT.into(),
+                entry: serde_json::to_value(images).unwrap(),
+            })
+            .unwrap();
+        session
+            .append(Event::Run {
+                state: RunState::Running,
+                initial: Some(content.into()),
+            })
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn resumes_finalized_image_start_without_a_plan_or_compaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let run_id = Uuid::new_v4();
+        let content = "edited image prompt";
+        let images = vec![crate::ImageContent {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        }];
+        {
+            // Journal prefix when the worker stops after `started`, during migration.
+            let mut session = Session::open(&path).unwrap();
+            seed_finalized_image_start(&mut session, run_id, content, &images);
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut sdk = SessionBuilder::new(Arc::new(Capture(requests.clone())), "fixture")
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            sdk.journal().unwrap().pending_before_agent_start_run(),
+            Some(run_id)
+        );
+        sdk.resume().await.unwrap();
+
+        let journal = sdk.journal().unwrap();
+        assert_eq!(journal.pending_before_agent_start_run(), None);
+        assert_eq!(
+            journal
+                .records()
+                .iter()
+                .filter(|record| matches!(&record.event,
+                    Event::UserWithImages { input_id: Some(id), .. } if *id == run_id))
+                .count(),
+            1
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].last(),
+            Some(&Message::UserWithImages {
+                content: content.into(),
+                images,
+            })
+        );
+    }
+
+    #[test]
+    fn finalized_image_start_excludes_advanced_finished_and_unrelated_runs() {
+        let run_id = Uuid::new_v4();
+        let mut session = Session::from_records(Vec::new()).unwrap();
+        let running = seed_finalized_image_start(
+            &mut session,
+            run_id,
+            "",
+            &[crate::ImageContent {
+                data: "AA==".into(),
+                mime_type: "image/png".into(),
+            }],
+        );
+        assert_eq!(pending_run(&session), Some(run_id));
+        let prefix = session.records().to_vec();
+
+        session
+            .append(Event::ModelRequested {
+                model: "fixture".into(),
+                messages: 1,
+                tools: 0,
+                max_output_tokens: 32,
+                request_id: Some(Uuid::new_v4()),
+                context_head: None,
+                context_sha256: None,
+                context_transformed: None,
+                context_configuration_sha256: None,
+                tool_decision: None,
+            })
+            .unwrap();
+        assert_eq!(pending_run(&session), None);
+        session.checkout(running).unwrap();
+        assert_eq!(pending_run(&session), None);
+
+        for state in [RunState::Failed, RunState::Cancelled] {
+            let mut session = Session::from_records(prefix.clone()).unwrap();
+            session.set_run_id(Some(run_id));
+            session
+                .append(Event::Run {
+                    state,
+                    initial: None,
+                })
+                .unwrap();
+            assert_eq!(pending_run(&session), None);
+            session.checkout(running).unwrap();
+            assert_eq!(pending_run(&session), None);
+        }
+
+        let mut session = Session::from_records(prefix).unwrap();
+        session.set_run_id(Some(Uuid::new_v4()));
+        session
+            .append(Event::Run {
+                state: RunState::Running,
+                initial: Some("another prompt".into()),
+            })
+            .unwrap();
+        assert_eq!(pending_run(&session), None);
+    }
+
     struct ImagePromptHook {
         replacement: &'static str,
         edits: Mutex<Vec<String>>,
@@ -638,10 +792,12 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(starts, usize::from(matches!(finish, Finish::Complete)));
+            assert_eq!(starts, 1);
             if !matches!(finish, Finish::Complete) {
-                assert!(session.current_messages().is_empty());
                 assert!(model.0.lock().unwrap().is_empty());
+            }
+            if matches!(finish, Finish::Recover) {
+                assert!(session.current_messages().is_empty());
             }
             drop(session);
 
@@ -679,8 +835,23 @@ mod tests {
                 [(edited.to_owned(), images.clone())]
             );
 
+            let expected = Message::UserWithImages {
+                content: edited.into(),
+                images,
+            };
+            assert_eq!(
+                session
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        matches!(&record.event, Event::UserWithImages { input_id, .. }
+                            if *input_id == Some(run_id))
+                    })
+                    .count(),
+                1
+            );
             if matches!(finish, Finish::Abort) {
-                assert!(session.current_messages().is_empty());
+                assert_eq!(session.current_messages(), [expected]);
                 assert!(matches!(
                     session.records().last().unwrap().event,
                     Event::Run {
@@ -689,24 +860,9 @@ mod tests {
                     }
                 ));
             } else {
-                let expected = Message::UserWithImages {
-                    content: edited.into(),
-                    images,
-                };
                 let requests = model.0.lock().unwrap();
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0].last(), Some(&expected));
-                assert_eq!(
-                    session
-                        .records()
-                        .iter()
-                        .filter(|record| {
-                            matches!(&record.event, Event::UserWithImages { input_id, .. }
-                                if *input_id == Some(run_id))
-                        })
-                        .count(),
-                    1
-                );
             }
         }
     }
