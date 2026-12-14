@@ -26,7 +26,7 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 /// Capability set for reading host-side transcripts produced by paired shell tools.
 /// Share this only between tools belonging to the same host/session.
 #[derive(Clone, Default)]
-pub struct ShellOutputStore(Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>>);
+pub struct ShellOutputStore(Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>);
 
 /// Tracks the selected model's image settings for tools kept across switches.
 #[derive(Clone, Default)]
@@ -1065,20 +1065,25 @@ impl RemoteReadTool {
             if cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            // A published transcript takes precedence at its own spelling.
-            // Other paths are checked solely through the backend.
-            let transcript = self
-                .shell_outputs
-                .0
-                .lock()
-                .map_err(|_| Error::Config("shell output store poisoned".into()))?
-                .get(&candidate.path)
-                .cloned();
-            if let Some(published) = transcript {
-                // Always open the path supplied by the paired shell. Lexical
-                // resolution of ".." can differ from host filesystem traversal.
-                candidate.path = published;
-                return Ok((candidate, true));
+            // Compare the selected spelling before backend path resolution can
+            // collapse a parent segment onto a published host path.
+            let input = crate::coding_paths::remote_input(
+                &candidate.spelling,
+                self.remote_home.as_deref(),
+            )?;
+            if !input.components().any(|part| part == Component::ParentDir) {
+                let named_path = self.tool.root.join(input);
+                let transcript = self
+                    .shell_outputs
+                    .0
+                    .lock()
+                    .map_err(|_| Error::Config("shell output store poisoned".into()))?
+                    .get(&named_path)
+                    .cloned();
+                if let Some(published) = transcript {
+                    candidate.path = published;
+                    return Ok((candidate, true));
+                }
             }
             let access = self.operations.access(&candidate.path).await;
             if cancellation.is_cancelled() {
@@ -1629,7 +1634,7 @@ impl RemoteMutationRegistration {
             } else {
                 MutationMode::Exclusive
             };
-            keys.extend(MutationKey::remote_spellings(self.backend, &path).map(|key| (key, mode)));
+            keys.push((MutationKey::remote_spelling(self.backend, &path), mode));
             keys.push((
                 MutationKey::Remote(self.backend, path),
                 MutationMode::Exclusive,
@@ -1741,8 +1746,9 @@ pub enum ConditionalEdit {
 #[async_trait::async_trait]
 pub trait EditOperations: Send + Sync {
     /// Return the same stable identity for all aliases of one backend resource.
-    /// This read-only lookup may be dropped on cancellation. On NotFound
-    /// the supplied path is reserved and access is checked once it is our turn.
+    /// This read-only lookup may be dropped on cancellation. A missing path
+    /// or an alternative spelling whose identity lookup fails is reserved by
+    /// path. The backend's access check runs once it is our turn.
     /// Case variants of the same path are reserved together if either lookup
     /// has no identity. Other aliases require a shared identity.
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
@@ -1934,42 +1940,34 @@ async fn lock_remote_edit_path<'a>(
     registration: MutationRegistration,
     cancellation: &pi_rs::CancellationToken,
 ) -> Result<(&'a RemoteFileCandidate, MutationGuard)> {
-    let mut identity_errors = Vec::new();
     let mut guard = match registration {
         MutationRegistration::Local(guard) => guard,
         MutationRegistration::Remote(registration) => {
             let mut resources = Vec::with_capacity(candidates.len());
-            for candidate in candidates {
+            for (index, candidate) in candidates.iter().enumerate() {
                 let identity = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Err(Error::Cancelled),
                     result = operations.resource_identity(&candidate.path) => result,
                 };
-                // An earlier write can create an entry while we wait. Reserve
-                // the spelling as well as its known alias, and let access()
-                // decide whether it still names nothing after taking our turn.
-                let (identity, error) = match identity {
-                    Ok(identity) => (Some(identity), None),
-                    Err(error) if remote_path_missing(&error) => (None, None),
-                    Err(error) if identity_errors.is_empty() => {
+                // Reserve unresolved spellings too. A preceding write can
+                // create the path, and access decides if a fallback is usable.
+                let identity = match identity {
+                    Ok(identity) => Some(identity),
+                    Err(error) if index == 0 && !remote_path_missing(&error) => {
                         return Err(remote_edit_access_error(&candidate.spelling, error));
                     }
-                    Err(error) => (None, Some(error)),
+                    Err(_) => None,
                 };
                 resources.push((candidate.path.clone(), identity));
-                identity_errors.push(error);
             }
             registration.wait(resources, cancellation).await?
         }
     };
 
-    let mut identity_errors = identity_errors.into_iter();
     let mut missing = None;
     for candidate in candidates {
         check_mutation_cancelled(cancellation)?;
-        if let Some(error) = identity_errors.next().flatten() {
-            return Err(remote_edit_access_error(&candidate.spelling, error));
-        }
         guard
             .lock_candidate(&candidate.path, cancellation)
             .await
@@ -2529,10 +2527,7 @@ impl RemoteShellTool {
                 .0
                 .lock()
                 .map_err(|_| Error::Config("shell output store poisoned".into()))?
-                .insert(
-                    crate::coding_paths::resolve(&self.tool.root, path),
-                    path.clone(),
-                );
+                .insert(path.clone());
         }
         if timed_out {
             return Err(Error::Config(shell_status(
@@ -3865,8 +3860,14 @@ impl CodingTool {
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let requested = string(&args, "path")?;
-        let (display_path, selected_path) = crate::coding_paths::existing(&self.root, requested)
-            .map_err(|error| self.edit_access_error(error, requested))?;
+        let (display_path, selected_path) = crate::coding_paths::lookup(
+            &self.root,
+            requested,
+            Some(cancellation),
+            crate::coding_paths::Probe::File,
+        )
+        .map_err(|error| self.edit_access_error(error, requested))?;
+        check_mutation_cancelled(cancellation)?;
         let path = self
             .canonical_path(&selected_path)
             .map_err(|error| self.edit_access_error(error, &display_path))?;
@@ -4840,18 +4841,20 @@ impl MutationKey {
         Self::Local(key)
     }
 
-    fn remote_spellings(backend: usize, path: &Path) -> [Self; 2] {
-        // Neither Unicode casing direction covers the other: σ and ς have
-        // the same uppercase, while ẞ and ß have the same lowercase.
-        let keys = match path.to_str() {
-            Some(path) => [path.to_lowercase(), path.to_uppercase()]
-                .map(|spelling| PathBuf::from(spelling.nfc().collect::<String>())),
-            None => [
-                PathBuf::from(path.as_os_str().to_ascii_lowercase()),
-                PathBuf::from(path.as_os_str().to_ascii_uppercase()),
-            ],
+    fn remote_spelling(backend: usize, path: &Path) -> Self {
+        // Fold lowercase aliases such as ẞ and ß, then uppercase aliases
+        // such as σ and ς. Both can occur in the same spelling.
+        let key = match path.to_str() {
+            Some(path) => PathBuf::from(
+                path.nfd()
+                    .flat_map(char::to_lowercase)
+                    .flat_map(char::to_uppercase)
+                    .nfc()
+                    .collect::<String>(),
+            ),
+            None => PathBuf::from(path.as_os_str().to_ascii_uppercase()),
         };
-        keys.map(|key| Self::RemoteSpelling(backend, key))
+        Self::RemoteSpelling(backend, key)
     }
 }
 
@@ -8209,6 +8212,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_edit_cancellation_stops_after_the_in_flight_candidate_probe() {
+        use crate::coding_paths::LOOKUP_PROBE_HOOK;
+
+        let dir = tempfile::tempdir().unwrap();
+        let editor = CodingTool {
+            root: dir.path().canonicalize().unwrap(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let writer = CodingTool {
+            kind: Kind::Write,
+            ..editor.clone()
+        };
+        let given = "meeting\u{3000}notes.md";
+        let plain = "meeting notes.md";
+        let first = editor.root.join(given);
+        let fallback = editor.root.join(plain);
+        std::fs::write(&fallback, "before").unwrap();
+        let key = MutationKey::local(&canonical_local_target(&fallback).unwrap());
+
+        let (probe_tx, mut probes) = tokio::sync::mpsc::unbounded_channel();
+        let (resume_probe, paused_probe) = std::sync::mpsc::channel::<()>();
+        let paused_probe = std::sync::Mutex::new(paused_probe);
+        let paused_path = first.clone();
+        *LOOKUP_PROBE_HOOK.lock().unwrap() = Some((
+            editor.root.clone(),
+            Arc::new(move |path| {
+                let _ = probe_tx.send(path.to_owned());
+                if path == paused_path.as_path() {
+                    let _ = paused_probe.lock().unwrap().recv();
+                }
+            }),
+        ));
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let cancellation = pi_rs::CancellationToken::new();
+            let mut edit = std::pin::pin!(editor.invoke_local_mutation(
+                json!({"path":given,"oldText":"before","newText":"after"}),
+                &cancellation,
+            ));
+            tokio::select! {
+                path = probes.recv() => assert_eq!(path, Some(first)),
+                outcome = &mut edit => panic!("edit finished before probing the original name: {outcome:?}"),
+            }
+
+            let write_cancellation = pi_rs::CancellationToken::new();
+            let mut write = std::pin::pin!(writer.invoke_local_mutation(
+                json!({"path":plain,"content":"written"}),
+                &write_cancellation,
+            ));
+            tokio::select! {
+                outcome = &mut write => panic!("write overtook the in-flight edit: {outcome:?}"),
+                () = async {
+                    while !MUTATION_QUEUES
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .is_some_and(|queue| queue.len() == 2)
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+
+            cancellation.cancel();
+            tokio::select! {
+                biased;
+                outcome = &mut edit => panic!("edit finished before its probe settled: {outcome:?}"),
+                outcome = &mut write => panic!("write overtook the cancelled edit: {outcome:?}"),
+                () = std::future::ready(()) => {}
+            }
+            // Let the missing entry result return to the lookup.
+            drop(resume_probe);
+            let (edited, written) = tokio::join!(edit, write);
+            assert!(matches!(edited, Err(Error::Cancelled)), "{edited:?}");
+            assert!(written.is_ok(), "{written:?}");
+        })
+        .await;
+        *LOOKUP_PROBE_HOOK.lock().unwrap() = None;
+
+        result.expect("edit and write should both finish");
+        assert_eq!(
+            probes.try_recv().ok(),
+            None,
+            "edit probed a fallback after cancellation"
+        );
+        assert_eq!(std::fs::read_to_string(fallback).unwrap(), "written");
+    }
+
     struct LocalEditProbeGate {
         first_candidate: PathBuf,
         probe_started: tokio::sync::Notify,
@@ -8368,9 +8462,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let token = pi_rs::CancellationToken::new();
         let register = |name, mode| {
-            MutationTurn::register_with_modes(
-                MutationKey::remote_spellings(0, &root.path().join(name)).map(|key| (key, mode)),
-            )
+            MutationTurn::register_with_modes([(
+                MutationKey::remote_spelling(0, &root.path().join(name)),
+                mode,
+            )])
         };
         let lower = "ς-cafe\u{301}.txt";
         let upper = "Σ-CAFÉ.TXT";

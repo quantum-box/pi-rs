@@ -1670,6 +1670,104 @@ fn malformed_settings_keep_other_scope_package_resources_in_rpc() {
 }
 
 #[test]
+fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separators() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let mut home_with_separator = home.as_os_str().to_owned();
+    home_with_separator.push(std::path::MAIN_SEPARATOR_STR);
+    let prompts = [
+        ("~/prompts/*.md", "prompts", "review"),
+        ("~//other/*.md", "other", "triage"),
+        ("~/dir//x*.md", "dir", "x-ray"),
+    ];
+    for (_, dir, name) in prompts {
+        let dir = home.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.md")), "Prompt fixture").unwrap();
+    }
+    let unmatched = ["no-match-*/../valid.md", "~/no-match-*/../valid.md"];
+    for dir in [root.path(), home.as_path()] {
+        std::fs::write(dir.join("valid.md"), "Parent glob must stay unmatched").unwrap();
+    }
+
+    let cli = || {
+        let mut command = isolated_cli_command(root.path());
+        command
+            .env("HOME", &home_with_separator)
+            .env("USERPROFILE", &home_with_separator)
+            .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+            .args(["--no-extensions", "--no-context-files"]);
+        command
+    };
+    for pattern in unmatched {
+        let output = cli()
+            .args(["--print", "--prompt-template", pattern])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{pattern}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no-match-*/../valid.md") && stderr.contains("matched no files"),
+            "{pattern}: {stderr}"
+        );
+    }
+
+    for configured in [false, true] {
+        let mut command = cli();
+        command.args(["--mode", "rpc"]);
+        if configured {
+            let patterns: Vec<_> = prompts
+                .iter()
+                .map(|(pattern, _, _)| *pattern)
+                .chain(unmatched)
+                .collect();
+            std::fs::write(
+                root.path().join("settings.json"),
+                json!({"prompts": patterns}).to_string(),
+            )
+            .unwrap();
+        } else {
+            command.arg("--no-prompt-templates");
+            for (pattern, _, _) in prompts {
+                command.args(["--prompt-template", pattern]);
+            }
+        }
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"id": "commands", "type": "get_commands"})
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{configured}: {output:?}");
+        let reply = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == "commands")
+            .unwrap();
+        let commands = reply["data"]["commands"].as_array().unwrap();
+        for (pattern, _, name) in prompts {
+            assert!(
+                commands.iter().any(|command| command["name"] == name),
+                "{configured}: {pattern}: {reply}"
+            );
+        }
+        assert!(
+            commands.iter().all(|command| command["name"] != "valid"),
+            "{configured}: {reply}"
+        );
+    }
+}
+
+#[test]
 fn cli_extension_package_resolves_doubled_home_separator() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");

@@ -658,7 +658,7 @@ async fn remote_edit_match_error_names_the_fallback_spelling() {
 }
 
 #[tokio::test]
-async fn remote_edit_stops_on_denial_and_names_the_failed_candidate() {
+async fn remote_edit_stops_on_access_denial_for_an_unresolved_candidate() {
     let root = tempfile::tempdir().unwrap();
     let written = "Capture d'écran.txt";
     let denied = "Capture d'e\u{301}cran.txt";
@@ -666,6 +666,7 @@ async fn remote_edit_stops_on_denial_and_names_the_failed_candidate() {
     let backend = Arc::new(SpellingBackend {
         files: Mutex::new(BTreeMap::from([(sibling.clone(), "before".into())])),
         denied: Some(root.path().join(denied)),
+        identity_denied: Some(root.path().join(denied)),
         ..Default::default()
     });
     let tool = compatible_tool(root.path(), backend.clone()).unwrap();
@@ -688,38 +689,30 @@ async fn remote_edit_stops_on_denial_and_names_the_failed_candidate() {
 }
 
 #[tokio::test]
-async fn remote_edit_names_the_candidate_when_identity_is_denied() {
+async fn remote_edit_rejects_identity_denial_for_the_written_path() {
     let root = tempfile::tempdir().unwrap();
     let written = "meeting\u{3000}notes.md";
-    let fallback = "meeting notes.md";
-    let fallback_path = root.path().join(fallback);
+    let fallback_path = root.path().join("meeting notes.md");
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(fallback_path.clone(), "before".into())])),
+        identity_denied: Some(root.path().join(written)),
+        ..Default::default()
+    });
+    let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+    let result = edit
+        .invoke(
+            json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]}),
+            context(CancellationToken::new()),
+        )
+        .await;
 
-    for (denied, expected_accesses) in [
-        (written, vec![]),
-        (fallback, vec![root.path().join(written)]),
-    ] {
-        let backend = Arc::new(SpellingBackend {
-            files: Mutex::new(BTreeMap::from([(fallback_path.clone(), "before".into())])),
-            identity_denied: Some(root.path().join(denied)),
-            edit_identity_requires_existing_file: true,
-            ..Default::default()
-        });
-        let edit = compatible_tool(root.path(), backend.clone()).unwrap();
-        let result = edit
-            .invoke(
-                json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]}),
-                context(CancellationToken::new()),
-            )
-            .await;
-
-        assert!(matches!(
-            result,
-            Outcome::Failed(text)
-                if text == format!("Could not edit file: {denied}. Error code: EACCES.")
-        ));
-        assert_eq!(*backend.accesses.lock().unwrap(), expected_accesses);
-        assert_eq!(backend.files.lock().unwrap()[&fallback_path], "before");
-    }
+    assert!(matches!(
+        result,
+        Outcome::Failed(text)
+            if text == format!("Could not edit file: {written}. Error code: EACCES.")
+    ));
+    assert!(backend.accesses.lock().unwrap().is_empty());
+    assert_eq!(backend.files.lock().unwrap()[&fallback_path], "before");
 }
 
 #[tokio::test]
@@ -817,6 +810,14 @@ async fn remote_edit_waits_for_a_preceding_write_to_a_lowercase_alias() {
         .await;
 }
 
+#[tokio::test]
+async fn remote_edit_waits_for_a_preceding_write_to_a_mixed_unicode_case_alias() {
+    check_write_then_edit_case_alias("Σß\u{3000}notes.md", "ςẞ\u{3000}notes.md", |name| {
+        name.to_lowercase().replace('ς', "σ").replace('ß', "ss")
+    })
+    .await;
+}
+
 async fn check_write_then_edit_case_alias(
     written: &'static str,
     alias: &'static str,
@@ -891,13 +892,15 @@ async fn check_write_then_edit_case_alias(
 }
 
 #[tokio::test]
-async fn remote_edit_reserves_its_fallback_before_a_later_write() {
+async fn remote_edit_reserves_a_fallback_with_identity_denied_before_a_later_write() {
     let root = tempfile::tempdir().unwrap();
     let written = "meeting\u{3000}notes.md";
     let fallback = "meeting notes.md";
     let path = root.path().join(fallback);
     let backend = Arc::new(SpellingBackend {
         files: Mutex::new(BTreeMap::from([(path.clone(), "before".into())])),
+        identity_denied: Some(path.clone()),
+        edit_identity_requires_existing_file: true,
         lookup_gate: Some((root.path().join(written), LookupGate::default())),
         ..Default::default()
     });
@@ -908,7 +911,7 @@ async fn remote_edit_reserves_its_fallback_before_a_later_write() {
     let (_, gate) = backend.lookup_gate.as_ref().unwrap();
     let ctx = || context(CancellationToken::new());
 
-    let (edited, written) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (edited, write_result) = tokio::time::timeout(Duration::from_secs(2), async {
         let edit_task = tokio::spawn(async move {
             edit.invoke(
                 json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]}),
@@ -941,8 +944,16 @@ async fn remote_edit_reserves_its_fallback_before_a_later_write() {
     .await
     .expect("independent writes must finish while the edit is held");
 
-    assert!(matches!(edited, Outcome::SucceededWithDetails { .. }));
-    assert!(matches!(written, Outcome::Succeeded(_)));
+    assert!(matches!(
+        edited,
+        Outcome::SucceededWithDetails { output, .. }
+            if output == format!("Successfully replaced 1 block(s) in {fallback}.")
+    ));
+    assert!(matches!(write_result, Outcome::Succeeded(_)));
+    assert_eq!(
+        *backend.accesses.lock().unwrap(),
+        vec![root.path().join(written), path.clone()]
+    );
     assert_eq!(backend.files.lock().unwrap()[&path], "replacement");
     assert_eq!(other_backend.files.lock().unwrap()[&path], "isolated");
 }

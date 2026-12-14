@@ -587,7 +587,16 @@ fn expand_glob(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
     let path = normalize_skill_pattern(kind, path);
-    let pattern = path.to_string_lossy().replace('\\', "/");
+    // The walk root collapses repeated separators through Path::components.
+    // Use the same separators for matching while retaining glob components and `..`.
+    let spelling = path.to_string_lossy();
+    let mut pattern = String::with_capacity(spelling.len());
+    for ch in spelling.chars() {
+        let ch = if ch == '\\' { '/' } else { ch };
+        if ch != '/' || !pattern.ends_with('/') || (cfg!(windows) && pattern == "/") {
+            pattern.push(ch);
+        }
+    }
     // The '?' in a Windows verbatim prefix is a literal, not a wildcard.
     #[cfg(windows)]
     let pattern = pattern.replacen("//?/", "//[?]/", 1);

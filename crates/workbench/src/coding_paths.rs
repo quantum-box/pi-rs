@@ -197,6 +197,13 @@ pub(super) fn resolve_remote(root: &Path, input: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(test)]
+type LookupProbeHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+pub(super) static LOOKUP_PROBE_HOOK: std::sync::Mutex<Option<(PathBuf, LookupProbeHook)>> =
+    std::sync::Mutex::new(None);
+
 /// Choose an existing name for a file. The subsequent file operation owns
 /// any access errors, so the common single-name case needs no extra stat.
 pub(super) fn existing(root: &Path, value: &str) -> Result<(String, PathBuf)> {
@@ -235,6 +242,19 @@ pub(super) fn lookup(
                 return Err(Error::Cancelled);
             }
             let result = std::fs::symlink_metadata(path);
+            #[cfg(test)]
+            {
+                // Let tests pause before the lookup handles the lstat result.
+                let hook = LOOKUP_PROBE_HOOK
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(root, _)| path.starts_with(root))
+                    .map(|(_, hook)| hook.clone());
+                if let Some(hook) = hook {
+                    hook(path);
+                }
+            }
             if cancelled() {
                 return Err(Error::Cancelled);
             }

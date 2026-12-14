@@ -1962,10 +1962,10 @@ and preserves permissions, but cannot provide atomic comparison. The default
 built-in local edit retains its existing behavior.
 Local adapters bind operations to the canonical target used for their shared
 filesystem lock, so retargeting the original symlink while waiting cannot redirect
-the mutation. Remote edits reserve all candidate resource identities before
-checking access. The existence check runs after preceding writes settle, even
-when a path had no identity during registration. A later write to any of those
-identities waits for the edit.
+the mutation. Remote edits reserve candidate paths and any available resource
+identities before checking access. If identity lookup fails for an alternative
+spelling, the edit still reserves its path and checks backend access in turn.
+A later write to a reserved path or identity waits for the edit.
 The operations must use the same backend `Arc` allocation and map aliases to
 the same resource identity. Unrelated identities can proceed after the edit
 has registered its candidates. Distinct backend objects have separate queues. Locks remain held until in-flight
@@ -1995,8 +1995,9 @@ When both operations are installed on one `CodingTools`, its read tool can page
 the host-side full-output transcripts produced by its shell tool. Independent
 factories can share a session-scoped `ShellOutputStore` via
 `create_bash_tool_with_shell_outputs` and `create_read_tool_with_shell_outputs`.
-Only paths produced by that store bypass the read backend; do not share a store
-across trust boundaries. The transcript path is not a file on the remote machine.
+A candidate can bypass the read backend when it matches a published host path
+before the backend's lexical path resolution. Keep the store within one trust
+boundary.
 Shell progress checks that the spill name still identifies the open file and
 that its size matches the output received so far. Final results perform the
 same check after syncing the file. These checks describe the name at the time
@@ -5112,6 +5113,8 @@ do not vary. Multiple spellings of the same resolved path are checked once.
 A missing entry permits a fallback. An inaccessible entry, an invalid parent
 or a dangling local symlink stops the search. The tool reports the selected
 name or the original spelling if none exists. `write` uses the supplied name.
+Built-in local `edit` checks cancellation before and after each candidate probe
+and holds its mutation queue until the in-flight probe returns.
 
 Remote edits reserve candidate names before choosing a target. While a
 backend cannot yet supply a resource identity, case variants on that backend

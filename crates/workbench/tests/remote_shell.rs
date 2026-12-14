@@ -247,35 +247,38 @@ impl ReadOperations for TranscriptReadBackend {
     }
 }
 
+fn run_with_shell_temp_dir(test: &str, root_variable: &str, root: &Path, logs: &Path) {
+    // Keep the spill directory override isolated from other tests.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(root_variable, root)
+        .env("TMPDIR", logs)
+        .env("TMP", logs)
+        .env("TEMP", logs)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&child.stderr),
+    );
+}
+
 #[tokio::test]
 async fn remote_read_tries_published_transcripts_in_filename_order() {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
 
     const CHILD_ROOT: &str = "PI_RS_TEST_REMOTE_SHELL_VARIANT_ROOT";
-    // Give the shell spill directory a space without changing other tests' environment.
     let Some(root) = std::env::var_os(CHILD_ROOT) else {
         let root = tempfile::tempdir().unwrap();
         let logs = root.path().join("pi logs");
         std::fs::create_dir(&logs).unwrap();
-        // The published temporary path can include parent segments.
-        let logs = logs.join("..").join("pi logs");
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "remote_read_tries_published_transcripts_in_filename_order",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root.path())
-            .env("TMPDIR", &logs)
-            .env("TMP", &logs)
-            .env("TEMP", &logs)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&child.stderr),
+        run_with_shell_temp_dir(
+            "remote_read_tries_published_transcripts_in_filename_order",
+            CHILD_ROOT,
+            root.path(),
+            &logs,
         );
         return;
     };
@@ -373,6 +376,89 @@ async fn remote_read_tries_published_transcripts_in_filename_order() {
         *missing.calls.lock().unwrap(),
         vec![root.join(written), unpublished]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_read_keeps_symlinked_spill_separate_from_backend_paths() {
+    use std::io::ErrorKind::PermissionDenied;
+
+    const CHILD_ROOT: &str = "PI_RS_TEST_REMOTE_SHELL_SYMLINK_ROOT";
+    let Some(root) = std::env::var_os(CHILD_ROOT) else {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("work/logs")).unwrap();
+        std::fs::create_dir_all(root.join("other/logs")).unwrap();
+        std::fs::create_dir(root.join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/sub"), root.join("work/link")).unwrap();
+        run_with_shell_temp_dir(
+            "remote_read_keeps_symlinked_spill_separate_from_backend_paths",
+            CHILD_ROOT,
+            &root,
+            &root.join("work/link/../logs"),
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let work = root.join("work");
+    let store = ShellOutputStore::default();
+    let bash = create_bash_tool_with_shell_outputs(
+        &work,
+        ShellConfig::default(),
+        Arc::new(Lines),
+        store.clone(),
+    )
+    .unwrap();
+    let context = || ToolContext {
+        operation_id: uuid::Uuid::new_v4(),
+        cancellation: CancellationToken::new(),
+    };
+    let result = bash.invoke(json!({"command":"large"}), context()).await;
+    let Outcome::TextResultWithStructuredContent {
+        details: Some(details),
+        ..
+    } = result
+    else {
+        panic!("unexpected result: {result:?}");
+    };
+    let published = Path::new(details["fullOutputPath"].as_str().unwrap());
+    let filename = published.file_name().unwrap();
+    assert_eq!(published, root.join("other/logs").join(filename));
+
+    let collision = work.join("logs").join(filename);
+    let alias = root.join("other/sub/../logs").join(filename);
+    for access_error in [None, Some(PermissionDenied)] {
+        let backend = Arc::new(TranscriptReadBackend {
+            access_error,
+            ..Default::default()
+        });
+        let read =
+            create_read_tool_with_shell_outputs(&work, backend.clone(), store.clone()).unwrap();
+        let page = read
+            .invoke(json!({"path":published, "offset":2, "limit":1}), context())
+            .await;
+        assert!(matches!(&page, Outcome::Succeeded(text) if text.starts_with("hello\n")));
+        assert!(backend.calls.lock().unwrap().is_empty());
+
+        for path in [&collision, &alias] {
+            let outcome = read.invoke(json!({"path":path}), context()).await;
+            match access_error {
+                None => {
+                    assert!(
+                        matches!(&outcome, Outcome::Succeeded(text) if text == "backend content")
+                    );
+                }
+                Some(kind) => {
+                    let error = std::io::Error::from(kind).to_string();
+                    assert!(matches!(&outcome, Outcome::Failed(text) if text == &error));
+                }
+            }
+        }
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            vec![collision.clone(), published.to_owned()]
+        );
+    }
 }
 
 #[tokio::test]
