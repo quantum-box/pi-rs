@@ -48,7 +48,7 @@ CI のリンクは記載した変更の検証記録。各 PR の最新状況は�
 - [上流の再試行表示](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/coding-agent/src/modes/interactive/components/status-indicator.ts#L51-L81)は試行番号、上限、残り秒数、取消キーを示す。試行番号と上限は [#1050](https://github.com/quantum-box/pi-rs/pull/1050) で追跡する。
 - [上流の待機入力表示](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5061-L5082)に対応する [#1064](https://github.com/quantum-box/pi-rs/pull/1064) は、ステアを先に表示し、実際に編集欄へ戻せるキーを案内する。表示は8件まで、各入力の先頭行は256文字までとし、画像は件数だけ示す。
 - [上流のコンテキスト保持期間](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/durable/docs/spec.md#L2363-L2375)はメモリ内のキャッシュに適用される。永続化済みの履歴には、外部のカーソルやフォークから参照できる期間の上限がない。
-- [接続中の名前空間への呼び出し](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/durable/CHANGELOG.md)は、[#975](https://github.com/quantum-box/pi-rs/pull/975) の登録済みツールへのキー付き呼び出しとは異なる。接続中の名前空間の解決は未対応。
+- [接続中の名前空間への呼び出し](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/durable/CHANGELOG.md)は、[#975](https://github.com/quantum-box/pi-rs/pull/975) の登録済みツールへのキー付き呼び出しとは異なる。Rust のチェックポイント対応ツールは、実行枠を返してレジストリの更新か期限まで待機できる。接続中の名前空間からのツール解決と Code Mode の再開は引き続き未対応。
 
 ## 実装の優先順位
 

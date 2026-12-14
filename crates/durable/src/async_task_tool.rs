@@ -897,6 +897,12 @@ pub fn read_raw_outcome_for_reconciliation(
 pub enum DurableWait {
     All(Vec<AsyncTaskCall>),
     Any(Vec<AsyncTaskCall>),
+    /// Park a replay-safe tool until a registry publication, a scheduler reopen,
+    /// or the persisted absolute Unix millisecond deadline.
+    RegistryChange {
+        observed: uuid::Uuid,
+        until_millis: i64,
+    },
     #[cfg(test)]
     Signal(String),
 }
@@ -978,6 +984,16 @@ pub trait DurableTaskHost: Send + Sync {
         _timeout: std::time::Duration,
     ) -> Result<Option<crate::runtime::Status>, String> {
         Err("foreground subagent waits are unavailable".into())
+    }
+
+    /// Registry publication to record with a `DurableWait::RegistryChange`.
+    fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
+        Err("registry waits are unavailable".into())
+    }
+
+    /// The wake reason when resuming from a registry wait.
+    fn registry_wake(&self) -> Option<crate::task::RegistryWake> {
+        None
     }
 
     /// Child tools registered for this invocation.
@@ -5407,6 +5423,165 @@ mod tests {
             crate::task_scheduler::Step::Succeed(json!(null))
         )));
         registry
+    }
+
+    struct RegistryWaitTool;
+
+    #[async_trait::async_trait]
+    impl Tool for RegistryWaitTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "registry_wait".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool uses the Durable entry point")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for RegistryWaitTool {
+        async fn execute_durable(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            match resume.checkpoint {
+                None => Ok(DurableToolStep::Park {
+                    checkpoint: json!({"stable_deadline": 100}),
+                    wait: DurableWait::RegistryChange {
+                        observed: host.registry_epoch()?,
+                        until_millis: 100,
+                    },
+                }),
+                Some(checkpoint) if checkpoint == json!({"stable_deadline": 100}) => {
+                    let wake = match host.registry_wake() {
+                        Some(crate::task::RegistryWake::Published) => "publication",
+                        Some(crate::task::RegistryWake::Deadline) => "deadline",
+                        None => return Err("missing registry wake reason".into()),
+                    };
+                    Ok(DurableToolStep::Complete(Outcome::Succeeded(wake.into())))
+                }
+                _ => Err("invalid registry wait checkpoint".into()),
+            }
+        }
+    }
+
+    #[test]
+    fn registry_wait_resumes_on_publication_reopen_or_deadline() {
+        use crate::task::{TaskState, WaitFor};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Trigger {
+            Publication,
+            Reopen,
+            Deadline,
+            ReopenAfterWake,
+        }
+
+        for wake in [
+            Trigger::Publication,
+            Trigger::Reopen,
+            Trigger::Deadline,
+            Trigger::ReopenAfterWake,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tasks.sqlite");
+            let mut host = StandaloneNoHooksHost::open(
+                &path,
+                Registry::default(),
+                UnhookedAuthorization::standalone_only(),
+            )
+            .unwrap();
+            let tool = host
+                .register_replay_safe_durable_tool(
+                    Arc::new(RegistryWaitTool),
+                    "registry-wait-v1",
+                    1,
+                    vec![],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let id = host.start_replay_safe_root(&tool, json!({}), 3).unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+
+            assert!(scheduler.tick(0).unwrap());
+            let parked = scheduler.get(id).unwrap().unwrap();
+            assert!(matches!(
+                parked.state(),
+                TaskState::Waiting(WaitFor::RegistryChange {
+                    until_millis: 100,
+                    observed,
+                }) if !observed.is_nil()
+            ));
+            let before = scheduler.wake_snapshot(99).unwrap();
+            assert!(!before.active, "{wake:?}");
+            assert_eq!(before.at, Some(100));
+            assert!(!scheduler.tick(99).unwrap());
+
+            let now = match wake {
+                Trigger::Publication => {
+                    let mut registry = scheduler.registry_for_test();
+                    assert!(registry.register("new-tool", true, |_: &Task| {
+                        Ok(crate::task_scheduler::Step::Succeed(json!(null)))
+                    }));
+                    scheduler.replace_registry(registry).unwrap();
+                    99
+                }
+                Trigger::Reopen => {
+                    let registry = scheduler.registry_for_test();
+                    drop(scheduler);
+                    scheduler = crate::task_scheduler::Scheduler::open(&path, registry).unwrap();
+                    99
+                }
+                Trigger::Deadline => 100,
+                Trigger::ReopenAfterWake => {
+                    let owner = scheduler.owner();
+                    let store = crate::task_store::TaskStore::new(owner.store());
+                    let waiting = store.load(id).unwrap().unwrap();
+                    assert!(matches!(
+                        store.poll_wait(&waiting, 100).unwrap(),
+                        crate::task_store::WakeResult::Woken { signal: None }
+                    ));
+                    let ready = store.load(id).unwrap().unwrap();
+                    store.reserve(&ready).unwrap();
+                    drop(owner);
+                    let registry = scheduler.registry_for_test();
+                    drop(scheduler);
+                    scheduler = crate::task_scheduler::Scheduler::open(&path, registry).unwrap();
+                    let recovered = scheduler.get(id).unwrap().unwrap();
+                    assert_eq!(
+                        recovered.registry_wake(),
+                        Some(crate::task::RegistryWake::Deadline)
+                    );
+                    assert_eq!(recovered.restarts(), 1);
+                    100
+                }
+            };
+            assert!(scheduler.wake_snapshot(now).unwrap().active, "{wake:?}");
+            for _ in 0..4 {
+                if scheduler.get(id).unwrap().unwrap().is_terminal() {
+                    break;
+                }
+                assert!(scheduler.tick(now).unwrap(), "{wake:?}");
+            }
+            let expected = match wake {
+                Trigger::Publication | Trigger::Reopen => "publication",
+                Trigger::Deadline | Trigger::ReopenAfterWake => "deadline",
+            };
+            assert_eq!(
+                scheduler.get(id).unwrap().unwrap().state(),
+                &TaskState::Succeeded(
+                    serde_json::to_value(Outcome::Succeeded(expected.into())).unwrap()
+                ),
+                "{wake:?}",
+            );
+        }
     }
 
     struct ChainTool {
