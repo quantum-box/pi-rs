@@ -1620,6 +1620,22 @@ impl DurableTaskHost for Host<'_, '_> {
         })
     }
 
+    async fn child_subject(
+        &self,
+        child: &AsyncTaskCall,
+    ) -> Result<Option<pi_rs_core::NestedToolSubject>, String> {
+        if !child.belongs_to(self.task.id()) {
+            return Err("child belongs to another parent".into());
+        }
+        Ok(self
+            .docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .get_owned_child(child.task_id())?
+            .nested_tool_subject()
+            .cloned())
+    }
+
     async fn wait_child_result(
         &self,
         child: &AsyncTaskCall,
@@ -2197,6 +2213,33 @@ impl Executor {
             data,
         }))
     }
+    fn stage_nested_subject(
+        &self,
+        task: &Task,
+        docs: &mut crate::document::TaskDocuments<'_>,
+        arguments: &serde_json::Value,
+    ) {
+        if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return;
+        }
+        let subject = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.tool.nested_call_subject(arguments)
+        })) {
+            Ok(Ok(None)) => return,
+            Ok(Ok(Some(subject))) => match serde_json::to_string(&subject) {
+                Ok(json) if json.encode_utf16().count() <= 1024 => Ok(subject),
+                Ok(_) => Err("tool subject exceeded 1,024 UTF-16 code units".into()),
+                Err(_) => Err("tool subject could not be encoded as JSON".into()),
+            },
+            Ok(Err(reason)) => Err(bounded_diagnostic(&reason)),
+            Err(payload) => {
+                crate::extension::discard_panic_payload(payload);
+                Err("tool subject callback panicked".into())
+            }
+        };
+        docs.stage_nested_tool_subject(subject);
+    }
+
     fn after_blocks(
         &self,
         task: &Task,
@@ -2216,13 +2259,22 @@ impl Executor {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert(
             "isError".into(),
-            serde_json::json!(matches!(outcome, Outcome::Failed(_) | Outcome::Skipped(_))),
+            serde_json::json!(
+                matches!(outcome, Outcome::Failed(_) | Outcome::Skipped(_))
+                    || matches!(&outcome, Outcome::StructuredWithDetails { data, .. } if data["isError"] == true)
+            ),
         );
         match &outcome {
             Outcome::SucceededWithDetails { details, .. } => {
                 extra.insert("details".into(), details.clone());
             }
-            Outcome::Structured { data, attachments } => {
+            Outcome::Structured { data, attachments }
+            | Outcome::StructuredWithDetails {
+                data, attachments, ..
+            } => {
+                if let Outcome::StructuredWithDetails { details, .. } = &outcome {
+                    extra.insert("details".into(), details.clone());
+                }
                 extra.insert("structuredOutput".into(), data.clone());
                 extra.insert(
                     "attachments".into(),
@@ -2279,9 +2331,10 @@ impl Executor {
             .and_then(|v| v.get("output_schemas"))
             .and_then(|v| v.get(&self.identity.spec.name));
         let suppress_projection = match (&outcome, schema) {
-            (Outcome::Structured { data, .. }, Some(schema))
-                if matches!(task.owner(), crate::task::TaskOwner::Conversation(_)) =>
-            {
+            (
+                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. },
+                Some(schema),
+            ) if matches!(task.owner(), crate::task::TaskOwner::Conversation(_)) => {
                 !crate::runtime::local_schema_references(schema)
                     || jsonschema::validator_for(schema)
                         .map_or(true, |validator| !validator.is_valid(data))
@@ -2308,7 +2361,7 @@ impl Executor {
         let result = runtime.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
-                arguments: args,
+                arguments: args.clone(),
             };
             let ctx = crate::extension::Context {
                 snapshot: &snapshot,
@@ -2349,6 +2402,9 @@ impl Executor {
         .map_err(|e| e.to_string())?;
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 60 * 1024 {
             return Err("rich result exceeds size limit".into());
+        }
+        if host_error.is_none() {
+            self.stage_nested_subject(task, docs, &args);
         }
         Ok(Step::Succeed(value))
     }
@@ -2394,6 +2450,7 @@ impl Executor {
                     Outcome::Succeeded(_)
                         | Outcome::SucceededWithDetails { .. }
                         | Outcome::Structured { .. }
+                        | Outcome::StructuredWithDetails { .. }
                 ))
         {
             return Err("invalid after checkpoint diagnostics".into());
@@ -2418,7 +2475,7 @@ impl Executor {
             .build()
             .map_err(|e| e.to_string())?;
         let value = runtime.block_on(async {
-            let call = crate::extension::ToolCall { name: self.identity.spec.name.clone(), arguments: stored.arguments };
+            let call = crate::extension::ToolCall { name: self.identity.spec.name.clone(), arguments: stored.arguments.clone() };
             let snapshot = serde_json::Value::Null; let ctx = crate::extension::Context { snapshot: &snapshot, memo: &memo };
             let selected = self.hook_registry()?;
             let operation = async {
@@ -2472,6 +2529,9 @@ impl Executor {
         let value = serde_json::to_value(result).map_err(|e| e.to_string())?;
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 65536 {
             return Err("hook result too large".into());
+        }
+        if stored.host_error.is_none() {
+            self.stage_nested_subject(task, docs, &stored.arguments);
         }
         Ok(Step::Succeed(value))
     }
@@ -4148,6 +4208,7 @@ impl Handler for Executor {
                     Outcome::Succeeded(_)
                         | Outcome::SucceededWithDetails { .. }
                         | Outcome::Structured { .. }
+                        | Outcome::StructuredWithDetails { .. }
                 )
             ) {
             host.progress
@@ -4249,6 +4310,9 @@ impl Handler for Executor {
             }
         };
         let docs = host.docs.into_inner().map_err(|e| e.to_string())?;
+        if matches!(step, Step::Succeed(_)) && args.is_object() {
+            self.stage_nested_subject(task, docs, &args);
+        }
         if self.hook.is_none() {
             docs.stage_checkpointable_result_diagnostics(successful_diagnostics)?;
         }

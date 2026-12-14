@@ -309,9 +309,12 @@ async fn exercise_generic_child_result_after_reopen(round_dispatch: bool) {
                         })
                         .await
                     {
-                        Ok(CodeModeNext::Deliver { id, outcome, .. }) => {
+                        Ok(CodeModeNext::Deliver { id, reply, .. }) => {
                             assert_eq!(id as usize, delivered + 1);
-                            assert_eq!(outcome, Outcome::Succeeded(r#"{"matches":2}"#.into()));
+                            assert_eq!(
+                                reply.outcome,
+                                Outcome::Succeeded(r#"{"matches":2}"#.into())
+                            );
                             break;
                         }
                         Ok(CodeModeNext::Parked) => return Outcome::Skipped("parked".into()),

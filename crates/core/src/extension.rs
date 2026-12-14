@@ -618,6 +618,25 @@ pub struct CodeModeRound {
     pub finished: bool,
 }
 
+/// The object a nested call acted on, or a bounded diagnostic when the tool
+/// supplied a subject that could not be retained.
+pub type NestedToolSubject = std::result::Result<serde_json::Map<String, Value>, String>;
+
+#[doc(hidden)]
+pub struct NestedToolReply {
+    pub outcome: Outcome,
+    pub subject: Option<NestedToolSubject>,
+}
+
+impl From<Outcome> for NestedToolReply {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            subject: None,
+        }
+    }
+}
+
 /// The host has either committed one delivery or supplied the invocation's
 /// next state. No other result may be handed to the VM between rounds.
 #[doc(hidden)]
@@ -625,7 +644,7 @@ pub enum CodeModeNext {
     Deliver {
         id: u32,
         at_millis: i64,
-        outcome: Outcome,
+        reply: Box<NestedToolReply>,
     },
     Running,
     Parked,
@@ -841,6 +860,18 @@ pub trait ToolHost: Send + Sync {
             outcome = self.call(name, arguments) => outcome,
         }
     }
+    #[doc(hidden)]
+    async fn call_with_subject(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> NestedToolReply {
+        self.call_with_cancellation(name, arguments, cancellation)
+            .await
+            .into()
+    }
+
     /// Submit an ordered group together so compatible reads can overlap.
     async fn call_batch(&self, calls: Vec<(String, Value)>) -> Vec<Outcome> {
         futures_util::future::join_all(
@@ -884,6 +915,15 @@ pub trait ToolHost: Send + Sync {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// An optional small JSON object describing what an admitted nested tool
+    /// call acts on. This pure callback sees the final, validated arguments.
+    fn nested_call_subject(
+        &self,
+        _arguments: &Value,
+    ) -> ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        Ok(None)
+    }
     /// JSON Schema for the value the tool returns to a Codemode script.
     fn script_output_schema(&self) -> Option<Arc<Value>> {
         None

@@ -39,6 +39,7 @@ impl Task {
             input: Value::Null,
             state: TaskState::Ready,
             attempt_id: None,
+            nested_tool_subject: None,
             retired_attempt_id: None,
             restarts: 0,
             restart_limit,
@@ -85,6 +86,20 @@ impl Task {
 
     pub(crate) fn is_task_tool(&self) -> bool {
         self.task_tool
+    }
+
+    pub(crate) fn set_nested_tool_subject(
+        &mut self,
+        subject: Option<pi_rs_core::NestedToolSubject>,
+    ) {
+        self.nested_tool_subject = subject;
+    }
+
+    pub(crate) fn nested_tool_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
+        if self.abort_requested || !matches!(self.state, TaskState::Succeeded(_)) {
+            return None;
+        }
+        self.nested_tool_subject.as_ref()
     }
 
     pub(crate) fn retain_task_children_on_success(mut self) -> Self {
@@ -159,6 +174,7 @@ impl Task {
             && self.woken_interrupted_attempt.is_none()
             && self.restarts == 0
             && self.attempt_id.is_none()
+            && self.nested_tool_subject.is_none()
             && self.retired_attempt_id.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()

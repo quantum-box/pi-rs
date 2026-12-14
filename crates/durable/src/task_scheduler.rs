@@ -18728,6 +18728,8 @@ impl Scheduler {
                 next.task.wait(condition).map_err(Error::Transition)?;
             }
             Step::Succeed(value) => {
+                next.task
+                    .set_nested_tool_subject(documents.take_nested_tool_subject());
                 // Include children staged in this transaction, which are not
                 // present in the committed graph snapshot yet.
                 let records = self.ts().list()?;

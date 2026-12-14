@@ -1239,6 +1239,14 @@ pub trait DurableTaskHost: Send + Sync {
         Err("Code Mode foreground wait is unavailable".into())
     }
 
+    /// Presentation metadata from the same settled direct child, when supplied.
+    async fn child_subject(
+        &self,
+        _child: &AsyncTaskCall,
+    ) -> Result<Option<pi_rs_core::NestedToolSubject>, String> {
+        Ok(None)
+    }
+
     /// Wait for an immediately admitted child while keeping this attempt
     /// active. A timeout returns `None`; use a park to release the worker
     /// while waiting for capacity or a long-running child.
@@ -1418,7 +1426,7 @@ enum ToolHostRequest {
         cancellation: pi_rs_core::CancellationToken,
         // Admission and cancellation compete for this one-shot claim.
         dispatch_claim: Arc<std::sync::atomic::AtomicBool>,
-        reply: tokio::sync::oneshot::Sender<Outcome>,
+        reply: tokio::sync::oneshot::Sender<pi_rs_core::NestedToolReply>,
     },
 }
 
@@ -1537,6 +1545,17 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
     ) -> Outcome {
         self.request_child(None, name, arguments, cancellation)
             .await
+            .outcome
+    }
+
+    async fn call_with_subject(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: pi_rs_core::CancellationToken,
+    ) -> pi_rs_core::NestedToolReply {
+        self.request_child(None, name, arguments, cancellation)
+            .await
     }
 
     async fn call_with_key(
@@ -1548,6 +1567,7 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
     ) -> Outcome {
         self.request_child(Some(key), name, arguments, cancellation)
             .await
+            .outcome
     }
 }
 
@@ -1558,20 +1578,22 @@ impl CheckpointableToolHost {
         name: &str,
         arguments: serde_json::Value,
         cancellation: pi_rs_core::CancellationToken,
-    ) -> Outcome {
+    ) -> pi_rs_core::NestedToolReply {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         if !self.tools.iter().any(|tool| tool.name == name) {
-            return Outcome::Skipped("nested tool is not registered for this invocation".into());
+            return Outcome::Skipped("nested tool is not registered for this invocation".into())
+                .into();
         }
         let key = match key {
             Some(_) if self.has_foreground_subagent && name == FOREGROUND_SUBAGENT => {
                 return Outcome::Skipped(
                     "foreground subagent takes its key in its arguments".into(),
-                );
+                )
+                .into();
             }
             Some(key) if crate::keyed_child::valid_key(key) => format!("ordinary-tool-key-{key}"),
-            Some(_) => return Outcome::Failed("invalid nested tool key".into()),
+            Some(_) => return Outcome::Failed("invalid nested tool key".into()).into(),
             None => {
                 // An unkeyed call consumes its replay position even if it is
                 // cancelled before it reaches the channel.
@@ -1581,7 +1603,7 @@ impl CheckpointableToolHost {
                             index.checked_add(1)
                         })
                 else {
-                    return Outcome::Failed("nested tool call sequence exhausted".into());
+                    return Outcome::Failed("nested tool call sequence exhausted".into()).into();
                 };
                 format!("ordinary-tool-call-{index}")
             }
@@ -1598,23 +1620,23 @@ impl CheckpointableToolHost {
         };
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Outcome::Skipped("cancelled before nested dispatch".into()),
+            _ = cancellation.cancelled() => return Outcome::Skipped("cancelled before nested dispatch".into()).into(),
             queued = self.requests.send(request) => {
                 if queued.is_err() {
-                    return Outcome::Skipped("durable tool invocation ended".into());
+                    return Outcome::Skipped("durable tool invocation ended".into()).into();
                 }
             }
         }
         tokio::select! {
             biased;
             result = result => result.unwrap_or_else(|_| {
-                Outcome::Unknown("durable tool invocation ended during nested call".into())
+                Outcome::Unknown("durable tool invocation ended during nested call".into()).into()
             }),
             _ = cancellation.cancelled() => {
                 if dispatch_claim.swap(true, Ordering::AcqRel) {
-                    Outcome::Unknown("nested call was cancelled during or after admission".into())
+                    Outcome::Unknown("nested call was cancelled during or after admission".into()).into()
                 } else {
-                    Outcome::Skipped("cancelled before nested dispatch".into())
+                    Outcome::Skipped("cancelled before nested dispatch".into()).into()
                 }
             }
         }
@@ -1625,6 +1647,13 @@ impl CheckpointableToolHost {
 impl Tool for CheckpointableTool {
     fn spec(&self) -> ToolSpec {
         self.tool.spec()
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, serde_json::Value>>> {
+        self.tool.nested_call_subject(arguments)
     }
 
     async fn prepare_arguments(
@@ -1789,17 +1818,17 @@ impl CheckpointableTool {
                     }
                     Some(ToolHostRequest::Call { key, name, arguments, cancellation, dispatch_claim, reply }) => {
                         if dispatch.is_some() {
-                            let _ = reply.send(Outcome::Skipped("Code Mode child calls require a journalled round".into()));
+                            let _ = reply.send(Outcome::Skipped("Code Mode child calls require a journalled round".into()).into());
                             continue;
                         }
                         ordinary_call_started = true;
                         let Some(timeout) = self.child_timeout else {
-                            let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()));
+                            let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()).into());
                             continue;
                         };
                         if reply.is_closed() || cancellation.is_cancelled()
                             || dispatch_claim.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            let _ = reply.send(Outcome::Skipped("cancelled before nested dispatch".into()));
+                            let _ = reply.send(Outcome::Skipped("cancelled before nested dispatch".into()).into());
                             continue;
                         }
                         let child = match self.foreground.as_ref().filter(|_| name == FOREGROUND_SUBAGENT) {
@@ -1813,13 +1842,13 @@ impl CheckpointableTool {
                             Ok(child) => calls.push(async move {
                                 let outcome = tokio::select! {
                                     biased;
-                                    _ = cancellation.cancelled() => Outcome::Unknown("nested call was cancelled after admission".into()),
+                                    _ = cancellation.cancelled() => Outcome::Unknown("nested call was cancelled after admission".into()).into(),
                                     outcome = child.wait(host, timeout) => outcome,
                                 };
                                 let _ = reply.send(outcome);
                             }),
                             Err(reason) => {
-                                let _ = reply.send(Outcome::Failed(reason));
+                                let _ = reply.send(Outcome::Failed(reason).into());
                             }
                         }
                     }
@@ -1841,12 +1870,27 @@ impl CheckpointableTool {
 }
 
 impl OrdinaryChild {
-    async fn wait(self, host: &dyn DurableTaskHost, timeout: std::time::Duration) -> Outcome {
+    async fn wait(
+        self,
+        host: &dyn DurableTaskHost,
+        timeout: std::time::Duration,
+    ) -> pi_rs_core::NestedToolReply {
         use crate::runtime::Status;
 
         match self {
             Self::Task(call) => {
-                ordinary_child_outcome(host.wait_child_result(&call, timeout).await)
+                let result = host.wait_child_result(&call, timeout).await;
+                let subject = if matches!(&result, Ok(Some(_))) {
+                    host.child_subject(&call)
+                        .await
+                        .unwrap_or_else(|error| Some(Err(error)))
+                } else {
+                    None
+                };
+                pi_rs_core::NestedToolReply {
+                    outcome: ordinary_child_outcome(result),
+                    subject,
+                }
             }
             Self::Foreground(child) => match host.wait_foreground_subagent(&child, timeout).await {
                 Ok(Some(Status::Done { answer })) => Outcome::SucceededWithDetails {
@@ -1858,7 +1902,8 @@ impl OrdinaryChild {
                     "foreground subagent did not settle before its deadline".into(),
                 ),
                 Err(reason) => Outcome::Unknown(reason),
-            },
+            }
+            .into(),
         }
     }
 }

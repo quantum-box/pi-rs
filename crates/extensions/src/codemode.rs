@@ -77,31 +77,53 @@ struct CallProgress {
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<serde_json::Map<String, Value>>,
+    #[serde(skip)]
+    dropped_subject: Option<String>,
 }
 
 struct NestedProgress {
     operation: String,
     calls: Vec<CallProgress>,
     omitted: u64,
+    byte_omissions: u64,
 }
 
 impl NestedProgress {
+    // Keep complete rows while leaving room for the Durable progress envelope.
+    const CALLS_BUDGET_BYTES: usize = 30 * 1024;
+
     fn snapshot(&self, settle: bool) -> Value {
-        let calls: Vec<_> = self
-            .calls
-            .iter()
-            .map(|call| {
-                let mut value = json!(call);
-                if settle && call.status == CallStatus::Running {
-                    value["status"] = json!(CallStatus::Cancelled);
-                }
-                value
-            })
-            .collect();
-        json!({"content":[],"details":{"calls":calls,"omittedCalls":self.omitted}})
+        json!({"content": [], "details": self.details(settle, Self::CALLS_BUDGET_BYTES)})
     }
 
-    async fn publish(&self, host: &dyn ToolHost, settle: bool) {
+    fn details(&self, settle: bool, mut remaining: usize) -> Value {
+        let mut calls = Vec::with_capacity(self.calls.len());
+        for call in &self.calls {
+            let mut value = json!(call);
+            if let Some(reason) = &call.dropped_subject {
+                value["diagnostics"] = json!([{
+                    "severity":"warn", "code":"subject_dropped", "message":reason
+                }]);
+            }
+            if settle && call.status == CallStatus::Running {
+                value["status"] = json!(CallStatus::Cancelled);
+            }
+            let size = value.to_string().len() + 1;
+            let Some(budget) = remaining.checked_sub(size) else {
+                break;
+            };
+            remaining = budget;
+            calls.push(value);
+        }
+        let omitted = self
+            .omitted
+            .saturating_add((self.calls.len() - calls.len()) as u64);
+        json!({"calls":calls,"omittedCalls":omitted})
+    }
+
+    async fn publish(&mut self, host: &dyn ToolHost, settle: bool) {
         let fallback = (!settle
             && (self.calls.len() == MAX_PROGRESS_CALLS
                 || self
@@ -111,9 +133,14 @@ impl NestedProgress {
         .then(|| self.snapshot(true));
         // Reporting is best effort. A slow embedder must not hold the script
         // or its shutdown window open.
+        let snapshot = self.snapshot(settle);
+        self.byte_omissions = fallback.as_ref().unwrap_or(&snapshot)["details"]["omittedCalls"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_sub(self.omitted);
         let _ = tokio::time::timeout(
             PROGRESS_WAIT,
-            host.report_progress_with_settlement(self.snapshot(settle), fallback),
+            host.report_progress_with_settlement(snapshot, fallback),
         )
         .await;
     }
@@ -121,7 +148,7 @@ impl NestedProgress {
     async fn start(&mut self, host: &dyn ToolHost, name: &str, arguments: &str) -> Option<usize> {
         if self.calls.len() == MAX_PROGRESS_CALLS {
             self.omitted = self.omitted.saturating_add(1);
-            host.update_progress_omitted_calls(self.omitted);
+            host.update_progress_omitted_calls(self.omitted.saturating_add(self.byte_omissions));
             if self.omitted == 1 {
                 self.publish(host, false).await;
             }
@@ -135,6 +162,8 @@ impl NestedProgress {
             status: CallStatus::Running,
             duration_ms: None,
             error: None,
+            subject: None,
+            dropped_subject: None,
         });
         self.publish(host, false).await;
         Some(index)
@@ -146,12 +175,20 @@ impl NestedProgress {
         index: usize,
         started: Instant,
         outcome: &Outcome,
+        subject: Option<pi_rs_core::NestedToolSubject>,
         cancelled: bool,
     ) {
         if matches!(outcome, Outcome::Pending { .. }) {
             return;
         }
         let call = &mut self.calls[index];
+        match subject {
+            Some(Ok(subject)) => call.subject = Some(subject),
+            Some(Err(reason)) => {
+                call.dropped_subject = Some(progress_preview(&reason, ERROR_PREVIEW_UNITS));
+            }
+            None => {}
+        }
         call.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         if call.name == GENERATE_IMAGES
             && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
@@ -653,6 +690,7 @@ impl Tool for ScriptTool {
                         operation: worker_context.operation_id.to_string(),
                         calls: Vec::new(),
                         omitted: 0,
+                        byte_omissions: 0,
                     }))
                 });
                 let cancellation = worker_context.cancellation.clone();
@@ -667,13 +705,13 @@ impl Tool for ScriptTool {
                 )
                 .await;
                 cancellation.cancel();
-                if let Some(progress) = progress {
-                    let progress = progress.lock().await;
+                if let Some(progress) = &progress {
+                    let mut progress = progress.lock().await;
                     if !matches!(result, Ok(None)) && !progress.calls.is_empty() {
                         progress.publish(host.as_ref(), true).await;
                     }
                 }
-                result
+                (result, progress)
             });
             Ok::<_, &str>((result, permit))
         });
@@ -701,7 +739,7 @@ impl Tool for ScriptTool {
         if start.send(permit).is_err() {
             return Outcome::Failed("Codemode worker stopped before startup".into()).into();
         }
-        let (result, permit) = match worker.await {
+        let ((result, progress), permit) = match worker.await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return Outcome::Failed(error.into()).into(),
             Err(error) => {
@@ -752,9 +790,36 @@ impl Tool for ScriptTool {
         let content = output["content"].as_array().into_iter().flatten();
         let has_image = content.clone().any(|block| block["type"] == "image");
         let outcome = if success || has_image {
-            Outcome::Structured {
-                data: output,
-                attachments: vec![],
+            let mut details = None;
+            if let Some(progress) = progress {
+                let progress = progress.lock().await;
+                if progress
+                    .calls
+                    .iter()
+                    .any(|call| call.subject.is_some() || call.dropped_subject.is_some())
+                {
+                    // An after hook can receive both the structured output and its text
+                    // projection. Leave room for both in the committed result envelope.
+                    let output_bytes = output.to_string().len();
+                    let remaining = (54usize * 1024).saturating_sub(output_bytes.saturating_mul(2));
+                    if remaining > 0 {
+                        details = Some(
+                            progress
+                                .details(true, remaining.min(NestedProgress::CALLS_BUDGET_BYTES)),
+                        );
+                    }
+                }
+            }
+            match details {
+                Some(details) => Outcome::StructuredWithDetails {
+                    data: output,
+                    attachments: vec![],
+                    details,
+                },
+                None => Outcome::Structured {
+                    data: output,
+                    attachments: vec![],
+                },
             }
         } else {
             Outcome::Failed(
@@ -1388,8 +1453,9 @@ async fn advance_script<'js>(
             CodeModeNext::Deliver {
                 id,
                 at_millis,
-                outcome,
+                reply,
             } => {
+                let pi_rs_core::NestedToolReply { outcome, subject } = *reply;
                 let call = id
                     .checked_sub(1)
                     .and_then(|index| calls.get(index as usize));
@@ -1403,7 +1469,14 @@ async fn advance_script<'js>(
                     progress
                         .lock()
                         .await
-                        .complete(host, index, *started, &outcome, cancellation.is_cancelled())
+                        .complete(
+                            host,
+                            index,
+                            *started,
+                            &outcome,
+                            subject,
+                            cancellation.is_cancelled(),
+                        )
                         .await;
                 }
                 let value = if name == MODEL_OPERATION {
@@ -1523,6 +1596,7 @@ fn install_globals(
                                     index,
                                     started,
                                     &outcome,
+                                    None,
                                     cancellation.is_cancelled(),
                                 )
                                 .await;
@@ -1570,8 +1644,8 @@ fn install_globals(
                             None
                         };
                         let started = Instant::now();
-                        let outcome = host
-                            .call_with_cancellation(&name, parsed, cancellation.clone())
+                        let pi_rs_core::NestedToolReply { outcome, subject } = host
+                            .call_with_subject(&name, parsed, cancellation.clone())
                             .await;
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
                             progress
@@ -1582,6 +1656,7 @@ fn install_globals(
                                     index,
                                     started,
                                     &outcome,
+                                    subject,
                                     cancellation.is_cancelled(),
                                 )
                                 .await;
@@ -3938,7 +4013,7 @@ mod tests {
                 Ok(CodeModeNext::Deliver {
                     id: round.delivered as u32 + 1,
                     at_millis: 100 + round.delivered as i64,
-                    outcome: Outcome::Succeeded(call.name.clone()),
+                    reply: Box::new(Outcome::Succeeded(call.name.clone()).into()),
                 })
             }
         }
@@ -4053,6 +4128,10 @@ mod tests {
                 }]
             }
 
+            fn supports_progress(&self) -> bool {
+                true
+            }
+
             fn supports_code_mode_start(&self) -> bool {
                 true
             }
@@ -4105,7 +4184,13 @@ mod tests {
                         Ok(CodeModeNext::Deliver {
                             id: 2,
                             at_millis: start + 10,
-                            outcome: Outcome::Succeeded("second".into()),
+                            reply: Box::new(pi_rs_core::NestedToolReply {
+                                outcome: Outcome::Succeeded("second".into()),
+                                subject: Some(Ok(serde_json::Map::from_iter([(
+                                    "path".into(),
+                                    json!("prepared.rs"),
+                                )]))),
+                            }),
                         })
                     }
                     (2, 1, false, [next]) => {
@@ -4121,7 +4206,7 @@ mod tests {
                         Ok(CodeModeNext::Deliver {
                             id: 3,
                             at_millis: start + 20,
-                            outcome: Outcome::Succeeded("third".into()),
+                            reply: Box::new(Outcome::Succeeded("third".into()).into()),
                         })
                     }
                     (2, 2, true, []) => Ok(CodeModeNext::Finished),
@@ -4168,7 +4253,7 @@ mod tests {
                 host.clone(),
             )
             .await;
-        let Outcome::Structured { data, .. } = finished.outcome else {
+        let Outcome::StructuredWithDetails { data, details, .. } = finished.outcome else {
             panic!("Code Mode failed to resume: {:?}", finished.outcome);
         };
         assert!(
@@ -4177,6 +4262,11 @@ mod tests {
                 .is_some_and(|value| value.contains(r#"["second","third"]"#)),
             "{data:?}",
         );
+        assert_eq!(
+            details["calls"][1]["subject"],
+            json!({"path":"prepared.rs"})
+        );
+        assert!(!data.to_string().contains("prepared.rs"));
         let start = host
             .start
             .lock()
@@ -4281,10 +4371,13 @@ mod tests {
                 Ok(CodeModeNext::Deliver {
                     id: round.delivered as u32 + 1,
                     at_millis: start.started_at_millis + (round.delivered as i64 + 1),
-                    outcome: Outcome::Structured {
-                        data,
-                        attachments: vec![],
-                    },
+                    reply: Box::new(
+                        Outcome::Structured {
+                            data,
+                            attachments: vec![],
+                        }
+                        .into(),
+                    ),
                 })
             }
         }
@@ -5399,6 +5492,7 @@ mod tests {
                     operation: "fixture".into(),
                     calls: Vec::new(),
                     omitted: 0,
+                    byte_omissions: 0,
                 }))),
             ));
 
@@ -6890,6 +6984,54 @@ mod tests {
             }
             session.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn codemode_progress_keeps_subject_objects_whole_within_the_durable_limit() {
+        let host = Host;
+        let mut progress = NestedProgress {
+            operation: "subject-test".into(),
+            calls: Vec::new(),
+            omitted: 0,
+            byte_omissions: 0,
+        };
+        let subject = serde_json::Map::from_iter([("path".into(), json!("界".repeat(950)))]);
+        for i in 0..MAX_PROGRESS_CALLS {
+            let index = progress
+                .start(&host, "write", "clipped args")
+                .await
+                .unwrap();
+            let subject = if i == 0 {
+                Err("subject callback failed".into())
+            } else {
+                Ok(subject.clone())
+            };
+            progress
+                .complete(
+                    &host,
+                    index,
+                    Instant::now(),
+                    &Outcome::Succeeded(String::new()),
+                    Some(subject),
+                    false,
+                )
+                .await;
+        }
+        let snapshot = progress.snapshot(true);
+        let calls = snapshot["details"]["calls"].as_array().unwrap();
+        assert!(calls.len() > 1 && calls.len() < MAX_PROGRESS_CALLS);
+        assert!(snapshot.to_string().len() < 32 * 1024);
+        assert_eq!(
+            snapshot["details"]["omittedCalls"],
+            MAX_PROGRESS_CALLS - calls.len()
+        );
+        assert_eq!(calls[0]["diagnostics"][0]["code"], "subject_dropped");
+        assert!(calls[0].get("subject").is_none());
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|call| call["subject"] == json!(subject))
+        );
     }
 
     #[tokio::test]

@@ -1805,7 +1805,9 @@ async fn exercise_foreground_delegation(
                 match round {
                     Ok(CodeModeNext::Running) => tokio::time::sleep(Duration::from_millis(5)).await,
                     Ok(CodeModeNext::Parked) => return Outcome::Skipped("parked".into()),
-                    Ok(CodeModeNext::Deliver { id, outcome, .. }) => delivered.push((id, outcome)),
+                    Ok(CodeModeNext::Deliver { id, reply, .. }) => {
+                        delivered.push((id, reply.outcome))
+                    }
                     Ok(CodeModeNext::Finished) => break,
                     Err(reason) => return Outcome::Failed(reason),
                 }

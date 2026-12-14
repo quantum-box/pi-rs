@@ -500,6 +500,7 @@ impl CodeModeDispatch {
         if id as usize > self.fingerprints.len() || self.delivered.contains(&id) {
             return Err("Code Mode replay has no matching pending call".into());
         }
+        let mut subject = None;
         let outcome = match delivery.result {
             CodeModeDeliveryResult::Tool(child) => {
                 let child = child.with_admission_key(format!("code-mode-{id}"));
@@ -507,6 +508,7 @@ impl CodeModeDispatch {
                     .child_result(&child)
                     .await?
                     .ok_or("Code Mode delivery references an unsettled child")?;
+                subject = host.child_subject(&child).await?;
                 ordinary_child_outcome(Ok(Some(outcome)))
             }
             CodeModeDeliveryResult::Foreground(call) => host
@@ -533,7 +535,7 @@ impl CodeModeDispatch {
         Ok(DispatchNext::Vm(CodeModeNext::Deliver {
             id,
             at_millis: delivery.at_millis,
-            outcome,
+            reply: Box::new(pi_rs_core::NestedToolReply { outcome, subject }),
         }))
     }
 }
