@@ -4279,6 +4279,7 @@ pub struct FailureSettlement {
     attachment: Arc<Attachment>,
     running: task_store::StoredTask,
     reason: String,
+    subject: Option<pi_rs_core::NestedToolSubject>,
     completed: bool,
     check_pending: bool,
     attempt: usize,
@@ -13255,6 +13256,7 @@ impl Scheduler {
                         running: current,
                         reason: "document conflict: execution outcome requires reconciliation"
                             .into(),
+                        subject: None,
                         completed: false,
                         check_pending: true,
                         attempt: 0,
@@ -18720,14 +18722,17 @@ impl Scheduler {
             }
         };
         if let Step::Fail(reason) = step {
-            // Failure discards all staged effects, including child admissions.
-            return self.finish_running_failure(
+            // Retain the execution metadata. Failure still discards staged
+            // effects, including documents and child admissions.
+            return self.finish_running_owned_failure(
                 &running,
                 reason,
                 &owner,
                 _gate,
                 nonblocking_abort,
                 deferred,
+                true,
+                documents.take_nested_tool_subject(),
             );
         }
         let mut staged = std::mem::take(&mut documents.keyed_children);
@@ -19856,6 +19861,7 @@ impl Scheduler {
             nonblocking_abort,
             deferred,
             true,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -19876,6 +19882,7 @@ impl Scheduler {
             nonblocking_abort,
             deferred,
             false,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -19888,11 +19895,13 @@ impl Scheduler {
         nonblocking_abort: bool,
         deferred: &mut Option<DeferredSettlement>,
         completed: bool,
+        subject: Option<pi_rs_core::NestedToolSubject>,
     ) -> Result<bool, Error> {
         let mut settlement = FailureSettlement {
             attachment: self.attachment.clone(),
             running: parent.clone(),
             reason,
+            subject,
             completed,
             check_pending: true,
             attempt: 0,
@@ -19974,6 +19983,7 @@ impl Scheduler {
             attachment: self.attachment.clone(),
             running: parent.clone(),
             reason,
+            subject: None,
             completed,
             check_pending,
             attempt: 0,
@@ -20037,6 +20047,8 @@ impl Scheduler {
                     .fail(settlement.reason.clone())
                     .map_err(Error::Transition)?;
             }
+            next.task
+                .set_nested_tool_subject(settlement.subject.clone());
             if settlement.completed {
                 next.task
                     .record_completed_attempt(&settlement.running.task)
@@ -25647,6 +25659,7 @@ mod tests {
                         attachment: scheduler.attachment.clone(),
                         running,
                         reason: "exact failure".into(),
+                        subject: None,
                         completed: true,
                         check_pending: true,
                         attempt: 0,
@@ -27529,6 +27542,7 @@ mod tests {
             attachment: scheduler.attachment.clone(),
             running: running.clone(),
             reason: "retained failure".into(),
+            subject: None,
             completed: true,
             check_pending: true,
             attempt: 0,

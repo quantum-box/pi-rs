@@ -655,6 +655,106 @@ async fn exercise_registered_leaf(
 }
 
 #[tokio::test]
+async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
+    struct SubjectTool(&'static str);
+
+    #[async_trait]
+    impl Tool for SubjectTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn prepare_arguments(
+            &self,
+            mut arguments: Value,
+        ) -> pi_rs_core::ExtensionResult<Value> {
+            if self.0 == "leaf" {
+                arguments["path"] = json!("validated/target");
+            }
+            Ok(arguments)
+        }
+
+        fn nested_call_subject(
+            &self,
+            arguments: &Value,
+        ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+            Ok(Some(serde_json::Map::from_iter([(
+                "path".into(),
+                arguments["path"].clone(),
+            )])))
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool")
+        }
+    }
+
+    #[async_trait]
+    impl DurableAsyncTool for SubjectTool {
+        async fn execute_durable(
+            &self,
+            args: Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            if self.0 == "leaf" {
+                assert_eq!(args["path"], "validated/target");
+                return Err("fixture execution failed".into());
+            }
+            if let Some(checkpoint) = resume.checkpoint {
+                let child: AsyncTaskCall = serde_json::from_value(checkpoint).unwrap();
+                assert_eq!(
+                    host.child_result(&child).await?,
+                    Some(AsyncTaskResult::Failed("fixture execution failed".into()))
+                );
+                assert_eq!(
+                    host.child_subject(&child).await?,
+                    Some(Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("validated/target"),
+                    )])))
+                );
+                return Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                    "left+right".into(),
+                )));
+            }
+            let child = host
+                .start_child("failing-child", "leaf", json!({"path":"requested"}))
+                .await?;
+            Ok(DurableToolStep::Park {
+                checkpoint: serde_json::to_value(&child).unwrap(),
+                wait: DurableWait::All(vec![child]),
+            })
+        }
+    }
+
+    let mut registry = Registry::default();
+    let leaf = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(SubjectTool("leaf")),
+        "failed-subject-child",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    exercise_registered_leaf(
+        registry,
+        leaf,
+        ["left".into(), "right".into()],
+        false,
+        Some(Arc::new(SubjectTool("root"))),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn immediately_admitted_children_can_settle_under_an_unsafe_parent() {
     exercise_immediately_admitted_siblings(false, true, true).await;
 }

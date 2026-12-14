@@ -509,6 +509,8 @@ For settled, owned child tools, a registration may derive a JSON object from
 the validated execution arguments. The native write and edit tools provide their
 path. The object is retained with the child outcome and restored in the
 Code Mode call's `details.calls[].subject` when the journal is replayed.
+A replay-safe child that returns an execution error after input validation
+retains its subject with the failed task.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
 JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/38bfd276228478dde9785172f14e4322711550c9/packages/durable/docs/spec.md#L4125-L4148).
