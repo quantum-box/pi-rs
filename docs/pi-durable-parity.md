@@ -200,7 +200,7 @@ Companion RPC exposes the same snapshot through `get_tree` and `get_entries`, in
 
 The Durable terminal uses `navigate_entry` for `/tree`. Selecting a user message chooses its parent, or an empty root, and returns the original text and images for an empty editor. Other entries use an inclusive cut. The `checkout_entry` RPC always includes the selected entry. The `/fork` command uses `fork_at_entry` to create a new conversation at an inclusive cut.
 
-Checkout requires a settled conversation with no queued inputs or pending resets. It restores the active transcript, session title and tool-result presentation. Navigation, inclusive checkout, and fork return the selected session name, and the terminal displays it alongside the Durable session ID. The previous paths, current application documents and existing task effects remain available.
+The terminal verifies the current leaf with the companion before treating a selection as a no-op. Checkout requires a settled conversation with no queued inputs or pending resets. It restores the active transcript, session title and tool-result presentation. Navigation, inclusive checkout, and fork return the selected session name, and the terminal displays it alongside the Durable session ID. The previous paths, current application documents and existing task effects remain available.
 
 An interior append cut requires evidence for the exact prefix and its document boundary. The restored prefix keeps the ordered blocks. Missing evidence and incomplete tool exchanges reject the cut.
 
