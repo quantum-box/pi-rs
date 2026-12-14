@@ -44,6 +44,80 @@ pub fn register_conversation_replay_safe_durable_tool(
     )
 }
 
+/// A replay-safe ordinary tool registered with conversation document state.
+/// Register `tool()` with the Harness and use `address()` to observe the
+/// committed state separately from the model-facing tool result.
+pub struct StatefulToolRegistration {
+    tool: Arc<crate::task_tool::TaskTool>,
+    kind: String,
+}
+
+impl StatefulToolRegistration {
+    pub fn tool(&self) -> &Arc<crate::task_tool::TaskTool> {
+        &self.tool
+    }
+
+    pub fn address(&self, conversation: uuid::Uuid) -> crate::document::Address {
+        state_address(conversation, &self.kind)
+    }
+}
+
+fn state_address(conversation: uuid::Uuid, kind: &str) -> crate::document::Address {
+    crate::document::Address {
+        scope: conversation.to_string(),
+        name: "tool-extension-state.v1".into(),
+        key: kind.into(),
+    }
+}
+
+/// Register an ordinary Tool whose `invoke_transaction` reads and replaces
+/// its own serialized `ExtensionState`. The state is a conversation document,
+/// copied at the fork boundary by default. Its key binds the tool definition,
+/// including the implementation, version, children and timeout. Changing one
+/// starts a new state. Keep implementation IDs stable and non-secret.
+///
+/// Only use this with replay-safe tools and without selected hooks. A document
+/// conflict can repeat the invocation. Progress and immediate child admission
+/// have their own commits. A replacement of at most 64 KiB commits with the
+/// task result. Pending and unknown outcomes cannot publish a replacement.
+pub fn register_conversation_replay_safe_tool_with_state(
+    registry: &mut crate::task_scheduler::Registry,
+    tool: Arc<dyn Tool>,
+    implementation: &str,
+    version: u32,
+    children: Vec<Arc<crate::task_tool::TaskTool>>,
+    child_timeout: std::time::Duration,
+    _authorization: ReplaySafeAuthorization,
+) -> Result<StatefulToolRegistration, String> {
+    let tool = replay_safe::register_conversation_candidate(
+        registry,
+        ConversationTool::Stateful(Arc::new(CheckpointableTool {
+            tool,
+            child_timeout: Some(child_timeout),
+            foreground: None,
+        })),
+        implementation,
+        version,
+        children,
+        None,
+        true,
+        None,
+    )?;
+    let kind = tool.identity().ok_or("missing stateful registration")?.kind;
+    Ok(StatefulToolRegistration { tool, kind })
+}
+
+enum ConversationTool {
+    Checkpointable(Arc<dyn DurableAsyncTool>),
+    Stateful(Arc<CheckpointableTool>),
+}
+
+impl From<Arc<dyn DurableAsyncTool>> for ConversationTool {
+    fn from(tool: Arc<dyn DurableAsyncTool>) -> Self {
+        Self::Checkpointable(tool)
+    }
+}
+
 /// Register a conversation-owned non-replayable checkpointable tool without
 /// hooks. Interrupted execution requires reconciliation; only a committed
 /// park authorizes a later wake. All children must use matching conversation
@@ -1136,7 +1210,7 @@ enum ToolHostRequest {
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<()>>,
     ),
     Call {
-        index: usize,
+        key: String,
         name: String,
         arguments: serde_json::Value,
         cancellation: pi_rs_core::CancellationToken,
@@ -1149,6 +1223,7 @@ enum ToolHostRequest {
 struct CheckpointableToolHost {
     requests: tokio::sync::mpsc::Sender<ToolHostRequest>,
     tools: Vec<ToolSpec>,
+    has_foreground_subagent: bool,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1199,25 +1274,61 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         arguments: serde_json::Value,
         cancellation: pi_rs_core::CancellationToken,
     ) -> Outcome {
+        self.request_child(None, name, arguments, cancellation)
+            .await
+    }
+
+    async fn call_with_key(
+        &self,
+        key: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: pi_rs_core::CancellationToken,
+    ) -> Outcome {
+        self.request_child(Some(key), name, arguments, cancellation)
+            .await
+    }
+}
+
+impl CheckpointableToolHost {
+    async fn request_child(
+        &self,
+        key: Option<&str>,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: pi_rs_core::CancellationToken,
+    ) -> Outcome {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         if !self.tools.iter().any(|tool| tool.name == name) {
             return Outcome::Skipped("nested tool is not registered for this invocation".into());
         }
-        // A call consumes its replay position even if it is cancelled before
-        // it reaches the channel. Later calls must reconnect to the same keys.
-        let Ok(index) =
-            self.next_call
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |index| {
-                    index.checked_add(1)
-                })
-        else {
-            return Outcome::Failed("nested tool call sequence exhausted".into());
+        let key = match key {
+            Some(_) if self.has_foreground_subagent && name == FOREGROUND_SUBAGENT => {
+                return Outcome::Skipped(
+                    "foreground subagent takes its key in its arguments".into(),
+                );
+            }
+            Some(key) if crate::keyed_child::valid_key(key) => format!("ordinary-tool-key-{key}"),
+            Some(_) => return Outcome::Failed("invalid nested tool key".into()),
+            None => {
+                // An unkeyed call consumes its replay position even if it is
+                // cancelled before it reaches the channel.
+                let Ok(index) =
+                    self.next_call
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |index| {
+                            index.checked_add(1)
+                        })
+                else {
+                    return Outcome::Failed("nested tool call sequence exhausted".into());
+                };
+                format!("ordinary-tool-call-{index}")
+            }
         };
         let (reply, result) = tokio::sync::oneshot::channel();
         let dispatch_claim = Arc::new(AtomicBool::new(false));
         let request = ToolHostRequest::Call {
-            index,
+            key,
             name: name.into(),
             arguments,
             cancellation: cancellation.clone(),
@@ -1280,28 +1391,59 @@ impl DurableAsyncTool for CheckpointableTool {
         _resume: DurableToolResume,
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
+        let reply = self
+            .run_ordinary(arguments, context, host, OrdinaryInvocation::Plain)
+            .await?;
+        Ok(DurableToolStep::Complete(reply.outcome))
+    }
+}
+
+enum OrdinaryInvocation<'a> {
+    Plain,
+    Transaction(Option<&'a pi_rs_core::ExtensionState>),
+}
+
+impl CheckpointableTool {
+    async fn run_ordinary(
+        &self,
+        arguments: serde_json::Value,
+        context: pi_rs_core::ToolContext,
+        host: &dyn DurableTaskHost,
+        invocation: OrdinaryInvocation<'_>,
+    ) -> Result<pi_rs_core::ToolReply, String> {
         use futures_util::{StreamExt, stream::FuturesUnordered};
 
         let (requests, mut incoming) = tokio::sync::mpsc::channel(1);
         let mut tools = self
             .child_timeout
             .map_or_else(Vec::new, |_| host.child_tools());
-        if self.foreground.is_some() {
+        let has_foreground_subagent = self.foreground.is_some();
+        if has_foreground_subagent {
             if tools.iter().any(|tool| tool.name == FOREGROUND_SUBAGENT) {
                 return Err("foreground_subagent conflicts with a registered child tool".into());
             }
             tools.push(ForegroundSubagent::spec());
         }
-        let invocation = self.tool.invoke_with_host(
-            arguments,
-            context,
-            None,
-            Arc::new(CheckpointableToolHost {
-                requests,
-                tools,
-                next_call: std::sync::atomic::AtomicUsize::new(0),
-            }),
-        );
+        let ordinary_host = Arc::new(CheckpointableToolHost {
+            requests,
+            tools,
+            has_foreground_subagent,
+            next_call: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let invocation = async {
+            match invocation {
+                OrdinaryInvocation::Plain => self
+                    .tool
+                    .invoke_with_host(arguments, context, None, ordinary_host)
+                    .await
+                    .into(),
+                OrdinaryInvocation::Transaction(state) => {
+                    self.tool
+                        .invoke_transaction(arguments, context, state, ordinary_host)
+                        .await
+                }
+            }
+        };
         tokio::pin!(invocation);
         let mut calls = FuturesUnordered::new();
         let mut requests_open = true;
@@ -1314,12 +1456,11 @@ impl DurableAsyncTool for CheckpointableTool {
                     Some(ToolHostRequest::Progress(partial, reply)) => {
                         let _ = reply.send(host.report_progress(partial).await);
                     }
-                    Some(ToolHostRequest::Call { index, name, arguments, cancellation, dispatch_claim, reply }) => {
+                    Some(ToolHostRequest::Call { key, name, arguments, cancellation, dispatch_claim, reply }) => {
                         let Some(timeout) = self.child_timeout else {
                             let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()));
                             continue;
                         };
-                        let key = format!("ordinary-tool-call-{index}");
                         if reply.is_closed() || cancellation.is_cancelled()
                             || dispatch_claim.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             let _ = reply.send(Outcome::Skipped("cancelled before nested dispatch".into()));
@@ -1350,7 +1491,7 @@ impl DurableAsyncTool for CheckpointableTool {
                 },
             }
         };
-        Ok(DurableToolStep::Complete(outcome))
+        Ok(outcome)
     }
 }
 
@@ -2789,6 +2930,15 @@ impl pi_rs_core::ToolHost for SealedLeafHost {
         self.0.store(true, std::sync::atomic::Ordering::Release);
         Outcome::Skipped("nested calls are unavailable".into())
     }
+    async fn call_with_key(
+        &self,
+        _: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        _: pi_rs_core::CancellationToken,
+    ) -> Outcome {
+        self.call(name, arguments).await
+    }
 }
 
 /// Sealed task-backed Tool registered in a standalone no-hook host.
@@ -2862,6 +3012,7 @@ mod tests {
                 description: String::new(),
                 parameters: json!({}),
             }],
+            has_foreground_subagent: false,
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();
@@ -2897,13 +3048,35 @@ mod tests {
         ));
         assert!(incoming.try_recv().is_err());
 
+        let token = pi_rs_core::CancellationToken::new();
+        let named = host.call_with_key("child-key", "child", json!({}), token.clone());
+        tokio::pin!(named);
+        assert!(matches!(futures_util::poll!(&mut named), Poll::Pending));
+        let Ok(ToolHostRequest::Call {
+            key,
+            dispatch_claim,
+            reply,
+            ..
+        }) = incoming.try_recv()
+        else {
+            panic!("named nested call was not enqueued");
+        };
+        assert_eq!(key, "ordinary-tool-key-child-key");
+        token.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut named),
+            Poll::Ready(Outcome::Skipped(_))
+        ));
+        assert!(dispatch_claim.load(Ordering::Acquire));
+        assert!(reply.is_closed());
+
         for (index, admitted) in [(2, false), (3, true)] {
             let token = pi_rs_core::CancellationToken::new();
             let pending = host.call_with_cancellation("child", json!({}), token.clone());
             tokio::pin!(pending);
             assert!(matches!(futures_util::poll!(&mut pending), Poll::Pending));
             let Ok(ToolHostRequest::Call {
-                index: assigned,
+                key: assigned,
                 dispatch_claim,
                 reply,
                 ..
@@ -2911,7 +3084,7 @@ mod tests {
             else {
                 panic!("nested call was not enqueued");
             };
-            assert_eq!(assigned, index);
+            assert_eq!(assigned, format!("ordinary-tool-call-{index}"));
             if admitted {
                 assert!(!dispatch_claim.swap(true, Ordering::AcqRel));
             }
@@ -15865,6 +16038,25 @@ mod tests {
     }
     #[test]
     fn actual_cross_version_park_cancel_stores_preserve_evidence() {
+        verify_cross_version_park_cancel_stores(None);
+    }
+
+    #[test]
+    #[ignore = "requires isolated migrated outputs from durable-graph-rehearsal"]
+    fn rehearsed_cross_version_park_cancel_stores_preserve_evidence() {
+        let directory = std::env::var_os("PI_GRAPH_REHEARSAL_CROSS_ROOT")
+            .expect("rehearsal directories required");
+        verify_cross_version_park_cancel_stores(Some(std::path::Path::new(&directory)));
+    }
+
+    mod graph_rehearsal {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/graph_rehearsal.rs"
+        ));
+    }
+
+    fn verify_cross_version_park_cancel_stores(migrated: Option<&std::path::Path>) {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/park-cancel-cross-version");
         for generation in ["a587", "7f5"] {
@@ -15872,7 +16064,11 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path();
                 let name = format!("{generation}-{boundary}");
-                std::fs::copy(fixtures.join(format!("{name}.sqlite3")), root.join("db")).unwrap();
+                let source = match migrated {
+                    Some(root) => graph_rehearsal::selected(&root.join(&name)),
+                    None => fixtures.join(format!("{name}.sqlite3")),
+                };
+                std::fs::copy(source, root.join("db")).unwrap();
                 let id: Uuid = std::fs::read_to_string(fixtures.join(format!("{name}.task-id")))
                     .unwrap()
                     .trim()

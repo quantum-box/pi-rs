@@ -51,8 +51,11 @@ struct Endpoint {
     flags: Option<Arc<str>>,
     pi_lifecycle_fields: bool,
     compaction_overflow_reason_v1: bool,
+    usage_records_v1: bool,
     text_result_v2: bool,
     structured_text_result: bool,
+    dynamic_tool_registration_v1: bool,
+    tool_host_calls: bool,
 }
 
 impl Endpoint {
@@ -320,7 +323,7 @@ enum ProtocolRequest {
     },
     TransformMarkdown {
         markdown: String,
-        context: pi_rs_core::MarkdownTransformContext,
+        context: ProtocolMarkdownContext,
     },
     DiscoverResources {
         event: pi_rs_core::ResourceDiscoveryEvent,
@@ -376,6 +379,11 @@ enum ProtocolRequest {
         state: Option<ExtensionState>,
     },
     CommandEffects {
+        name: String,
+        arguments: String,
+        state: Option<ExtensionState>,
+    },
+    CommandWithToolRegistrationV1 {
         name: String,
         arguments: String,
         state: Option<ExtensionState>,
@@ -438,6 +446,24 @@ enum ProtocolRequest {
     },
 }
 #[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ProtocolMarkdownContext {
+    Normal(pi_rs_core::MarkdownTransformContext),
+    Custom(CustomMarkdownWireContext),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "messageType", rename_all = "kebab-case")]
+enum CustomMarkdownWireContext {
+    Custom {
+        #[serde(rename = "isStreaming")]
+        is_streaming: bool,
+        #[serde(flatten)]
+        context: pi_rs_core::CustomMarkdownTransformContext,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
 struct ToolResultPresence {
     outcome: Option<Outcome>,
     output_unchanged: Option<bool>,
@@ -458,11 +484,15 @@ struct Description {
     tool_renderer_overrides: Vec<DescriptionToolRendererOverride>,
     commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    active_input_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     flags: Vec<ExtensionFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     custom_entry_renderers: Vec<String>,
     #[serde(default)]
     markdown_transform_hook: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    custom_markdown_transform_hook: bool,
     #[serde(default)]
     autocomplete_hook: bool,
     tools: Vec<DescriptionTool>,
@@ -474,6 +504,10 @@ struct Description {
     command_effects: bool,
     #[serde(default)]
     command_failure_classification_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dynamic_tool_registration_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dynamic_tool_commands_v1: bool,
     #[serde(default)]
     before_agent_start_hook: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -539,6 +573,8 @@ struct Description {
     before_summary_compaction_v1: bool,
     #[serde(default)]
     compaction_overflow_reason_v1: bool,
+    #[serde(default)]
+    usage_records_v1: bool,
     #[serde(default)]
     compaction_lifecycle_v1: bool,
     #[serde(default)]
@@ -804,7 +840,7 @@ impl From<ToolRendererOverride> for DescriptionToolRendererOverride {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct DescriptionToolRenderers {
     shell: ToolRenderShell,
     call: bool,
@@ -821,7 +857,7 @@ impl From<ToolRenderers> for DescriptionToolRenderers {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct DescriptionTool {
     spec: ToolSpec,
     execution: ToolExecution,
@@ -834,6 +870,19 @@ struct DescriptionTool {
     #[serde(default)]
     prepares_arguments: bool,
 }
+impl DescriptionTool {
+    fn new(tool: &dyn Tool) -> Self {
+        Self {
+            spec: tool.spec(),
+            execution: tool.execution(),
+            renderers: tool.tool_renderers().map(DescriptionToolRenderers::from),
+            can_poll: tool.can_poll(),
+            transactional: true,
+            prepares_arguments: true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct DecisionValue {
     allow: bool,
@@ -905,8 +954,11 @@ impl ExecutableExtension {
             flags: None,
             pi_lifecycle_fields: false,
             compaction_overflow_reason_v1: false,
+            usage_records_v1: false,
             text_result_v2: false,
             structured_text_result: false,
+            dynamic_tool_registration_v1: false,
+            tool_host_calls: false,
         })
     }
 
@@ -936,8 +988,13 @@ impl ExecutableExtension {
         extension.endpoint.pi_lifecycle_fields = extension.description.pi_lifecycle_fields;
         extension.endpoint.compaction_overflow_reason_v1 =
             extension.description.compaction_overflow_reason_v1;
+        extension.endpoint.usage_records_v1 = extension.description.usage_records_v1;
         extension.endpoint.text_result_v2 = extension.description.text_result_v2;
         extension.endpoint.structured_text_result = extension.description.structured_text_result;
+        extension.endpoint.dynamic_tool_registration_v1 =
+            extension.description.dynamic_tool_registration_v1
+                || extension.description.dynamic_tool_commands_v1;
+        extension.endpoint.tool_host_calls = extension.description.host_calls;
         extension.apply_flags(&mut BTreeMap::new())?;
         Ok(extension)
     }
@@ -1113,16 +1170,7 @@ impl Extension for ExecutableExtension {
             .tools
             .iter()
             .map(|tool| {
-                Arc::new(ExecutableTool {
-                    endpoint: self.endpoint.clone(),
-                    spec: tool.spec.clone(),
-                    execution: tool.execution,
-                    renderers: tool.renderers,
-                    can_poll: tool.can_poll,
-                    transactional: tool.transactional,
-                    prepares_arguments: tool.prepares_arguments,
-                    host_calls: self.description.host_calls,
-                }) as Arc<dyn Tool>
+                Arc::new(ExecutableTool::from_description(&self.endpoint, tool)) as Arc<dyn Tool>
             })
             .collect()
     }
@@ -1447,6 +1495,9 @@ impl Extension for ExecutableExtension {
     fn handles_markdown_transform(&self) -> bool {
         self.description.markdown_transform_hook
     }
+    fn handles_custom_markdown_transform(&self) -> bool {
+        self.description.custom_markdown_transform_hook
+    }
     async fn transform_markdown(
         &self,
         markdown: &str,
@@ -1454,10 +1505,26 @@ impl Extension for ExecutableExtension {
     ) -> ExtensionResult<Option<String>> {
         self.request_async(ProtocolRequest::TransformMarkdown {
             markdown: markdown.to_owned(),
-            context: context.clone(),
+            context: ProtocolMarkdownContext::Normal(context.clone()),
         })
         .await
     }
+
+    async fn transform_custom_markdown(
+        &self,
+        markdown: &str,
+        context: &pi_rs_core::CustomMarkdownTransformContext,
+    ) -> ExtensionResult<Option<String>> {
+        self.request_async(ProtocolRequest::TransformMarkdown {
+            markdown: markdown.to_owned(),
+            context: ProtocolMarkdownContext::Custom(CustomMarkdownWireContext::Custom {
+                is_streaming: false,
+                context: context.clone(),
+            }),
+        })
+        .await
+    }
+
     fn handles_resource_discovery(&self) -> bool {
         self.description.resource_discovery_hook
     }
@@ -2133,8 +2200,60 @@ impl Extension for ExecutableExtension {
             })
         }
     }
+    fn supports_tool_registration_on_start(&self) -> bool {
+        self.description.dynamic_tool_registration_v1 && self.description.lifecycle_host_calls
+    }
+
+    fn supports_dynamic_tool_commands(&self) -> bool {
+        self.description.dynamic_tool_commands_v1
+    }
+
+    fn command_effects_with_tool_registration(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> std::result::Result<pi_rs_core::ExtensionCommandEffects, pi_rs_core::CommandCallbackFailure>
+    {
+        use pi_rs_core::CommandCallbackFailure::Transport;
+        let request = ProtocolRequest::CommandWithToolRegistrationV1 {
+            name: name.into(),
+            arguments: arguments.into(),
+            state: previous.cloned(),
+        };
+        // Commands also have a synchronous SDK entry point and may be called
+        // inside a Tokio runtime. Drive the process on an independent thread.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| Transport(error.to_string()))?;
+                    call_duplex(
+                        &self.endpoint,
+                        request,
+                        host,
+                        &CancellationToken::new(),
+                        runtime.handle(),
+                    )
+                    .map_err(Transport)?
+                })
+                .map_err(|error| Transport(error.to_string()))?
+                .join()
+                .map_err(|_| Transport("native extension command worker panicked".into()))?
+        })
+    }
+
     fn supports_command_effects(&self) -> bool {
         self.description.command_effects
+    }
+    fn command_accepts_active_input(&self, name: &str) -> bool {
+        self.description
+            .active_input_commands
+            .iter()
+            .any(|command| command == name)
     }
     fn command_effects(
         &self,
@@ -2576,6 +2695,19 @@ struct ExecutableTool {
     host_calls: bool,
 }
 impl ExecutableTool {
+    fn from_description(endpoint: &Endpoint, tool: &DescriptionTool) -> Self {
+        Self {
+            endpoint: endpoint.clone(),
+            spec: tool.spec.clone(),
+            execution: tool.execution,
+            renderers: tool.renderers,
+            can_poll: tool.can_poll,
+            transactional: tool.transactional,
+            prepares_arguments: tool.prepares_arguments,
+            host_calls: endpoint.tool_host_calls,
+        }
+    }
+
     async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: ProtocolRequest,
@@ -2964,8 +3096,12 @@ struct DuplexRequest {
     has_progress: bool,
     #[serde(default)]
     has_custom_messages: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_user_messages: bool,
     #[serde(default)]
     has_custom_entries: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_usage_records: bool,
     #[serde(default)]
     has_custom_entry_read: bool,
     #[serde(default)]
@@ -2974,10 +3110,15 @@ struct DuplexRequest {
     has_prevalidated_calls: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_mcp_registry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_tool_registration: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum DuplexFrame {
+    RegisterTool {
+        tool: DescriptionTool,
+    },
     ListMcpServers,
     RegisterMcpServer {
         server: pi_rs_core::McpServerDeclaration,
@@ -2991,6 +3132,12 @@ enum DuplexFrame {
     },
     AppendEntry {
         entry: pi_rs_core::CustomEntry,
+    },
+    AppendUsage {
+        record: pi_rs_core::UsageRecord,
+    },
+    SendUserMessage {
+        message: pi_rs_core::ExtensionUserMessage,
     },
     SendMessage {
         message: pi_rs_core::CustomMessage,
@@ -3436,6 +3583,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
     mcp: Option<Arc<dyn pi_rs_core::McpRegistryHost>>,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
+    project_usage_records(&mut request, endpoint.usage_records_v1);
     if let ProtocolRequest::Lifecycle {
         event: LifecycleEvent::ToolExecutionEnd { result, .. },
         ..
@@ -3451,6 +3599,13 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             ..
         }
     );
+    let deadline = matches!(
+        request,
+        ProtocolRequest::CommandWithToolRegistrationV1 { .. }
+    )
+    .then(|| Instant::now() + Duration::from_secs(30));
+    let has_tool_registration =
+        endpoint.dynamic_tool_registration_v1 && host.supports_tool_registration();
     let command = endpoint.command("--pi-rs-extension-v2");
     if cancellation.is_cancelled() {
         return Err("native extension operation cancelled".into());
@@ -3483,10 +3638,13 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                 Ok(DuplexFrame::ListMcpServers
                     | DuplexFrame::RegisterMcpServer { .. }
                     | DuplexFrame::UnregisterMcpServer { .. }
+                    | DuplexFrame::RegisterTool { .. }
                     | DuplexFrame::Call { .. }
                     | DuplexFrame::CheckedCall { .. }
                     | DuplexFrame::SendMessage { .. }
+                    | DuplexFrame::SendUserMessage { .. }
                     | DuplexFrame::AppendEntry { .. }
+                    | DuplexFrame::AppendUsage { .. }
                     | DuplexFrame::ListCustomEntries { .. }
                     | DuplexFrame::Ui { .. }
                     | DuplexFrame::Progress { .. })
@@ -3501,7 +3659,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             }
         }
     });
-    let send = |value| send_duplex_input(&writer, value, cancellation);
+    let send = |value| send_duplex_input_until(&writer, value, cancellation, deadline);
     send(
         serde_json::to_value(DuplexRequest {
             request,
@@ -3509,11 +3667,14 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             has_ui: host.has_ui(),
             has_progress: host.supports_progress(),
             has_custom_messages: host.supports_custom_messages(),
+            has_user_messages: host.supports_user_messages(),
             has_custom_entries: host.supports_custom_entries(),
+            has_usage_records: host.supports_usage_records(),
             has_custom_entry_read: host.supports_custom_entry_read(),
             has_keyed_messages: host.supports_keyed_messages(),
             has_prevalidated_calls: host.supports_prevalidated_call_accounting(),
             has_mcp_registry: mcp.is_some(),
+            has_tool_registration,
         })
         .map_err(|error| error.to_string())?,
     )?;
@@ -3522,6 +3683,9 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             return Err(
                 "native extension operation cancelled; outcome requires reconciliation".into(),
             );
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("native extension command exceeded 30 seconds".into());
         }
         if let Ok(error) = failed.try_recv() {
             return Err(error);
@@ -3551,6 +3715,14 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
             }
+            Ok(Ok(DuplexFrame::RegisterTool { tool })) => {
+                let response: ExtensionResult<()> = if has_tool_registration {
+                    host.register_tool(Arc::new(ExecutableTool::from_description(endpoint, &tool)))
+                } else {
+                    Err("tool registration is unavailable in this callback".into())
+                };
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
             Ok(Ok(DuplexFrame::ListCustomEntries { custom_type })) => {
                 let response = runtime.block_on(async {
                     tokio::select! {
@@ -3567,6 +3739,29 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
                         biased;
                         _ = cancellation.cancelled() => Err("native extension cancelled during entry persistence".to_owned()),
                         result = host.append_entry(entry) => result,
+                    }
+                });
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
+            Ok(Ok(DuplexFrame::AppendUsage { record })) => {
+                let response = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Err("native extension cancelled during usage recording".to_owned()),
+                        result = host.append_usage(record) => result,
+                    }
+                });
+                send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
+            }
+            Ok(Ok(DuplexFrame::SendUserMessage { message })) => {
+                let response = runtime.block_on(async {
+                    if !host.supports_user_messages() {
+                        return Err("user message delivery is unavailable".to_owned());
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Err("native extension cancelled during user message delivery".to_owned()),
+                        result = host.send_user_message(message) => result,
                     }
                 });
                 send(serde_json::to_value(response).map_err(|error| error.to_string())?)?;
@@ -3651,12 +3846,25 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
     }
 }
 
+#[cfg(test)]
 fn send_duplex_input(
+    writer: &std::sync::mpsc::SyncSender<Value>,
+    value: Value,
+    cancellation: &CancellationToken,
+) -> ExtensionResult<()> {
+    send_duplex_input_until(writer, value, cancellation, None)
+}
+
+fn send_duplex_input_until(
     writer: &std::sync::mpsc::SyncSender<Value>,
     mut value: Value,
     cancellation: &CancellationToken,
+    deadline: Option<Instant>,
 ) -> ExtensionResult<()> {
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("native extension command exceeded 30 seconds".into());
+        }
         if cancellation.is_cancelled() {
             return Err("native extension operation cancelled while writing input".into());
         }
@@ -3674,11 +3882,15 @@ fn send_duplex_input(
 }
 
 struct RemoteHost {
-    tools: Vec<ToolSpec>,
+    tools: std::sync::Mutex<Vec<ToolSpec>>,
+    has_tool_registration: bool,
+    extension: Option<std::sync::Weak<dyn Extension>>,
     has_ui: bool,
     has_progress: bool,
     has_custom_messages: bool,
+    has_user_messages: bool,
     has_custom_entries: bool,
+    has_usage_records: bool,
     has_custom_entry_read: bool,
     entry_lifetime: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -3724,6 +3936,31 @@ fn wire_prevalidated_calls(
         .collect();
     (calls, rejected)
 }
+impl RemoteHost {
+    async fn append_record(&self, frame: DuplexFrame) -> ExtensionResult<()> {
+        let io = self.io.clone();
+        let lifetime = self.entry_lifetime.clone();
+        #[cfg(test)]
+        let waiting = self.entry_waiting.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(());
+            }
+            let mut io = io
+                .lock()
+                .map_err(|_| "native extension connection lock failed")?;
+            if !lifetime.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("extension callback has finished".into());
+            }
+            duplex_write_line(&mut io.1, &frame)?;
+            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for RemoteHost {
     fn supports_custom_entry_read(&self) -> bool {
@@ -3769,26 +4006,20 @@ impl ToolHost for RemoteHost {
         if !self.supports_custom_entries() {
             return Err("custom entry persistence is unavailable".into());
         }
-        let io = self.io.clone();
-        let lifetime = self.entry_lifetime.clone();
-        #[cfg(test)]
-        let waiting = self.entry_waiting.clone();
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(waiting) = waiting {
-                let _ = waiting.send(());
-            }
-            let mut io = io
-                .lock()
-                .map_err(|_| "native extension connection lock failed")?;
-            if !lifetime.load(std::sync::atomic::Ordering::Acquire) {
-                return Err("extension callback has finished".into());
-            }
-            duplex_write_line(&mut io.1, &DuplexFrame::AppendEntry { entry })?;
-            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        self.append_record(DuplexFrame::AppendEntry { entry }).await
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.has_usage_records
+            && self
+                .entry_lifetime
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+    async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("usage recording is unavailable".into());
+        }
+        self.append_record(DuplexFrame::AppendUsage { record })
+            .await
     }
     fn supports_prevalidated_call_accounting(&self) -> bool {
         self.has_prevalidated_calls
@@ -3831,10 +4062,78 @@ impl ToolHost for RemoteHost {
         .map_err(|error| error.to_string())?
     }
     fn tools(&self) -> Vec<ToolSpec> {
-        self.tools.clone()
+        self.tools
+            .lock()
+            .expect("native extension tool list")
+            .clone()
+    }
+
+    fn supports_tool_registration(&self) -> bool {
+        self.has_tool_registration
+            && self
+                .entry_lifetime
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn register_tool(&self, tool: Arc<dyn Tool>) -> ExtensionResult<()> {
+        if !self.supports_tool_registration() {
+            return Err("tool registration is unavailable in this callback".into());
+        }
+        let tool = DescriptionTool::new(tool.as_ref());
+        let resolved = self
+            .extension
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|extension| extension.resolve_tool(&tool.spec.name));
+        if resolved
+            .as_ref()
+            .is_none_or(|resolved| DescriptionTool::new(resolved.as_ref()) != tool)
+        {
+            return Err(format!(
+                "resolve_tool must return the registered definition for {:?}",
+                tool.spec.name
+            ));
+        }
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| "native extension connection lock failed")?;
+        if !self.supports_tool_registration() {
+            return Err("tool registration is unavailable in this callback".into());
+        }
+        let spec = tool.spec.clone();
+        duplex_write_line(&mut io.1, &DuplexFrame::RegisterTool { tool })?;
+        duplex_read_line::<ExtensionResult<()>>(&mut io.0)??;
+        let mut tools = self.tools.lock().expect("native extension tool list");
+        match tools.iter_mut().find(|tool| tool.name == spec.name) {
+            Some(tool) => *tool = spec,
+            None => tools.push(spec),
+        }
+        Ok(())
     }
     fn supports_custom_messages(&self) -> bool {
         self.has_custom_messages
+    }
+    fn supports_user_messages(&self) -> bool {
+        self.has_user_messages
+    }
+    async fn send_user_message(
+        &self,
+        message: pi_rs_core::ExtensionUserMessage,
+    ) -> ExtensionResult<()> {
+        if !self.has_user_messages {
+            return Err("user message delivery is unavailable".into());
+        }
+        let io = self.io.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut io = io
+                .lock()
+                .map_err(|_| "native extension connection lock failed")?;
+            duplex_write_line(&mut io.1, &DuplexFrame::SendUserMessage { message })?;
+            duplex_read_line::<ExtensionResult<()>>(&mut io.0)?
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
     async fn send_message(
         &self,
@@ -3980,11 +4279,15 @@ fn serve_duplex(extension: Arc<dyn Extension>) -> Result<()> {
         }
     );
     let host = Arc::new(RemoteHost {
-        tools: request.tools,
+        tools: std::sync::Mutex::new(request.tools),
+        has_tool_registration: request.has_tool_registration,
+        extension: Some(Arc::downgrade(&extension)),
         has_ui: request.has_ui,
         has_progress: request.has_progress,
         has_custom_messages: request.has_custom_messages,
+        has_user_messages: request.has_user_messages,
         has_custom_entries: request.has_custom_entries,
+        has_usage_records: request.has_usage_records,
         has_custom_entry_read: request.has_custom_entry_read,
         entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         #[cfg(test)]
@@ -4053,6 +4356,29 @@ fn project_overflow_reason(request: &mut ProtocolRequest, supported: bool) {
     };
     if matches!(*reason, pi_rs_core::CompactionTrigger::Overflow) {
         *reason = pi_rs_core::CompactionTrigger::Threshold;
+    }
+}
+
+// Older clients deserialize a closed Event enum. Keep the journal links intact
+// when giving them a placeholder for an accounting entry.
+fn project_usage_records(request: &mut ProtocolRequest, supported: bool) {
+    if supported {
+        return;
+    }
+    let records = match request {
+        ProtocolRequest::BeforeTree { preparation, .. } => &mut preparation.entries_to_summarize,
+        ProtocolRequest::BeforeSummaryCompaction { preparation, .. } => {
+            &mut preparation.branch_entries
+        }
+        _ => return,
+    };
+    for record in records {
+        if matches!(&record.event, pi_rs_core::Event::UsageRecorded { .. }) {
+            record.event = pi_rs_core::Event::SourceEntry {
+                format: "pi-rs:usage-record".into(),
+                entry: Value::Null,
+            };
+        }
     }
 }
 
@@ -4136,6 +4462,7 @@ fn call<T: serde::de::DeserializeOwned>(
     cancel: Option<&CancellationToken>,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
+    project_usage_records(&mut request, endpoint.usage_records_v1);
     let presence_response = matches!(
         &request,
         ProtocolRequest::ToolResult {
@@ -4438,6 +4765,12 @@ async fn dispatch_inner(
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            active_input_commands: extension
+                .command_names()
+                .into_iter()
+                .filter(|name| extension.command_accepts_active_input(name))
+                .map(str::to_owned)
+                .collect(),
             tool_renderer_overrides: extension
                 .tool_renderer_overrides()
                 .into_iter()
@@ -4449,6 +4782,7 @@ async fn dispatch_inner(
                 .map(str::to_owned)
                 .collect(),
             markdown_transform_hook: extension.handles_markdown_transform(),
+            custom_markdown_transform_hook: extension.handles_custom_markdown_transform(),
             autocomplete_hook: extension.handles_autocomplete(),
             custom_entry_renderers: extension
                 .custom_entry_renderer_types()
@@ -4460,6 +4794,8 @@ async fn dispatch_inner(
             command_entries: extension.supports_command_entries(),
             command_effects: extension.supports_command_effects(),
             command_failure_classification_v1: true,
+            dynamic_tool_registration_v1: extension.supports_tool_registration_on_start(),
+            dynamic_tool_commands_v1: extension.supports_dynamic_tool_commands(),
             before_agent_start_hook: extension.handles_before_agent_start(),
             before_agent_start_prompt_options_v1: extension.handles_before_agent_start()
                 && extension.supports_before_agent_start_prompt_options(),
@@ -4493,6 +4829,7 @@ async fn dispatch_inner(
             compaction_hook_host_calls: true,
             before_summary_compaction_v1: extension.handles_before_summary_compaction(),
             compaction_overflow_reason_v1: true,
+            usage_records_v1: true,
             compaction_lifecycle_v1: true,
             resources_hook_host_calls: true,
             user_bash_hook_host_calls: true,
@@ -4518,22 +4855,13 @@ async fn dispatch_inner(
             tools: extension
                 .tools()
                 .into_iter()
-                .map(|tool| DescriptionTool {
-                    spec: tool.spec(),
-                    execution: tool.execution(),
-                    renderers: tool.tool_renderers().map(DescriptionToolRenderers::from),
-                    can_poll: tool.can_poll(),
-                    transactional: true,
-                    prepares_arguments: true,
-                })
+                .map(|tool| DescriptionTool::new(tool.as_ref()))
                 .collect(),
         })),
         ProtocolRequest::Migrate { state } => encode(extension.migrate(state.as_ref())),
         ProtocolRequest::PrepareArguments { name, arguments } => {
             let tool = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == name)
+                .resolve_tool(&name)
                 .ok_or_else(|| "unknown extension tool".to_owned())?;
             encode(tool.prepare_arguments(arguments).await)
         }
@@ -4593,7 +4921,7 @@ async fn dispatch_inner(
             }
         }
         ProtocolRequest::Input { event, state } => {
-            if host.supports_custom_messages() {
+            if host.supports_custom_messages() || host.supports_usage_records() {
                 encode(
                     extension
                         .input_with_host(&event, state.as_ref(), host)
@@ -4677,6 +5005,8 @@ async fn dispatch_inner(
                 || host.supports_custom_messages()
                 || host.supports_custom_entries()
                 || host.supports_custom_entry_read()
+                || host.supports_usage_records()
+                || host.supports_tool_registration()
             {
                 let result = extension
                     .lifecycle_with_host(&event, state.as_ref(), host.clone())
@@ -4778,9 +5108,7 @@ async fn dispatch_inner(
         }
         ProtocolRequest::RenderToolSection { section, context } => {
             let renderers = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == context.tool_name)
+                .resolve_tool(&context.tool_name)
                 .and_then(|tool| tool.tool_renderers());
             let renderer = renderers.and_then(|renderers| match section {
                 ToolSection::Call => renderers.call,
@@ -4817,12 +5145,20 @@ async fn dispatch_inner(
             }
             encode(extension.autocomplete(&key, &call).await)
         }
-        ProtocolRequest::TransformMarkdown { markdown, context } => {
-            if !extension.handles_markdown_transform() {
-                return encode(Ok(Option::<String>::None));
+        ProtocolRequest::TransformMarkdown { markdown, context } => match context {
+            ProtocolMarkdownContext::Normal(context) if extension.handles_markdown_transform() => {
+                encode(extension.transform_markdown(&markdown, &context).await)
             }
-            encode(extension.transform_markdown(&markdown, &context).await)
-        }
+            ProtocolMarkdownContext::Custom(CustomMarkdownWireContext::Custom {
+                is_streaming: false,
+                context,
+            }) if extension.handles_custom_markdown_transform() => encode(
+                extension
+                    .transform_custom_markdown(&markdown, &context)
+                    .await,
+            ),
+            _ => Ok(Value::Null),
+        },
         ProtocolRequest::DiscoverResources { event, state } => {
             if host.supports_custom_messages()
                 || host.supports_custom_entries()
@@ -5056,6 +5392,25 @@ async fn dispatch_inner(
             }
             encode(extension.command_effects(&name, &arguments, state.as_ref()))
         }
+        ProtocolRequest::CommandWithToolRegistrationV1 {
+            name,
+            arguments,
+            state,
+        } => {
+            if !extension.supports_dynamic_tool_commands()
+                || !extension.command_names().contains(&name.as_str())
+            {
+                return Err("unknown or disabled dynamic extension command".into());
+            }
+            let result = extension.command_effects_with_tool_registration(
+                &name,
+                &arguments,
+                state.as_ref(),
+                host.clone(),
+            );
+            host.close_custom_entry_scope();
+            encode(Ok(result))
+        }
         ProtocolRequest::CommandEffectsClassifiedV1 {
             name,
             arguments,
@@ -5115,9 +5470,7 @@ async fn dispatch_inner(
             programmatic,
         } => {
             let tool = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == name)
+                .resolve_tool(&name)
                 .ok_or_else(|| "unknown extension tool".to_owned())?;
             if transaction {
                 let context = context(&operation_id)?;
@@ -5141,9 +5494,8 @@ async fn dispatch_inner(
             operation_id,
         } => {
             let tool = extension
-                .tools()
-                .into_iter()
-                .find(|tool| tool.spec().name == name && tool.can_poll())
+                .resolve_tool(&name)
+                .filter(|tool| tool.can_poll())
                 .ok_or_else(|| "unknown polling tool".to_owned())?;
             encode(Ok(tool.poll(&reference, context(&operation_id)?).await))
         }
@@ -5259,6 +5611,14 @@ fn encode<T: Serialize>(value: ExtensionResult<T>) -> ExtensionResult<Value> {
     serde_json::to_value(value?).map_err(|error| error.to_string())
 }
 
+#[cfg(all(test, unix))]
+#[path = "process/dynamic_tool_tests.rs"]
+mod dynamic_tool_tests;
+
+#[cfg(all(test, unix))]
+#[path = "process_user_input_tests.rs"]
+mod user_input_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5280,8 +5640,11 @@ mod tests {
             flags: None,
             pi_lifecycle_fields: false,
             compaction_overflow_reason_v1: false,
+            usage_records_v1: false,
             text_result_v2: false,
             structured_text_result: false,
+            dynamic_tool_registration_v1: false,
+            tool_host_calls: false,
         };
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -5380,6 +5743,7 @@ mod tests {
         assert!(!description.pi_lifecycle_fields);
         assert!(!description.before_summary_compaction_v1);
         assert!(!description.compaction_overflow_reason_v1);
+        assert!(!description.usage_records_v1);
         assert!(!description.compaction_lifecycle_v1);
     }
 
@@ -5768,6 +6132,7 @@ mod tests {
         .unwrap();
         assert!(descriptor.before_summary_compaction_v1);
         assert!(descriptor.compaction_overflow_reason_v1);
+        assert!(descriptor.usage_records_v1);
         let result = dispatch_with_host(
             fixture,
             ProtocolRequest::BeforeSummaryCompaction {
@@ -5806,8 +6171,11 @@ mod tests {
                 flags: None,
                 pi_lifecycle_fields: false,
                 compaction_overflow_reason_v1: false,
+                usage_records_v1: false,
                 text_result_v2: false,
                 structured_text_result: false,
+                dynamic_tool_registration_v1: false,
+                tool_host_calls: false,
             },
         };
         let preparation = pi_rs_core::CompactionPreparation {
@@ -6249,9 +6617,36 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
         }
     }
 
+    #[test]
+    fn custom_markdown_transform_wire_omits_live_journal_metadata() {
+        let request = ProtocolRequest::TransformMarkdown {
+            markdown: "original".into(),
+            context: ProtocolMarkdownContext::Custom(CustomMarkdownWireContext::Custom {
+                is_streaming: false,
+                context: pi_rs_core::CustomMarkdownTransformContext {
+                    available_width: 18,
+                    message_id: None,
+                    timestamp: None,
+                },
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({
+                "type": "transform_markdown",
+                "markdown": "original",
+                "context": {
+                    "messageType": "custom",
+                    "isStreaming": false,
+                    "availableWidth": 18
+                }
+            })
+        );
+    }
+
     #[tokio::test]
     async fn markdown_transform_negotiates_capability_and_context() {
-        struct Transformer;
+        struct Transformer(bool);
         #[async_trait::async_trait]
         impl Extension for Transformer {
             fn id(&self) -> &str {
@@ -6259,7 +6654,11 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
             }
 
             fn handles_markdown_transform(&self) -> bool {
-                true
+                !self.0
+            }
+
+            fn handles_custom_markdown_transform(&self) -> bool {
+                self.0
             }
 
             async fn transform_markdown(
@@ -6267,41 +6666,74 @@ print(json.dumps(dict(reply, response={'Ok':result})), flush=True)
                 markdown: &str,
                 context: &pi_rs_core::MarkdownTransformContext,
             ) -> ExtensionResult<Option<String>> {
-                assert_eq!(context.message_type, pi_rs_core::MarkdownMessageType::User);
+                use pi_rs_core::MarkdownMessageType::{Assistant, AssistantThinking, User};
+                let role = match context.message_type {
+                    User => "user",
+                    Assistant => "assistant",
+                    AssistantThinking => "assistant-thinking",
+                };
+                assert_eq!(role, "user");
                 assert!(!context.is_streaming);
+                assert_eq!(context.message_id, Some(8));
+                assert_eq!(context.timestamp.as_deref(), Some("2026-11-21T07:00:00Z"));
+                Ok(Some(format!("{markdown} [{}]", context.available_width)))
+            }
+
+            async fn transform_custom_markdown(
+                &self,
+                markdown: &str,
+                context: &pi_rs_core::CustomMarkdownTransformContext,
+            ) -> ExtensionResult<Option<String>> {
                 assert_eq!(context.message_id, Some(8));
                 assert_eq!(context.timestamp.as_deref(), Some("2026-11-21T07:00:00Z"));
                 Ok(Some(format!("{markdown} [{}]", context.available_width)))
             }
         }
 
-        let extension: Arc<dyn Extension> = Arc::new(Transformer);
-        let mut description = dispatch(extension.clone(), ProtocolRequest::Describe)
-            .await
-            .unwrap();
-        assert_eq!(description["markdown_transform_hook"], true);
-        description
-            .as_object_mut()
-            .unwrap()
-            .remove("markdown_transform_hook");
-        assert!(
-            !serde_json::from_value::<Description>(description)
+        for (custom, message_type) in [(false, "user"), (true, "custom")] {
+            let extension: Arc<dyn Extension> = Arc::new(Transformer(custom));
+            let description = dispatch(extension.clone(), ProtocolRequest::Describe)
+                .await
+                .unwrap();
+            assert_eq!(description["markdown_transform_hook"], !custom);
+            assert_eq!(
+                description.get("custom_markdown_transform_hook").is_some(),
+                custom
+            );
+            let mut legacy_description = description.clone();
+            legacy_description
+                .as_object_mut()
                 .unwrap()
-                .markdown_transform_hook
-        );
-        let request = serde_json::from_value(serde_json::json!({
-            "type": "transform_markdown",
-            "markdown": "original",
-            "context": {
-                "messageType": "user",
-                "isStreaming": false,
-                "availableWidth": 18,
-                "messageId": 8,
-                "timestamp": "2026-11-21T07:00:00Z"
-            }
-        }))
-        .unwrap();
-        assert_eq!(dispatch(extension, request).await.unwrap(), "original [18]");
+                .remove("markdown_transform_hook");
+            legacy_description
+                .as_object_mut()
+                .unwrap()
+                .remove("custom_markdown_transform_hook");
+            let legacy: Description = serde_json::from_value(legacy_description).unwrap();
+            assert!(!legacy.markdown_transform_hook && !legacy.custom_markdown_transform_hook);
+            let description: Description = serde_json::from_value(description).unwrap();
+            assert_eq!(description.custom_markdown_transform_hook, custom);
+            let mut request = serde_json::json!({
+                "type": "transform_markdown",
+                "markdown": "original",
+                "context": {
+                    "messageType": message_type,
+                    "isStreaming": false,
+                    "availableWidth": 18,
+                    "messageId": 8,
+                    "timestamp": "2026-11-21T07:00:00Z"
+                }
+            });
+            let supported = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(
+                dispatch(extension.clone(), supported).await.unwrap(),
+                "original [18]"
+            );
+            request["context"]["messageType"] =
+                serde_json::json!(if custom { "user" } else { "custom" });
+            let unsupported = serde_json::from_value(request).unwrap();
+            assert!(dispatch(extension, unsupported).await.unwrap().is_null());
+        }
     }
 
     #[tokio::test]
@@ -7155,6 +7587,137 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
         assert_eq!(response["continue"], false);
     }
 
+    #[derive(Default)]
+    struct UsageOnlyHost(std::sync::Mutex<Vec<pi_rs_core::UsageRecord>>);
+
+    #[async_trait::async_trait]
+    impl ToolHost for UsageOnlyHost {
+        fn tools(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn supports_usage_records(&self) -> bool {
+            true
+        }
+
+        async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+            self.0.lock().unwrap().push(record);
+            Ok(())
+        }
+
+        async fn call(&self, _: &str, _: Value) -> Outcome {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_dispatch_accepts_a_usage_only_host() {
+        struct Hook;
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "usage-only-startup"
+            }
+
+            async fn lifecycle(
+                &self,
+                _: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                Err("startup discarded its usage host".into())
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                _: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> ExtensionResult<()> {
+                assert!(host.supports_usage_records());
+                Ok(())
+            }
+        }
+
+        dispatch_with_host(
+            Arc::new(Hook),
+            ProtocolRequest::Lifecycle {
+                event: LifecycleEvent::SessionStart {
+                    reason: pi_rs_core::SessionStartReason::Startup,
+                    previous_session_file: None,
+                },
+                state: None,
+            },
+            Arc::new(UsageOnlyHost::default()),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_input_dispatch_accepts_a_usage_only_host() {
+        struct Hook;
+
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "usage-only-input"
+            }
+
+            fn handles_input(&self) -> bool {
+                true
+            }
+
+            async fn input_with_host(
+                &self,
+                event: &InputEvent,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> ExtensionResult<InputAction> {
+                assert_eq!(event.streaming_behavior, Some(pi_rs_core::InputKind::Steer));
+                assert!(!host.supports_custom_messages());
+                assert!(host.supports_usage_records());
+                let record = serde_json::from_value(serde_json::json!({
+                    "kind":"classifier", "provider":"fixture", "model":"input-check",
+                    "note":event.text,
+                    "usage":{"input":2,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+                }))
+                .unwrap();
+                host.append_usage(record).await?;
+                Ok(InputAction::Handled)
+            }
+        }
+
+        let hook: Arc<dyn Extension> = Arc::new(Hook);
+        let description = dispatch(hook.clone(), ProtocolRequest::Describe)
+            .await
+            .unwrap();
+        assert_eq!(description["input_hook_host_calls"], true);
+        let request = || ProtocolRequest::Input {
+            event: InputEvent {
+                text: "queued steering input".into(),
+                images: Vec::new(),
+                source: pi_rs_core::InputSource::Interactive,
+                streaming_behavior: Some(pi_rs_core::InputKind::Steer),
+            },
+            state: None,
+        };
+        assert_eq!(
+            dispatch(hook.clone(), request()).await.unwrap()["action"],
+            "continue"
+        );
+
+        let host = Arc::new(UsageOnlyHost::default());
+        let response = dispatch_with_host(hook, request(), host.clone())
+            .await
+            .unwrap();
+        assert_eq!(response["action"], "handled");
+        let usage = host.0.lock().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].note.as_deref(), Some("queued steering input"));
+        assert_eq!(usage[0].usage.input, 2);
+    }
+
     #[tokio::test]
     async fn tool_execution_lifecycle_capability_and_events_round_trip() {
         struct Hook;
@@ -7359,11 +7922,15 @@ print(json.dumps({"version": 1, "response": {"Ok": response}}))
 
         // The actual duplex proxy still fails closed before writing a frame.
         let remote = RemoteHost {
-            tools: vec![],
+            tools: std::sync::Mutex::new(vec![]),
+            has_tool_registration: false,
+            extension: None,
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: false,
+            has_usage_records: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: None,
@@ -8633,7 +9200,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn executable_discovery_persists_custom_entry_in_session() {
+    async fn executable_discovery_persists_custom_entry_and_records_usage() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("entry-hook");
@@ -8652,6 +9219,12 @@ else:
     assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'list_custom_entries','custom_type':'fixture'}),flush=True)
     assert [r['entry']['data']['count'] for r in json.loads(sys.stdin.readline())['Ok']]==[1,7]
+    assert frame['has_usage_records']
+    usage={'input':10,'output':20,'cacheRead':30,'cacheWrite':40,'totalTokens':100,
+           'cost':{'input':0.1,'output':0.2,'cacheRead':0.3,'cacheWrite':0.4,'total':1}}
+    record={'kind':'subagent','provider':'fixture','model':'delegated','usage':usage,'note':'child session'}
+    print(json.dumps({'type':'append_usage','record':record}),flush=True)
+    assert json.loads(sys.stdin.readline())=={'Ok':None}
     print(json.dumps({'type':'complete','response':{'Ok':{'skillPaths':[],'promptPaths':[],'themePaths':[]}}}),flush=True)
 "##).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8680,6 +9253,21 @@ else:
             .await
             .unwrap();
         let restored = pi_rs_core::Session::from_records(session.records().to_vec()).unwrap();
+        let stats = restored.statistics();
+        assert_eq!(
+            (
+                stats.tokens.input,
+                stats.tokens.output,
+                stats.tokens.cache_read,
+                stats.tokens.cache_write
+            ),
+            (10, 20, 30, 40)
+        );
+        assert_eq!(stats.cost, Some(1.0));
+        assert!(restored.current_messages().is_empty());
+        assert!(restored.branch().iter().any(|record| matches!(&record.event,
+            pi_rs_core::Event::UsageRecorded { record } if record.kind == "subagent" && record.note.as_deref() == Some("child session")
+        )));
         assert!(restored.branch().iter().any(|record| matches!(&record.event,
             pi_rs_core::Event::CustomEntry { entry } if entry.custom_type == "fixture" && entry.data == Some(serde_json::json!({"count":7}))
         )));
@@ -9734,11 +10322,15 @@ else:
     #[tokio::test]
     async fn old_duplex_peer_fails_mixed_prevalidated_batch_closed() {
         let mut host = RemoteHost {
-            tools: vec![],
+            tools: std::sync::Mutex::new(vec![]),
+            has_tool_registration: false,
+            extension: None,
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: false,
+            has_usage_records: false,
             has_custom_entry_read: false,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: None,
@@ -9781,11 +10373,15 @@ else:
     async fn executable_entry_waiting_for_transport_is_rejected_after_callback() {
         let (waiting, seen_waiting) = std::sync::mpsc::channel();
         let host = Arc::new(RemoteHost {
-            tools: vec![],
+            tools: std::sync::Mutex::new(vec![]),
+            has_tool_registration: false,
+            extension: None,
             has_ui: false,
             has_progress: false,
             has_custom_messages: false,
+            has_user_messages: false,
             has_custom_entries: true,
+            has_usage_records: false,
             has_custom_entry_read: true,
             entry_lifetime: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             entry_waiting: Some(waiting),

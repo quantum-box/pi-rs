@@ -1,12 +1,15 @@
 //! Terminal presentation over the same journaled CLI used by automation.
 mod autocomplete;
+mod llama;
+mod radius_intro;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::backend::{TranscriptMarkdownContext, TranscriptMarkdownKind};
 use crate::config::NoticeKind;
 use crate::ui::{
     color::ColorMode,
@@ -15,10 +18,13 @@ use crate::ui::{
     keys::Keys,
     mermaid::Mermaid,
     mouse_selection::MouseSelection,
-    picker::{Input, Item, MouseInput, Picker, Selection, ThemeSettingsAction, TreeFilter},
+    picker::{
+        Input, Item, ModelPickerMetadata, MouseInput, Picker, Selection, ThemeSettingsAction,
+        TreeFilter,
+    },
     render::{
-        CustomEntryPresentation, Entry, Line, SummaryKind, ToolPart, TranscriptMarkdown,
-        TranscriptOptions,
+        CustomEntryPresentation, Entry, Line, StreamingMarkdownCache, SummaryKind, ToolPart,
+        TranscriptMarkdown, TranscriptOptions,
     },
     theme::{Theme, ThemeWatcher},
     transcript_search::Search,
@@ -40,14 +46,16 @@ use pi_rs::{Error, Result, Session};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
 use super::{Cli, Provider, TuiMode, changelog, process::Worker, radius_auth, sessions};
+use crate::ui::cell_width::{grapheme_width, text_width};
 
 mod durable;
 pub(super) use durable::run as run_durable;
 
-fn plain_notice_text(text: &str) -> String {
+pub(crate) fn plain_notice_text(text: &str) -> String {
     // Keep U+0085 for transcript search. Span rendering strips it from terminal output.
     text.chars()
         .filter(|character| !character.is_control() || matches!(*character, '\n' | '\t' | '\u{85}'))
@@ -98,6 +106,14 @@ pub(super) fn session_path(
         .join(format!("{}.jsonl", uuid::Uuid::new_v4()))
 }
 
+fn session_workspace_matches(session: &Session, workspace: &Path) -> bool {
+    session
+        .working_directory()
+        .and_then(|cwd| pi_rs_workbench::resolve_session_workspace(cwd).ok())
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .is_some_and(|cwd| cwd == workspace)
+}
+
 pub(super) fn latest_session(
     example: &std::path::Path,
     workspace: &std::path::Path,
@@ -116,12 +132,7 @@ pub(super) fn latest_session(
         })
         .filter(|entry| {
             Session::snapshot(entry.path()).is_ok_and(|session| {
-                session.host_binding().is_none()
-                    && session.working_directory().is_some_and(|cwd| {
-                        std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace)
-                    })
+                session.host_binding().is_none() && session_workspace_matches(&session, &workspace)
             })
         })
         .filter_map(|entry| {
@@ -692,11 +703,23 @@ struct RegularLayout {
     hide_thinking: bool,
     output: TranscriptOptions<'static>,
     code_block_indent: String,
+    link_cwd: PathBuf,
 }
+
+struct RegularOverlay {
+    widgets: Vec<Line>,
+    rows: Vec<Line>,
+    cursor: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 struct RegularState {
     committed: usize,
     committed_rows: usize,
+    // Rows already written above the mutable region, but still subject to
+    // streaming Markdown, tool updates, or changes to the layout.
+    live_prefix: Vec<Line>,
+    live_cache_warm: Option<usize>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
@@ -705,7 +728,20 @@ struct RegularState {
     layout: Option<RegularLayout>,
 }
 
+impl RegularState {
+    fn live_prefix_matches(&self, rows: &[Line]) -> bool {
+        rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
+            prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
+                row.image == previous.image
+                    && row.background == previous.background
+                    && row.spans == previous.spans
+            })
+        })
+    }
+}
+
 enum LocalEditor {
+    LlamaHubInput { search: bool },
     Setting(String),
     BranchSummary(u64),
     ProviderKey(super::Provider),
@@ -717,6 +753,7 @@ enum LocalEditor {
     OpenRouterCode(Option<tokio::sync::oneshot::Sender<String>>),
     AnthropicCode(Option<tokio::sync::oneshot::Sender<String>>),
     CodexCode(Option<tokio::sync::oneshot::Sender<String>>),
+    GoogleAiUltraRedirect(Option<super::google_ai_ultra_auth::ManualRedirect>),
 }
 
 enum VertexLoginField {
@@ -774,6 +811,7 @@ enum ModelListIntent {
 struct DiscoveredModelNames {
     models: Vec<String>,
     provider_count: Option<usize>,
+    llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
 }
 
 struct ModelDiscovery {
@@ -803,10 +841,17 @@ struct PendingThinking {
 
 enum RemoteEvent {
     Notice(String),
-    DeviceCode { url: String, code: String },
+    DeviceCode {
+        url: String,
+        code: String,
+    },
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
+    GoogleAiUltraRedirect {
+        authorization_url: reqwest::Url,
+        input: super::google_ai_ultra_auth::ManualRedirect,
+    },
     ForgetModelKey(&'static str),
     RefreshModelKeys,
     Finished(Result<Vec<String>>),
@@ -1191,7 +1236,10 @@ struct PendingToolRender {
 }
 
 enum MarkdownTarget {
-    Recorded(usize),
+    Recorded {
+        index: usize,
+        record_id: Option<u64>,
+    },
     StreamingAssistant,
     StreamingThinking,
 }
@@ -1199,19 +1247,27 @@ enum MarkdownTarget {
 struct MarkdownPending {
     request: uuid::Uuid,
     target: MarkdownTarget,
-    context: pi_rs::MarkdownTransformContext,
+    context: TranscriptMarkdownContext,
     original: String,
 }
 
-fn markdown_input(text: &str, kind: pi_rs::MarkdownMessageType) -> Option<&str> {
+fn markdown_record_id(entry: &Entry, markdown: &TranscriptMarkdown) -> Option<u64> {
+    match entry {
+        // Live custom messages withhold journal identity from the hook.
+        Entry::CustomMessage { id, .. } => Some(*id),
+        _ => markdown.record.as_ref().map(|(id, _)| *id),
+    }
+}
+
+fn markdown_input(text: &str, kind: TranscriptMarkdownKind) -> Option<&str> {
     if text.len() > pi_rs::MarkdownTransformers::MAX_MARKDOWN_BYTES {
         return None;
     }
     let text = match kind {
-        pi_rs::MarkdownMessageType::User => text,
+        TranscriptMarkdownKind::User | TranscriptMarkdownKind::Custom => text,
         _ => text.trim_matches(super::resources::is_prompt_space),
     };
-    (!text.is_empty()).then_some(text)
+    (kind == TranscriptMarkdownKind::Custom || !text.is_empty()).then_some(text)
 }
 
 struct PendingToolPreview {
@@ -1498,13 +1554,121 @@ impl ReasoningDrop {
     }
 }
 
+struct RadiusIntro {
+    started: Instant,
+    exiting: Option<Instant>,
+    offer_login: bool,
+    pressed: bool,
+}
+
+impl RadiusIntro {
+    const EXIT: Duration = Duration::from_millis(2400);
+
+    fn timing(&self, now: Instant) -> radius_intro::Timing {
+        let Some(exiting) = self.exiting else {
+            let elapsed = now.duration_since(self.started);
+            return radius_intro::Timing {
+                logo: elapsed,
+                captions: elapsed,
+                caption_alpha: 1.0,
+            };
+        };
+        let progress = now.duration_since(exiting).as_secs_f64() / Self::EXIT.as_secs_f64();
+        let smooth = |progress: f64| {
+            let progress = progress.clamp(0.0, 1.0);
+            progress * progress * (3.0 - 2.0 * progress)
+        };
+        let captions = exiting.duration_since(self.started);
+        radius_intro::Timing {
+            logo: captions.mul_f64(1.0 - smooth(progress / 0.75)),
+            captions,
+            caption_alpha: 1.0 - smooth(progress / 0.2),
+        }
+    }
+
+    fn input(&mut self, event: &Event, keys: &Keys) -> Option<RadiusIntroAction> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if keys.matches("tui.select.cancel", *key) || keys.matches("app.clear", *key) {
+                    return Some(RadiusIntroAction::Close);
+                }
+                if keys.matches("tui.select.confirm", *key) {
+                    return Some(self.confirm());
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.pressed = true,
+                MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.pressed) => {
+                    return Some(self.confirm());
+                }
+                MouseEventKind::Drag(MouseButton::Left) => self.pressed = false,
+                _ => {}
+            },
+            Event::FocusLost | Event::Resize(..) => self.pressed = false,
+            _ => {}
+        }
+        None
+    }
+
+    fn confirm(&self) -> RadiusIntroAction {
+        if self.offer_login && self.exiting.is_none() {
+            RadiusIntroAction::Login
+        } else {
+            RadiusIntroAction::Close
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RadiusIntroAction {
+    Close,
+    Login,
+}
+
+struct RadiusIntroSave {
+    _running: std::sync::mpsc::Sender<()>,
+    result: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+impl RadiusIntroSave {
+    fn start() -> Result<Self> {
+        let (running, closed) = std::sync::mpsc::channel();
+        let (send, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("radius-intro-settings".into())
+            .spawn(move || {
+                loop {
+                    match crate::config::try_save_radius_intro() {
+                        Ok(false) => {
+                            if closed.recv_timeout(Duration::from_millis(200))
+                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return;
+                            }
+                        }
+                        outcome => {
+                            let _ = send.send(outcome.map(|_| ()));
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            _running: running,
+            result,
+        })
+    }
+}
+
 #[derive(Default)]
 struct View {
+    radius_intro: Option<RadiusIntro>,
     live_model_choices: VecDeque<LiveModelChoice>,
     live_model_applied: Option<Cli>,
     async_transitions: bool,
     pending_transition: Option<std::sync::mpsc::Receiver<Result<Cli>>>,
     regular: RegularState,
+    active_hotkeys: Option<String>,
     detected_hyperlinks: Cell<Option<bool>>,
     graphics: Renderer,
     dialogs: std::collections::VecDeque<crate::ui::dialog::Dialog>,
@@ -1537,6 +1701,8 @@ struct View {
     markdown_pending: Option<MarkdownPending>,
     markdown_assistant: Option<TranscriptMarkdown>,
     markdown_thinking: Option<TranscriptMarkdown>,
+    assistant_markdown_cache: RefCell<StreamingMarkdownCache>,
+    thinking_markdown_cache: RefCell<StreamingMarkdownCache>,
     picker: Option<Picker>,
     theme_settings: Option<ThemeSettings>,
     theme_refresh_requested: bool,
@@ -1553,6 +1719,7 @@ struct View {
     session_name: Option<String>,
     resources: super::resources::Resources,
     model_list: Option<ModelDiscovery>,
+    llama: llama::Manager,
     remote_task: Option<RemoteTask>,
     pending_share: Option<PendingShare>,
     available_models: Vec<String>,
@@ -1589,6 +1756,7 @@ struct View {
     scrollbar_dragging: bool,
     flash: Option<(String, Instant)>,
     tokens: u64,
+    usage_cost: f64,
     cache_stats: super::cache_stats::Tracker,
     pending_reasoning_drop: Option<(uuid::Uuid, ReasoningDrop)>,
     pending_aborted_turn_partial: Option<(u64, uuid::Uuid)>,
@@ -1599,8 +1767,10 @@ struct View {
     history_index: Option<usize>,
     request_started: Option<Instant>,
     phase: Option<&'static str>,
+    durable_retry_deadline_ms: Option<u64>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
+    durable_queue: durable::InputQueue,
 }
 fn append_indexed(
     items: &mut std::collections::BTreeMap<u64, String>,
@@ -1608,7 +1778,7 @@ fn append_indexed(
     consistent: &mut bool,
     index: u64,
     delta: &str,
-) {
+) -> bool {
     let append = *consistent
         && items
             .last_key_value()
@@ -1620,6 +1790,7 @@ fn append_indexed(
         *combined = items.values().cloned().collect();
         *consistent = true;
     }
+    append
 }
 
 impl View {
@@ -1662,6 +1833,17 @@ impl View {
             _ => return false,
         }
         true
+    }
+
+    fn supersede_model_selection(&mut self) {
+        if self.model_list.as_ref().is_some_and(|discovery| {
+            matches!(
+                discovery.intent,
+                ModelListIntent::Select { .. } | ModelListIntent::Cycle { .. }
+            )
+        }) {
+            self.model_list = None;
+        }
     }
 
     fn invalidate_model_catalog(&mut self) {
@@ -2350,17 +2532,20 @@ impl View {
             return crate::ui::render::extension_rows_bounded(rows, theme, width, max.min(16));
         }
         let model = self.model_display(args);
+        let mut totals = format!("{} tokens", self.tokens);
+        if self.usage_cost > 0.0 {
+            totals.push_str(&format!(" · ${:.3}", self.usage_cost));
+        }
         let usage = if fullscreen {
-            let model_width = UnicodeWidthStr::width(model.as_str());
+            let model_width = text_width(&model);
             let usage = clip(
-                &format!("↑↓ 確定 {} tokens", self.tokens),
+                &format!("↑↓ 確定 {totals}"),
                 width.saturating_sub(model_width + 1),
             );
-            let padding =
-                width.saturating_sub(UnicodeWidthStr::width(usage.as_str()) + model_width);
+            let padding = width.saturating_sub(text_width(&usage) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
-            format!("↑↓ {} tokens · {model}", self.tokens)
+            format!("↑↓ {totals} · {model}")
         };
         vec![
             Line::themed(&args.workspace.display().to_string(), theme, "dim"),
@@ -2425,6 +2610,9 @@ impl View {
         }
     }
     fn working_phase(&self) -> &'static str {
+        if self.durable_retry_deadline_ms.is_some() {
+            return "再試行待ち";
+        }
         match (
             self.tree_navigation.map(|(_, summarize)| summarize),
             self.phase,
@@ -2442,6 +2630,7 @@ impl View {
         !self.shell_running
             && self.tree_navigation.is_none()
             && !self.summarizing
+            && self.durable_retry_deadline_ms.is_none()
             && self.phase != Some("再試行待ち")
     }
 
@@ -2453,6 +2642,15 @@ impl View {
         } else {
             working.animation_started = None;
         }
+    }
+
+    fn durable_retry_seconds(&self) -> Option<u128> {
+        let deadline = self.durable_retry_deadline_ms?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Some(u128::from(deadline).saturating_sub(now_ms).div_ceil(1_000))
     }
 
     fn working_status(
@@ -2490,14 +2688,18 @@ impl View {
         };
         let separator = if frame.is_empty() { "" } else { " " };
         let mut label = format!("{frame}{separator}{message}");
-        let mut suffix = format!("{:.1}s ", elapsed.as_secs_f32());
+        let mut suffix = if let Some(seconds) = self.durable_retry_seconds() {
+            format!("{seconds}s ")
+        } else {
+            format!("{:.1}s ", elapsed.as_secs_f32())
+        };
         if let Some(key) = interrupt {
             use std::fmt::Write;
             let label = crate::ui::keys::binding_hint(Some(key));
             let _ = write!(suffix, "· {label}で取消 ");
         }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
-            let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+            let suffix_width = text_width(&suffix);
             if suffix_width > width {
                 return String::new();
             }
@@ -2506,7 +2708,7 @@ impl View {
                 return suffix;
             }
             if let Some((overflow, _)) = label.grapheme_indices(true).find(|(_, grapheme)| {
-                let size = UnicodeWidthStr::width(*grapheme);
+                let size = grapheme_width(grapheme);
                 if size > columns {
                     return true;
                 }
@@ -2574,7 +2776,7 @@ impl View {
             other.push_str(message);
             other.push(' ');
         }
-        let remaining = width.saturating_sub(UnicodeWidthStr::width(other.as_str()));
+        let remaining = width.saturating_sub(text_width(&other));
         let working = self.working_status(
             busy,
             fullscreen,
@@ -2583,6 +2785,16 @@ impl View {
             keys.interrupt_binding(|key| self.draft_receives_interrupt(args, keys, key)),
         );
         format!("{working}{other}")
+    }
+
+    fn input_border(&self, status: &str, width: usize, theme: &Theme) -> Line {
+        let rule = "─".repeat(width.saturating_sub(text_width(status)));
+        if self.durable_retry_deadline_ms.is_none() {
+            return Line::themed(&format!("{status}{rule}"), theme, "border");
+        }
+        let mut line = Line::themed(status, theme, "warning");
+        line.spans.extend(Line::themed(&rule, theme, "border").spans);
+        line
     }
 
     fn status_refresh_wait(
@@ -2747,6 +2959,7 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
+        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {
@@ -2816,7 +3029,12 @@ impl View {
         }
     }
 
-    fn show_custom_message(&mut self, id: u64, message: &pi_rs::CustomMessage) {
+    fn show_custom_message(
+        &mut self,
+        id: u64,
+        restored: Option<&pi_rs::Record>,
+        message: &pi_rs::CustomMessage,
+    ) {
         if !message.display {
             return;
         }
@@ -2839,11 +3057,15 @@ impl View {
                 }
             }
         }
+        let text = text.join("\n");
         self.append_entry(Entry::CustomMessage {
             id,
             rendered: None,
             custom_type: message.custom_type.clone(),
-            text: text.join("\n"),
+            text: match restored {
+                Some(record) => TranscriptMarkdown::from_record(text, record),
+                None => text.into(),
+            },
             images,
         });
     }
@@ -3126,7 +3348,13 @@ impl View {
         }
     }
 
+    fn clear_streaming_markdown_cache(&mut self) {
+        self.assistant_markdown_cache.get_mut().clear();
+        self.thinking_markdown_cache.get_mut().clear();
+    }
+
     fn clear_markdown_renderings(&mut self) -> bool {
+        self.clear_streaming_markdown_cache();
         self.markdown_pending = None;
         let assistant = self.markdown_assistant.take();
         let thinking = self.markdown_thinking.take();
@@ -3143,7 +3371,9 @@ impl View {
     }
 
     fn prepare_markdown_transform(&mut self, worker: &mut Worker, args: &Cli) {
-        if !worker.markdown_transformers || self.markdown_pending.is_some() {
+        if !(worker.markdown_transformers || worker.custom_markdown_transformers)
+            || self.markdown_pending.is_some()
+        {
             return;
         }
         let Ok((columns, _)) = terminal::size() else {
@@ -3156,7 +3386,14 @@ impl View {
                 && columns > 1,
         ));
         let width = body_width - 2 * args.settings.output_padding().min((body_width - 1) / 2);
-        let Some((target, context, original)) = self.markdown_candidate(width) else {
+        let custom_message_renderers = worker
+            .custom_markdown_transformers
+            .then_some(&worker.message_renderer_types);
+        let Some((target, context, original)) = self.markdown_candidate(
+            width,
+            worker.markdown_transformers,
+            custom_message_renderers,
+        ) else {
             return;
         };
         let markdown = markdown_input(&original, context.message_type).expect("Markdown candidate");
@@ -3182,8 +3419,10 @@ impl View {
     fn markdown_candidate(
         &self,
         width: usize,
-    ) -> Option<(MarkdownTarget, pi_rs::MarkdownTransformContext, String)> {
-        use pi_rs::MarkdownMessageType::{Assistant, AssistantThinking};
+        normal: bool,
+        custom_message_renderers: Option<&BTreeSet<String>>,
+    ) -> Option<(MarkdownTarget, TranscriptMarkdownContext, String)> {
+        use TranscriptMarkdownKind::{Assistant, AssistantThinking};
 
         for (target, kind, original, cached, visible) in [
             (
@@ -3201,7 +3440,8 @@ impl View {
                 self.thinking_expanded.unwrap_or(!self.hide_thinking),
             ),
         ] {
-            if visible
+            if normal
+                && visible
                 && markdown_input(original, kind).is_some()
                 && !cached
                     .as_ref()
@@ -3209,7 +3449,7 @@ impl View {
             {
                 return Some((
                     target,
-                    pi_rs::MarkdownTransformContext {
+                    TranscriptMarkdownContext {
                         message_type: kind,
                         available_width: width,
                         is_streaming: true,
@@ -3227,13 +3467,33 @@ impl View {
             .rev()
             .find_map(|(index, entry)| {
                 let (kind, markdown) = entry.markdown(!self.hide_thinking)?;
+                if let Entry::CustomMessage {
+                    id, custom_type, ..
+                } = entry
+                {
+                    // A typed renderer gets the first chance to present this message.
+                    if custom_message_renderers?.contains(custom_type)
+                        && (!self.custom_render_attempted.contains(id)
+                            || self
+                                .custom_render_pending
+                                .as_ref()
+                                .is_some_and(|p| p.record == *id))
+                    {
+                        return None;
+                    }
+                } else if !normal {
+                    return None;
+                }
                 if markdown.attempted(width) {
                     return None;
                 }
                 markdown_input(&markdown.original, kind)?;
                 Some((
-                    MarkdownTarget::Recorded(index),
-                    pi_rs::MarkdownTransformContext {
+                    MarkdownTarget::Recorded {
+                        index,
+                        record_id: markdown_record_id(entry, markdown),
+                    },
+                    TranscriptMarkdownContext {
                         message_type: kind,
                         available_width: width,
                         is_streaming: false,
@@ -3267,7 +3527,7 @@ impl View {
         let changed = replacement.is_some();
         let rendering = Some((pending.context.available_width, replacement));
         match pending.target {
-            MarkdownTarget::Recorded(index) => {
+            MarkdownTarget::Recorded { index, record_id } => {
                 let Some(entry) = self.lines.get_mut(index) else {
                     return false;
                 };
@@ -3276,8 +3536,7 @@ impl View {
                     .is_none_or(|(role, markdown)| {
                         role != pending.context.message_type
                             || markdown.original != pending.original
-                            || markdown.record.as_ref().map(|(id, _)| *id)
-                                != pending.context.message_id
+                            || markdown_record_id(entry, markdown) != record_id
                     })
                 {
                     return false;
@@ -3319,6 +3578,34 @@ impl View {
             .filter(|cached| cached.original == *text)
             .cloned()
             .unwrap_or_else(|| text.clone().into())
+    }
+
+    fn render_live_markdown(
+        &self,
+        args: &Cli,
+        theme: &Theme,
+        width: usize,
+        thinking: bool,
+    ) -> Vec<Line> {
+        let text = self.streaming_markdown(thinking);
+        let (entry, cache) = if thinking {
+            (
+                Entry::Thinking {
+                    text,
+                    expanded: self.thinking_expanded,
+                },
+                &self.thinking_markdown_cache,
+            )
+        } else {
+            (Entry::Assistant(text), &self.assistant_markdown_cache)
+        };
+        entry.render_streaming(
+            theme,
+            width,
+            !self.hide_thinking,
+            self.transcript_options(args, true),
+            &mut cache.borrow_mut(),
+        )
     }
 
     fn set_shell_progress_notice(tool_name: &str, update: &Value, parts: &mut Vec<ToolPart>) {
@@ -3511,22 +3798,31 @@ impl View {
     }
 
     fn observe_cache(&mut self, record: &pi_rs::Record, args: &Cli) {
-        let Some(text) = self.cache_stats.observe(record, &args.model_profiles) else {
-            return;
-        };
-        if matches!(
-            record.event,
-            pi_rs::Event::SourceEntry { .. } | pi_rs::Event::CacheWarm { .. }
-        ) {
-            self.append_entry(Entry::TranscriptNotice {
-                kind: NoticeKind::CacheWarming,
-                text: plain_notice_text(&text),
-            });
-        } else {
-            self.lines.push(Entry::TranscriptNotice {
+        use super::cache_stats::Notice;
+
+        match self.cache_stats.observe(record, &args.model_profiles) {
+            Some(Notice::Warm { cost, note }) => {
+                let tail = self.lines.len().checked_sub(1);
+                let tail_is_mutable = (self.lines.len() > self.regular.committed
+                    && tail != self.regular.live_cache_warm)
+                    || !args.settings.notices().shows(NoticeKind::CacheWarming);
+                if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
+                    self.lines.last_mut()
+                    && previous_note.as_deref() == note
+                    && tail_is_mutable
+                {
+                    if let Some(cost) = cost {
+                        *previous_cost = Some(pi_rs::add_reported_cost(previous_cost.unwrap_or_default(), cost));
+                    }
+                } else {
+                    self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
+                }
+            }
+            Some(Notice::Miss(text)) => self.lines.push(Entry::TranscriptNotice {
                 kind: NoticeKind::CacheMisses,
                 text,
-            });
+            }),
+            None => {}
         }
     }
 
@@ -3626,6 +3922,7 @@ impl View {
 
     fn set_hide_thinking(&mut self, hidden: bool) {
         self.hide_thinking = hidden;
+        self.thinking_markdown_cache.get_mut().clear();
         self.thinking_expanded = None;
         for entry in &mut self.lines {
             if let Entry::Thinking { expanded, .. } = entry {
@@ -3770,6 +4067,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .llama_chat_catalog
+            .clone_from(&args.llama_chat_catalog);
         selected.selection_events.clear();
         selected
     }
@@ -3815,6 +4115,41 @@ impl View {
             return;
         };
         if value["success"] == true {
+            if let Some(thinking) = value["data"].get("thinking") {
+                let previous_level = self
+                    .accepted_model(args)
+                    .thinking
+                    .as_deref()
+                    .unwrap_or("off");
+                let level = thinking.as_str().unwrap_or("off");
+                let events = &mut choice.selected.selection_events;
+                events.retain(|event| {
+                    !matches!(event, pi_rs::LifecycleEvent::ThinkingLevelSelect { .. })
+                });
+                if level != previous_level {
+                    events.insert(
+                        0,
+                        pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                            level: level.to_owned(),
+                            previous_level: previous_level.to_owned(),
+                        },
+                    );
+                }
+                let cycled = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        pi_rs::LifecycleEvent::ModelSelect {
+                            source: pi_rs::ModelSelectSource::Cycle,
+                            ..
+                        }
+                    )
+                });
+                choice.selected.thinking = thinking.as_str().map(str::to_owned);
+                if cycled {
+                    choice.status =
+                        model_cycle_status(&choice.selected, value["data"]["reasoning"].as_bool());
+                }
+            }
             if let Some(previous) = self.live_model_applied.take() {
                 choice
                     .selected
@@ -3918,7 +4253,12 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
+        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
+        if let Some((tokens, cost)) = parent_totals {
+            self.tokens = tokens;
+            self.usage_cost = cost;
+        }
         if value["type"] == "record"
             && (matches!(
                 value["record"]["event"]["type"].as_str(),
@@ -3927,6 +4267,7 @@ impl View {
                         | "model_requested"
                         | "model_finished"
                         | "cache_warm"
+                        | "usage_recorded"
                         | "assistant"
                         | "compacted"
                         | "branch_summary"
@@ -3934,13 +4275,43 @@ impl View {
                         | "custom_message_delivered"
                         | "custom_entry"
                 )
-            ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial")
+            ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial"
+                || (value["record"]["event"]["format"] == "pi"
+                    && value["record"]["event"]["entry"]["type"] == "usage"))
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
+            if parent_totals.is_none() {
+                match &record.event {
+                    pi_rs::Event::UsageRecorded { record } => {
+                        self.tokens = self
+                            .tokens
+                            .saturating_add(record.usage.input_with_cache())
+                            .saturating_add(record.usage.output);
+                        self.usage_cost = pi_rs::add_reported_cost(
+                            self.usage_cost, record.usage.cost.reported_total().unwrap_or_default());
+
+                    }
+                    pi_rs::Event::CacheWarm { metadata, .. }
+                    | pi_rs::Event::ModelFinished {
+                        metadata,
+                        usage: pi_rs::UsageReport::Measured { .. },
+                        ..
+                    } => {
+                        let cost = metadata.cost_usd.as_ref()
+                            .and_then(serde_json::Number::as_f64).unwrap_or_default();
+                        self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, cost);
+                    }
+                    _ => {}
+                }
+                if let Some((usage, None)) = record.summary_usage(&[]) {
+                    // Model-backed summaries carry the already-accounted request's metadata.
+                    self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
+                }
+            }
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
             {
-                self.show_custom_message(record.id, message);
+                self.show_custom_message(record.id, None, message);
             }
             if let pi_rs::Event::CustomEntry { entry } = &record.event {
                 self.show_custom_entry(record.id, entry);
@@ -3990,6 +4361,7 @@ impl View {
         self.graphics.reset();
         self.session_name = session.name().map(str::to_owned);
         self.regular.committed = 0;
+        self.regular.live_cache_warm = None;
         self.regular.redraw = true;
         self.lines.clear();
         self.clear_markdown_renderings();
@@ -4030,7 +4402,6 @@ impl View {
         self.footer_data.update_statuses(&self.ui_status);
         self.widgets.clear();
         self.history_index = None;
-        self.tokens = 0;
         self.cache_stats = super::cache_stats::Tracker::default();
         self.pending_reasoning_drop = None;
         self.pending_aborted_turn_partial = None;
@@ -4101,7 +4472,7 @@ impl View {
                 pi_rs::Event::CustomEntry { entry } => self.show_custom_entry(record.id, entry),
                 pi_rs::Event::CustomMessage { message }
                 | pi_rs::Event::CustomMessageDelivered { message, .. } => {
-                    self.show_custom_message(record.id, message)
+                    self.show_custom_message(record.id, Some(record), message)
                 }
                 pi_rs::Event::User { content, .. }
                 | pi_rs::Event::UserWithImages { content, .. } => {
@@ -4174,7 +4545,6 @@ impl View {
                 }
                 pi_rs::Event::ModelFinished {
                     metadata,
-                    usage,
                     request_id,
                     ..
                 } => {
@@ -4192,18 +4562,6 @@ impl View {
                             expanded: None,
                         });
                     }
-                    if let pi_rs::UsageReport::Measured { usage } = usage {
-                        self.tokens = self
-                            .tokens
-                            .saturating_add(usage.input_tokens)
-                            .saturating_add(usage.output_tokens);
-                    }
-                }
-                pi_rs::Event::CacheWarm { usage, .. } => {
-                    self.tokens = self
-                        .tokens
-                        .saturating_add(usage.input_tokens)
-                        .saturating_add(usage.output_tokens);
                 }
                 pi_rs::Event::Assistant {
                     content,
@@ -4248,6 +4606,9 @@ impl View {
             self.observe_cache(record, args);
             self.observe_reasoning_drop(record);
         }
+        let usage = sessions::summary(&args.session, session);
+        self.tokens = usage.total_tokens;
+        self.usage_cost = usage.cost;
         if show_startup_header(args) {
             self.append(if crate::ui::keys::windows_keybindings() {
                 "Enter to send · Ctrl+Q to queue · Ctrl+O tools · Ctrl+T thinking · /help"
@@ -4314,6 +4675,7 @@ impl View {
         if self.model_operations.remove(operation) {
             if let Some(usage) = pi_rs_extensions::codemode::ModelUsage::from_outcome(outcome) {
                 self.tokens = self.tokens.saturating_add(usage.total_tokens);
+                self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, usage.cost.total);
             }
             return;
         }
@@ -4515,6 +4877,7 @@ render_call_id: None,
             }
             Some("summary_request_start") => {
                 self.summarizing = true;
+                self.clear_streaming_markdown_cache();
                 self.thinking.clear();
                 self.thinking_expanded = None;
                 self.thinking_items.clear();
@@ -4550,7 +4913,9 @@ render_call_id: None,
             Some("reasoning_delta") if !self.summarizing => {
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if let Some(index) = value["reasoningIndex"].as_u64() {
-                    append_indexed(&mut self.thinking_items, &mut self.thinking, &mut self.thinking_items_consistent, index, delta);
+                    if !append_indexed(&mut self.thinking_items, &mut self.thinking, &mut self.thinking_items_consistent, index, delta) {
+                        self.thinking_markdown_cache.get_mut().clear();
+                    }
                 } else { self.thinking.push_str(delta); self.thinking_items_consistent = false; }
             }
             Some("reasoning_item_start") if !self.summarizing => {
@@ -4559,7 +4924,11 @@ render_call_id: None,
             Some("reasoning_item_end") if !self.summarizing => {
                 if let (Some(index), Some(content)) = (value["index"].as_u64(), value["content"].as_str()) {
                     self.thinking_items.insert(index, content.to_owned());
-                    self.thinking = self.thinking_items.values().cloned().collect();
+                    let thinking = self.thinking_items.values().cloned().collect();
+                    if self.thinking != thinking {
+                        self.thinking_markdown_cache.get_mut().clear();
+                        self.thinking = thinking;
+                    }
                     self.thinking_items_consistent = true;
                 }
             }
@@ -4567,21 +4936,29 @@ render_call_id: None,
                 if let Some(index) = value["index"].as_u64() { self.text_items.entry(index).or_default(); }
             }
             Some("text_item_delta") if !self.summarizing => {
-                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str()) {
-                    append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta);
+                if let (Some(index), Some(delta)) = (value["index"].as_u64(), value["delta"].as_str())
+                    && !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta)
+                {
+                    self.assistant_markdown_cache.get_mut().clear();
                 }
             }
             Some("text_item_end") if !self.summarizing => {
                 if let (Some(index), Some(content)) = (value["index"].as_u64(), value["content"].as_str()) {
                     self.text_items.insert(index, content.to_owned());
-                    self.streaming = self.text_items.values().cloned().collect();
+                    let streaming = self.text_items.values().cloned().collect();
+                    if self.streaming != streaming {
+                        self.assistant_markdown_cache.get_mut().clear();
+                        self.streaming = streaming;
+                    }
                     self.text_items_consistent = true;
                 }
             }
             Some("text_delta") if !self.summarizing => {
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if let Some(index) = value["textIndex"].as_u64() {
-                    append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta);
+                    if !append_indexed(&mut self.text_items, &mut self.streaming, &mut self.text_items_consistent, index, delta) {
+                        self.assistant_markdown_cache.get_mut().clear();
+                    }
                 } else { self.streaming.push_str(delta); self.text_items_consistent = false; }
             }
             Some("mcp_server") => self.append(&format!(
@@ -4612,6 +4989,7 @@ render_call_id: None,
                         }
                     }
                     Some("model_requested") => {
+                        self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
                         self.markdown_assistant = None;
                         self.markdown_thinking = None;
@@ -4622,6 +5000,7 @@ render_call_id: None,
                         self.phase = Some("モデル応答待ち");
                     }
                     Some("assistant") => {
+                        self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
                         self.streaming.clear();
                         self.text_items.clear();
@@ -4715,6 +5094,7 @@ render_call_id: None,
         }
     }
     fn settle(&mut self) {
+        self.clear_streaming_markdown_cache();
         self.summarizing = false;
         self.thinking_items.clear();
         self.text_items.clear();
@@ -4735,6 +5115,12 @@ render_call_id: None,
         self.request_started = None;
         self.phase = None;
     }
+    fn expire_flash(&mut self) -> bool {
+        self.flash
+            .take_if(|(_, at)| at.elapsed() >= Duration::from_secs(2))
+            .is_some()
+    }
+
     fn copy_selected_text(&mut self, text: &str) {
         let message = match sessions::copy_text(text) {
             Ok(()) => "Copied!".to_owned(),
@@ -4764,6 +5150,15 @@ render_call_id: None,
     }
 
     fn fullscreen_mouse(&mut self, event: MouseEvent, args: &Cli) -> bool {
+        self.fullscreen_mouse_with_copy(event, args, Self::copy_selected_text)
+    }
+
+    fn fullscreen_mouse_with_copy(
+        &mut self,
+        event: MouseEvent,
+        args: &Cli,
+        copy: impl FnOnce(&mut Self, &str),
+    ) -> bool {
         if self.picker.is_some() || self.dialog().is_some() {
             return false;
         }
@@ -4865,7 +5260,7 @@ render_call_id: None,
                     && args.settings.boolean("fullscreenCopyOnSelect") != Some(false)
                     && let Some(text) = self.mouse.text()
                 {
-                    self.copy_selected_text(&text);
+                    copy(self, &text);
                 }
             }
             _ => return false,
@@ -4893,25 +5288,7 @@ render_call_id: None,
     fn cache_links(&mut self, lines: &[Line], start_row: usize, width: usize) {
         self.link_rows.clear();
         for (row, line) in lines.iter().enumerate() {
-            let mut col = 0;
-            let mut links = Vec::new();
-            for span in &line.spans {
-                let mut end = col;
-                for grapheme in span.text.graphemes(true) {
-                    let cells = UnicodeWidthStr::width(grapheme);
-                    if end + cells > width {
-                        break;
-                    }
-                    end += cells;
-                }
-                if let Some(url) = &span.hyperlink
-                    && !url.starts_with('-')
-                    && col < end
-                {
-                    links.push((col..end, url.clone()));
-                }
-                col = end;
-            }
+            let links = line.link_ranges(width);
             if !links.is_empty() {
                 self.link_rows.push(((row + start_row) as u16, links));
             }
@@ -4955,15 +5332,81 @@ render_call_id: None,
         (rows, cursor, column + padding)
     }
 
+    fn radius_intro_blocked(&self) -> bool {
+        self.dialog().is_some() || self.picker.is_some() || self.search.is_some()
+    }
+
+    fn start_radius_intro(&mut self, args: &Cli) -> bool {
+        if args.tui_mode == Some(TuiMode::Regular)
+            || self.radius_intro.is_some()
+            || self.radius_intro_blocked()
+        {
+            return false;
+        }
+        let configured = radius_auth::Gateway::configured_origin().is_ok_and(|origin| {
+            args.model_credential_for(
+                &Provider::Radius,
+                radius_auth::model_endpoint(&origin).as_str(),
+            )
+            .is_some_and(|credential| {
+                !matches!(credential, super::model_auth::Credential::Invalid)
+                    && credential
+                        .literal()
+                        .is_none_or(super::model_auth::valid_key)
+            }) || radius_auth::Gateway::configured()
+                .and_then(|gateway| gateway.has_credential())
+                .unwrap_or(false)
+        });
+        self.radius_intro = Some(RadiusIntro {
+            started: Instant::now(),
+            exiting: None,
+            offer_login: !configured,
+            pressed: false,
+        });
+        true
+    }
+
     fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
         let _strike_budget = crate::ui::strike::frame_budget();
-        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.expand_key = keys.first_binding("app.tools.expand");
         if args.tui_mode == Some(TuiMode::Regular) {
-            return self.draw_regular(args, theme, busy, keys, color_mode);
+            return self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
+                std::io::stdout().lock()
+            });
         }
+        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
+        if let Some(intro) = &self.radius_intro {
+            let hint = |action| crate::ui::keys::binding_hint(keys.first_binding(action));
+            let lines = radius_intro::frame(
+                width,
+                usize::from(height),
+                intro.timing(Instant::now()),
+                intro.offer_login,
+                &hint("tui.select.confirm"),
+                &hint("tui.select.cancel"),
+                theme,
+            );
+            let stdout = std::io::stdout();
+            let mut output = FrameWriter::new(
+                stdout.lock(),
+                !cfg!(windows),
+                synchronized_updates_supported(),
+            )?;
+            queue!(output, Hide)?;
+            self.graphics.clear_fullscreen_frame(&mut output)?;
+            for row in 0..height {
+                queue!(output, MoveTo(0, row))?;
+                if let Some(line) = lines.get(usize::from(row)) {
+                    line.draw(&mut output, width, color_mode)?;
+                } else {
+                    queue!(output, Clear(ClearType::UntilNewLine))?;
+                }
+            }
+            output.finish()?;
+            return Ok(());
+        }
         self.fullscreen_width = width;
         let scrollbar_mode = args
             .settings
@@ -5020,6 +5463,15 @@ render_call_id: None,
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
             above.truncate(widget_space - below.len());
+            if !modal && !searching {
+                self.durable_queue.append(
+                    &mut above,
+                    theme,
+                    self.durable_queue.dequeue_binding(self, args, keys),
+                    width,
+                    widget_space - below.len(),
+                );
+            }
             (above, below)
         };
         let output = self.transcript_options(args, false);
@@ -5063,19 +5515,7 @@ render_call_id: None,
         }
         if !self.thinking.is_empty() {
             let start = lines.len();
-            lines.extend(
-                Entry::Thinking {
-                    text: self.streaming_markdown(true),
-                    expanded: self.thinking_expanded,
-                }
-                .render(
-                    theme,
-                    body_width,
-                    false,
-                    !self.hide_thinking,
-                    self.transcript_options(args, true),
-                ),
-            );
+            lines.extend(self.render_live_markdown(args, theme, body_width, true));
             if lines.len() > start {
                 panels.push((
                     start..lines.len().saturating_sub(1),
@@ -5084,13 +5524,7 @@ render_call_id: None,
             }
         }
         if !self.streaming.is_empty() {
-            lines.extend(Entry::Assistant(self.streaming_markdown(false)).render(
-                theme,
-                body_width,
-                false,
-                true,
-                self.transcript_options(args, true),
-            ));
+            lines.extend(self.render_live_markdown(args, theme, body_width, false));
         }
         for entry in self.streaming_tool_entries() {
             lines.extend(entry.render(
@@ -5232,16 +5666,8 @@ render_call_id: None,
         }
         let border_row = height - prompt_height - 2 - footer.len() - below.len();
         queue!(out, MoveTo(0, border_row as u16))?;
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         for (row, line) in prompt.iter().enumerate() {
             queue!(out, MoveTo(0, (border_row + 1 + row) as u16))?;
             let mut line = Line::themed(line, theme, "text");
@@ -5343,6 +5769,7 @@ render_call_id: None,
         TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, streaming)
         }
     }
@@ -5362,6 +5789,8 @@ render_call_id: None,
             hidden_thinking_label: None,
             code_block_indent: None,
             hyperlinks,
+            link_cwd: None,
+            show_link_urls: args.settings.show_link_urls(),
             notices: args.settings.notices(),
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
@@ -5518,16 +5947,18 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, false)
         };
-        let width = usize::from(terminal::size()?.0.max(1));
+        let (width, height) = terminal::size()?;
+        let width = usize::from(width.max(1));
         let mut out = std::io::stdout().lock();
         queue!(out, MoveToColumn(0), Print("\r\n"))?;
         for entry in &self.lines {
             for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, usize::from(height))?;
                 queue!(out, Print("\r\n"))?;
             }
         }
@@ -5535,29 +5966,87 @@ render_call_id: None,
         Ok(())
     }
 
-    fn draw_regular(
+    fn regular_overlay(
+        &self,
+        args: &Cli,
+        theme: &Theme,
+        width: usize,
+        dialog_height: usize,
+        terminal_height: usize,
+        keys: &Keys,
+    ) -> RegularOverlay {
+        if let Some(dialog) = self.dialog() {
+            return RegularOverlay {
+                widgets: Vec::new(),
+                rows: dialog.render(theme, width, dialog_height, keys),
+                cursor: dialog.cursor(width, dialog_height),
+            };
+        }
+
+        let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+        let minimum_rows = self.picker.as_ref().map_or(0, Picker::minimum_visible_rows);
+        widgets.truncate(dialog_height.saturating_sub(minimum_rows));
+        if self.picker.is_none() {
+            self.durable_queue.append(
+                &mut widgets,
+                theme,
+                self.durable_queue.dequeue_binding(self, args, keys),
+                width,
+                dialog_height.saturating_sub(1),
+            );
+        }
+        let keep = dialog_height - widgets.len();
+        let (rows, cursor) = if let Some(picker) = &self.picker {
+            let picker_height = if minimum_rows > 0 {
+                keep
+            } else {
+                dialog_height
+            };
+            let mut rows =
+                picker.render_in_terminal(theme, width, picker_height, terminal_height, keys);
+            let clipped = rows.len().saturating_sub(keep);
+            rows.drain(..clipped);
+            let cursor = picker
+                .input_cursor(width, picker_height)
+                .and_then(|(row, column)| row.checked_sub(clipped).map(|row| (row, column)))
+                .filter(|(row, _)| *row < keep);
+            (rows, cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        }
+    }
+
+    fn draw_regular<W: Write>(
         &mut self,
         args: &Cli,
         theme: &Theme,
         busy: bool,
         keys: &Keys,
-        color_mode: ColorMode,
+        (width, height): (u16, u16),
+        open_output: impl FnOnce() -> W,
     ) -> Result<()> {
-        let (width, height) = terminal::size()?;
+        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let width = usize::from(width.max(1));
-        let height = usize::from(height.max(7));
+        let screen_rows = usize::from(height.max(1));
+        let height = screen_rows.max(7);
         let hardware_cursor = args.settings.show_hardware_cursor();
         let base_output = self.base_transcript_options(args, false);
         let layout = RegularLayout {
             color_mode,
             width,
-            height,
+            height: screen_rows,
             cell: images::cell_dimensions(),
             theme: theme.clone(),
             expand_tools: self.expand_tools,
             hide_thinking: self.hide_thinking,
             output: base_output,
             code_block_indent: args.settings.code_block_indent().to_owned(),
+            link_cwd: args.workspace.clone(),
         };
         // An image setting can change without affecting any rows in the
         // restored transcript. Keep scrollback in that case.
@@ -5576,6 +6065,7 @@ render_call_id: None,
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
         let redraw = stale_iterm2
+            || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
                     || self.regular.layout.as_ref() != Some(&layout)
@@ -5603,79 +6093,101 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..base_output
         };
         let render_entry = |entry: &Entry| {
             entry.render(theme, width, self.expand_tools, !self.hide_thinking, output)
         };
         let committing = !busy && !modal;
-        // A trailing status can still be replaced by another status.
-        let trailing_status = matches!(self.lines.last(), Some(Entry::Status(_)));
+        // A status can be replaced and a cache warming receipt can accumulate cost.
+        let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
+            && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
+        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
+            let body_rows = height.saturating_sub(editor_region + below.len());
+            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+        });
+        let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
-            (self.lines.len() - usize::from(trailing_status)).max(self.regular.committed)
+            (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
         } else {
             self.regular.committed
         };
-        let pending = || {
-            self.lines[self.regular.committed..commit_end]
-                .iter()
-                .flat_map(render_entry)
-        };
-        let mut active: Vec<_> = self.lines[commit_end..]
+        // Use one rendering for the comparison, shrink check, and output.
+        // A time-bounded Markdown renderer may produce different rows on retry.
+        let pending: Vec<_> = self.lines[self.regular.committed..commit_end]
             .iter()
             .flat_map(render_entry)
             .collect();
+        let mut active = Vec::new();
+        let mut warm_start = None;
+        for (offset, entry) in self.lines[commit_end..].iter().enumerate() {
+            if trailing_warm && commit_end + offset + 1 == self.lines.len() {
+                warm_start = Some(active.len());
+            }
+            active.extend(render_entry(entry));
+        }
         if !committing {
-            active.extend(
-                Entry::Thinking {
-                    text: self.streaming_markdown(true),
-                    expanded: self.thinking_expanded,
-                }
-                .render(
-                    theme,
-                    width,
-                    false,
-                    !self.hide_thinking,
-                    self.transcript_options(args, true),
-                ),
-            );
-            active.extend(Entry::Assistant(self.streaming_markdown(false)).render(
-                theme,
-                width,
-                false,
-                true,
-                self.transcript_options(args, true),
-            ));
+            active.extend(self.render_live_markdown(args, theme, width, true));
+            // An assistant record can clear the live text before the turn settles.
+            if !self.streaming.is_empty() {
+                active.extend(self.render_live_markdown(args, theme, width, false));
+            }
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
-            if let Some(picker) = &self.picker {
-                active = picker.render_in_terminal(
-                    theme,
-                    width,
-                    height - editor_region - below.len(),
-                    height,
-                    keys,
-                );
-            }
         }
         let dialog_height = height - editor_region - below.len();
-        let modal_cursor = if let Some(dialog) = self.dialog() {
-            active = dialog.render(theme, width, dialog_height, keys);
-            dialog.cursor(width, dialog_height)
-        } else {
-            let mut widgets = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            widgets.truncate(dialog_height);
-            let keep = dialog_height.saturating_sub(widgets.len());
-            let hidden = active.len().saturating_sub(keep);
-            active.drain(..hidden);
-            active.extend(widgets);
-            self.picker
-                .as_ref()
-                .and_then(|picker| picker.input_cursor(width, dialog_height))
-                .and_then(|(row, column)| row.checked_sub(hidden).map(|row| (row, column)))
-                .filter(|(row, _)| *row < keep)
-        };
+        let RegularOverlay {
+            widgets,
+            rows: overlay,
+            cursor: modal_cursor,
+        } = self.regular_overlay(args, theme, width, dialog_height, height, keys);
+        let keep = dialog_height - widgets.len();
+        let mut hidden = active.len().saturating_sub(keep);
+        // Compare against the untrimmed rows: offscreen Markdown changes still
+        // need a redraw, even if the editor now leaves more room for the body.
+        let transcript = if committing { &pending } else { &active };
+        let live_prefix_changed = !self.regular.live_prefix_matches(transcript);
+        let mut live_prefix_len = 0;
+        if !committing {
+            live_prefix_len = images::history_boundary(&active, hidden);
+        }
+        let projected_region =
+            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
+        let projected_rows =
+            self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
+        let redraw = redraw
+            || live_prefix_changed
+            || (args.settings.clear_terminal_on_shrink()
+                && !modal
+                && projected_rows < self.regular.max_rows);
+        if !redraw && !committing {
+            // More room under a shorter editor does not invalidate matching
+            // rows already in scrollback. Keep the mutable region after them.
+            let already_written = self.regular.live_prefix.len();
+            hidden = hidden.max(already_written);
+            live_prefix_len = live_prefix_len.max(already_written);
+        }
+        let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
+        active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
             && let Some(line) = active.get_mut(row)
@@ -5683,18 +6195,8 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
-        let rows_to_match = self
-            .regular
-            .max_rows
-            .saturating_sub(self.regular.committed_rows + region_height);
-        let redraw = redraw
-            || (args.settings.clear_terminal_on_shrink()
-                && !modal
-                && rows_to_match > 0
-                && (!committing || pending().take(rows_to_match).count() < rows_to_match));
-        let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
-            stdout.lock(),
+            open_output(),
             !cfg!(windows),
             synchronized_updates_supported(),
         )?;
@@ -5722,28 +6224,43 @@ render_call_id: None,
         }
         if redraw {
             self.regular.committed_rows = 0;
+            self.regular.live_prefix.clear();
             for line in self.lines[..self.regular.committed]
                 .iter()
                 .flat_map(render_entry)
             {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
         }
         if committing {
-            for line in pending() {
+            let already_written = self.regular.live_prefix.len();
+            for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics
-                    .paint(&line, &mut out, usize::MAX, usize::MAX)?;
+                    .paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
+            self.regular.committed_rows += already_written;
+            self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
+        } else {
+            for line in &live_prefix[self.regular.live_prefix.len()..] {
+                line.draw(&mut out, width, color_mode)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
+                queue!(out, Print("\r\n"))?;
+            }
+            self.regular.live_prefix = live_prefix;
         }
-        let total_rows = self.regular.committed_rows + region_height;
+        self.regular.live_cache_warm = warm_start
+            .filter(|start| *start < self.regular.live_prefix.len())
+            .and_then(|_| self.lines.len().checked_sub(1));
+        let total_rows =
+            self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
             total_rows
         } else {
@@ -5760,16 +6277,8 @@ render_call_id: None,
             queue!(out, Print("\r\n"))?;
         }
         let status = self.border_status(args, busy, Instant::now(), width, keys);
-        Line::themed(
-            &format!(
-                "{}{}",
-                status,
-                "─".repeat(width.saturating_sub(UnicodeWidthStr::width(status.as_str())))
-            ),
-            theme,
-            "border",
-        )
-        .draw(&mut out, width, color_mode)?;
+        self.input_border(&status, width, theme)
+            .draw(&mut out, width, color_mode)?;
         queue!(out, Print("\r\n"))?;
         for (row, line) in prompt.iter().enumerate() {
             let mut line = Line::themed(line, theme, "text");
@@ -5907,7 +6416,7 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
     outcome.tool_content()
 }
 
-const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
+const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
 fn slash(
@@ -5920,17 +6429,29 @@ fn slash(
     let rest = rest.trim();
     match name {
         "/help" => view.append(HELP),
-        "/hotkeys" => view.append(&Keys::load()?.describe()),
+        "/radius" if input.trim() == "/radius" && args.tui_mode != Some(TuiMode::Regular) => {
+            view.start_radius_intro(args);
+        }
+        "/hotkeys" => {
+            let description = match &view.active_hotkeys {
+                Some(description) => description.clone(),
+                None => Keys::load_with_warning()?.0.describe(),
+            };
+            view.append(&description);
+        }
         "/session" => {
             let session = Session::snapshot(&args.session)?;
-            view.append(&serde_json::to_string_pretty(&sessions::summary(
-                &args.session,
-                &session,
-            ))?);
+            let summary = sessions::summary(&args.session, &session);
+            view.append(&serde_json::to_string_pretty(&summary)?);
+            let breakdown = sessions::usage_breakdown(&session, &summary);
+            if !breakdown.is_empty() {
+                view.append("Usage by model");
+                view.append(&serde_json::to_string_pretty(&breakdown)?);
+            }
             view.append(&super::cache_warming::status::describe(
                 view.cache_warming_status.as_ref(),
                 args.settings.cache_warming_mode(),
-                session.head(),
+                &session,
             ));
             let stats = &view.cache_stats;
             if stats.miss_count > 0 {
@@ -5987,19 +6508,15 @@ fn slash(
         "/fork" if rest.is_empty() => {
             let session = args.open_session()?;
             let items: Vec<_> = session
-                .branch()
-                .iter()
-                .filter_map(|record| match &record.event {
-                    pi_rs::Event::User { content, .. }
-                    | pi_rs::Event::UserWithImages { content, .. } => Some(Item {
-                        label: format!(
-                            "{} {}",
-                            record.id,
-                            content.chars().take(90).collect::<String>()
-                        ),
-                        selection: Selection::Fork(record.id),
-                    }),
-                    _ => None,
+                .fork_messages()?
+                .into_iter()
+                .map(|message| Item {
+                    label: format!(
+                        "{} {}",
+                        message.entry_id,
+                        message.text.chars().take(90).collect::<String>()
+                    ),
+                    selection: Selection::Fork(message.entry_id),
                 })
                 .collect();
             if items.is_empty() {
@@ -6021,16 +6538,46 @@ fn slash(
                     .iter()
                     .find(|record| record.id == target)
                     .ok_or_else(|| Error::Config("invalid fork record".into()))?;
-                let (pi_rs::Event::User { content, .. }
-                | pi_rs::Event::UserWithImages { content, .. }) = &record.event
-                else {
-                    return Err(Error::Config("fork must select a user message".into()));
+                // Imported choices identify the source entry. Read the original
+                // input from its conversion and fork before the source itself.
+                let input_record = match &record.event {
+                    pi_rs::Event::SourceEntry { format, entry }
+                        if format == "pi"
+                            && entry["type"] == "message"
+                            && entry["message"]["role"] == "user" =>
+                    {
+                        let id = super::rpc_entries::editable_record(&session, record.id)?;
+                        session
+                            .records()
+                            .iter()
+                            .find(|record| record.id == id)
+                            .ok_or_else(|| Error::Config("invalid fork record".into()))?
+                    }
+                    _ => record,
+                };
+                let (content, images) = match &input_record.event {
+                    pi_rs::Event::User { content, .. } => {
+                        // Pi imports store images in the next event in this conversion.
+                        let image_record = session
+                            .records()
+                            .get(input_record.id as usize)
+                            .filter(|next| next.parent == Some(input_record.id));
+                        let images = match image_record.map(|next| &next.event) {
+                            Some(pi_rs::Event::UserImages { images }) => images.as_slice(),
+                            _ => &[],
+                        };
+                        (content.as_str(), images)
+                    }
+                    pi_rs::Event::UserWithImages {
+                        content, images, ..
+                    } => (content.as_str(), images.as_slice()),
+                    _ => return Err(Error::Config("fork must select a user message".into())),
                 };
                 (
                     record.id,
                     pi_rs::ForkPosition::Before,
                     record.parent.unwrap_or(1),
-                    Some(content.clone()),
+                    Some((content, images)),
                 )
             } else {
                 (
@@ -6056,14 +6603,16 @@ fn slash(
                 &destination,
                 &args.workspace,
             )?;
+            let input = input.map(|(content, images)| (content.to_owned(), images.to_vec()));
             drop(session);
             args.session = destination;
             args.restore_session_model(&args.open_session()?)?;
             view.restore(args)?;
             view.clear_extension_chrome();
             args.session_transition = Some(pi_rs::SessionStartReason::Fork);
-            if let Some(input) = input {
-                view.editor.replace(input);
+            if let Some((content, images)) = input {
+                view.editor.replace(content);
+                view.draft_images = images;
             }
         }
         "/export" => {
@@ -6157,10 +6706,7 @@ fn slash(
                     view.append(warning);
                 }
             }
-            if super::model_selection::qualified_model(rest, &args.model_profiles).is_some() {
-                select_model_input(args, view, active, rest, false)?;
-            } else if let Some((provider, model)) =
-                exact_model_query(args, rest, &view.available_models)?
+            if let Some((provider, model)) = exact_model_query(args, rest, &view.available_models)?
             {
                 select_model(
                     args,
@@ -6175,13 +6721,17 @@ fn slash(
                 )?;
             } else {
                 args.model_profiles.ensure_model_reference_available(rest)?;
-                if super::model_selection::thinking_suffix(rest).is_some() {
+                if super::model_selection::thinking_suffix(rest).is_some()
+                    || super::model_selection::qualified_model(rest, &args.model_profiles)
+                        .is_some_and(|(_, id)| id.trim().is_empty())
+                {
                     select_model_input(args, view, active, rest, false)?;
                 } else {
                     start_model_picker(args, view, ModelListIntent::Select { query: rest.into() });
                 }
             }
         }
+        "/llama" => view.llama.open(args, &mut view.picker),
         "/scoped-models" => {
             view.reload_model_profiles(args)?;
             if let Some(warning) = args.model_profiles.warning() {
@@ -6216,6 +6766,12 @@ fn slash(
             super::Provider::named("google-vertex").expect("Vertex provider"),
             view,
         ),
+        "/login" if rest.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) => {
+            start_google_ai_ultra_login(view, args)?;
+        }
+        "/logout" if rest.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID) => {
+            remove_provider_key(super::Provider::google_ai_ultra(), args, view)?;
+        }
         "/login" if rest.eq_ignore_ascii_case("kimi-coding") => {
             start_kimi_login(view, &args.settings)
         }
@@ -6296,7 +6852,11 @@ fn slash(
                     .filter(|provider| provider.id() != "openai-chatgpt")
                     .filter(|provider| login || args.model_keys.has(provider))
                     .map(|provider| Item {
-                        label: provider.id().into(),
+                        label: if login && provider.is_google_ai_ultra() {
+                            "Sign in with Google (AI Ultra)".into()
+                        } else {
+                            provider.id().into()
+                        },
                         selection: if login {
                             Selection::LoginProvider(provider)
                         } else {
@@ -6557,9 +7117,7 @@ fn slash(
                             .collect::<Vec<_>>()
                             .join(" ");
                         let cwd = session.working_directory().unwrap_or_default();
-                        let local = std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace);
+                        let local = session_workspace_matches(&session, &workspace);
                         let mut document = super::ui::session_search::Document::from_session(
                             &session,
                             cwd.into(),
@@ -6969,7 +7527,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
         Hide
     )?;
     screen.input = Some(crate::ui::input::Reader::new_for_handoff()?);
-    let keys = Keys::load()?;
+    let (keys, _) = Keys::load_with_warning()?;
     let mut theme = startup_picker_theme(args)?;
     let mut view = View::default();
     slash("/resume", args, &mut view, None)?;
@@ -7125,7 +7683,11 @@ pub(super) async fn run(
     {
         slash("/resume", &mut args, &mut view, None)?;
     }
-    let mut keys = Keys::load()?;
+    let (mut keys, keybindings_warning) = Keys::load_with_warning()?;
+    view.active_hotkeys = Some(keys.describe());
+    if let Some(warning) = keybindings_warning {
+        view.append(&format!("Warning: {warning}"));
+    }
     let mut _terminal = Some(Terminal::enter(
         args.tui_mode,
         view.graphics.cleanup(),
@@ -7159,6 +7721,9 @@ pub(super) async fn run(
     let mut dirty = true;
     let frame_interval = Duration::from_millis(16);
     let mut last_frame = Instant::now() - frame_interval;
+    let mut radius_startup_checked = false;
+    let mut radius_waiting_for_backend = false;
+    let mut radius_save: Option<RadiusIntroSave> = None;
     let mut last_idle_interrupt: Option<Instant> = None;
     let mut last_clear: Option<Instant> = None;
     let mut theme_watcher = ThemeWatcher::new(&theme);
@@ -7267,7 +7832,10 @@ pub(super) async fn run(
         {
             startup_extensions = Some(view.resources.extensions.clone());
             match Worker::start(&args, &["serve"]) {
-                Ok(active) => worker = Some(active),
+                Ok(active) => {
+                    radius_waiting_for_backend = !radius_startup_checked;
+                    worker = Some(active);
+                }
                 Err(error) => view.append(&error.to_string()),
             }
             dirty = true;
@@ -7309,6 +7877,7 @@ pub(super) async fn run(
             && let Some(mut old) = worker.take()
         {
             if old.markdown_transformers
+                || old.custom_markdown_transformers
                 || !old.message_renderer_types.is_empty()
                 || !old.entry_renderer_types.is_empty()
             {
@@ -7364,6 +7933,7 @@ pub(super) async fn run(
                 }
             }
         }
+        dirty |= view.llama.poll(&mut view.picker);
         if (view.picker.is_none()
             || view
                 .picker
@@ -7377,12 +7947,20 @@ pub(super) async fn run(
                 Ok(Ok(DiscoveredModelNames {
                     models,
                     provider_count,
+                    llama_chat,
                 })) => {
                     view.model_list = None;
+                    if let Some(catalog) = llama_chat {
+                        args.llama_chat_catalog = Some(catalog);
+                    }
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
-                    if models.is_empty() {
+                    if models.is_empty()
+                        && !matches!(&intent, ModelListIntent::Select { query }
+                            if !args.model_scope.is_empty()
+                                || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+                    {
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
                                 .parent
@@ -7417,10 +7995,12 @@ pub(super) async fn run(
                                         .map(super::model_selection::ScopedChoice::qualified)
                                         .collect()
                                 };
+                                let presentation = model_picker_presentation(&args, &models);
                                 view.picker = Some(Picker::scoped_models(
                                     args.provider.id(),
                                     models,
                                     enabled,
+                                    presentation,
                                 ));
                             }
                             ModelListIntent::Cycle { reverse } => {
@@ -7432,54 +8012,15 @@ pub(super) async fn run(
                                 }
                             }
                             ModelListIntent::Select { query } => {
-                                view.available_models = models.clone();
-                                match exact_model_query(&args, &query, &models) {
-                                    Ok(Some((provider, model))) => {
-                                        if let Err(error) = select_model(
-                                            &mut args,
-                                            &mut view,
-                                            worker.as_mut(),
-                                            provider,
-                                            super::model_selection::Choice {
-                                                model,
-                                                thinking: None,
-                                            },
-                                            false,
-                                        ) {
-                                            view.append(&error.to_string());
-                                        }
-                                        dirty = true;
-                                        continue;
-                                    }
-                                    Err(error) => {
-                                        view.append(&error.to_string());
-                                        dirty = true;
-                                        continue;
-                                    }
-                                    Ok(None) => {}
+                                if let Err(error) = finish_model_selector(
+                                    &mut args,
+                                    &mut view,
+                                    worker.as_mut(),
+                                    models,
+                                    query,
+                                ) {
+                                    view.append(&error.to_string());
                                 }
-                                let picker = Picker::new(
-                                    "Select model",
-                                    models
-                                        .into_iter()
-                                        .map(|model| Item {
-                                            label: super::model_selection::qualified_model(
-                                                &model,
-                                                &args.model_profiles,
-                                            )
-                                            .and_then(|(provider, id)| {
-                                                args.model_profiles.model(&provider, id)?.name
-                                            })
-                                            .map_or_else(
-                                                || model.clone(),
-                                                |name| format!("{name} · {model}"),
-                                            ),
-                                            selection: Selection::Model(model),
-                                        })
-                                        .collect(),
-                                )
-                                .with_input_query(query);
-                                view.picker = Some(picker);
                             }
                         }
                     }
@@ -7487,21 +8028,28 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
-                        state.parent.show_feedback(Err(error.to_string()));
-                        view.picker = Some(state.parent);
-                    } else {
-                        view.append(&error.to_string());
-                    }
+                    model_discovery_failed(
+                        &mut args,
+                        &mut view,
+                        worker.as_mut(),
+                        &intent,
+                        &error.to_string(),
+                    );
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     view.model_list = None;
-                    if let Some(mut state) = view.thinking_settings.take() {
-                        state
-                            .parent
-                            .show_feedback(Err("Model discovery stopped".into()));
-                        view.picker = Some(state.parent);
+                    if view.thinking_settings.is_some()
+                        || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
+                    {
+                        model_discovery_failed(
+                            &mut args,
+                            &mut view,
+                            worker.as_mut(),
+                            &intent,
+                            "Model discovery stopped",
+                        );
+                        dirty = true;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -7554,6 +8102,7 @@ pub(super) async fn run(
             let events: Vec<_> = active.drain_events();
             for mut value in events {
                 if value["type"] == "backend_ready" {
+                    dirty |= std::mem::take(&mut radius_waiting_for_backend);
                     if extension_changelog_session.take().as_ref() == Some(&args.session)
                         && let Ok(packages) =
                             serde_json::from_value::<Vec<_>>(value["extension_packages"].take())
@@ -7572,6 +8121,8 @@ pub(super) async fn run(
                         serde_json::from_value(value["custom_entry_renderers"].clone())
                             .unwrap_or_default();
                     active.markdown_transformers = value["markdown_transformers"] == true;
+                    active.custom_markdown_transformers =
+                        value["custom_markdown_transformers"] == true;
                     dirty |= view.clear_markdown_renderings();
                     dirty |= view.refresh_transcript_extension_renderers();
                     active.tool_rendering = value["tool_rendering"] == true;
@@ -7902,6 +8453,23 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
+                Ok(RemoteEvent::GoogleAiUltraRedirect {
+                    authorization_url,
+                    input,
+                }) => {
+                    view.local_editor = Some((
+                        LocalEditor::GoogleAiUltraRedirect(Some(input)),
+                        crate::ui::dialog::Dialog::masked_input(
+                            "Sign in with Google (AI Ultra)".into(),
+                            "Paste the final redirect URL if the browser is on another machine",
+                            Some(format!(
+                                "{}\nContinue with Google: {authorization_url}",
+                                super::google_ai_ultra_auth::SIGN_IN_TERMS,
+                            )),
+                        ),
+                    ));
+                    dirty = true;
+                }
                 Ok(RemoteEvent::ForgetModelKey(provider)) => {
                     let mut keys = args.model_keys.clone();
                     keys.forget(provider);
@@ -7952,14 +8520,7 @@ pub(super) async fn run(
             dirty = true;
         }
         dirty |= view.poll_clipboard();
-        if view
-            .flash
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2))
-        {
-            view.flash = None;
-            dirty = true;
-        }
+        dirty |= view.expire_flash();
         if view
             .scrollbar_activity
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
@@ -8037,9 +8598,19 @@ pub(super) async fn run(
         }
         let busy = is_busy(&worker);
         let now = Instant::now();
+        if view.radius_intro.as_ref().is_some_and(|intro| {
+            view.radius_intro_blocked()
+                || intro
+                    .exiting
+                    .is_some_and(|exiting| now.duration_since(exiting) >= RadiusIntro::EXIT)
+        }) {
+            view.radius_intro = None;
+            dirty = true;
+        }
+        let radius_animating = view.radius_intro.is_some();
         view.sync_working_animation(busy, now);
         let refresh_status = busy || view.remote_task.is_some() || view.pending_share.is_some();
-        if (dirty && last_frame.elapsed() >= frame_interval)
+        if ((dirty || radius_animating) && last_frame.elapsed() >= frame_interval)
             || (refresh_status
                 && view
                     .status_refresh_wait(now, last_frame, frame_interval)
@@ -8048,6 +8619,39 @@ pub(super) async fn run(
             view.draw(&args, &theme, busy, &keys)?;
             dirty = false;
             last_frame = Instant::now();
+            if !radius_startup_checked
+                && !args.trust_pending
+                && (!radius_waiting_for_backend || worker.is_none())
+            {
+                radius_startup_checked = true;
+                if args.settings.boolean("radiusIntroShown") != Some(true)
+                    && view.editor.text.is_empty()
+                    && view.draft_images.is_empty()
+                    && !busy
+                    && view.start_radius_intro(&args)
+                {
+                    view.draw(&args, &theme, busy, &keys)?;
+                    last_frame = Instant::now();
+                    match RadiusIntroSave::start() {
+                        Ok(save) => radius_save = Some(save),
+                        Err(error) => {
+                            view.append(&format!(
+                                "Could not save the Radius intro setting: {error}"
+                            ));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(save) = &radius_save
+            && let Ok(result) = save.result.try_recv()
+        {
+            radius_save = None;
+            if let Err(error) = result {
+                view.append(&format!("Could not save the Radius intro setting: {error}"));
+                dirty = true;
+            }
         }
         #[cfg(any(unix, windows))]
         if let Some(terminal) = &mut _terminal {
@@ -8062,7 +8666,7 @@ pub(super) async fn run(
             }
             dirty |= expire_initial_terminal_colors(&terminal.colors, &mut theme);
         }
-        let input_wait = if dirty {
+        let input_wait = if dirty || radius_animating {
             frame_interval.saturating_sub(last_frame.elapsed())
         } else {
             Duration::from_millis(40)
@@ -8239,6 +8843,29 @@ pub(super) async fn run(
             }
             _ => continue,
         };
+        if let Some(intro) = &mut view.radius_intro {
+            match intro.input(&event, &keys) {
+                Some(RadiusIntroAction::Login) => {
+                    view.radius_intro = None;
+                    if busy {
+                        view.append("Wait for the current operation before changing provider authentication");
+                    } else {
+                        show_radius_methods(&mut view);
+                    }
+                    dirty = true;
+                }
+                Some(RadiusIntroAction::Close) => {
+                    if intro.exiting.replace(Instant::now()).is_some() {
+                        view.radius_intro = None;
+                    }
+                    dirty = true;
+                }
+                None => {}
+            }
+            if !matches!(event, Event::Resize(..) | Event::FocusLost) {
+                continue;
+            }
+        }
         if let Event::Key(key) = &event
             && key.kind != KeyEventKind::Release
             && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
@@ -8440,6 +9067,9 @@ pub(super) async fn run(
                     match dialog.input(key, &keys) {
                         Some(pi_rs::UiResponse::Text(text)) => {
                             let result = match &mut editor {
+                                LocalEditor::LlamaHubInput { search } => {
+                                    view.llama.submit_input(&args, &mut view.picker, &text, *search)
+                                }
                                 LocalEditor::Setting(name) => serde_json::from_str(&text)
                                     .map_err(Error::from)
                                     .and_then(|value| {
@@ -8472,6 +9102,12 @@ pub(super) async fn run(
                                 }
                                 LocalEditor::AnthropicCode(sender) | LocalEditor::CodexCode(sender) => {
                                     if let Some(sender) = sender.take() { let _ = sender.send(text); }
+                                    Ok(())
+                                }
+                                LocalEditor::GoogleAiUltraRedirect(sender) => {
+                                    if let Some(sender) = sender.take() {
+                                        let _ = sender.send(Ok(text));
+                                    }
                                     Ok(())
                                 }
                                 LocalEditor::BedrockChain => super::model_auth::save_bedrock_profile(None)
@@ -8526,7 +9162,9 @@ pub(super) async fn run(
                                 confirm_tree(&mut view, id);
                             } else if matches!(
                                 editor,
-                                LocalEditor::AnthropicCode(_) | LocalEditor::CodexCode(_)
+                                LocalEditor::AnthropicCode(_)
+                                    | LocalEditor::CodexCode(_)
+                                    | LocalEditor::GoogleAiUltraRedirect(_)
                             ) {
                                 interrupt_remote_task(&mut view);
                             }
@@ -8602,6 +9240,9 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Cancel => {
+                            if llama::cancel(&mut view, &picker) {
+                                continue;
+                            }
                             if picker.title == BUG_REPORT_PICKER_TITLE {
                                 view.append("Bug report cancelled");
                                 continue;
@@ -8723,23 +9364,12 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Save(selection) => {
-                            let result = match selection {
-                                Selection::Model(model) => select_model_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &model,
-                                    true,
-                                ),
-                                Selection::Thinking(thinking) => select_thinking_input(
-                                    &mut args,
-                                    &mut view,
-                                    worker.as_mut(),
-                                    &thinking,
-                                    true,
-                                ),
-                                _ => Ok(()),
-                            };
+                            let result = save_picker_selection(
+                                selection,
+                                &mut args,
+                                &mut view,
+                                worker.as_mut(),
+                            );
                             if let Err(error) = result {
                                 picker.show_feedback(Err(error.to_string()));
                                 view.picker = Some(picker);
@@ -8747,6 +9377,36 @@ pub(super) async fn run(
                         }
                         Input::Select(selection) => {
                             view.tree_confirmation = None;
+                            match selection {
+                                Selection::LlamaDownloadInput | Selection::LlamaSearch => {
+                                    view.picker = Some(picker);
+                                    llama::edit(
+                                        &mut view,
+                                        matches!(selection, Selection::LlamaSearch),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                Selection::LlamaSearchResult(id) => {
+                                    view.picker = Some(picker);
+                                    llama::edit(&mut view, false, Some(id));
+                                    continue;
+                                }
+                                Selection::LlamaStopDownload => {
+                                    view.llama.confirm_stop(&mut view.picker, picker);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            if let Selection::LlamaStatus {
+                                id,
+                                action: Some(action),
+                                ..
+                            } = selection
+                            {
+                                view.llama.confirm(&mut view.picker, picker, action, id);
+                                continue;
+                            }
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
                             let submits_command = if picker.is_extension_completion() {
@@ -9328,6 +9988,11 @@ pub(super) async fn run(
                             view.append(&keys.describe());
                         } else if input.trim() == "/debug" {
                             view.show_debug_log(&args, &theme);
+                        } else if input.trim() == "/radius"
+                            && args.tui_mode != Some(TuiMode::Regular)
+                            && view.draft_images.is_empty()
+                        {
+                            view.start_radius_intro(&args);
                         } else if input.trim() == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
                         } else if input.trim() == "/settings" {
@@ -9356,7 +10021,7 @@ pub(super) async fn run(
                             || (input.starts_with('/')
                                 && matches!(
                                     input.split_whitespace().next(),
-                                    Some("/model" | "/thinking")
+                                    Some("/model" | "/thinking" | "/llama")
                                 )
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
@@ -9433,9 +10098,11 @@ pub(super) async fn run(
                             }
                             view.resources = super::resources::Resources::load(&args)?;
                             args.theme_paths = view.resources.themes.clone();
-                            match Keys::load() {
-                                Ok(next) => keys = next,
-                                Err(error) => view.append(&error.to_string()),
+                            let (next, warning) = Keys::load_with_warning()?;
+                            keys = next;
+                            view.active_hotkeys = Some(keys.describe());
+                            if let Some(warning) = warning {
+                                view.append(&format!("Warning: {warning}"));
                             }
                             match load_resolved_theme(
                                 args.theme_setting().unwrap_or("system"),
@@ -9504,6 +10171,7 @@ pub(super) async fn run(
             _ => {}
         }
     }
+    drop(radius_save);
     // Stop terminal input and restore the terminal before any worker teardown,
     // which can block while a running command or extension shuts down.
     #[cfg(unix)]
@@ -9852,6 +10520,14 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     keys.forget(provider.id());
     let result = args.replace_model_keys(keys);
     view.invalidate_model_catalog();
+    if provider.is_google_ai_ultra() {
+        view.append(if removed {
+            "Signed out of Google AI Ultra"
+        } else {
+            "No saved Google AI Ultra credentials"
+        });
+        return result;
+    }
     view.append(&format!(
         "{} for {}",
         if removed {
@@ -9864,6 +10540,28 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     result
 }
 
+fn model_picker_presentation(
+    args: &Cli,
+    models: &[String],
+) -> std::collections::BTreeMap<String, ModelPickerMetadata> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let (provider, id) =
+                super::model_selection::qualified_model(model, &args.model_profiles)?;
+            let metadata = args.model_profiles.model(&provider, id)?;
+            Some((
+                model.clone(),
+                ModelPickerMetadata {
+                    name: metadata.name,
+                    label: metadata.label,
+                    rank: metadata.rank.unwrap_or_default(),
+                },
+            ))
+        })
+        .collect()
+}
+
 fn exact_model_query(
     args: &Cli,
     query: &str,
@@ -9871,6 +10569,30 @@ fn exact_model_query(
 ) -> Result<Option<(super::Provider, String)>> {
     if query.is_empty() {
         return Ok(None);
+    }
+    if let Some((provider, id)) =
+        super::model_selection::qualified_model(query, &args.model_profiles)
+    {
+        let exact = [id.trim(), query].into_iter().find_map(|id| {
+            catalog
+                .iter()
+                .filter_map(|reference| {
+                    super::model_selection::qualified_model(reference, &args.model_profiles)
+                })
+                .find_map(|(candidate, model)| {
+                    (candidate == provider && model.eq_ignore_ascii_case(id)).then_some(model)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    args.model_profiles
+                        .model_ids(&provider)
+                        .into_iter()
+                        .find(|model| model.eq_ignore_ascii_case(id))
+                })
+        });
+        // A recognized qualifier anchors the command even when its model
+        // is unlisted. Let discovery look on that provider before custom selection.
+        return Ok(exact.map(|model| (provider, model)));
     }
     let local;
     let models = if !args.model_scope.is_empty() {
@@ -9880,8 +10602,8 @@ fn exact_model_query(
             .map(super::model_selection::ScopedChoice::qualified)
             .collect::<Vec<_>>();
         &local
-    } else if catalog.is_empty() && super::model_selection::thinking_suffix(query).is_some() {
-        // A cold picker still knows configured literal IDs before suffix parsing.
+    } else if catalog.is_empty() && query.contains(['/', ':']) {
+        // A cold picker can resolve configured namespaced IDs and literal thinking-like tags.
         local = super::model_selection::configured_model_references(args);
         &local
     } else {
@@ -9903,6 +10625,118 @@ fn exact_model_query(
         )));
     }
     Ok(Some((first.0, first.1.to_owned())))
+}
+
+fn model_discovery_failed(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    intent: &ModelListIntent,
+    failure: &str,
+) {
+    let has_scope = !args.model_scope.is_empty();
+    if let ModelListIntent::Select { query } = intent
+        && (has_scope
+            || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
+    {
+        let models = view.available_models.clone();
+        if let Err(error) = finish_model_selector(args, view, worker, models, query.clone()) {
+            view.append(&error.to_string());
+        } else if has_scope && let Some(picker) = &mut view.picker {
+            picker.show_feedback(Err(failure.to_owned()));
+        }
+    } else if let Some(mut state) = view.thinking_settings.take() {
+        state.parent.show_feedback(Err(failure.to_owned()));
+        view.picker = Some(state.parent);
+    } else {
+        view.append(failure);
+    }
+}
+
+fn finish_model_selector(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    models: Vec<String>,
+    query: String,
+) -> Result<()> {
+    let exact = exact_model_query(args, &query, &models);
+    view.available_models.clone_from(&models);
+    if let Some((provider, model)) = exact? {
+        return select_model(
+            args,
+            view,
+            worker,
+            provider,
+            super::model_selection::Choice {
+                model,
+                thinking: None,
+            },
+            false,
+        );
+    }
+
+    let provider = super::model_selection::qualified_model(&query, &args.model_profiles)
+        .map(|(provider, _)| provider);
+    let scoped_models: Vec<_> = args
+        .model_scope
+        .iter()
+        .map(super::model_selection::ScopedChoice::qualified)
+        .collect();
+    let mut presentation = model_picker_presentation(args, &models);
+    presentation.extend(model_picker_presentation(args, &scoped_models));
+    let current = view.model_choice(args);
+    let current = format!("{}/{}", current.provider.id(), current.model);
+    let mut picker = Picker::select_models(models, presentation, query.clone())
+        .with_model_picker_scope(scoped_models, current);
+    if let Some(provider) = provider {
+        let provider = provider.id();
+        // Keep qualified queries working across providers when the active scope has no match.
+        let has_match = picker.focus_model_provider(provider)
+            || (picker.toggle_model_picker_scope() && picker.focus_model_provider(provider));
+        if !has_match {
+            // A qualified ID outside the catalog can still target a native custom route.
+            return select_model_input(args, view, worker, &query, false);
+        }
+    }
+    view.picker = Some(picker);
+    Ok(())
+}
+
+fn save_picker_selection(
+    selection: Selection,
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+) -> Result<()> {
+    match selection {
+        Selection::Model(model) => select_model_row(args, view, worker, &model, true),
+        Selection::Thinking(thinking) => select_thinking_input(args, view, worker, &thinking, true),
+        _ => Ok(()),
+    }
+}
+
+fn select_model_row(
+    args: &mut Cli,
+    view: &mut View,
+    worker: Option<&mut Worker>,
+    reference: &str,
+    save_default: bool,
+) -> Result<()> {
+    let (provider, model) =
+        super::model_selection::qualified_model(reference, &view.model_choice(args).model_profiles)
+            .ok_or_else(|| Error::Config(format!("Unknown model provider in {reference:?}")))?;
+    select_model(
+        args,
+        view,
+        worker,
+        provider,
+        super::model_selection::Choice {
+            model: model.to_owned(),
+            thinking: None,
+        },
+        save_default,
+    )
 }
 
 fn select_model_input(
@@ -9939,6 +10773,7 @@ fn select_model(
     selection: super::model_selection::Choice,
     save_default: bool,
 ) -> Result<()> {
+    view.supersede_model_selection();
     let status = if save_default {
         format!("Default model: {}/{}", provider.id(), selection.model)
     } else {
@@ -9950,6 +10785,7 @@ fn select_model(
             selection.model,
             selection.thinking,
             pi_rs::ModelSelectSource::Set,
+            crate::ModelChangeMode::Live,
         )?;
         let persist = save_default.then_some(SelectionDefault::Model);
         return view.stage_model_choice(worker, selected, status, persist);
@@ -10011,6 +10847,7 @@ fn cycle_model(
     reverse: bool,
 ) -> Result<()> {
     use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    view.supersede_model_selection();
     let current = view.model_choice(args);
     let discovered;
     let choices = if args.model_scope.is_empty() {
@@ -10047,8 +10884,9 @@ fn cycle_model(
             choice.model,
             choice.thinking,
             pi_rs::ModelSelectSource::Cycle,
+            crate::ModelChangeMode::Live,
         )?;
-        let status = model_cycle_status(&selected);
+        let status = model_cycle_status(&selected, None);
         return view.stage_model_choice(worker, selected, status, None);
     }
     args.change_model(
@@ -10057,11 +10895,11 @@ fn cycle_model(
         choice.thinking,
         pi_rs::ModelSelectSource::Cycle,
     )?;
-    view.show_status(args.tui_mode, model_cycle_status(args));
+    view.show_status(args.tui_mode, model_cycle_status(args, None));
     Ok(())
 }
 
-fn model_cycle_status(args: &Cli) -> String {
+fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
     let name = args
         .model_profiles
         .model(&args.provider, &args.model)
@@ -10070,7 +10908,7 @@ fn model_cycle_status(args: &Cli) -> String {
         .unwrap_or_else(|| args.model.clone());
     let mut status = format!("Switched to {name}");
     if let Some(level) = args.thinking.as_deref().filter(|level| *level != "off")
-        && super::thinking::adopted_reasoning(args) == Some(true)
+        && reasoning.or_else(|| super::thinking::adopted_reasoning(args)) == Some(true)
     {
         status.push_str(&format!(" (thinking: {level})"));
     }
@@ -10278,6 +11116,37 @@ fn start_codex_login(
     view.remote_task = Some(task);
 }
 
+fn start_google_ai_ultra_login(view: &mut View, args: &Cli) -> Result<()> {
+    use super::google_ai_ultra_auth;
+
+    args.model_profiles.check_google_ai_ultra_configuration()?;
+    let control = super::meta_auth::LoginControl::default();
+    let task_control = control.clone();
+    let mut task = RemoteTask::start(
+        "Signing in to Google AI Ultra",
+        "Google AI Ultra sign-in cancelled",
+        move |sender| async move {
+            google_ai_ultra_auth::login(task_control, true, |url| {
+                let _ = sender.send(RemoteEvent::Notice(format!(
+                    "Continue with Google in your browser: {url}"
+                )));
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let _ = sender.send(RemoteEvent::GoogleAiUltraRedirect {
+                    authorization_url: url.clone(),
+                    input: send,
+                });
+                Some(receive)
+            })
+            .await?;
+            let _ = sender.send(RemoteEvent::RefreshModelKeys);
+            Ok(vec!["Google AI Ultra plan connected".into()])
+        },
+    );
+    task.meta_login_control = Some(control);
+    view.remote_task = Some(task);
+    Ok(())
+}
+
 fn edit_copilot_enterprise(view: &mut View) {
     let dialog = crate::ui::dialog::Dialog::new(
         uuid::Uuid::new_v4(),
@@ -10481,6 +11350,8 @@ fn interrupt_remote_task(view: &mut View) {
             "GitHub Copilot sign-in is completing; waiting for the result"
         } else if task.status == "Signing in to Anthropic" {
             "Anthropic sign-in is completing; waiting for the result"
+        } else if task.status == "Signing in to Google AI Ultra" {
+            "Google AI Ultra sign-in is completing; waiting for the result"
         } else {
             "Meta sign-in is completing; waiting for the result"
         });
@@ -10495,7 +11366,8 @@ fn clear_openrouter_editor(view: &mut View) {
         Some((
             LocalEditor::OpenRouterCode(_)
                 | LocalEditor::AnthropicCode(_)
-                | LocalEditor::CodexCode(_),
+                | LocalEditor::CodexCode(_)
+                | LocalEditor::GoogleAiUltraRedirect(_),
             _
         ))
     ) {
@@ -10542,6 +11414,9 @@ fn start_radius_logout(view: &mut View, settings: &crate::config::Settings) -> R
 }
 
 fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
+    if matches!(intent, ModelListIntent::Select { .. }) {
+        view.supersede_model_selection();
+    }
     if view.model_list.is_some() {
         return;
     }
@@ -10554,7 +11429,11 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 .enable_all()
                 .build()?;
             let (catalogs, provider_count) =
-                match runtime.block_on(super::model_selection::catalogs(&args, false)) {
+                match runtime.block_on(super::model_selection::catalogs_with_llama_cache(
+                    &args,
+                    false,
+                    super::operation_models::LlamaCachePolicy::ReadOnly,
+                )) {
                     Ok(catalogs) => {
                         let provider_count =
                             super::model_selection::available_provider_count(&catalogs);
@@ -10563,6 +11442,9 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
                     Err(_) if thinking => (Vec::new(), None),
                     Err(error) => return Err(error),
                 };
+            let llama_chat = catalogs
+                .iter()
+                .find_map(|catalog| catalog.llama_chat.clone());
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -10580,6 +11462,7 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
             Ok(DiscoveredModelNames {
                 models,
                 provider_count,
+                llama_chat,
             })
         })();
         let _ = sender.send(result);
@@ -10944,6 +11827,15 @@ fn settings_wheel_lines(value: &Value) -> Option<u64> {
         .map(|value| value.clamp(1.0, 100.0).floor() as u64)
 }
 
+fn project_sets_show_link_urls(args: &Cli) -> bool {
+    args.trusted
+        && args
+            .settings
+            .stored_layer(&args.workspace.join(".pi"))
+            .and_then(|layer| layer["markdown"]["showLinkUrls"].as_bool())
+            .is_some()
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -11189,6 +12081,21 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         },
         Item {
             label: format!(
+                "Show link URLs · {}{}",
+                args.settings.show_link_urls(),
+                if project_sets_show_link_urls(args) {
+                    " (project)"
+                } else {
+                    ""
+                },
+            ),
+            selection: Selection::Setting(
+                "markdown.showLinkUrls".into(),
+                json!(!args.settings.show_link_urls()),
+            ),
+        },
+        Item {
+            label: format!(
                 "Collapse changelog · {}",
                 args.settings.boolean("collapseChangelog").unwrap_or(false)
             ),
@@ -11430,6 +12337,27 @@ fn select(
             }
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
+        Selection::LlamaStatus {
+            id, status, source, ..
+        } => {
+            let mut description = format!("{id} · {status}");
+            if let Some(source) = source {
+                description.push_str(" · ");
+                description.push_str(&source);
+            }
+            view.append(&description);
+        }
+        Selection::RefreshLlamaStatus => view.llama.start(args, &mut view.picker, None),
+        Selection::ConfirmLlamaChange { action, id } => {
+            view.llama.start(args, &mut view.picker, Some((action, id)));
+        }
+        Selection::CancelLlamaChange => view.llama.back(&mut view.picker),
+        Selection::ConfirmLlamaDownload(id) => view.llama.download(args, &mut view.picker, id),
+        Selection::ConfirmLlamaStopDownload => view.llama.stop_download(&mut view.picker),
+        Selection::LlamaDownloadInput
+        | Selection::LlamaSearch
+        | Selection::LlamaSearchResult(_)
+        | Selection::LlamaStopDownload => {}
         Selection::RenameSession(path, name) => {
             let path = args.canonical_resume_path(path);
             let mut session = open_picker_session(args, &path)?;
@@ -11500,7 +12428,7 @@ fn select(
             slash(&format!("/fork {id}"), args, view, Some(worker))?;
         }
         Selection::Model(model) => {
-            select_model_input(args, view, worker.as_mut(), &model, false)?;
+            select_model_row(args, view, worker.as_mut(), &model, false)?;
         }
         Selection::Completion {
             range,
@@ -11522,6 +12450,9 @@ fn select(
         }
         Selection::LoginProvider(provider) if provider.id() == "google-vertex" => {
             show_vertex_methods(view)
+        }
+        Selection::LoginProvider(provider) if provider.is_google_ai_ultra() => {
+            start_google_ai_ultra_login(view, args)?;
         }
         Selection::LoginProvider(provider) if uses_cloudflare_login(&provider, args) => {
             edit_cloudflare_login(view, CloudflareLoginField::Key(provider));
@@ -11716,6 +12647,11 @@ fn select(
                 args.settings
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
+                if member == "showLinkUrls" && project_sets_show_link_urls(args) {
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
+                }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("warnings.") {
@@ -11942,6 +12878,9 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
 async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     if std::mem::take(&mut args.terminal_resume) {
         let mut session = args.open_session()?;
+        args.restore_session_model(&session)?;
+        args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
         initialize_open_session(&mut args, &mut session)?;
         return Ok(args);
     }
@@ -11954,6 +12893,8 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
     let mut args = receiver
         .await
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
+    args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     initialize_session(&mut args)?;
     Ok(args)
 }
@@ -12019,13 +12960,7 @@ pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
     } else if let Some(cwd) = session.working_directory() {
-        let path = PathBuf::from(cwd);
-        if !path.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
-        args.workspace = path;
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     }
     let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
@@ -12555,7 +13490,7 @@ fn builtin_candidates(
     command_names: bool,
 ) -> Option<EditorCandidates> {
     enum CompletionSource {
-        Builtin,
+        Builtin(&'static str),
         Skill,
         Prompt(Option<String>),
         QuotedDirectory(String),
@@ -12572,35 +13507,45 @@ fn builtin_candidates(
     let start = boundary + start_in_prefix;
     let mut candidates = if command {
         [
-            "/help",
-            "/hotkeys",
-            "/new",
-            "/resume",
-            "/session",
-            "/model",
-            "/scoped-models",
-            "/login",
-            "/logout",
-            "/compact",
-            "/tree",
-            "/checkout",
-            "/quit",
-            "/extensions",
-            "/extension",
-            "/notes",
-            "/todo",
-            "/plan",
-            "/review",
-            "/theme",
-            "/settings",
-            "/debug",
-            "/bug",
-            "/changelog",
-            "/reload",
+            ("/settings", "Open the settings menu"),
+            ("/model", "<provider/model> — Select a model"),
+            ("/tree", "Navigate and switch session branches"),
+            ("/thinking", "<level> — Select a thinking level"),
+            ("/scoped-models", "Choose models for Ctrl+P cycling"),
+            ("/export", "Export the session as HTML or JSONL"),
+            ("/import", "Import a Pi JSONL session"),
+            ("/share", "Share the session through Radius or GitHub Gist"),
+            ("/bug", "<description> — Report an issue with pi-rs"),
+            ("/copy", "Copy the last assistant message"),
+            ("/name", "Set the session display name"),
+            ("/session", "Show session details and statistics"),
+            ("/changelog", "Show changes in recent releases"),
+            ("/hotkeys", "Show keyboard shortcuts"),
+            ("/fork", "Fork from an earlier user message"),
+            ("/clone", "Duplicate the session at the current position"),
+            ("/trust", "Save a project trust decision"),
+            ("/login", "<provider> — Configure provider authentication"),
+            ("/logout", "Remove saved provider authentication"),
+            ("/new", "Start a new session"),
+            ("/compact", "Compact the current conversation"),
+            ("/resume", "Resume another session"),
+            ("/reload", "Reload keybindings, resources, and extensions"),
+            ("/quit", "Exit pi-rs"),
+            ("/llama", "Manage llama.cpp router models"),
+            ("/help", "Show common commands and controls"),
+            ("/checkout", "Switch to a session entry"),
+            ("/extensions", "List loaded extensions"),
+            ("/extension", "Run an extension command"),
+            ("/notes", "Read or edit session notes"),
+            ("/todo", "Show or update the task list"),
+            ("/plan", "Start, accept, or discard a plan"),
+            ("/review", "Start a review"),
+            ("/theme", "Select a terminal theme"),
+            ("/debug", "Show diagnostic information"),
         ]
         .into_iter()
-        .filter(|name| name.starts_with(word))
-        .map(|name| (name.to_owned(), CompletionSource::Builtin))
+        .filter(|(name, _)| name.starts_with(word))
+        .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
         .collect::<Vec<_>>()
     } else {
         let file_word = word.strip_prefix('@').unwrap_or(word);
@@ -12692,6 +13637,7 @@ fn builtin_candidates(
         .into_iter()
         .map(|(value, source)| {
             let (label, description) = match source {
+                CompletionSource::Builtin(description) => (None, Some(description.to_owned())),
                 CompletionSource::Prompt(description) => (None, description),
                 CompletionSource::QuotedDirectory(label) => (Some(label), None),
                 _ => (None, None),
@@ -12785,7 +13731,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let mut line = String::new();
         let mut columns = 0;
         for grapheme in logical.graphemes(true) {
-            let size = UnicodeWidthStr::width(grapheme);
+            let size = grapheme_width(grapheme);
             if columns + size > width && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 columns = 0;
@@ -12815,6 +13761,24 @@ fn clear_editor_or_exit(view: &mut View, last_clear: &mut Option<Instant>, now: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hotkeys_describes_active_bindings_instead_of_reloading_the_file() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi"]);
+        let mut keys = Keys::default();
+        keys.set_test_binding("app.exit", "ctrl+q");
+        let mut view = View {
+            active_hotkeys: Some(keys.describe()),
+            ..View::default()
+        };
+        slash("/hotkeys", &mut args, &mut view, None).unwrap();
+        assert!(view.lines.iter().any(|entry| matches!(entry,
+            Entry::Notice(text) if text.contains("Ctrl+Q  Exit when editor is empty")
+                && !text.contains("Ctrl+D  Exit when editor is empty"))));
+    }
+
     #[test]
     fn editor_component_preserves_expanded_draft_and_open_dialog() {
         use super::*;
@@ -12915,6 +13879,7 @@ mod tests {
                 "after".into(),
                 None,
                 pi_rs::ModelSelectSource::Cycle,
+                crate::ModelChangeMode::Live,
             )
             .unwrap();
         assert_eq!(selected.thinking.as_deref(), Some("high"));
@@ -12958,6 +13923,289 @@ mod tests {
     }
 
     #[test]
+    fn qualified_model_picker_initially_focuses_the_named_provider() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "relay": {
+                    "api": "openai-completions", "baseUrl": "https://relay.example/v1",
+                    "models": [{"id": "query-v2"}]
+                },
+                "gateway": {
+                    "api": "openai-completions", "baseUrl": "https://gateway.example/v1",
+                    "models": [{"id": "relay/query", "rank": -20}]
+                }
+            }
+        }))
+        .unwrap();
+        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let mut view = View::default();
+        let keys = Keys::default();
+
+        for (query, expected) in [
+            ("relay/query", "relay/query-v2"),
+            ("query", "gateway/relay/query"),
+        ] {
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            let picker = view.picker.as_mut().unwrap();
+            assert!(matches!(
+                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ), "{query}");
+        }
+    }
+
+    #[test]
+    fn model_picker_tab_uses_the_running_scope_without_editing_it() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "ollama",
+            "--model",
+            "current",
+        ]);
+        args.model_scope = vec![
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "scoped-first".into(),
+                thinking: Some("high".into()),
+            },
+            super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "current".into(),
+                thinking: Some("low".into()),
+            },
+        ];
+        let expected_scope = ["ollama/scoped-first:high", "ollama/current:low"];
+        let catalog = ["ollama/all-only", "ollama/current", "ollama/scoped-first"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut view = View::default();
+        finish_model_selector(&mut args, &mut view, None, catalog.clone(), String::new()).unwrap();
+        let picker = view.picker.as_mut().unwrap();
+        let keys = Keys::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for (navigation, expected) in [
+            (KeyCode::Up, "ollama/scoped-first"),
+            (KeyCode::Tab, "ollama/current"),
+            (KeyCode::Up, "ollama/all-only"),
+            (KeyCode::Tab, "ollama/current"),
+        ] {
+            assert!(matches!(
+                picker.input(key(navigation), &keys),
+                Input::Continue
+            ));
+            assert!(matches!(
+                picker.input(key(KeyCode::Enter), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ));
+        }
+        assert_eq!(view.available_models, catalog);
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(super::super::model_selection::ScopedChoice::pattern)
+                .collect::<Vec<_>>(),
+            expected_scope
+        );
+        assert_eq!(args.model, "current");
+    }
+
+    #[test]
+    fn model_picker_enter_and_save_keep_unlisted_literal_tags() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_TEST_LITERAL_PICKER_ROW";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::model_picker_enter_and_save_keep_unlisted_literal_tags",
+                ])
+                .env("PI_RS_HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = super::super::config::agent_dir();
+        let keys = Keys::default();
+        for (action, save) in [("tui.select.confirm", false), ("app.models.save", true)] {
+            let mut args = Cli::parse_from([
+                "pi",
+                "--offline",
+                "--provider",
+                "ollama",
+                "--model",
+                "before",
+            ]);
+            args.workspace = home.clone();
+            args.session = home.join(if save { "save.jsonl" } else { "enter.jsonl" });
+            args.model_scope = vec![super::super::model_selection::ScopedChoice {
+                provider: super::super::Provider::Ollama,
+                model: "example:high".into(),
+                thinking: None,
+            }];
+            let mut view = View::default();
+            finish_model_selector(
+                &mut args,
+                &mut view,
+                None,
+                vec!["ollama/example".into()],
+                String::new(),
+            )
+            .unwrap();
+            let mut picker = view.picker.take().unwrap();
+            let input = picker.input(keys.first_binding(action).unwrap(), &keys);
+            match (input, save) {
+                (Input::Select(selection), false) => select(
+                    selection,
+                    &mut args,
+                    &mut view,
+                    &mut Theme::system(),
+                    &mut None,
+                )
+                .unwrap(),
+                (Input::Save(selection), true) => {
+                    save_picker_selection(selection, &mut args, &mut view, None).unwrap()
+                }
+                _ => panic!("model picker did not dispatch {action}"),
+            }
+            assert_eq!(args.provider, super::super::Provider::Ollama);
+            assert_eq!(args.model, "example:high");
+            let settings = home.join("settings.json");
+            if save {
+                let value: Value =
+                    serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+                assert_eq!(value["defaultProvider"], "ollama");
+                assert_eq!(value["defaultModel"], "example:high");
+            } else {
+                assert!(!settings.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn model_discovery_failure_opens_the_running_scope() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider: super::super::Provider::Ollama,
+            model: "scoped-only".into(),
+            thinking: None,
+        }];
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let tab = keys.first_binding("tui.input.tab").unwrap();
+        for catalog in [vec![], vec!["ollama/cached".to_owned()]] {
+            let mut view = View {
+                available_models: catalog.clone(),
+                ..View::default()
+            };
+            model_discovery_failed(
+                &mut args,
+                &mut view,
+                None,
+                &ModelListIntent::Select {
+                    query: String::new(),
+                },
+                "catalog unavailable",
+            );
+            let mut picker = view.picker.take().unwrap();
+            assert!(
+                picker
+                    .render(&Theme::system(), 80, 10, &keys)
+                    .iter()
+                    .any(|line| line
+                        .spans
+                        .iter()
+                        .any(|span| span.text == "catalog unavailable"))
+            );
+            assert!(
+                matches!(picker.input(enter, &keys), Input::Select(Selection::Model(model)) if model == "ollama/scoped-only")
+            );
+            picker.input(tab, &keys);
+            match (picker.input(enter, &keys), catalog.first()) {
+                (Input::Continue, None) => (),
+                (Input::Select(Selection::Model(model)), Some(cached)) => {
+                    assert_eq!(&model, cached)
+                }
+                _ => panic!("fallback picker did not preserve the cached catalog"),
+            }
+        }
+    }
+
+    #[test]
+    fn newer_model_selection_discards_pending_model_discovery() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline", "--model", "before"]);
+        args.session = directory.path().join("session.jsonl");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut view = super::View {
+            model_list: Some(super::ModelDiscovery {
+                receiver,
+                intent: super::ModelListIntent::Select {
+                    query: "ollama/unlisted".into(),
+                },
+            }),
+            available_models: vec!["ollama/after".into()],
+            ..Default::default()
+        };
+
+        let provider = args.provider.clone();
+        super::select_model(
+            &mut args,
+            &mut view,
+            None,
+            provider,
+            super::super::model_selection::Choice {
+                model: "after".into(),
+                thinking: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(args.model, "after");
+        assert_eq!(view.available_models, ["ollama/after"]);
+        assert!(view.model_list.is_none());
+        assert!(
+            sender
+                .send(Ok(super::DiscoveredModelNames {
+                    models: Vec::new(),
+                    provider_count: Some(0),
+                    llama_chat: None,
+                }))
+                .is_err()
+        );
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [pi_rs::LifecycleEvent::ModelSelect { model, .. }] if model["id"] == "after"
+        ));
+    }
+
+    #[test]
     fn model_picker_waits_for_the_worker_before_adopting_a_selection() {
         use clap::Parser;
         let mut args = super::Cli::parse_from(["pi", "--model", "before"]);
@@ -12993,6 +14241,60 @@ mod tests {
         assert_eq!(args.model, "after");
         assert!(view.live_model_choices.is_empty());
     }
+    #[test]
+    fn live_router_acknowledgement_adopts_the_worker_level_and_events() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--thinking", "off"]);
+        let mut view = View::default();
+        for (requested, effective) in [("high", "medium"), ("off", "off")] {
+            let mut selected = view.prepare_live_choice(&args);
+            selected.thinking = Some(requested.into());
+            if requested == "high" {
+                selected.model = "chat".into();
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ModelSelect {
+                        model: json!({"id":"chat"}),
+                        previous_model: None,
+                        source: pi_rs::ModelSelectSource::Cycle,
+                    });
+            }
+            let id = uuid::Uuid::new_v4();
+            view.live_model_choices.push_back(LiveModelChoice {
+                id,
+                selected,
+                status: "Model: chat".into(),
+                persist: None,
+            });
+            view.accept_model_choice(
+                &json!({"id":id, "success":true, "data":{"thinking":effective,"reasoning":true}}),
+                &mut args,
+            );
+            assert_eq!(
+                view.accepted_model(&args).thinking.as_deref(),
+                Some(effective)
+            );
+            if requested == "high" {
+                assert!(matches!(
+                    view.lines.last(),
+                    Some(Entry::Status(status)) if status == "Switched to chat (thinking: medium)"
+                ));
+            }
+        }
+        assert!(view.finish_model_choice(&mut args));
+        assert_eq!(args.thinking.as_deref(), Some("off"));
+        assert!(matches!(
+            args.selection_events.as_slice(),
+            [
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level: medium, previous_level: off },
+                pi_rs::LifecycleEvent::ModelSelect { .. },
+                pi_rs::LifecycleEvent::ThinkingLevelSelect { level, previous_level },
+            ] if medium == "medium" && off == "off" && level == "off" && previous_level == "medium"
+        ));
+    }
+
     #[test]
     fn extension_controls_tool_expansion_without_opening_a_dialog() {
         use pi_rs::{UiRequest, UiResponse};
@@ -13040,6 +14342,321 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &Keys::default()),
             Some(pi_rs::UiResponse::Text(value)) if value.is_empty()
         ));
+    }
+
+    #[test]
+    fn extension_usage_updates_live_and_restored_footer_without_chat_rows() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let usage = json!({"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
+                           "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}});
+        for (index, kind) in ["subagent", "cache_warm", "cache_warm"]
+            .into_iter()
+            .enumerate()
+        {
+            let record = session
+                .append_usage(
+                    serde_json::from_value(json!({
+                        "kind":kind,"provider":"fixture","model":"child","usage":usage,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, (index as u64 + 1) * 100);
+            assert_eq!(view.usage_cost, (index + 1) as f64);
+            if kind == "subagent" {
+                assert!(view.lines.is_empty());
+            } else {
+                assert!(matches!(view.lines.as_slice(),
+                    [Entry::CacheWarm { cost: Some(cost), note: None }] if *cost == index as f64
+                ));
+            }
+        }
+        session.checkout(parent).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.tokens, 300);
+        assert_eq!(view.usage_cost, 3.0);
+        assert!(
+            !view
+                .lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
+        );
+
+        let negative = session.append_usage(serde_json::from_value(json!({
+            "kind":"subagent","provider":"fixture","model":"child",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+        })).unwrap()).unwrap();
+        view.receive_worker(json!({"type":"record","record":negative}), &mut args);
+        assert_eq!(view.usage_cost, 3.0);
+        assert_eq!(session.statistics().cost, None);
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.usage_cost, 3.0);
+    }
+
+    #[tokio::test]
+    async fn usage_totals_include_billed_assistants_and_extensions_on_sibling_branches() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelEvent, ModelMetadata, ResolvedModelIdentity, Usage};
+
+        struct BilledModel;
+        #[async_trait::async_trait]
+        impl pi_rs::Model for BilledModel {
+            async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                let routed = request.model == "routed";
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Metadata(ModelMetadata {
+                        resolved_model: (!routed).then(|| ResolvedModelIdentity {
+                            provider: "fixture".into(),
+                            model: request.model.clone(),
+                        }),
+                        replay_identity: routed.then(|| ResolvedModelIdentity {
+                            provider: pi_rs::endpoint_replay_scope("llama.cpp", "http://fixture"),
+                            model: request.model,
+                        }),
+                        cost_usd: json!(0.25).as_number().cloned(),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Text("answer".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(Usage {input_tokens:4, output_tokens:6}),
+                    }),
+                ])))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.session = directory.path().join("test.jsonl");
+        let mut session = Session::open(&args.session).unwrap();
+        let root = session.head();
+        let registry = pi_rs::Registry::default();
+        let mut view = View::default();
+        let mut leaves = Vec::new();
+        for (branch, provider, model) in [(1u64, "external", "child"), (2, "llama.cpp", "routed")] {
+            if branch == 2 {
+                session.checkout(root).unwrap();
+                session.record_request_identity(provider, model).unwrap();
+                view.restore_session(&args, &session).unwrap();
+            }
+            let agent = pi_rs::Agent {
+                model: &BilledModel,
+                model_name: if branch == 1 { "chat" } else { model },
+                registry: &registry,
+                system_prompt: "",
+                limits: pi_rs::Limits::default(),
+            };
+            let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
+            agent.run_with_events(
+                &mut session, Some(format!("branch {branch}")), &mut inputs,
+                &pi_rs::CancellationToken::new(), &mut |event| {
+                    if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(record)) = event {
+                        view.receive_worker(json!({"type":"record","record":record}), &mut args);
+                    }
+                },
+            ).await.unwrap();
+            let record = session.append_usage(serde_json::from_value(json!({
+                "kind":"delegate","provider":provider,"model":model,"note":"accounting only",
+                "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
+                         "cacheWrite":branch * 40,"totalTokens":branch * 100,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":branch}}
+            })).unwrap()).unwrap();
+            leaves.push(record.id);
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, if branch == 1 { 110 } else { 320 });
+            assert_eq!(view.usage_cost, if branch == 1 { 1.25 } else { 3.5 });
+        }
+
+        let assert_session_totals = |view: &mut View, args: &mut Cli| {
+            let rows = view.footer_lines(args, &Theme::system(), 100, 2, false);
+            let footer: String = rows.into_iter().flat_map(|line| line.spans).map(|span| span.text).collect();
+            assert!(footer.contains("320 tokens · $3.500"), "{footer}");
+            let before = view.lines.len();
+            slash("/session", args, view, None).unwrap();
+            let Entry::Notice(summary) = &view.lines[before] else { panic!("missing session totals"); };
+            let summary: Value = serde_json::from_str(summary).unwrap();
+            assert_eq!(summary["input_tokens"], 248);
+            assert_eq!(summary["output_tokens"], 72);
+            assert_eq!(summary["cost"], 3.5);
+            let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
+            assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
+                {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
+                {"key":"external/child","tokens":100,"cost":1.0},
+                {"key":"fixture/chat","tokens":10,"cost":0.25},
+            ]));
+        };
+        assert_session_totals(&mut view, &mut args);
+        let html = pi_rs_workbench::session_html::render(&session);
+        assert!(html.contains("Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"), "{html}");
+        assert!(html.contains("branch 2") && !html.contains("branch 1"));
+        assert!(!html.contains("accounting only"));
+
+        session.checkout(leaves[0]).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_session_totals(&mut view, &mut args);
+        let html = pi_rs_workbench::session_html::render(&session);
+        assert!(html.contains("Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"), "{html}");
+        assert!(html.contains("branch 1") && !html.contains("branch 2"));
+        drop(session);
+
+        let mut resumed = View::default();
+        resumed.restore(&args).unwrap();
+        assert_session_totals(&mut resumed, &mut args);
+    }
+
+    #[test]
+    fn footer_preserves_codemode_billed_attempts_and_extension_compaction_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
+        let mut view = View::default();
+        let parent = uuid::Uuid::new_v4();
+        let child = uuid::Uuid::new_v4();
+        let invocation = |operation_id, name: &str| Invocation {
+            operation_id,
+            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
+        };
+        for event in [
+            pi_rs::Event::ModelFinished {
+                request_id: uuid::Uuid::new_v4(),
+                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
+                failure: None,
+                partial: String::new(),
+                reply: None,
+            },
+            pi_rs::Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation(parent, "codemode")],
+                usage: None,
+                request_id: None,
+            },
+            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
+            pi_rs::Event::ToolPlanned {
+                invocation: invocation(child, super::super::operation_models::TOOL),
+                parent_operation: parent,
+            },
+            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
+            pi_rs::Event::ToolFinished {
+                operation_id: child,
+                outcome: Outcome::Structured {
+                    data: json!({"usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,
+                                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.125}}}),
+                    attachments: Vec::new(),
+                },
+                states: Default::default(),
+            },
+            pi_rs::Event::ToolFinished {
+                operation_id: parent,
+                outcome: Outcome::Succeeded("done".into()),
+                states: Default::default(),
+            },
+            pi_rs::Event::Compacted {
+                summary: "extension summary".into(),
+                system_prompt: None,
+                retain_from: None,
+                tokens_before: Some(100),
+                states: Default::default(),
+                usage: Some(Usage { input_tokens: 10, output_tokens: 2 }),
+                usage_metadata: None,
+            },
+        ] {
+            let last = records.last().unwrap();
+            let record = Record {
+                id: last.id + 1, parent: Some(last.id), version: last.version,
+                timestamp: None, run_id: None, event,
+            };
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
+                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
+            }
+            records.push(record);
+        }
+        assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
+        let directory = tempfile::tempdir().unwrap();
+        args.session = directory.path().join("native.jsonl");
+        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
+        view.restore(&args).unwrap();
+        assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
+
+        let session = Session::snapshot(&args.session).unwrap();
+        let summary = sessions::summary(&args.session, &session);
+        assert_eq!(summary.operation_usage.as_ref().unwrap().total_tokens, 9);
+        assert_eq!((summary.total_tokens, summary.cost), (26, 0.375));
+    }
+
+    #[test]
+    fn cache_warming_notices_merge_imported_builtin_and_extension_usage_live_and_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelMetadata, Usage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upstream.jsonl");
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.session = directory.path().join("native.jsonl");
+        let entries = [
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"hello"}}),
+            json!({"type":"usage","id":"w","parentId":"u","kind":"cache_warm","provider":"fixture",
+                   "model":"chat","note":"shared","usage":{"input":5,"output":1,"cacheRead":0,
+                   "cacheWrite":0,"totalTokens":6,"cost":{"total":0.125}}}),
+        ];
+        std::fs::write(&path, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
+        super::super::session_import::read(&path).unwrap().export_jsonl(&args.session).unwrap();
+        let mut session = Session::open(&args.session).unwrap();
+        let mut view = View::default();
+        let imported = session.records().iter().find(|record| {
+            matches!(&record.event, pi_rs::Event::SourceEntry { entry, .. } if entry["id"] == "w")
+        }).unwrap();
+        view.receive_worker(json!({"type":"record","record":imported}), &mut args);
+        assert!(!args.settings.notices().shows(NoticeKind::CacheWarming));
+        view.regular.committed = view.lines.len();
+        view.regular.redraw = false;
+
+        let built_in = session.record_cache_warm_with_note(
+            session.session_id(), session.head(),
+            ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+            Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
+        ).unwrap().unwrap();
+        view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
+        assert!(!view.regular.redraw);
+
+        for (note, cost) in [("shared", 0.5), ("distinct", 0.25)] {
+            let record = session.append_usage(serde_json::from_value(json!({
+                "kind":"cache_warm","provider":"fixture","model":"chat","note":note,
+                "usage":{"input":5,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":6,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":cost}}
+            })).unwrap()).unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+
+        let assert_notices = |view: &View| {
+            let warm: Vec<_> = view.lines.iter().filter_map(|entry| match entry {
+                Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
+                _ => None,
+            }).collect();
+            assert_eq!(warm, [(Some(0.875), Some("shared")), (Some(0.25), Some("distinct"))]);
+        };
+        assert_notices(&view);
+        drop(session);
+        view.restore(&args).unwrap();
+        assert_notices(&view);
     }
 
     #[test]
@@ -14397,20 +16014,130 @@ mod tests {
         assert!(view.thinking_items.is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn regular_scrollback_keeps_prefix_between_assistant_record_and_settle() {
+        use super::*;
+        use clap::Parser;
+
+        const HEAD: &str = "Scrolled answer head";
+        const TAIL: &str = "Visible answer tail";
+        const PURGE: &str = "\x1b[3J";
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"quietStartup":true,"terminal":{"clearOnShrink":true,"hyperlinks":false,"images":false}}"#,
+        )
+        .unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.workspace = directory.path().to_owned();
+        args.settings =
+            crate::config::Settings::load_from_paths(&args.workspace, false, &settings_path)
+                .unwrap();
+        assert!(args.settings.clear_terminal_on_shrink());
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let keys = Keys::default();
+        let size = (96, 18);
+        let draw = |view: &mut View, busy, size| {
+            let mut output = Vec::new();
+            view.draw_regular(&args, &theme, busy, &keys, size, || &mut output)
+                .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let mut view = View::default();
+        let paragraphs: String = (0..20)
+            .map(|index| format!("Terminal paragraph {index}\n\n"))
+            .collect();
+        let answer = format!("{HEAD}\n\n{paragraphs}{TAIL}");
+        view.receive(&json!({"type":"text_delta","delta":answer}));
+        let streamed = draw(&mut view, true, size);
+        assert!(streamed.contains(HEAD) && streamed.contains(TAIL));
+        assert!(!view.regular.live_prefix.is_empty());
+        let streamed_rows = view.regular.max_rows;
+
+        view.receive(&json!({"type":"record","record":{"event":{
+            "type":"assistant","content":answer,"invocations":[]
+        }}}));
+        assert!(view.streaming.is_empty());
+        // Force a frame after the assistant record and before agent_settled.
+        let recorded = draw(&mut view, true, size);
+        let recorded_rows = view.regular.max_rows;
+        view.settle();
+        let settled = draw(&mut view, false, size);
+
+        for (stage, frame) in [("recorded", recorded), ("settled", settled)] {
+            assert!(frame.contains(TAIL), "{stage}: {frame:?}");
+            assert!(!frame.contains(PURGE), "{stage}: {frame:?}");
+            assert!(!frame.contains(HEAD), "{stage}: {frame:?}");
+        }
+        assert_eq!(recorded_rows, streamed_rows);
+        assert_eq!(view.regular.max_rows, streamed_rows);
+        assert!(view.regular.live_prefix.is_empty());
+        assert_eq!(view.regular.committed, 1);
+
+        // Real shrink and subsequent resize still rebuild the retained transcript.
+        view.editor.insert("Draft line one\nDraft line two");
+        draw(&mut view, false, size);
+        view.editor = Editor::default();
+        let shrunk = draw(&mut view, false, size);
+        assert!(shrunk.split_once(PURGE).unwrap().1.contains(HEAD));
+        let resized = draw(&mut view, false, (78, 12));
+        assert!(resized.split_once(PURGE).unwrap().1.contains(HEAD));
+    }
+
+    #[test]
+    fn streaming_markdown_isolated_by_role_and_cleared_on_session_restore() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let mut view = View::default();
+        let prefix = "First *stable* paragraph\n\n\nSecond *stable* paragraph\n\n\nTail";
+        view.receive(&json!({"type": "text_delta", "delta": prefix}));
+        view.receive(&json!({"type": "reasoning_delta", "delta": prefix}));
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
+        view.receive(&json!({"type": "text_delta", "delta": " continues"}));
+        view.receive(&json!({"type": "reasoning_delta", "delta": " develops"}));
+        view.render_live_markdown(&args, &theme, 80, false);
+        view.render_live_markdown(&args, &theme, 80, true);
+        assert_eq!(view.assistant_markdown_cache.borrow().hits, 2);
+        assert_eq!(view.thinking_markdown_cache.borrow().hits, 2);
+
+        view.receive(&json!({"type": "text_item_end", "index": 0, "content": "Replacement"}));
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 2);
+
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::open(directory.path().join("another.jsonl")).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+        assert_eq!(view.thinking_markdown_cache.borrow().retained_blocks(), 0);
+    }
+
     #[test]
     fn markdown_rendering_uses_restored_metadata_and_rejects_stale_stream_chunks() {
+        use super::TranscriptMarkdownKind;
         use crate::ui::render::{Entry, TranscriptMarkdown};
 
         assert_eq!(
-            super::markdown_input("\u{feff}", pi_rs::MarkdownMessageType::Assistant),
+            super::markdown_input("\u{feff}", TranscriptMarkdownKind::Assistant),
             None
         );
         assert_eq!(
-            super::markdown_input("\u{0085}", pi_rs::MarkdownMessageType::Assistant),
+            super::markdown_input("\u{0085}", TranscriptMarkdownKind::Assistant),
             Some("\u{0085}")
         );
         assert_eq!(
-            super::markdown_input("  ", pi_rs::MarkdownMessageType::User),
+            super::markdown_input("  ", TranscriptMarkdownKind::User),
             Some("  ")
         );
         let mut view = super::View::default();
@@ -14418,9 +16145,9 @@ mod tests {
             record: Some((24, Some("2026-11-21T07:00:00Z".into()))),
             .."<skill name=\"tool\" location=\"SKILL.md\">\ninstructions\n</skill>\n\nOriginal prompt".into()
         }));
-        let (target, context, original) = view.markdown_candidate(32).unwrap();
+        let (target, context, original) = view.markdown_candidate(32, true, None).unwrap();
         assert_eq!(original, "Original prompt");
-        assert_eq!(context.message_type, pi_rs::MarkdownMessageType::User);
+        assert_eq!(context.message_type, TranscriptMarkdownKind::User);
         assert!(!context.is_streaming);
         assert_eq!(context.message_id, Some(24));
         assert_eq!(context.timestamp.as_deref(), Some("2026-11-21T07:00:00Z"));
@@ -14437,12 +16164,18 @@ mod tests {
         let (_, markdown) = view.lines[0].markdown(false).unwrap();
         assert_eq!(markdown.original, "Original prompt");
         assert_eq!(markdown.rendering, Some((32, Some("Display text".into()))));
-        assert!(view.markdown_candidate(32).is_none());
-        assert_eq!(view.markdown_candidate(80).unwrap().1.available_width, 80);
+        assert!(view.markdown_candidate(32, true, None).is_none());
+        assert_eq!(
+            view.markdown_candidate(80, true, None)
+                .unwrap()
+                .1
+                .available_width,
+            80
+        );
 
         view.streaming = "partial".into();
-        let (target, context, original) = view.markdown_candidate(32).unwrap();
-        assert_eq!(context.message_type, pi_rs::MarkdownMessageType::Assistant);
+        let (target, context, original) = view.markdown_candidate(32, true, None).unwrap();
+        assert_eq!(context.message_type, TranscriptMarkdownKind::Assistant);
         assert!(context.is_streaming);
         assert_eq!(context.message_id, None);
         assert_eq!(context.timestamp, None);
@@ -14456,7 +16189,10 @@ mod tests {
         assert!(!view.receive_markdown_transform(&serde_json::json!({
             "id": request, "transformed": "Stale"
         })));
-        assert_eq!(view.markdown_candidate(32).unwrap().2, "partial text");
+        assert_eq!(
+            view.markdown_candidate(32, true, None).unwrap().2,
+            "partial text"
+        );
     }
 
     #[test]
@@ -15869,6 +17605,32 @@ exit {exit}
     }
 
     #[test]
+    fn builtin_completion_covers_every_upstream_command() {
+        use super::*;
+        use clap::Parser;
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("/".into());
+        let (_, suggestions) = builtin_candidates(&args, &view.editor, &view.resources, true)
+            .expect("built-in command suggestions");
+        // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
+        for command in [
+            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
+            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
+            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
+            "/compact", "/resume", "/reload", "/quit",
+        ] {
+            let found = suggestions.iter().find(|item| item.value == command)
+                .unwrap_or_else(|| panic!("missing built-in command {command}"));
+            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
+        }
+
+        view.editor.replace("/think".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/thinking");
+    }
+
+    #[test]
     fn builtin_completion_never_uses_same_named_template_metadata() {
         use super::*;
         use clap::Parser;
@@ -15902,6 +17664,7 @@ exit {exit}
             .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
             .collect::<String>();
         assert!(rendered.contains("/model"));
+        assert!(rendered.contains("<provider/model> — Select a model"));
         assert!(!rendered.contains("<wrong>"));
         assert!(!rendered.contains("Wrong template"));
         let input = picker.input(
@@ -15912,7 +17675,7 @@ exit {exit}
             &keys,
         );
         assert!(
-            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, description: None, .. }) if text == "/model")
+            matches!(input, crate::ui::picker::Input::Select(crate::ui::picker::Selection::Completion { text, .. }) if text == "/model")
         );
     }
 
@@ -16565,6 +18328,7 @@ exit {exit}
                 .send(Ok(super::DiscoveredModelNames {
                     models: vec!["stale".into()],
                     provider_count: Some(1),
+                    llama_chat: None,
                 }))
                 .is_err()
         );
@@ -16814,7 +18578,7 @@ exit {exit}
         let journal = std::fs::read(&args.session).unwrap();
         let mut view = View::default();
         view.restore(&args).unwrap();
-        let (target, context, original) = view.markdown_candidate(80).unwrap();
+        let (target, context, original) = view.markdown_candidate(80, true, None).unwrap();
         assert_eq!(original, source);
         assert_eq!(
             markdown_input(&original, context.message_type),
@@ -16864,7 +18628,7 @@ exit {exit}
                 .flat_map(|line| &line.spans)
                 .any(|span| { span.text == "fn" && span.color == theme.color("syntaxKeyword") })
         );
-        assert_eq!(view.markdown_candidate(79).unwrap().2, source);
+        assert_eq!(view.markdown_candidate(79, true, None).unwrap().2, source);
         assert_eq!(std::fs::read(&args.session).unwrap(), journal);
     }
 
@@ -17599,6 +19363,130 @@ exit {exit}
     }
 
     #[test]
+    fn regular_resume_picker_reserves_rows_before_widgets() {
+        use super::*;
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let directory = tempfile::tempdir().unwrap();
+        let selected_path = directory.path().join("b.jsonl");
+        std::fs::write(&selected_path, "").unwrap();
+        let mut picker = Picker::sessions(
+            vec![
+                Item {
+                    label: "test-first".into(),
+                    selection: Selection::Resume(directory.path().join("a.jsonl")),
+                },
+                Item {
+                    label: "test-second".into(),
+                    selection: Selection::Resume(selected_path.clone()),
+                },
+            ],
+            directory.path().join("active.jsonl"),
+            Default::default(),
+        );
+        picker.paste("test");
+        picker.input(keys.first_binding("tui.select.down").unwrap(), &keys);
+        picker.input(keys.first_binding("tui.editor.cursorLeft").unwrap(), &keys);
+        let mut view = View {
+            picker: Some(picker),
+            ..Default::default()
+        };
+        let press = |view: &mut View, action| {
+            view.picker
+                .as_mut()
+                .unwrap()
+                .input(keys.first_binding(action).unwrap(), &keys)
+        };
+        assert!(
+            view.ui_request(&json!({
+                "id": uuid::Uuid::new_v4(), "method": "setWidget", "widgetKey": "fixture",
+                "widgetLines": ["widget one", "widget two", "widget three"],
+                "widgetPlacement": "aboveEditor",
+            }))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            view.widget_lines(&theme, 16, pi_rs::WidgetPlacement::AboveEditor)
+                .len(),
+            3
+        );
+
+        for height in [2, 3, 4] {
+            let RegularOverlay {
+                widgets,
+                mut rows,
+                cursor,
+            } = view.regular_overlay(&args, &theme, 16, height, 7, &keys);
+            assert_eq!(widgets.len(), height - 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(cursor, Some((0, 3)));
+            rows[0].mark_cursor(3);
+            assert!(
+                rows[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.inverse && span.text == "t")
+            );
+            assert_eq!(rows[1].background, Some(theme.color("selectedBg")));
+            assert!(
+                rows[1]
+                    .spans
+                    .iter()
+                    .any(|span| span.text.contains("test-second"))
+            );
+        }
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::Resume(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "app.session.delete"),
+            Input::Continue
+        ));
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert!(cursor.is_none());
+        assert_eq!(rows[0].spans[0].text, "Delete b.jsonl?");
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::DeleteSession(path)) if path == selected_path
+        ));
+
+        assert!(matches!(
+            press(&mut view, "tui.select.cancel"),
+            Input::Continue
+        ));
+        assert!(matches!(
+            press(&mut view, "app.session.rename"),
+            Input::Continue
+        ));
+        view.picker.as_mut().unwrap().paste("renamed");
+        let RegularOverlay {
+            widgets,
+            rows,
+            cursor,
+        } = view.regular_overlay(&args, &theme, 16, 3, 7, &keys);
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].spans[0].text, "Rename session");
+        assert_eq!(rows[1].spans[0].text, "renamed");
+        assert_eq!(cursor, Some((1, 7)));
+        assert!(matches!(
+            press(&mut view, "tui.select.confirm"),
+            Input::Select(Selection::RenameSession(path, name)) if path == selected_path && name == "renamed"
+        ));
+    }
+
+    #[test]
     fn extension_widgets_truncate_each_string_array_after_ten_lines() {
         let mut view = super::View::default();
         let set = |view: &mut super::View, key: &str, count: usize, placement: &str| {
@@ -18057,8 +19945,13 @@ exit {exit}
             display: true,
             details: None,
         };
-        view.show_custom_message(14, &message);
+        view.show_custom_message(14, None, &message);
         view.regular.committed = 1;
+        let renderers = std::collections::BTreeSet::from(["card".into()]);
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_none()
+        );
         let collapsed = pi_rs::CustomMessageRenderOptions::default();
         let expanded = pi_rs::CustomMessageRenderOptions {
             expanded: true,
@@ -18072,6 +19965,10 @@ exit {exit}
             record: 14,
             options: collapsed,
         });
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_none()
+        );
         let rendered = serde_json::json!({"lines":[[{"text":"details"}]]});
         assert!(
             !view.receive_transcript_extension_render(serde_json::json!({
@@ -18083,6 +19980,10 @@ exit {exit}
             super::Entry::CustomMessage { rendered: None, .. }
         ));
 
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_some()
+        );
         let active_request = uuid::Uuid::new_v4();
         view.custom_render_pending = Some(super::TranscriptExtensionRenderPending {
             request: active_request,
@@ -18099,6 +20000,10 @@ exit {exit}
                 ..
             }
         ));
+        assert!(
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_none()
+        );
         assert!(view.custom_render_redraw_at.is_some());
     }
 
@@ -18111,12 +20016,12 @@ exit {exit}
             display: false,
             details: Some(serde_json::json!({"private": "metadata"})),
         };
-        view.show_custom_message(1, &message);
+        view.show_custom_message(1, None, &message);
         assert!(view.lines.is_empty());
         message.display = true;
-        view.show_custom_message(1, &message);
+        view.show_custom_message(1, None, &message);
         assert!(
-            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "example" && text == "visible content")
+            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "example" && text.original == "visible content")
         );
     }
 
@@ -18146,27 +20051,30 @@ exit {exit}
             display: true,
             details: Some(serde_json::json!({"secret": "not displayed"})),
         };
-        view.show_custom_message(1, &message);
+        view.show_custom_message(1, None, &message);
         assert!(
-            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**first**\nsecond")
+            matches!(&view.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text.original == "**first**\nsecond")
         );
         assert!(!view.lines[0].has_inline_images(true));
     }
 
     #[test]
     fn delivered_custom_messages_are_visible_live_and_on_reopen() {
+        use super::TranscriptMarkdownKind::Custom;
         use clap::Parser;
         let directory = tempfile::tempdir().unwrap();
         let mut args = super::Cli::parse_from(["pi"]);
         args.session = directory.path().join("session.jsonl");
+        let source = "  **live**\n";
+        let timestamp = "2026-12-11T00:00:00Z";
         let message = pi_rs::CustomMessage {
             custom_type: "fixture".into(),
-            content: pi_rs::ContextContent::Text("**live**".into()),
+            content: pi_rs::ContextContent::Text(source.into()),
             display: true,
             details: None,
         };
         let record = pi_rs::Record {
-            timestamp: None,
+            timestamp: Some(timestamp.into()),
             run_id: None,
             version: 3,
             id: 1,
@@ -18182,9 +20090,6 @@ exit {exit}
             serde_json::json!({"type": "record", "record": record}),
             &mut args,
         );
-        assert!(
-            matches!(&live.lines[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**live**")
-        );
         let mut session = pi_rs::Session::open(&args.session).unwrap();
         session.append_custom_message(message).unwrap();
         drop(session);
@@ -18195,21 +20100,111 @@ exit {exit}
             let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
             if value["event"]["type"] == "custom_message" {
                 value["event"] = delivered_event.clone();
+                value["timestamp"] = serde_json::json!(timestamp);
                 replaced = true;
             }
             records.push(serde_json::to_string(&value).unwrap());
         }
         assert!(replaced);
-        std::fs::write(&args.session, format!("{}\n", records.join("\n"))).unwrap();
+        let journal = format!("{}\n", records.join("\n"));
+        std::fs::write(&args.session, &journal).unwrap();
         let mut restored = super::View::default();
         restored.restore(&args).unwrap();
-        let shown: Vec<_> = restored
-            .lines
-            .iter()
-            .filter(|entry| matches!(entry, super::Entry::CustomMessage { .. }))
-            .collect();
+
+        let renderers = Default::default();
+        let theme = crate::ui::theme::Theme::system();
+        for (view, replayed) in [(&mut live, false), (&mut restored, true)] {
+            assert!(view.markdown_candidate(40, true, None).is_none());
+            let (target, context, original) = view
+                .markdown_candidate(40, false, Some(&renderers))
+                .unwrap();
+            assert_eq!(original, source);
+            assert_eq!(super::markdown_input(&original, Custom), Some(source));
+            assert_eq!(context.message_type, Custom);
+            assert!(!context.is_streaming);
+            let super::MarkdownTarget::Recorded { record_id, .. } = target else {
+                panic!("expected a recorded custom-message target");
+            };
+            let record_id = record_id.expect("private record identity");
+            assert_eq!(context.message_id, replayed.then_some(record_id));
+            assert_eq!(context.timestamp.as_deref(), replayed.then_some(timestamp));
+            assert_eq!(context.available_width, 40);
+
+            let request = uuid::Uuid::new_v4();
+            view.markdown_pending = Some(super::MarkdownPending {
+                request,
+                target,
+                context,
+                original,
+            });
+            assert!(view.receive_markdown_transform(
+                &serde_json::json!({"id": request, "transformed": "**decorated**"})
+            ));
+            assert!(
+                view.markdown_candidate(40, false, Some(&renderers))
+                    .is_none()
+            );
+            let entry = view
+                .lines
+                .iter()
+                .find(|entry| {
+                    matches!(entry, super::Entry::CustomMessage { id, custom_type, text, .. }
+                    if custom_type == "fixture" && text.original == source
+                        && *id == record_id)
+                })
+                .unwrap();
+            let rows = entry.render(
+                &theme,
+                42,
+                false,
+                true,
+                crate::ui::render::TranscriptOptions {
+                    padding: 1,
+                    ..Default::default()
+                },
+            );
+            assert!(rows.iter().any(|line| {
+                line.background == Some(theme.color("customMessageBg"))
+                    && line
+                        .spans
+                        .iter()
+                        .any(|span| span.bold && span.text == "decorated")
+            }));
+        }
+        assert_eq!(std::fs::read(&args.session).unwrap(), journal.as_bytes());
+    }
+
+    #[test]
+    fn custom_message_markdown_rejects_reply_for_replaced_live_record() {
+        let mut view = super::View::default();
+        let message = pi_rs::CustomMessage {
+            custom_type: "fixture".into(),
+            content: pi_rs::ContextContent::Text("identical body".into()),
+            display: true,
+            details: None,
+        };
+        view.show_custom_message(14, None, &message);
+        let renderers = Default::default();
+        let (target, context, original) = view
+            .markdown_candidate(40, false, Some(&renderers))
+            .unwrap();
+        assert_eq!(context.message_id, None);
+        assert_eq!(context.timestamp, None);
+        let request = uuid::Uuid::new_v4();
+        view.markdown_pending = Some(super::MarkdownPending {
+            request,
+            target,
+            context,
+            original,
+        });
+        view.lines.clear();
+        view.show_custom_message(15, None, &message);
+        assert!(!view.receive_markdown_transform(
+            &serde_json::json!({"id": request, "transformed": "stale rendering"})
+        ));
         assert!(
-            matches!(&shown[..], [super::Entry::CustomMessage { custom_type, text, .. }] if custom_type == "fixture" && text == "**live**")
+            view.markdown_candidate(40, false, Some(&renderers))
+                .is_some()
         );
     }
 

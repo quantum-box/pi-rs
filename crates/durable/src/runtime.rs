@@ -11,7 +11,16 @@ use crate::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
     recovery::{ReplayPolicy, ToolRecovery, UncertainPolicy, recover_tool},
-    retry_policy::{Decision, Failure, RetryPolicy, RetryState, StopReason, is_context_overflow},
+    retry_policy::{
+        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, StopReason,
+        is_context_overflow,
+    },
+};
+pub use durable_store::fork_snapshot_packing::{
+    ForkSnapshotPackingCursor, ForkSnapshotPackingPage,
+};
+pub use durable_store::transcript_packing::{
+    PackingCursor as TranscriptPackingCursor, PackingPage as TranscriptPackingPage,
 };
 use durable_store::{
     Check, Expected, Mutation,
@@ -24,6 +33,7 @@ use pi_rs_core::{
     ToolSpec, UsageReport,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -47,6 +57,27 @@ type ResolvedOccurrences = (
     std::collections::HashSet<Uuid>,
 );
 type ResolvedCompactionTarget = (Vec<Message>, (usize, usize));
+type TranscriptRender = (
+    Vec<Message>,
+    std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
+    Vec<Option<Uuid>>,
+);
+
+fn physical_render_id(cursor: &crate::transcript::Cursor, ordinal: usize) -> Result<Uuid, Error> {
+    use sha2::{Digest, Sha256};
+    let (entry, sequence) = cursor
+        .entry_identity()
+        .ok_or(crate::transcript::Error::Corrupt)?;
+    let mut hash = Sha256::new();
+    hash.update(b"pi-rs durable transcript render identity\0");
+    hash.update(entry.as_bytes());
+    hash.update(sequence.to_be_bytes());
+    hash.update((ordinal as u64).to_be_bytes());
+    let bytes = hash.finalize();
+    Ok(Uuid::from_bytes(
+        bytes[..16].try_into().expect("SHA-256 has 16 bytes"),
+    ))
+}
 
 #[cfg(test)]
 #[path = "summary_worker_tests.rs"]
@@ -753,6 +784,277 @@ pub struct RunFailure {
     pub detail: Option<String>,
 }
 
+/// An explicitly staged compaction input. This experimental receipt is not
+/// a submission and never authorizes scheduling or provider dispatch.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredCompactionInput {
+    pub id: Uuid,
+    pub conversation: Uuid,
+    pub operation: Uuid,
+    pub model: String,
+    pub provider_adapter: Option<String>,
+    /// Host-attested non-secret provider/tenant binding; no endpoint identity is inferred.
+    pub host_route: String,
+    pub content: String,
+    pub mode: InputMode,
+}
+
+/// Ordered, fitted blocks retained with an authorized foreground receipt.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredCompactionFittedInput {
+    pub receipt: DeferredCompactionInput,
+    pub fitted_v1: Vec<serde_json::Value>,
+    pub image_notes: Vec<String>,
+    profile: Option<crate::images::ModelImageProfile>,
+    // Missing on legacy receipts, where the original cannot be reconstructed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_v1: Option<DeferredOriginalBlocks>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DeferredOriginalBlocks {
+    SameAsFitted,
+    Different(Vec<serde_json::Value>),
+}
+
+/// Original host input, or an explicit indication that an older receipt did not retain it.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DetachedCompactionPayload {
+    Text(String),
+    Blocks(Vec<serde_json::Value>),
+    OriginalUnavailable,
+}
+
+/// An offset is valid only for the exact conversation version from which it was issued.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetachedCompactionCursor {
+    version: u64,
+    offset: usize,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct DetachedCompactionPage {
+    pub operation_ids: Vec<Uuid>,
+    pub next: Option<DetachedCompactionCursor>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum StoredDeferredCompactionInput {
+    Text(DeferredCompactionInput),
+    Fitted(DeferredCompactionFittedInput),
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl StoredDeferredCompactionInput {
+    fn receipt(&self) -> &DeferredCompactionInput {
+        match self {
+            Self::Text(input) => input,
+            Self::Fitted(input) => &input.receipt,
+        }
+    }
+
+    fn is_fitted(&self) -> bool {
+        matches!(self, Self::Fitted(_))
+    }
+
+    fn valid_payload(&self, foreground_bound: bool) -> bool {
+        match self {
+            Self::Text(input) => {
+                !input.content.trim().is_empty() && input.content.len() <= 1024 * 1024
+            }
+            Self::Fitted(input) => {
+                foreground_bound
+                    && input.receipt.content.is_empty()
+                    && crate::content::UserContent::from_yield(
+                        serde_json::Value::Array(input.fitted_v1.clone()),
+                        true,
+                    )
+                    .is_some()
+            }
+        }
+    }
+
+    fn into_submission(self, run: Uuid, operation: Uuid) -> Submission {
+        let (input, image_notes, input_blocks) = match self {
+            Self::Text(input) => (input, Vec::new(), None),
+            Self::Fitted(input) => (
+                input.receipt,
+                input.image_notes,
+                Some(crate::transcript::MessageContentBlocks {
+                    message_id: Uuid::new_v4(),
+                    blocks: input.fitted_v1,
+                }),
+            ),
+        };
+        Submission {
+            kind: SubmissionKind::DeferredCompactionInputV1 { run, operation },
+            id: input.id,
+            request_id: None,
+            content: input.content,
+            image_notes,
+            input_blocks,
+            on_abort: OnAbort::Keep,
+            status: Status::Queued,
+        }
+    }
+}
+
+/// An owner-scoped capability issued by a trusted foreground host after it
+/// validates the saved route. It cannot outlive its owner or installed adapter.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone)]
+pub struct DeferredCompactionAuthority {
+    owner: std::sync::Weak<OwnedStore>,
+    adapter: std::sync::Weak<dyn crate::model::ProviderAdapter>,
+    conversation: Uuid,
+    model: String,
+    adapter_id: String,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+const FOREGROUND_COMPACTION_ROUTE: &str = "local-foreground-v1";
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_compaction_key(id: Uuid) -> Vec<u8> {
+    format!("runtime/deferred-compaction-input/v1/{id}").into_bytes()
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_COMPACTION_INPUTS: usize = 128;
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_TEXT_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_FITTED_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_FITTED_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct DeferredCompactionIndex {
+    version: u8,
+    conversation: Uuid,
+    operation: Uuid,
+    model: String,
+    provider_adapter: Option<String>,
+    host_route: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    foreground_bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fitted_bytes: Option<usize>,
+    ids: Vec<Uuid>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_index_key(conversation: Uuid, operation: Uuid) -> Vec<u8> {
+    format!("runtime/deferred-compaction-index/v1/{conversation}/{operation}").into_bytes()
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_seal_key(conversation: Uuid, operation: Uuid) -> Vec<u8> {
+    format!("runtime/deferred-compaction-seal/v1/{conversation}/{operation}").into_bytes()
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_proof_key(conversation: Uuid, operation: Uuid) -> Vec<u8> {
+    format!("runtime/deferred-compaction-proof/v1/{conversation}/{operation}").into_bytes()
+}
+
+/// Evidence only: this is not a submission, queue transition, or dispatch permit.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredCompactionProof {
+    pub conversation: Uuid,
+    pub operation: Uuid,
+    pub model: String,
+    pub provider_adapter: Option<String>,
+    pub host_route: String,
+    pub applied_state_version: u64,
+    pub index_version: u64,
+    pub receipt_versions: Vec<(Uuid, u64)>,
+}
+
+/// Why an otherwise armed fitted batch remained detached after compaction.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredCompactionActivationBlock {
+    ImageProfileChanged,
+    ProviderAdmissionRejected,
+}
+
+/// Complete receipt set sealed in the same commit as the Applied transition.
+/// This is not an authorization to schedule or dispatch the inputs.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredCompactionSeal {
+    pub conversation: Uuid,
+    pub operation: Uuid,
+    pub model: String,
+    pub provider_adapter: Option<String>,
+    pub host_route: String,
+    /// This batch was staged with an owner-scoped foreground capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreground_bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_block: Option<DeferredCompactionActivationBlock>,
+    /// Whether Applied also placed this batch on the runnable queue.
+    /// Older seals omitted this evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_at_settlement: Option<bool>,
+    pub prior_state_version: u64,
+    pub index_version: u64,
+    pub receipt_versions: Vec<(Uuid, u64)>,
+}
+
+/// The durable handoff state, independent of later provider execution.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredCompactionDisposition {
+    Pending,
+    Activated,
+    Detached,
+    Unknown,
+}
+
+/// Bounded, payload-free inventory for the selected foreground conversation.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredCompactionBatchStatus {
+    pub operation_id: Uuid,
+    pub submission_ids: Vec<Uuid>,
+    pub disposition: DeferredCompactionDisposition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_block: Option<DeferredCompactionActivationBlock>,
+}
+
+// This is not an activation API: a future host must authorize and reserve the
+// exact IDs before installing a scope together with the Applied transition.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SelectiveRunScope {
+    run: Uuid,
+    operation: Uuid,
+    ids: Vec<Uuid>,
+}
+
 /// Durable outcome of an idle manual compaction operation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ManualCompactionStatus {
@@ -762,6 +1064,24 @@ pub enum ManualCompactionStatus {
     Aborted,
     RestartLimit,
     Stale,
+    /// Versioned durable fence for a compaction that may admit detached inputs.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    ForegroundDeferredV1(Box<ManualCompactionStatus>),
+}
+
+impl ManualCompactionStatus {
+    /// The underlying outcome, independent of its optional storage fence.
+    pub fn outcome(&self) -> &Self {
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if let Self::ForegroundDeferredV1(inner) = self {
+            return inner;
+        }
+        self
+    }
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn has_deferred_fence(&self) -> bool {
+        matches!(self, Self::ForegroundDeferredV1(inner) if !matches!(inner.as_ref(), Self::ForegroundDeferredV1(_)))
+    }
 }
 
 /// Status of the opt-in idle-only independent compaction path.
@@ -787,6 +1107,30 @@ pub enum SubmissionKind {
     #[default]
     Input,
     Continue,
+    /// Versioned so earlier runtimes reject a checkpoint containing deferred
+    /// submissions before attempting to recover or dispatch it.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    DeferredCompactionInputV1 {
+        run: Uuid,
+        operation: Uuid,
+    },
+}
+
+impl SubmissionKind {
+    pub fn is_input(self) -> bool {
+        self != Self::Continue
+    }
+
+    fn is_deferred_compaction_input(self) -> bool {
+        #[cfg(feature = "experimental-compaction-deferred")]
+        {
+            matches!(self, Self::DeferredCompactionInputV1 { .. })
+        }
+        #[cfg(not(feature = "experimental-compaction-deferred"))]
+        {
+            false
+        }
+    }
 }
 
 /// An input withdrawn by an atomic conversation abort, in its conversation's queue order.
@@ -909,6 +1253,14 @@ pub enum WithdrawResult {
     Settled,
     NotFound,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PartialContextProof {
+    request_id: Uuid,
+    generation: Uuid,
+    context_sha256: [u8; 32],
+    submission: Uuid,
+}
+
 /// A persisted interrupted partial, for display only; it is never sent to a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AbortedGeneration {
@@ -976,16 +1328,33 @@ enum Phase {
     CompactionReady {
         preparation: Box<crate::compact::Preparation>,
         restarts: u32,
+        #[serde(default, skip_serializing_if = "ConversationModelRetry::is_default")]
+        retry: ConversationModelRetry,
     },
     CompactionRunning {
         preparation: Box<crate::compact::Preparation>,
         request_id: Uuid,
         restarts: u32,
+        #[serde(default, skip_serializing_if = "ConversationModelRetry::is_default")]
+        retry: ConversationModelRetry,
     },
     CompactionAbandoned {
         preparation: Box<crate::compact::Preparation>,
         request_id: Uuid,
         restarts: u32,
+        #[serde(default, skip_serializing_if = "ConversationModelRetry::is_default")]
+        retry: ConversationModelRetry,
+    },
+    CompactionRetryAccounting {
+        preparation: Box<crate::compact::Preparation>,
+        request_id: Uuid,
+        restarts: u32,
+        retry: ConversationModelRetry,
+    },
+    CompactionRetryWait {
+        preparation: Box<crate::compact::Preparation>,
+        restarts: u32,
+        retry: ConversationModelRetry,
     },
     CompactionAccounting {
         result: Box<crate::compact::CompactionResult>,
@@ -1442,6 +1811,10 @@ pub struct Conversation {
     pub application_writes: Vec<ApplicationWrite>,
     #[serde(default)]
     pub aborted_generations: Vec<AbortedGeneration>,
+    // New interrupted attempts can be selected for display only while their
+    // exact context is unchanged. Missing legacy proofs are never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_context_proof: Option<PartialContextProof>,
     #[serde(default)]
     pub resets: Vec<crate::reset::Reset>,
     #[serde(default)]
@@ -1466,12 +1839,20 @@ pub struct Conversation {
     // Inputs accepted while idle. A real run releases them at its boundaries.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     held_inputs: BTreeSet<Uuid>,
+    // Experimental, durable run boundary. An absent scope preserves the legacy queue.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selective_run: Option<SelectiveRunScope>,
+    // Held before a scoped run; automatic successor runs must not release it.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    selective_protected_held: BTreeSet<Uuid>,
     #[serde(default)]
     answer_ids: HashMap<Uuid, Uuid>,
     #[serde(default)]
     auto_compaction_attempted: bool,
     #[serde(default)]
-    retry_state: RetryState,
+    retry_state: ConversationModelRetry,
     #[serde(default)]
     overflow_compaction_attempted: bool,
     #[serde(default)]
@@ -1642,6 +2023,65 @@ fn record_tool_result(
         diagnostics,
     });
     Ok(())
+}
+
+/// Match block results by occurrence ID. For legacy text in this observation,
+/// only pair new operation metadata with a complete batch of matching calls.
+fn session_observation_tool_errors(
+    messages: &[SessionMessageEntry],
+    previous: &[Value],
+    results: &[Value],
+) -> HashMap<Uuid, bool> {
+    let prior: HashSet<_> = previous
+        .iter()
+        .filter_map(|result| result["operation_id"].as_str())
+        .collect();
+    let mut block_status = HashMap::<(Uuid, &str), Option<bool>>::new();
+    let mut new_text_status = HashMap::<&str, Vec<bool>>::new();
+    for result in results {
+        let (Some(call), Some(status)) = (result["call_id"].as_str(), result["is_error"].as_bool())
+        else {
+            continue;
+        };
+        if let Some(block) = result["content_block_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+        {
+            block_status
+                .entry((block, call))
+                .and_modify(|old| *old = None)
+                .or_insert(Some(status));
+        } else if result["content_block_id"].is_null()
+            && result["operation_id"]
+                .as_str()
+                .is_some_and(|id| !prior.contains(id))
+        {
+            new_text_status.entry(call).or_default().push(status);
+        }
+    }
+    let mut errors = HashMap::new();
+    let mut text_ids = HashMap::<&str, Vec<Uuid>>::new();
+    for entry in messages {
+        let Message::Tool { call_id, .. } = &entry.message else {
+            continue;
+        };
+        let id = entry.history.id;
+        if entry.blocks.is_some() {
+            if let Some(Some(status)) = block_status.get(&(id, call_id.as_str())) {
+                errors.insert(id, *status);
+            }
+        } else {
+            text_ids.entry(call_id).or_default().push(id);
+        }
+    }
+    for (call, ids) in text_ids {
+        if let Some(statuses) = new_text_status.remove(call)
+            && statuses.len() == ids.len()
+        {
+            errors.extend(ids.into_iter().zip(statuses));
+        }
+    }
+    errors
 }
 
 /// Resolve statuses only when one committed occurrence can be proved. Unknown
@@ -2327,7 +2767,11 @@ pub fn conversation_wake(
         }
         Phase::Blocked { .. } if c.nested_resume.is_some() => Unknown,
         Phase::FailedIdle | Phase::Blocked { .. } => Parked { at: None },
-        Phase::RetryWait { .. } => match c.retry_state.deadline_ms {
+        Phase::RetryWait { .. } => match c.retry_state.state.deadline_ms {
+            Some(at) if at <= i64::MAX as u64 => deadline(at as i64),
+            _ => Unknown,
+        },
+        Phase::CompactionRetryWait { retry, .. } => match retry.state.deadline_ms {
             Some(at) if at <= i64::MAX as u64 => deadline(at as i64),
             _ => Unknown,
         },
@@ -2394,6 +2838,7 @@ pub fn conversation_wake(
         | Phase::CompactionHook { .. }
         | Phase::CompactionReady { .. }
         | Phase::CompactionAbandoned { .. }
+        | Phase::CompactionRetryAccounting { .. }
         | Phase::CompactionAccounting { .. }
         | Phase::CompactionPlacement { .. }
         | Phase::Accounting { .. }
@@ -2409,6 +2854,60 @@ pub fn conversation_wake(
 }
 
 impl Conversation {
+    fn partial_context_proof(
+        &self,
+        request_id: Uuid,
+        submission: Uuid,
+    ) -> Option<PartialContextProof> {
+        use sha2::{Digest, Sha256};
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let generation = self.context_generation?;
+        let mut digest = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut digest, &(&self.messages, &self.content_blocks)).ok()?;
+        Some(PartialContextProof {
+            request_id,
+            generation,
+            context_sha256: digest.0.finalize().into(),
+            submission,
+        })
+    }
+
+    fn record_partial_context(&mut self, request_id: Uuid, submission: Option<Uuid>, text: &str) {
+        if !pi_rs_core::trim_ecmascript_whitespace(text).is_empty() {
+            self.partial_context_proof =
+                submission.and_then(|id| self.partial_context_proof(request_id, id));
+        }
+    }
+
+    /// Latest nonempty interrupted output proven to belong to this exact
+    /// context. It is display-only and never becomes a model input message.
+    /// Older records without context proof are not guessed.
+    pub fn latest_proven_interrupted_text(&self) -> Option<&str> {
+        let partial =
+            self.aborted_generations.iter().rev().find(|partial| {
+                !pi_rs_core::trim_ecmascript_whitespace(&partial.text).is_empty()
+            })?;
+        let proof = self.partial_context_proof.as_ref()?;
+        let context = self.partial_context_proof(Uuid::nil(), Uuid::nil())?;
+        if partial.request_id != proof.request_id
+            || partial.submission != Some(proof.submission)
+            || proof.generation != context.generation
+            || proof.context_sha256 != context.context_sha256
+        {
+            return None;
+        }
+        Some(pi_rs_core::trim_ecmascript_whitespace(&partial.text))
+    }
+
     /// Identity of the current model context, changed when it is compacted or reset.
     pub fn context_generation(&self) -> Option<Uuid> {
         self.context_generation
@@ -2550,9 +3049,43 @@ impl Conversation {
         self.answer_ids.get(&submission).copied()
     }
 
+    fn has_selective_run(&self) -> bool {
+        #[cfg(feature = "experimental-compaction-deferred")]
+        {
+            self.selective_run.is_some()
+        }
+        #[cfg(not(feature = "experimental-compaction-deferred"))]
+        {
+            false
+        }
+    }
+
+    // Called only when a fresh explicit input or continue is starting an idle
+    // run, never for queued work that automatically follows a scoped run.
+    fn release_selective_held_for_explicit_run(&mut self) {
+        #[cfg(feature = "experimental-compaction-deferred")]
+        self.selective_protected_held.clear();
+    }
+
+    // Forks inherit the transcript. Input work and its queue identifiers
+    // belong to the source conversation.
+    fn clear_fork_input_state(&mut self) {
+        self.submissions.clear();
+        self.submission_notifications.clear();
+        self.input_modes.clear();
+        self.held_inputs.clear();
+        self.answer_ids.clear();
+        #[cfg(feature = "experimental-compaction-deferred")]
+        {
+            self.selective_run = None;
+            self.selective_protected_held.clear();
+        }
+    }
+
     /// Whether ordinary input would be queued behind an active run.
     pub fn input_run_active(&self) -> bool {
         self.active.is_some()
+            || self.has_selective_run()
             || pending_failure_continuation(self)
             || matches!(
                 self.phase,
@@ -2567,9 +3100,28 @@ impl Conversation {
     }
 
     fn has_unheld_queued_input(&self) -> bool {
+        self.submissions.iter().any(|s| {
+            s.status == Status::Queued
+                && !self.held_inputs.contains(&s.id)
+                && (self.has_selective_run() || !s.kind.is_deferred_compaction_input())
+        })
+    }
+
+    /// Ordinary prompts still waiting for delivery, including held prompts.
+    /// Keep admission order within each mode. A legacy input without a saved
+    /// mode is a follow-up, just as it is when withdrawing the queue.
+    pub fn queued_inputs(&self) -> impl Iterator<Item = (InputMode, &Submission)> {
         self.submissions
             .iter()
-            .any(|s| s.status == Status::Queued && !self.held_inputs.contains(&s.id))
+            .filter(|input| input.status == Status::Queued && input.kind == SubmissionKind::Input)
+            .map(|input| {
+                let mode = self
+                    .input_modes
+                    .get(&input.id)
+                    .copied()
+                    .unwrap_or(InputMode::FollowUp);
+                (mode, input)
+            })
     }
 
     /// The primary input for the current run, including while recovering it.
@@ -2583,6 +3135,66 @@ impl Conversation {
     /// The current display name. A blank session-info entry clears it.
     pub fn session_name(&self) -> Option<&str> {
         self.session_info.as_ref()?.name.as_deref()
+    }
+
+    /// Identity of the active model attempt whose already-published text may
+    /// be copied, including while its completed response awaits accounting.
+    pub fn copyable_model_request_id(&self, submission: Uuid) -> Option<Uuid> {
+        if self.abort_requested || self.running_submission()?.id != submission {
+            return None;
+        }
+        match self.phase {
+            Phase::ModelRunning { request_id, .. } | Phase::Accounting { request_id, .. } => {
+                Some(request_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Observe the scheduled window while the conversation waits to retry generation.
+    /// A legacy backoff without a recorded start returns its deadline for both times.
+    pub fn model_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        if !matches!(self.phase, Phase::RetryWait { .. }) {
+            return None;
+        }
+        self.retry_state.backoff()
+    }
+
+    /// Observe the scheduled retry window for an opted-in manual compaction.
+    pub fn compaction_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        match &self.phase {
+            Phase::CompactionRetryWait { retry, .. } => retry.backoff(),
+            _ => None,
+        }
+    }
+
+    /// Active manual compaction admitted with the persisted retry opt-in.
+    pub fn retryable_manual_compaction(&self) -> Option<Uuid> {
+        let id = self.active_manual_compaction?;
+        let retryable = match &self.phase {
+            Phase::CompactionHook { preparation, .. }
+            | Phase::CompactionReady { preparation, .. }
+            | Phase::CompactionRunning { preparation, .. }
+            | Phase::CompactionAbandoned { preparation, .. }
+            | Phase::CompactionRetryAccounting { preparation, .. }
+            | Phase::CompactionRetryWait { preparation, .. } => {
+                preparation.retries_provider_errors()
+            }
+            Phase::CompactionAccounting { result, .. }
+            | Phase::CompactionPlacement { result, .. } => result.retries_provider_errors(),
+            _ => false,
+        };
+        retryable.then_some(id)
+    }
+
+    /// Active retryable manual compaction admitted for foreground deferred input.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_input_compaction(&self) -> Option<Uuid> {
+        self.retryable_manual_compaction().filter(|id| {
+            self.manual_compactions
+                .iter()
+                .any(|op| op.id == *id && op.status.has_deferred_fence())
+        })
     }
 
     /// Current model request identity for a submission placed in this run.
@@ -3583,11 +4195,15 @@ pub enum ProgressHistoryChange {
         request_id: Uuid,
         state: Box<crate::progress::State>,
     },
+    /// A previously published running partial whose retention period elapsed.
+    ExpiredGeneration { request_id: Uuid },
     Tool {
         attempt: ToolAttempt,
         state: crate::tool_progress::State,
         partial_is_null: bool,
     },
+    /// An ordinary tool report whose inline payload was retired.
+    ExpiredTool { attempt: ToolAttempt },
     /// A committed checkpointable tool report. A park or wake may end the
     /// live attempt without producing another report.
     CheckpointableTool {
@@ -3595,6 +4211,8 @@ pub enum ProgressHistoryChange {
         attempt: Uuid,
         progress: Box<crate::async_task_tool::DurableToolProgress>,
     },
+    /// The checkpointable report's payload expired; its identity and commit remain.
+    ExpiredCheckpointableTool { task: Uuid, attempt: Uuid },
 }
 fn same_progress_identity(a: &ProgressHistoryChange, b: &ProgressHistoryChange) -> bool {
     match (a, b) {
@@ -3611,10 +4229,77 @@ fn same_progress_identity(a: &ProgressHistoryChange, b: &ProgressHistoryChange) 
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct ProgressHistoryRecord {
+pub(crate) struct ProgressHistoryRecord {
     version: u32,
     conversation: Uuid,
     changes: Vec<ProgressHistoryChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpointable: Option<crate::published_progress_retention::Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<crate::published_progress_retention::generation::Reference>,
+}
+
+impl ProgressHistoryRecord {
+    pub(crate) fn checkpointable_reference(
+        &self,
+        conversation: Uuid,
+    ) -> Result<&crate::published_progress_retention::Reference, Error> {
+        self.checkpointable
+            .as_ref()
+            .filter(|reference| {
+                self.version == 2
+                    && self.conversation == conversation
+                    && self.changes.is_empty()
+                    && self.generation.is_none()
+                    && !reference.task.is_nil()
+                    && !reference.attempt.is_nil()
+            })
+            .ok_or_else(|| Error::Invalid("invalid checkpointable progress history record".into()))
+    }
+
+    pub(crate) fn published_generation(
+        conversation: Uuid,
+        reference: crate::published_progress_retention::generation::Reference,
+    ) -> Self {
+        Self {
+            version: 3,
+            conversation,
+            changes: Vec::new(),
+            checkpointable: None,
+            generation: Some(reference),
+        }
+    }
+
+    pub(crate) fn generation_reference(
+        &self,
+        conversation: Uuid,
+    ) -> Result<&crate::published_progress_retention::generation::Reference, Error> {
+        self.generation
+            .as_ref()
+            .filter(|reference| {
+                self.version == 3
+                    && self.conversation == conversation
+                    && self.changes.is_empty()
+                    && self.checkpointable.is_none()
+                    && !reference.request_id.is_nil()
+            })
+            .ok_or_else(|| Error::Invalid("invalid generation progress history record".into()))
+    }
+
+    pub(crate) fn inline_progress_change(
+        &self,
+        conversation: Uuid,
+    ) -> Option<&ProgressHistoryChange> {
+        if self.version == 1
+            && self.conversation == conversation
+            && self.checkpointable.is_none()
+            && self.generation.is_none()
+            && let [change] = self.changes.as_slice()
+        {
+            return Some(change);
+        }
+        None
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressHistoryFrame {
@@ -3624,21 +4309,86 @@ pub struct ProgressHistoryFrame {
     pub changes: Vec<ProgressHistoryChange>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROGRESS_PAGE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn decode_progress_history_frame(
+    store: &durable_store::Store,
     record: serde_json::Value,
     conversation: Uuid,
     position: u64,
     commit_sequence: u64,
 ) -> Result<ProgressHistoryFrame, Error> {
     let event: ProgressHistoryRecord = serde_json::from_value(record)?;
-    if event.version != 1
-        || event.conversation != conversation
-        || event.changes.is_empty()
-        || event.changes.len() > 2
-        || position == 0
-    {
+    if position == 0 || event.conversation != conversation {
         return Err(Error::Invalid("invalid progress history record".into()));
     }
+    let changes = match event.version {
+        1 if event.checkpointable.is_none()
+            && event.generation.is_none()
+            && !event.changes.is_empty()
+            && event.changes.len() <= 2 =>
+        {
+            event.changes
+        }
+        2 => {
+            let reference = event.checkpointable_reference(conversation)?;
+            let progress = crate::published_progress_retention::read(
+                store,
+                conversation,
+                position,
+                commit_sequence,
+                reference,
+            )?;
+            vec![match progress {
+                Some(progress) => ProgressHistoryChange::CheckpointableTool {
+                    task: reference.task,
+                    attempt: reference.attempt,
+                    progress: Box::new(progress),
+                },
+                None => ProgressHistoryChange::ExpiredCheckpointableTool {
+                    task: reference.task,
+                    attempt: reference.attempt,
+                },
+            }]
+        }
+        3 => {
+            let reference = event.generation_reference(conversation)?;
+            let partial = crate::published_progress_retention::generation::read(
+                store,
+                conversation,
+                position,
+                commit_sequence,
+                reference,
+            )?;
+            let request_id = reference.request_id;
+            vec![match partial {
+                Some(partial) => ProgressHistoryChange::Generation {
+                    request_id,
+                    state: Box::new(crate::progress::State::Running(partial)),
+                },
+                None => ProgressHistoryChange::ExpiredGeneration { request_id },
+            }]
+        }
+        4 if event.checkpointable.is_none()
+            && event.generation.is_none()
+            && match event.changes.as_slice() {
+                [ProgressHistoryChange::ExpiredGeneration { request_id }] => !request_id.is_nil(),
+                [ProgressHistoryChange::ExpiredTool { attempt }] => {
+                    !attempt.operation_id.is_nil() && !attempt.attempt_id.is_nil()
+                }
+                [ProgressHistoryChange::ExpiredCheckpointableTool { task, attempt }] => {
+                    !task.is_nil() && !attempt.is_nil()
+                }
+                _ => false,
+            } =>
+        {
+            event.changes
+        }
+        _ => return Err(Error::Invalid("invalid progress history record".into())),
+    };
     Ok(ProgressHistoryFrame {
         cursor: ProgressHistoryCursor {
             version: 1,
@@ -3646,7 +4396,7 @@ fn decode_progress_history_frame(
             position,
         },
         commit_sequence,
-        changes: event.changes,
+        changes,
     })
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -4046,16 +4796,28 @@ impl MergedProgressListener {
     }
 }
 
-const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
-fn prepare_progress_history(
+pub(crate) const MAX_PROGRESS_HISTORY_BYTES: usize = 2 * 1024 * 1024 + 8192;
+pub(crate) fn prepare_progress_history(
     store: &durable_store::Store,
     conversation: Uuid,
     changes: Vec<ProgressHistoryChange>,
 ) -> Result<crate::observer::Append, Error> {
+    use crate::published_progress_retention::generation as retention;
+    let mut pending_enable = None;
+    if let [ProgressHistoryChange::Generation { request_id, state }] = changes.as_slice()
+        && let crate::progress::State::Running(partial) = state.as_ref()
+    {
+        if retention::enabled(store)? {
+            return retention::prepare(store, conversation, *request_id, partial);
+        }
+        pending_enable = Some(retention::unconfigured_check());
+    }
     let record = ProgressHistoryRecord {
         version: 1,
         conversation,
         changes,
+        checkpointable: None,
+        generation: None,
     };
     let value = serde_json::to_value(record)?;
     if serde_json::to_vec(&value)?.len() > MAX_PROGRESS_HISTORY_BYTES {
@@ -4063,7 +4825,10 @@ fn prepare_progress_history(
             "progress history event exceeds size limit".into(),
         ));
     }
-    Ok(crate::observer::Observer::progress_history(store, conversation).prepare_append(&value)?)
+    let mut append =
+        crate::observer::Observer::progress_history(store, conversation).prepare_append(&value)?;
+    append.checks.extend(pending_enable);
+    Ok(append)
 }
 
 /// Stage a report in the same commit as its attempt-local snapshot.
@@ -4074,7 +4839,31 @@ pub(crate) fn prepare_checkpointable_progress_history(
     attempt: Uuid,
     progress: &crate::async_task_tool::DurableToolProgress,
 ) -> Result<crate::observer::Append, Error> {
-    prepare_progress_history(
+    use crate::published_progress_retention as retention;
+    if retention::enabled(store)? {
+        let payload = serde_json::to_vec(progress)?;
+        let reference = retention::Reference::new(task, attempt, &payload)?;
+        let record = ProgressHistoryRecord {
+            version: 2,
+            conversation,
+            changes: Vec::new(),
+            checkpointable: Some(reference),
+            generation: None,
+        };
+        let observer = crate::observer::Observer::progress_history(store, conversation);
+        let mut append = observer.prepare_append(&serde_json::to_value(record)?)?;
+        let key = retention::key(conversation, append.cursor.0);
+        append.checks.push(Check {
+            key: key.clone(),
+            expected: Expected::Missing,
+        });
+        append.mutations.push(Mutation::Put {
+            key,
+            value: payload,
+        });
+        return Ok(append);
+    }
+    let mut append = prepare_progress_history(
         store,
         conversation,
         vec![ProgressHistoryChange::CheckpointableTool {
@@ -4082,7 +4871,9 @@ pub(crate) fn prepare_checkpointable_progress_history(
             attempt,
             progress: Box::new(progress.clone()),
         }],
-    )
+    )?;
+    append.checks.push(retention::unconfigured_check());
+    Ok(append)
 }
 
 /// Trusted cursor for a finite database-local unified history capture.
@@ -4108,6 +4899,12 @@ pub struct UnifiedHistoryCommit {
         crate::document::Address,
         crate::document::DocumentOperationFrame,
     )>,
+    /// Invalidated addresses of latest-only conversation documents. Read their
+    /// current value separately. Old payloads and operations are not retained.
+    pub latest_document_changes: Vec<crate::document::Address>,
+    /// Invalidated addresses in the conversation's current shared session.
+    /// Only commits since the current membership began are visible.
+    pub session_document_changes: Vec<crate::document::Address>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4180,7 +4977,10 @@ pub struct Harness {
     provider_adapter: Option<Arc<dyn crate::model::ProviderAdapter>>,
     // Shared only inside this Harness family; no identity or secret is persisted.
     provider_adapter_pin: Arc<std::sync::Mutex<Option<Arc<dyn crate::model::ProviderAdapter>>>>,
+    #[cfg(feature = "experimental-compaction-deferred")]
+    armed_compaction_inputs: Arc<std::sync::Mutex<HashMap<Uuid, DeferredCompactionAuthority>>>,
     summary_provider: Option<SummaryProviderIdentity>,
+    summary_scan_cache: Arc<std::sync::Mutex<crate::summary_store::SummaryScanCache>>,
     extensions: Arc<std::sync::RwLock<crate::extension::Registry>>,
     extension_selection_gate: Arc<std::sync::Mutex<()>>,
     extension_start_gates: Arc<crate::extension::SelectionStartGates>,
@@ -4978,6 +5778,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
         Self::validate_admission_notify(&notify)?;
         let c = &mut self.state;
         let busy = c.active.is_some()
+            || c.has_selective_run()
             || pending_failure_continuation(c)
             || matches!(
                 c.phase,
@@ -4996,6 +5797,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             placed: false,
         });
         let place_now = matches!(c.phase, Phase::Idle | Phase::FailedIdle)
+            && !c.has_selective_run()
             && c.active.is_none()
             && c.pending_independent_summary.is_none()
             && !c
@@ -5006,6 +5808,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
             && !c.has_unheld_queued_input();
         if let Some(binding) = &mut entry_binding {
             binding.placed = place_now;
+        }
+        if place_now {
+            c.release_selective_held_for_explicit_run();
         }
         c.submissions.push(Submission {
             kind: SubmissionKind::Input,
@@ -5037,7 +5842,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
                     .insert(message_index, binding.message_id);
             }
             c.auto_compaction_attempted = false;
-            c.retry_state = RetryState::default();
+            c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
             c.phase = Phase::ModelReady { turns: 0 };
             if !c.held_inputs.is_empty() {
@@ -5179,9 +5984,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
         if adapter.image_profile(&self.state.config.model) != profile
             || !adapter.supports_durable_blocks()
         {
-            return Err(DError::InvalidSessionAdmission(
-                "model image profile changed during admission".into(),
-            ));
+            return Err(
+                self.image_profile_change_error("model image profile changed during admission")
+            );
         }
         self.admit_prepared_user_blocks(
             request_id,
@@ -5238,9 +6043,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
             .image_profile_guard
             .is_some_and(|previous| previous != profile)
         {
-            return Err(DError::InvalidSessionAdmission(
-                "model image profile changed between admissions".into(),
-            ));
+            return Err(
+                self.image_profile_change_error("model image profile changed between admissions")
+            );
         }
         let prompt_index = self.state.messages.len();
         let id =
@@ -5294,6 +6099,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
         Self::validate_admission_notify(&notify)?;
         let c = &mut self.state;
         if c.active.is_some()
+            || c.has_selective_run()
             || c.abort_requested
             || pending_failure_continuation(c)
             || c.pending_independent_summary.is_some()
@@ -5312,6 +6118,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
         for marker in std::mem::take(&mut c.pending_resets) {
             place_reset(c, marker);
         }
+        c.release_selective_held_for_explicit_run();
         place_queued(c, true);
         let id = Uuid::new_v4();
         c.submissions.push(Submission {
@@ -5332,7 +6139,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
         c.failure_continuation_inputs.clear();
         c.active = Some(id);
         c.auto_compaction_attempted = false;
-        c.retry_state = RetryState::default();
+        c.retry_state = ConversationModelRetry::default();
         c.overflow_compaction_attempted = false;
         c.phase = Phase::ModelReady { turns: 0 };
         self.table_written = true;
@@ -5670,6 +6477,7 @@ impl Harness {
             self.provider_adapter.clone(),
             self.clock.clone(),
         )?;
+        tx.task_image_admission = true;
         for item in prior {
             tx.table_written = false;
             admit_task_draft(
@@ -5802,6 +6610,7 @@ impl Harness {
             self.provider_adapter.clone(),
             self.clock.clone(),
         )?;
+        tx.task_image_admission = has_fitted_input;
         let mut changed = false;
         let mut reservations = Vec::new();
         for item in &intent.admissions {
@@ -5820,22 +6629,7 @@ impl Harness {
             changed |= tx.table_written;
         }
         tx.table_written = changed;
-        let (state, batch, changed, tasks, children) = tx.into_parts().map_err(|error| {
-            // A fitted draft is replayable only against the adapter profile
-            // used to prepare it. Route a stale profile through the task's
-            // normal conflict/reconciliation policy instead of retaining an
-            // unfinishable settlement indefinitely.
-            match error {
-                DError::InvalidSessionAdmission(message)
-                    if has_fitted_input
-                        && (message == "model image profile changed during transaction"
-                            || message == "block adapter changed during transaction") =>
-                {
-                    DError::Store(durable_store::Error::Conflict { key: key.clone() })
-                }
-                other => other,
-            }
-        })?;
+        let (state, batch, changed, tasks, children) = tx.into_parts()?;
         if !tasks.is_empty()
             || !children.is_empty()
             || !batch.checks.is_empty()
@@ -6043,6 +6837,14 @@ impl Harness {
     /// Acquire ownership and recover persisted phases without executing them.
     /// This lets an operator inspect blocked or failing conversations.
     pub fn open_paused(path: impl AsRef<Path>, options: Options) -> Result<Self, Error> {
+        Self::open_paused_checked(path, options, |_| Ok(()))
+    }
+
+    fn open_paused_checked(
+        path: impl AsRef<Path>,
+        options: Options,
+        check: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         if options.restart_limit == 0 || options.max_turns == 0 {
             return Err(Error::Invalid("limits must be positive".into()));
         }
@@ -6078,7 +6880,10 @@ impl Harness {
             tools,
             provider_adapter: None,
             provider_adapter_pin: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "experimental-compaction-deferred")]
+            armed_compaction_inputs: Default::default(),
             summary_provider: None,
+            summary_scan_cache: Arc::new(std::sync::Mutex::new(Default::default())),
             extensions: Arc::new(std::sync::RwLock::new(crate::extension::Registry::default())),
             extension_selection_gate: Arc::new(std::sync::Mutex::new(())),
             extension_start_gates: Arc::new(crate::extension::SelectionStartGates::default()),
@@ -6098,6 +6903,7 @@ impl Harness {
             activity: Default::default(),
             clock: Arc::new(wall_time_millis),
         };
+        check(&harness)?;
         harness.recover()?;
         Ok(harness)
     }
@@ -6109,7 +6915,10 @@ impl Harness {
             tools: self.tools.clone(),
             provider_adapter: self.provider_adapter.clone(),
             provider_adapter_pin: self.provider_adapter_pin.clone(),
+            #[cfg(feature = "experimental-compaction-deferred")]
+            armed_compaction_inputs: self.armed_compaction_inputs.clone(),
             summary_provider: self.summary_provider.clone(),
+            summary_scan_cache: self.summary_scan_cache.clone(),
             extensions: self.extensions.clone(),
             extension_selection_gate: self.extension_selection_gate.clone(),
             extension_start_gates: self.extension_start_gates.clone(),
@@ -7090,6 +7899,38 @@ impl Harness {
         Ok((state, entry.version))
     }
     fn hydrate(&self, state: &mut Conversation) -> Result<(), Error> {
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if state.manual_compactions.iter().any(|op| matches!(&op.status, ManualCompactionStatus::ForegroundDeferredV1(inner) if matches!(inner.as_ref(), ManualCompactionStatus::ForegroundDeferredV1(_)))) {
+            return Err(Error::Invalid("nested deferred compaction fence".into()));
+        }
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if let Some(scope) = &state.selective_run {
+            let unique: HashSet<_> = scope.ids.iter().copied().collect();
+            if scope.run.is_nil()
+                || scope.operation.is_nil()
+                || scope.ids.is_empty()
+                || scope.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+                || unique.len() != scope.ids.len()
+                || unique.contains(&Uuid::nil())
+                || scope.ids.iter().any(|id| {
+                    let mut matches = state.submissions.iter().filter(|s| s.id == *id);
+                    !matches.next().is_some_and(|s| {
+                        s.kind
+                            == SubmissionKind::DeferredCompactionInputV1 {
+                                run: scope.run,
+                                operation: scope.operation,
+                            }
+                    }) || matches.next().is_some()
+                })
+                || state.active.is_some_and(|id| !unique.contains(&id))
+                || state
+                    .submissions
+                    .iter()
+                    .any(|s| s.status == Status::Running && !unique.contains(&s.id))
+            {
+                return Err(Error::Invalid("invalid selective run scope".into()));
+            }
+        }
         if let Phase::ToolFinished { operation_id, .. } = &state.phase {
             let key = format!("runtime/tool-result-pending/{}/{}", state.id, operation_id);
             state.pending_tool_result = self
@@ -7152,7 +7993,7 @@ impl Harness {
                 return Err(Error::Invalid("invalid input entry metadata".into()));
             }
             if let Some(binding) = &submission.input_blocks
-                && (submission.kind != SubmissionKind::Input
+                && (!submission.kind.is_input()
                     || !submission.content.is_empty()
                     || binding.message_id.is_nil()
                     || !ids.insert(binding.message_id)
@@ -7180,7 +8021,7 @@ impl Harness {
     fn read_transcript_blocks(
         &self,
         id: Uuid,
-        mut cursor: crate::transcript::Cursor,
+        cursor: crate::transcript::Cursor,
     ) -> Result<
         (
             Vec<Message>,
@@ -7188,6 +8029,19 @@ impl Harness {
         ),
         Error,
     > {
+        let (messages, blocks, _) =
+            self.read_transcript_blocks_and_render_ids(id, cursor, false)?;
+        Ok((messages, blocks))
+    }
+
+    // These IDs are only for reconciling rendered events, never authorization.
+    // A physical entry and its batch index distinguish even equal payloads.
+    fn read_transcript_blocks_and_render_ids(
+        &self,
+        id: Uuid,
+        mut cursor: crate::transcript::Cursor,
+        include_render_ids: bool,
+    ) -> Result<TranscriptRender, Error> {
         let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
         let mut parts = Vec::new();
         loop {
@@ -7214,6 +8068,7 @@ impl Harness {
         let mut messages: Vec<Message> = Vec::new();
         let mut blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks> =
             std::collections::BTreeMap::new();
+        let mut render_ids = Vec::new();
         for (position, change, bindings) in parts.into_iter().rev() {
             if let TranscriptChange::ForkCut {
                 messages: next,
@@ -7221,7 +8076,7 @@ impl Harness {
                 ..
             } = &change
             {
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || next.len() >= messages.len()
                     || next.as_slice() != &messages[..next.len()]
@@ -7246,6 +8101,9 @@ impl Harness {
                 if expected != stored {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
+                if include_render_ids {
+                    render_ids.truncate(next.len());
+                }
                 messages = next.clone();
             } else if let TranscriptChange::ReplaceCompacted {
                 messages: next,
@@ -7257,7 +8115,7 @@ impl Harness {
                 if bindings.is_some() {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
-                let resolved = self.resolved_occurrences(id, position)?;
+                let resolved = self.resolved_occurrences(id, position.clone())?;
                 if resolved.iter().map(|(m, _)| m).ne(next.iter())
                     || *system_end > *first_kept
                     || *first_kept > messages.len()
@@ -7278,12 +8136,25 @@ impl Harness {
                         return Err(crate::transcript::Error::Corrupt.into());
                     }
                 }
+                if include_render_ids {
+                    let summary = physical_render_id(&position, *system_end)?;
+                    let mut projected = render_ids[..*system_end].to_vec();
+                    projected.push(Some(summary));
+                    projected.extend_from_slice(&render_ids[*first_kept..]);
+                    render_ids = projected;
+                }
                 messages = next.clone();
             } else {
                 let (part, base, metadata) = change.parts()?;
                 if base {
                     messages.clear();
                     blocks.clear();
+                    render_ids.clear();
+                }
+                if include_render_ids {
+                    for ordinal in 0..part.len() {
+                        render_ids.push(Some(physical_render_id(&position, ordinal)?));
+                    }
                 }
                 let offset = messages.len();
                 if let Some(bindings) = bindings {
@@ -7299,7 +8170,7 @@ impl Harness {
                 messages.extend(part);
             }
         }
-        Ok((messages, blocks))
+        Ok((messages, blocks, render_ids))
     }
     fn expand_event(&self, id: Uuid, value: &mut serde_json::Value) -> Result<(), Error> {
         if let Some(reference) = value.get_mut("_transcript").map(std::mem::take) {
@@ -8108,7 +8979,7 @@ impl Harness {
         }
         final_state.run_failure = failure;
         final_state.auto_compaction_attempted = false;
-        final_state.retry_state = RetryState::default();
+        final_state.retry_state = ConversationModelRetry::default();
         final_state.overflow_compaction_attempted = false;
         final_state.phase = Phase::ModelReady { turns: 0 };
         self.prepare_conversation_save_impl(
@@ -9832,6 +10703,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -9844,9 +10716,13 @@ impl Harness {
             round_added_tools: Vec::new(),
             input_modes: HashMap::new(),
             held_inputs: BTreeSet::new(),
+            #[cfg(feature = "experimental-compaction-deferred")]
+            selective_run: None,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            selective_protected_held: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -9897,8 +10773,7 @@ impl Harness {
                 && !name.starts_with(crate::foreground_subagent::PREFIX)
         });
         state.config = config;
-        state.submissions.clear();
-        state.submission_notifications.clear();
+        state.clear_fork_input_state();
         state.manual_compactions.clear();
         state.active_manual_compaction = None;
         state.application_writes.retain(|write| write.placed);
@@ -9906,14 +10781,13 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
+        state.partial_context_proof = None;
         state.resets.clear();
         state.pending_resets.clear();
         state.pending_reset_blocks.clear();
         state.fitted_reset_receipts.clear();
-        state.input_modes.clear();
-        state.answer_ids.clear();
         state.auto_compaction_attempted = false;
-        state.retry_state = RetryState::default();
+        state.retry_state = ConversationModelRetry::default();
         state.overflow_compaction_attempted = false;
         state.compaction_return_turns = None;
         state.phase = Phase::Idle;
@@ -10025,8 +10899,7 @@ impl Harness {
         state.context_generation = Some(Uuid::new_v4());
         state.active = None;
         state.abort_requested = false;
-        state.submissions.clear();
-        state.submission_notifications.clear();
+        state.clear_fork_input_state();
         state.manual_compactions.clear();
         state.active_manual_compaction = None;
         state.application_writes.retain(|write| write.placed);
@@ -10034,10 +10907,9 @@ impl Harness {
             write.request_id = None;
         }
         state.aborted_generations.clear();
-        state.input_modes.clear();
-        state.answer_ids.clear();
+        state.partial_context_proof = None;
         state.auto_compaction_attempted = false;
-        state.retry_state = RetryState::default();
+        state.retry_state = ConversationModelRetry::default();
         state.overflow_compaction_attempted = false;
         state.compaction_return_turns = None;
         state.phase = Phase::Idle;
@@ -10467,6 +11339,7 @@ impl Harness {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: serde_json::from_value(
                 point
                     .documents
@@ -10497,9 +11370,13 @@ impl Harness {
             round_added_tools: Vec::new(),
             input_modes: HashMap::new(),
             held_inputs: BTreeSet::new(),
+            #[cfg(feature = "experimental-compaction-deferred")]
+            selective_run: None,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            selective_protected_held: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -11952,6 +12829,50 @@ impl Harness {
         ))
     }
 
+    /// Read result statuses at their original observations, even when the
+    /// active conversation no longer contains those entries after compaction.
+    fn session_tree_tool_errors(&self, tree: &SessionTree) -> Result<HashMap<Uuid, bool>, Error> {
+        let mut visited = HashSet::new();
+        let mut errors = HashMap::new();
+        for node in &tree.entries {
+            let SessionEntry::Message(entry) = &node.entry else {
+                continue;
+            };
+            let history = &entry.history;
+            if !matches!(&entry.message, Message::Tool { .. })
+                || !visited.insert((history.origin, history.commit))
+            {
+                continue;
+            }
+            let record = self.session_observation(history.origin, history.commit)?;
+            let Some(results) = record.value.get("tool_results").and_then(Value::as_array) else {
+                continue;
+            };
+            if results.is_empty() {
+                continue;
+            }
+            let messages = self.session_messages_from_record(history.origin, &record)?;
+            let needs_previous = messages.iter().any(|entry| {
+                entry.blocks.is_none() && matches!(entry.message, Message::Tool { .. })
+            });
+            let previous = if needs_previous && history.commit > 1 {
+                self.session_observation(history.origin, history.commit - 1)?
+                    .value
+            } else {
+                Value::Null
+            };
+            let previous = previous
+                .get("tool_results")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            errors.extend(session_observation_tool_errors(
+                &messages, previous, results,
+            ));
+        }
+        Ok(errors)
+    }
+
     /// Resolve the active bookmarks in this captured session history.
     pub fn session_labels(
         &self,
@@ -13007,6 +13928,22 @@ impl Harness {
             }
         }
     }
+    /// Display-only identifiers aligned with the captured transcript. They do
+    /// not establish provenance for fork or other authorization decisions.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        let Some(cursor) = state.transcript.clone() else {
+            return Ok(vec![None; state.messages.len()]);
+        };
+        let (messages, _, ids) =
+            self.read_transcript_blocks_and_render_ids(state.id, cursor, true)?;
+        if messages != state.messages {
+            return Err(Error::Invalid(
+                "conversation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
+
     pub fn conversation(&self, id: Uuid) -> Result<Conversation, Error> {
         self.load(id).map(|x| {
             let mut state = x.0;
@@ -13145,7 +14082,7 @@ impl Harness {
         })
     }
 
-    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+    fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
         if position == 0 {
             return Err(Error::Invalid(
                 "committed view cursor has no snapshot".into(),
@@ -13169,7 +14106,7 @@ impl Harness {
         {
             return Err(Error::Invalid("unproven committed view transaction".into()));
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&event.value)?;
+        let value: serde_json::Value = serde_json::from_slice(&event.value)?;
         let snapshot: serde_json::Value = serde_json::from_slice(&fork.value)?;
         if snapshot["version"] != 1
             || snapshot["conversation_id"] != serde_json::json!(id)
@@ -13203,6 +14140,11 @@ impl Harness {
                 "inconsistent committed view snapshot".into(),
             ));
         }
+        Ok(value)
+    }
+
+    fn committed_view_frame(&self, id: Uuid, position: u64) -> Result<CommittedViewFrame, Error> {
+        let mut value = self.committed_view_record(id, position)?;
         self.expand_event(id, &mut value)?;
         Ok(CommittedViewFrame {
             cursor: CommittedViewCursor {
@@ -14169,7 +15111,7 @@ impl Harness {
         }
         continuation.run_failure = failure;
         continuation.auto_compaction_attempted = false;
-        continuation.retry_state = RetryState::default();
+        continuation.retry_state = ConversationModelRetry::default();
         continuation.overflow_compaction_attempted = false;
         continuation.phase = Phase::ModelReady { turns: 0 };
         if continuation
@@ -16112,10 +17054,18 @@ impl Harness {
         &self,
         registry: crate::task_scheduler::Registry,
     ) -> Result<crate::task_driver::Driver, Error> {
-        let driver = crate::task_driver::Driver::start_with_harness(
-            self.attach_tasks(registry)?,
-            self.worker(),
-        );
+        self.start_tasks_with_foreground_parent(registry, None)
+    }
+    fn start_tasks_with_foreground_parent(
+        &self,
+        registry: crate::task_scheduler::Registry,
+        parent: Option<Uuid>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        let mut scheduler = self.attach_tasks(registry)?;
+        if let Some(parent) = parent {
+            scheduler.restrict_foreground_dispatch(parent)?;
+        }
+        let driver = crate::task_driver::Driver::start_with_harness(scheduler, self.worker());
         *self.task_driver.lock().map_err(|_| Error::Failed)? = Some(driver.weak());
         Ok(driver)
     }
@@ -16157,7 +17107,8 @@ impl Harness {
 
     /// Read at most `limit` complete commits in the captured range. Observation
     /// and application records are snapshots. Document operation and progress
-    /// frames advance the same cursor, including commits without a snapshot.
+    /// frames and latest-only document invalidations advance the same cursor,
+    /// including commits without a snapshot.
     pub fn unified_history(
         &self,
         cursor: &UnifiedHistoryCursor,
@@ -16189,23 +17140,61 @@ impl Harness {
             cursor.through,
             limit.get() + 1,
         )?;
-        // Both sources read the same immutable range. If a sequence is in the
+        let latest_prefix =
+            crate::document::session_current::conversation_prefix(cursor.conversation);
+        let latest_documents = store.scoped_put_commit_positions(
+            &latest_prefix,
+            cursor.after,
+            cursor.through,
+            limit.get() + 1,
+        )?;
+        let session_documents = crate::document::session_current::SessionHistoryScope::capture(
+            store,
+            cursor.conversation,
+            cursor.after,
+            cursor.through,
+            limit.get() + 1,
+        )?;
+        // All sources read the same immutable range. If a sequence is in the
         // first N merged frames, it must be in the first N of each component
         // where it occurs, so the merged page cannot split a commit.
+        #[derive(Default)]
+        struct CommitSources {
+            records: Vec<durable_store::KeyedEntry>,
+            document_revision: Option<u64>,
+            latest_documents: bool,
+            session_documents: bool,
+        }
         let mut frames: std::collections::BTreeMap<_, _> = records
             .into_iter()
-            .map(|(sequence, records)| (sequence, (records, None)))
+            .map(|(sequence, records)| {
+                (
+                    sequence,
+                    CommitSources {
+                        records,
+                        ..CommitSources::default()
+                    },
+                )
+            })
             .collect();
         for (sequence, revision) in document_commits {
-            frames.entry(sequence).or_default().1 = Some(revision);
+            frames.entry(sequence).or_default().document_revision = Some(revision);
+        }
+        for sequence in latest_documents {
+            frames.entry(sequence).or_default().latest_documents = true;
+        }
+        if let Some((_, positions)) = &session_documents {
+            for &sequence in positions {
+                frames.entry(sequence).or_default().session_documents = true;
+            }
         }
         let has_more = frames.len() > limit.get();
         let mut commits = Vec::with_capacity(frames.len().min(limit.get()));
-        for (sequence, (records, document_commit)) in frames.into_iter().take(limit.get()) {
+        for (sequence, sources) in frames.into_iter().take(limit.get()) {
             let mut snapshots = Vec::new();
             let mut applications = None;
             let mut progress = Vec::new();
-            for (key, entry) in records {
+            for (key, entry) in sources.records {
                 if key == app_key {
                     if applications.is_some() {
                         return Err(Error::Invalid("duplicate application snapshot".into()));
@@ -16223,6 +17212,7 @@ impl Harness {
                             .map_err(|_| Error::Invalid("invalid progress history key".into()))?,
                     );
                     progress.push(decode_progress_history_frame(
+                        store,
                         serde_json::from_slice(&entry.value)?,
                         cursor.conversation,
                         position,
@@ -16245,7 +17235,7 @@ impl Harness {
                     });
                 }
             }
-            let documents = if let Some(revision) = document_commit {
+            let documents = if let Some(revision) = sources.document_revision {
                 let changes = store.conversation_document_changes_at_commit(
                     &scope,
                     task_documents,
@@ -16256,13 +17246,38 @@ impl Harness {
             } else {
                 Vec::new()
             };
+            let latest_document_changes = if sources.latest_documents {
+                store
+                    .scoped_put_keys_at_commit(&latest_prefix, sequence)?
+                    .iter()
+                    .map(|key| {
+                        crate::document::session_current::conversation_address(
+                            cursor.conversation,
+                            key,
+                        )
+                    })
+                    .collect::<Result<_, _>>()?
+            } else {
+                Vec::new()
+            };
+            let session_document_changes = match &session_documents {
+                Some((scope, _)) if sources.session_documents => {
+                    scope.addresses(store, sequence)?
+                }
+                _ => Vec::new(),
+            };
             commits.push(UnifiedHistoryCommit {
                 sequence,
                 snapshots,
                 applications,
                 progress,
                 documents,
+                latest_document_changes,
+                session_document_changes,
             });
+        }
+        if let Some((scope, _)) = session_documents {
+            scope.validate(store)?;
         }
         let mut next = cursor.clone();
         if let Some(last) = commits.last() {
@@ -16894,6 +17909,45 @@ impl Harness {
         }
     }
 
+    /// Capture the upper version of an explicit history-packing pass.
+    pub fn transcript_packing_start(&self) -> Result<TranscriptPackingCursor, Error> {
+        Ok(self.subagent_store()?.transcript_packing_start()?)
+    }
+
+    /// Pack one bounded page of immutable transcript entries.
+    pub fn pack_transcript_history(
+        &self,
+        cursor: &TranscriptPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<TranscriptPackingPage, Error> {
+        Ok(self
+            .subagent_store()?
+            .pack_transcript_history(cursor, limit.get())?)
+    }
+
+    /// Begin a packing pass after fork snapshot keys have aged past the
+    /// specified window. Its eligible boundary survives process restarts.
+    pub fn fork_snapshot_packing_due(
+        &self,
+        retain_for: Duration,
+    ) -> Result<Option<ForkSnapshotPackingCursor>, Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .map_err(|_| Error::Invalid("invalid fork snapshot retention".into()))?;
+        Ok(self
+            .subagent_store()?
+            .fork_snapshot_packing_due(unix_ms(), retain_ms)?)
+    }
+
+    pub fn pack_fork_snapshot_history(
+        &self,
+        cursor: &ForkSnapshotPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ForkSnapshotPackingPage, Error> {
+        Ok(self
+            .subagent_store()?
+            .pack_fork_snapshot_history(cursor, limit.get())?)
+    }
+
     /// Reclaim at most `limit` attempt-local progress snapshots for a settled
     /// task. The caller chooses which terminal tasks to retain for inspection.
     /// Repeat while a full batch is returned. Published transcript, results,
@@ -16990,32 +18044,32 @@ impl Harness {
         self.load(cursor.conversation)?;
         let observer =
             crate::observer::Observer::progress_history(self.owner.store(), cursor.conversation);
-        let page = observer.read(crate::observer::Cursor(cursor.position), limit)?;
+        let page = observer.read_entries(crate::observer::Cursor(cursor.position), limit)?;
+        #[cfg(test)]
+        PROGRESS_PAGE_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let records = page
             .records
             .into_iter()
             .map(|record| -> Result<_, Error> {
                 let key = observer.record_key(record.cursor);
-                let entry = self
-                    .owner
-                    .store()
-                    .get(&key)?
-                    .ok_or_else(|| Error::Invalid("missing progress history record".into()))?;
+                let entry = record.entry;
                 if entry.value.len() > MAX_PROGRESS_HISTORY_BYTES {
                     return Err(Error::Invalid(
                         "progress history event exceeds size limit".into(),
                     ));
                 }
                 let persisted: serde_json::Value = serde_json::from_slice(&entry.value)?;
-                if persisted != record.value {
-                    return Err(Error::Invalid("changed progress history record".into()));
-                }
                 let commit_sequence = self
                     .owner
                     .store()
                     .commit_for_version(&key, entry.version)?
                     .ok_or_else(|| Error::Invalid("untracked progress history record".into()))?;
                 decode_progress_history_frame(
+                    self.owner.store(),
                     persisted,
                     cursor.conversation,
                     record.cursor.0,
@@ -17055,7 +18109,9 @@ impl Harness {
     }
 
     /// Poll committed replacement and terminal events for one attempt. Cursors
-    /// are exclusive and scoped to this attempt and database.
+    /// are exclusive and scoped to this attempt and database. The inline
+    /// retention opt-in exposes retired running reports with `expired: true`
+    /// and no partial at their original cursor.
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -17902,6 +18958,7 @@ impl Harness {
                 return Err(Error::Invalid("abort in progress".into()));
             }
             let place_now = !hold_if_idle
+                && !state.has_selective_run()
                 && matches!(state.phase, Phase::Idle | Phase::FailedIdle)
                 && state.active.is_none()
                 && state.pending_independent_summary.is_none()
@@ -17974,39 +19031,19 @@ impl Harness {
                 message_id: Uuid::new_v4(),
                 blocks: output.clone(),
             };
-            let mut request =
-                self.model_request_with_blocks(&state, state.config.system_prompt.clone())?;
-            for queued in state.submissions.iter().filter(|queued| {
-                queued.status == Status::Queued && queued.kind == SubmissionKind::Input
-            }) {
-                let index = request.request.request.messages.len();
-                request.request.request.messages.push(Message::User {
-                    content: queued.content.clone(),
-                });
-                if let Some(blocks) = &queued.input_blocks {
-                    request.request.blocks.insert(index, blocks.clone());
-                }
-            }
-            let index = request.request.request.messages.len();
-            request.request.request.messages.push(Message::User {
-                content: String::new(),
-            });
-            request.request.blocks.insert(index, input.clone());
-            if profile.is_some_and(|profile| !profile.supports_images) {
-                crate::images::project_nonvision_request(
-                    &mut request.request.request,
-                    &mut request.request.blocks,
-                    &mut request.tool_blocks,
-                );
-            }
-            adapter.validate_image_admission(&crate::model::ProviderResultRequest {
-                request,
-                tool_errors: if adapter.supports_tool_result_metadata() {
-                    tool_error_bindings(&state)?
-                } else {
-                    Default::default()
-                },
-            })?;
+            self.validate_fitted_provider_input(
+                &state,
+                adapter.as_ref(),
+                profile,
+                state
+                    .submissions
+                    .iter()
+                    .filter(|queued| {
+                        queued.status == Status::Queued && queued.kind == SubmissionKind::Input
+                    })
+                    .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
+                    .chain(std::iter::once(("", Some(&input)))),
+            )?;
             let sid = Uuid::new_v4();
             let entry_binding =
                 input_entry
@@ -18016,6 +19053,9 @@ impl Harness {
                         entry: entry.clone(),
                         placed: !hold_if_idle && place_now,
                     });
+            if place_now {
+                state.release_selective_held_for_explicit_run();
+            }
             state.submissions.push(Submission {
                 kind: SubmissionKind::Input,
                 id: sid,
@@ -18059,7 +19099,7 @@ impl Harness {
                 }
                 state.content_blocks.insert(index, binding);
                 state.auto_compaction_attempted = false;
-                state.retry_state = RetryState::default();
+                state.retry_state = ConversationModelRetry::default();
                 state.overflow_compaction_attempted = false;
                 state.phase = Phase::ModelReady { turns: 0 };
                 if !state.held_inputs.is_empty() {
@@ -18087,6 +19127,44 @@ impl Harness {
                 }
             }
         }
+    }
+
+    fn validate_fitted_provider_input<'a>(
+        &self,
+        state: &Conversation,
+        adapter: &dyn crate::model::ProviderAdapter,
+        profile: Option<crate::images::ModelImageProfile>,
+        pending: impl IntoIterator<
+            Item = (&'a str, Option<&'a crate::transcript::MessageContentBlocks>),
+        >,
+    ) -> Result<(), Error> {
+        let mut request =
+            self.model_request_with_blocks(state, state.config.system_prompt.clone())?;
+        for (text, binding) in pending {
+            let index = request.request.request.messages.len();
+            request.request.request.messages.push(Message::User {
+                content: text.to_owned(),
+            });
+            if let Some(blocks) = binding {
+                request.request.blocks.insert(index, blocks.clone());
+            }
+        }
+        if profile.is_some_and(|profile| !profile.supports_images) {
+            crate::images::project_nonvision_request(
+                &mut request.request.request,
+                &mut request.request.blocks,
+                &mut request.tool_blocks,
+            );
+        }
+        adapter.validate_image_admission(&crate::model::ProviderResultRequest {
+            request,
+            tool_errors: if adapter.supports_tool_result_metadata() {
+                tool_error_bindings(state)?
+            } else {
+                Default::default()
+            },
+        })?;
+        Ok(())
     }
 
     fn model_request_with_blocks(
@@ -18239,6 +19317,1171 @@ impl Harness {
         })
         .transpose()
     }
+    /// Store a detached input against one exact running manual compaction.
+    /// This experimental primitive never activates, queues, or dispatches it.
+    /// A caller-supplied ID permits safe reconciliation after an unknown commit.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn stage_deferred_compaction_input(
+        &mut self,
+        input: DeferredCompactionInput,
+    ) -> Result<(), Error> {
+        self.stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(input), false)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn deferred_compaction_authority(
+        &self,
+        id: Uuid,
+        validate_route: impl FnOnce(&str) -> Result<(), Error>,
+    ) -> Result<DeferredCompactionAuthority, Error> {
+        let (state, _) = self.load(id)?;
+        validate_route(&state.config.model)?;
+        let adapter = self
+            .provider_adapter
+            .as_ref()
+            .filter(|adapter| {
+                Some(adapter.id()) == state.provider_adapter.as_deref()
+                    && adapter.supports_durable_blocks()
+            })
+            .ok_or_else(|| Error::Invalid("foreground provider route unavailable".into()))?;
+        Ok(DeferredCompactionAuthority {
+            owner: Arc::downgrade(&self.owner),
+            adapter: Arc::downgrade(adapter),
+            conversation: id,
+            model: state.config.model,
+            adapter_id: adapter.id().to_owned(),
+        })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn owns_compaction_authority(&self, authority: &DeferredCompactionAuthority) -> bool {
+        authority.owner.ptr_eq(&Arc::downgrade(&self.owner))
+            && self.provider_adapter.as_ref().is_some_and(|adapter| {
+                authority.adapter.ptr_eq(&Arc::downgrade(adapter))
+                    && adapter.id() == authority.adapter_id
+                    && adapter.supports_durable_blocks()
+            })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn has_compaction_input_authority(&self, state: &Conversation) -> Result<bool, Error> {
+        let authorities = self
+            .armed_compaction_inputs
+            .lock()
+            .map_err(|_| Error::Failed)?;
+        Ok(authorities.get(&state.id).is_some_and(|authority| {
+            self.owns_compaction_authority(authority)
+                && state.config.model == authority.model
+                && state.provider_adapter.as_deref() == Some(authority.adapter_id.as_str())
+        }))
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn arm_foreground_compaction_inputs(
+        &self,
+        authority: DeferredCompactionAuthority,
+    ) -> Result<(), Error> {
+        let (state, _) = self.load(authority.conversation)?;
+        if !self.owns_compaction_authority(&authority)
+            || state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        self.armed_compaction_inputs
+            .lock()
+            .map_err(|_| Error::Failed)?
+            .insert(state.id, authority);
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn foreground_compaction_receipt(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submission: Uuid,
+        content: String,
+        mode: InputMode,
+    ) -> Result<DeferredCompactionInput, Error> {
+        if !self.owns_compaction_authority(authority) {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        Ok(DeferredCompactionInput {
+            id: submission,
+            conversation: authority.conversation,
+            operation,
+            model: authority.model.clone(),
+            provider_adapter: Some(authority.adapter_id.clone()),
+            host_route: FOREGROUND_COMPACTION_ROUTE.to_owned(),
+            content,
+            mode,
+        })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_fitted_foreground_compaction_input(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submission: Uuid,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        mode: InputMode,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        let receipt = self.foreground_compaction_receipt(
+            authority,
+            operation,
+            submission,
+            String::new(),
+            mode,
+        )?;
+        struct BoundedSize {
+            bytes: usize,
+            limit: usize,
+        }
+        impl std::io::Write for BoundedSize {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.bytes = self
+                    .bytes
+                    .checked_add(data.len())
+                    .ok_or_else(|| std::io::Error::other("input too large"))?;
+                if self.bytes > self.limit {
+                    return Err(std::io::Error::other("input too large"));
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        serde_json::to_writer(
+            &mut BoundedSize {
+                bytes: 0,
+                limit: MAX_DEFERRED_FITTED_BYTES,
+            },
+            &blocks,
+        )
+        .map_err(|_| Error::Invalid("original deferred input is too large".into()))?;
+        if crate::content::UserContent::from_yield(serde_json::Value::Array(blocks.clone()), true)
+            .is_none()
+        {
+            return Err(Error::Invalid("invalid original deferred input".into()));
+        }
+        let profile = self.model_image_profile(receipt.conversation)?;
+        let limits = profile.map(|profile| profile.limits).unwrap_or_default();
+        let (fitted_v1, notes) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Interrupted),
+            result = admission.prepare_blocks(&blocks, limits) => result.map_err(Error::Invalid)?,
+        };
+        if cancel.is_cancelled() {
+            return Err(Error::Interrupted);
+        }
+        let original_v1 = Some(if fitted_v1 == blocks {
+            DeferredOriginalBlocks::SameAsFitted
+        } else {
+            DeferredOriginalBlocks::Different(blocks)
+        });
+        self.stage_deferred_compaction_receipt(
+            StoredDeferredCompactionInput::Fitted(DeferredCompactionFittedInput {
+                receipt,
+                fitted_v1,
+                image_notes: notes.clone(),
+                profile,
+                original_v1,
+            }),
+            true,
+        )?;
+        Ok(crate::images::ImageAdmissionResult {
+            submission_id: submission,
+            notes,
+        })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn stage_deferred_compaction_receipt(
+        &mut self,
+        record: StoredDeferredCompactionInput,
+        foreground_bound: bool,
+    ) -> Result<(), Error> {
+        let input = record.receipt();
+        if input.id.is_nil()
+            || input.conversation.is_nil()
+            || input.operation.is_nil()
+            || input.model.is_empty()
+            || input.model.len() > 1024
+            || input
+                .provider_adapter
+                .as_ref()
+                .is_some_and(|value| value.len() > 1024)
+            || input.host_route.is_empty()
+            || input.host_route.len() > 1024
+            || !record.valid_payload(foreground_bound)
+        {
+            return Err(Error::Invalid("invalid deferred compaction input".into()));
+        }
+        // Existing detached v1 records from unfenced operations require explicit
+        // reconciliation; never add or acknowledge a receipt across that gap.
+        let (fence_state, _) = self.load(input.conversation)?;
+        if !fence_state
+            .manual_compactions
+            .iter()
+            .any(|op| op.id == input.operation && op.status.has_deferred_fence())
+        {
+            return Err(Error::Invalid(
+                "deferred compaction operation is not fenced".into(),
+            ));
+        }
+        let key = deferred_compaction_key(input.id);
+        let index_key = deferred_index_key(input.conversation, input.operation);
+        let encoded = serde_json::to_vec(&record)?;
+        let cap = if record.is_fitted() {
+            MAX_DEFERRED_FITTED_BYTES
+        } else {
+            MAX_DEFERRED_TEXT_BYTES
+        };
+        if encoded.len() > cap {
+            return Err(Error::Invalid(
+                "deferred compaction input is too large".into(),
+            ));
+        }
+        loop {
+            let index_entry = self.owner.store().get_bounded(&index_key, 16 * 1024)?;
+            let mut index = match &index_entry {
+                Some(entry) => {
+                    let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+                    if index.version != 1
+                        || index.conversation != input.conversation
+                        || index.operation != input.operation
+                        || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+                        || index.ids.iter().any(Uuid::is_nil)
+                        || index.ids.iter().copied().collect::<HashSet<_>>().len()
+                            != index.ids.len()
+                        || index.model != input.model
+                        || index.provider_adapter != input.provider_adapter
+                        || index.host_route != input.host_route
+                        || index.foreground_bound != foreground_bound
+                        || index.fitted_bytes.unwrap_or(0) > MAX_DEFERRED_FITTED_BATCH_BYTES
+                    {
+                        return Err(Error::Invalid("deferred compaction index mismatch".into()));
+                    }
+                    index
+                }
+                None => DeferredCompactionIndex {
+                    version: 1,
+                    conversation: input.conversation,
+                    operation: input.operation,
+                    model: input.model.clone(),
+                    provider_adapter: input.provider_adapter.clone(),
+                    host_route: input.host_route.clone(),
+                    foreground_bound,
+                    fitted_bytes: None,
+                    ids: Vec::new(),
+                },
+            };
+            if let Some(existing) = self
+                .owner
+                .store()
+                .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+            {
+                let previous: StoredDeferredCompactionInput =
+                    serde_json::from_slice(&existing.value)?;
+                if previous != record || !index.ids.contains(&input.id) {
+                    return Err(Error::Invalid(
+                        "deferred input identity or index mismatch".into(),
+                    ));
+                }
+                let Some(entry) = index_entry else {
+                    return Err(Error::Invalid("deferred index missing".into()));
+                };
+                match self.owner.store().commit(
+                    &[
+                        Check {
+                            key: key.clone(),
+                            expected: Expected::Version(existing.version),
+                        },
+                        Check {
+                            key: index_key.clone(),
+                            expected: Expected::Version(entry.version),
+                        },
+                    ],
+                    &[],
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(durable_store::Error::Conflict { .. }) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if index.ids.contains(&input.id) || index.ids.len() >= MAX_DEFERRED_COMPACTION_INPUTS {
+                return Err(Error::Invalid(
+                    "deferred input index invalid or full".into(),
+                ));
+            }
+            let (state, version) = self.load(input.conversation)?;
+            if state.abort_requested
+                || state.active_manual_compaction != Some(input.operation)
+                || !matches!(
+                    state.phase,
+                    Phase::CompactionHook { .. }
+                        | Phase::CompactionReady { .. }
+                        | Phase::CompactionRunning { .. }
+                        | Phase::CompactionAbandoned { .. }
+                        | Phase::CompactionRetryAccounting { .. }
+                        | Phase::CompactionRetryWait { .. }
+                        | Phase::CompactionAccounting { .. }
+                        | Phase::CompactionPlacement { .. }
+                )
+                || state
+                    .submissions
+                    .iter()
+                    .any(|submission| submission.id == input.id)
+                || state
+                    .application_writes
+                    .iter()
+                    .any(|write| write.id == input.id)
+                || !state.manual_compactions.iter().any(|op| {
+                    op.id == input.operation
+                        && op.status.has_deferred_fence()
+                        && *op.status.outcome() == ManualCompactionStatus::Running
+                })
+                || state.config.model != input.model
+                || state.provider_adapter != input.provider_adapter
+            {
+                return Err(Error::Invalid(
+                    "compaction or provider route changed".into(),
+                ));
+            }
+            if let StoredDeferredCompactionInput::Fitted(fitted) = &record {
+                let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
+                    Error::Invalid("foreground provider route unavailable".into())
+                })?;
+                if adapter.image_profile(&state.config.model) != fitted.profile {
+                    return Err(Error::Invalid(
+                        "model image profile changed during admission".into(),
+                    ));
+                }
+                let bytes = index
+                    .fitted_bytes
+                    .unwrap_or(0)
+                    .saturating_add(encoded.len());
+                if bytes > MAX_DEFERRED_FITTED_BATCH_BYTES {
+                    return Err(Error::Invalid(
+                        "deferred fitted input batch is too large".into(),
+                    ));
+                }
+                index.fitted_bytes = Some(bytes);
+            }
+            index.ids.push(input.id);
+            match self.owner.store().commit(
+                &[
+                    Check {
+                        key: Self::key(input.conversation),
+                        expected: Expected::Version(version),
+                    },
+                    Check {
+                        key: key.clone(),
+                        expected: Expected::Missing,
+                    },
+                    Check {
+                        key: index_key.clone(),
+                        expected: index_entry
+                            .as_ref()
+                            .map_or(Expected::Missing, |entry| Expected::Version(entry.version)),
+                    },
+                ],
+                &[
+                    Mutation::Put {
+                        key: key.clone(),
+                        value: encoded.clone(),
+                    },
+                    Mutation::Put {
+                        key: index_key.clone(),
+                        value: serde_json::to_vec(&index)?,
+                    },
+                ],
+            ) {
+                Ok(()) => return Ok(()),
+                Err(durable_store::Error::Conflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    // The exact seal, the optional selected queue and Applied are committed
+    // in one transaction. Without a live foreground grant the receipts remain detached.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn seal_deferred_compaction_batch(
+        &self,
+        state: &mut Conversation,
+        operation: Uuid,
+        version: u64,
+    ) -> Result<Option<crate::task_store::OwnedBatch>, Error> {
+        let index_key = deferred_index_key(state.id, operation);
+        let Some(entry) = self.owner.store().get_bounded(&index_key, 16 * 1024)? else {
+            return Ok(Some(crate::task_store::OwnedBatch {
+                checks: vec![Check {
+                    key: index_key,
+                    expected: Expected::Missing,
+                }],
+                mutations: vec![],
+            }));
+        };
+        if !state
+            .manual_compactions
+            .iter()
+            .any(|op| op.id == operation && op.status.has_deferred_fence())
+        {
+            return Err(Error::Invalid(
+                "legacy deferred compaction needs reconciliation".into(),
+            ));
+        }
+        let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+        if index.version != 1
+            || index.conversation != state.id
+            || index.operation != operation
+            || index.ids.is_empty()
+            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            || index.ids.iter().any(Uuid::is_nil)
+            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+            || index.model != state.config.model
+            || index.provider_adapter != state.provider_adapter
+            || index.host_route.is_empty()
+            || index.host_route.len() > 1024
+            || (index.foreground_bound && index.host_route != FOREGROUND_COMPACTION_ROUTE)
+        {
+            return Err(Error::Invalid("invalid deferred compaction seal".into()));
+        }
+        let activate = index.foreground_bound
+            && state.active.is_none()
+            && state.selective_run.is_none()
+            && state.compaction_return_turns.is_none()
+            && state.pending_independent_summary.is_none()
+            && state.pending_resets.is_empty()
+            && !state
+                .application_writes
+                .iter()
+                .any(|write| !write.placed && !write.withdrawn)
+            && self.has_compaction_input_authority(state)?;
+        let mut selected = Vec::new();
+        let mut fitted_bytes = 0_usize;
+        let mut checks = vec![Check {
+            key: index_key,
+            expected: Expected::Version(entry.version),
+        }];
+        let mut receipt_versions = Vec::with_capacity(index.ids.len());
+        for id in &index.ids {
+            if state.submissions.iter().any(|s| s.id == *id)
+                || state.application_writes.iter().any(|w| w.id == *id)
+            {
+                return Err(Error::Invalid(
+                    "deferred ID conflicts with existing work".into(),
+                ));
+            }
+            let key = deferred_compaction_key(*id);
+            let receipt = self
+                .owner
+                .store()
+                .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+                .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
+            let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
+            let input = record.receipt();
+            if !record.valid_payload(index.foreground_bound)
+                || (!record.is_fitted() && receipt.value.len() > MAX_DEFERRED_TEXT_BYTES)
+                || input.id != *id
+                || input.conversation != state.id
+                || input.operation != operation
+                || input.model != index.model
+                || input.provider_adapter != index.provider_adapter
+                || input.host_route != index.host_route
+            {
+                return Err(Error::Invalid("deferred receipt mismatch".into()));
+            }
+            checks.push(Check {
+                key,
+                expected: Expected::Version(receipt.version),
+            });
+            receipt_versions.push((*id, receipt.version));
+            if record.is_fitted() {
+                fitted_bytes = fitted_bytes.saturating_add(receipt.value.len());
+                if fitted_bytes > MAX_DEFERRED_FITTED_BATCH_BYTES {
+                    return Err(Error::Invalid(
+                        "deferred fitted input batch is too large".into(),
+                    ));
+                }
+            }
+            if activate {
+                selected.push(record);
+            }
+        }
+        if fitted_bytes != index.fitted_bytes.unwrap_or(0) {
+            return Err(Error::Invalid(
+                "deferred fitted input index mismatch".into(),
+            ));
+        }
+        let activation_block = if activate {
+            self.activate_deferred_compaction_batch(state, operation, index.ids, selected)?
+        } else {
+            None
+        };
+        let seal = DeferredCompactionSeal {
+            conversation: state.id,
+            operation,
+            model: index.model,
+            provider_adapter: index.provider_adapter,
+            host_route: index.host_route,
+            foreground_bound: index.foreground_bound,
+            activation_block,
+            activated_at_settlement: Some(activate && activation_block.is_none()),
+            prior_state_version: version,
+            index_version: entry.version,
+            receipt_versions,
+        };
+        let key = deferred_seal_key(state.id, operation);
+        checks.push(Check {
+            key: key.clone(),
+            expected: Expected::Missing,
+        });
+        Ok(Some(crate::task_store::OwnedBatch {
+            checks,
+            mutations: vec![Mutation::Put {
+                key,
+                value: serde_json::to_vec(&seal)?,
+            }],
+        }))
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn activate_deferred_compaction_batch(
+        &self,
+        state: &mut Conversation,
+        operation: Uuid,
+        ids: Vec<Uuid>,
+        selected: Vec<StoredDeferredCompactionInput>,
+    ) -> Result<Option<DeferredCompactionActivationBlock>, Error> {
+        let run = Uuid::new_v4();
+        let modes: Vec<_> = selected
+            .iter()
+            .map(|record| {
+                let receipt = record.receipt();
+                (receipt.id, receipt.mode)
+            })
+            .collect();
+        let adapter = self
+            .provider_adapter
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("foreground provider route unavailable".into()))?;
+        let profile = adapter.image_profile(&state.config.model);
+        if selected.iter().any(|record|
+            matches!(record, StoredDeferredCompactionInput::Fitted(input) if input.profile != profile)
+        ) {
+            return Ok(Some(DeferredCompactionActivationBlock::ImageProfileChanged));
+        }
+        let inputs: Vec<_> = selected
+            .into_iter()
+            .map(|record| record.into_submission(run, operation))
+            .collect();
+        if inputs.iter().any(|input| input.input_blocks.is_some())
+            && self
+                .validate_fitted_provider_input(
+                    state,
+                    adapter.as_ref(),
+                    profile,
+                    inputs
+                        .iter()
+                        .map(|input| (input.content.as_str(), input.input_blocks.as_ref())),
+                )
+                .is_err()
+        {
+            return Ok(Some(
+                DeferredCompactionActivationBlock::ProviderAdmissionRejected,
+            ));
+        }
+        state.selective_run = Some(SelectiveRunScope {
+            run,
+            operation,
+            ids,
+        });
+        state.input_modes.extend(modes);
+        state.submissions.extend(inputs);
+        Ok(None)
+    }
+
+    /// Read the receipt set sealed atomically with Applied. This evidence is not
+    /// an authorization to promote or dispatch the receipts.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_compaction_seal(
+        &self,
+        conversation: Uuid,
+        operation: Uuid,
+    ) -> Result<Option<DeferredCompactionSeal>, Error> {
+        self.owner
+            .store()
+            .get_bounded(&deferred_seal_key(conversation, operation), 16 * 1024)?
+            .map(|entry| serde_json::from_slice(&entry.value).map_err(Error::from))
+            .transpose()
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn foreground_compaction_batch_status(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+    ) -> Result<DeferredCompactionBatchStatus, Error> {
+        if !self.owns_compaction_authority(authority) {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        let (state, _) = self.load(authority.conversation)?;
+        if state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        let manual = state
+            .manual_compactions
+            .iter()
+            .find(|record| record.id == operation)
+            .ok_or_else(|| {
+                Error::Invalid("unknown manual compaction in this conversation".into())
+            })?;
+        if !manual.status.has_deferred_fence() {
+            return Err(Error::Invalid(
+                "compaction was not admitted for deferred input".into(),
+            ));
+        }
+        let Some(entry) = self
+            .owner
+            .store()
+            .get_bounded(&deferred_index_key(state.id, operation), 16 * 1024)?
+        else {
+            return Ok(DeferredCompactionBatchStatus {
+                operation_id: operation,
+                submission_ids: Vec::new(),
+                disposition: if *manual.status.outcome() == ManualCompactionStatus::Running {
+                    DeferredCompactionDisposition::Pending
+                } else {
+                    DeferredCompactionDisposition::Detached
+                },
+                activation_block: None,
+            });
+        };
+        let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+        if index.version != 1
+            || index.conversation != state.id
+            || index.operation != operation
+            || index.model != authority.model
+            || index.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+            || !index.foreground_bound
+            || index.host_route != FOREGROUND_COMPACTION_ROUTE
+            || index.ids.is_empty()
+            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            || index.ids.iter().any(Uuid::is_nil)
+            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+        {
+            return Err(Error::Invalid(
+                "invalid foreground compaction inventory".into(),
+            ));
+        }
+        // Applied, the seal and activation share a commit. Read the manual
+        // record first so this never interprets an in-flight seal as terminal.
+        let (disposition, activation_block) = match manual.status.outcome() {
+            ManualCompactionStatus::Running => (DeferredCompactionDisposition::Pending, None),
+            ManualCompactionStatus::Applied => {
+                match self.deferred_compaction_seal(state.id, operation)? {
+                    Some(seal)
+                        if seal.conversation == state.id
+                            && seal.operation == operation
+                            && seal.foreground_bound
+                            && seal.model == index.model
+                            && seal.provider_adapter == index.provider_adapter
+                            && seal.host_route == index.host_route
+                            && seal.index_version == entry.version
+                            && seal
+                                .receipt_versions
+                                .iter()
+                                .map(|(id, _)| id)
+                                .eq(&index.ids) =>
+                    {
+                        let disposition =
+                            match (seal.activated_at_settlement, seal.activation_block) {
+                                (Some(true), None) => DeferredCompactionDisposition::Activated,
+                                (Some(false), _) | (None, Some(_)) => {
+                                    DeferredCompactionDisposition::Detached
+                                }
+                                (None, None) => DeferredCompactionDisposition::Unknown,
+                                (Some(true), Some(_)) => {
+                                    return Err(Error::Invalid(
+                                        "invalid foreground activation seal".into(),
+                                    ));
+                                }
+                            };
+                        (disposition, seal.activation_block)
+                    }
+                    Some(_) => {
+                        return Err(Error::Invalid("invalid foreground activation seal".into()));
+                    }
+                    None => (DeferredCompactionDisposition::Unknown, None),
+                }
+            }
+            _ => (DeferredCompactionDisposition::Detached, None),
+        };
+        Ok(DeferredCompactionBatchStatus {
+            operation_id: operation,
+            submission_ids: index.ids,
+            disposition,
+            activation_block,
+        })
+    }
+
+    // Resolve authorization, the operation, its index and the durable handoff
+    // evidence within one SQLite snapshot. Never return an inferred payload for
+    // Pending, Activated or older ambiguous seal formats.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn detached_index_in_snapshot(
+        snapshot: &durable_store::ReadSnapshot<'_>,
+        state: &Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+    ) -> Result<Option<(DeferredCompactionIndex, Option<DeferredCompactionSeal>)>, Error> {
+        let Some(manual) = state
+            .manual_compactions
+            .iter()
+            .find(|record| record.id == operation)
+        else {
+            return Ok(None);
+        };
+        if !manual.status.has_deferred_fence() {
+            return Ok(None);
+        }
+        if matches!(manual.status.outcome(), ManualCompactionStatus::Running) {
+            return Ok(None);
+        }
+        let Some(entry) =
+            snapshot.get_bounded(&deferred_index_key(state.id, operation), 16 * 1024)?
+        else {
+            return Ok(None);
+        };
+        let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+        if index.version != 1
+            || index.conversation != state.id
+            || index.operation != operation
+            || index.model != authority.model
+            || index.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+            || !index.foreground_bound
+            || index.host_route != FOREGROUND_COMPACTION_ROUTE
+            || index.ids.is_empty()
+            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            || index.ids.iter().any(Uuid::is_nil)
+            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+            || index.fitted_bytes.unwrap_or(0) > MAX_DEFERRED_FITTED_BATCH_BYTES
+        {
+            return Err(Error::Invalid(
+                "invalid foreground compaction inventory".into(),
+            ));
+        }
+        let seal_entry =
+            snapshot.get_bounded(&deferred_seal_key(state.id, operation), 16 * 1024)?;
+        if *manual.status.outcome() == ManualCompactionStatus::Applied {
+            let Some(seal_entry) = seal_entry else {
+                return Ok(None);
+            };
+            let seal: DeferredCompactionSeal = serde_json::from_slice(&seal_entry.value)?;
+            if seal.conversation != state.id
+                || seal.operation != operation
+                || !seal.foreground_bound
+                || seal.model != index.model
+                || seal.provider_adapter != index.provider_adapter
+                || seal.host_route != index.host_route
+                || seal.index_version != entry.version
+                || !seal
+                    .receipt_versions
+                    .iter()
+                    .map(|(id, _)| id)
+                    .eq(&index.ids)
+            {
+                return Err(Error::Invalid("invalid foreground activation seal".into()));
+            }
+            if seal.activated_at_settlement != Some(false) {
+                return Ok(None);
+            }
+            return Ok(Some((index, Some(seal))));
+        }
+        if seal_entry.is_some() {
+            return Err(Error::Invalid(
+                "unexpected foreground activation seal".into(),
+            ));
+        }
+        Ok(Some((index, None)))
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn validated_foreground_read_state(
+        &self,
+        authority: &DeferredCompactionAuthority,
+    ) -> Result<(Conversation, u64), Error> {
+        if !self.owns_compaction_authority(authority) {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        let (state, version) = self.load(authority.conversation)?;
+        if state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        Ok((state, version))
+    }
+
+    /// Read exactly one original detached payload using a foreground capability.
+    /// `None` includes pending, activated, unknown evidence, and non-member IDs.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn foreground_detached_payload(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submission: Uuid,
+    ) -> Result<Option<DetachedCompactionPayload>, Error> {
+        let (state, version) = self.validated_foreground_read_state(authority)?;
+        self.owner.store().with_read_snapshot(|snapshot| {
+            if snapshot.key_version(&Self::key(state.id))? != Some(version) {
+                return Err(Error::Invalid(
+                    "conversation changed during detached read".into(),
+                ));
+            }
+            let Some((index, seal)) =
+                Self::detached_index_in_snapshot(snapshot, &state, authority, operation)?
+            else {
+                return Ok(None);
+            };
+            if !index.ids.contains(&submission) {
+                return Ok(None);
+            }
+            let Some(entry) = snapshot.get_bounded(
+                &deferred_compaction_key(submission),
+                MAX_DEFERRED_FITTED_BYTES,
+            )?
+            else {
+                return Err(Error::Invalid("detached receipt missing".into()));
+            };
+            if seal.as_ref().is_some_and(|seal| {
+                !seal
+                    .receipt_versions
+                    .iter()
+                    .any(|(id, version)| *id == submission && *version == entry.version)
+            }) {
+                return Err(Error::Invalid(
+                    "detached receipt changed after settlement".into(),
+                ));
+            }
+            let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+            let input = record.receipt();
+            if input.id != submission
+                || input.conversation != state.id
+                || input.operation != operation
+                || input.model != authority.model
+                || input.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+                || input.host_route != FOREGROUND_COMPACTION_ROUTE
+                || !record.valid_payload(true)
+            {
+                return Err(Error::Invalid("detached receipt identity mismatch".into()));
+            }
+            Ok(Some(match record {
+                StoredDeferredCompactionInput::Text(input) => {
+                    DetachedCompactionPayload::Text(input.content)
+                }
+                StoredDeferredCompactionInput::Fitted(input) => match input.original_v1 {
+                    Some(DeferredOriginalBlocks::SameAsFitted) => {
+                        DetachedCompactionPayload::Blocks(input.fitted_v1)
+                    }
+                    Some(DeferredOriginalBlocks::Different(blocks)) => {
+                        if crate::content::UserContent::from_yield(
+                            serde_json::Value::Array(blocks.clone()),
+                            true,
+                        )
+                        .is_none()
+                        {
+                            return Err(Error::Invalid("invalid original detached input".into()));
+                        }
+                        DetachedCompactionPayload::Blocks(blocks)
+                    }
+                    None => DetachedCompactionPayload::OriginalUnavailable,
+                },
+            }))
+        })
+    }
+
+    /// Scan at most `limit` operation records, newest first, in this conversation.
+    /// A stale cursor is rejected rather than silently omitting new work.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn foreground_detached_page(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        cursor: Option<&DetachedCompactionCursor>,
+        limit: usize,
+    ) -> Result<DetachedCompactionPage, Error> {
+        if limit == 0 || limit > 64 {
+            return Err(Error::Invalid("invalid detached page limit".into()));
+        }
+        let (state, version) = self.validated_foreground_read_state(authority)?;
+        let offset = cursor.map_or(0, |cursor| cursor.offset);
+        if cursor.is_some_and(|cursor| cursor.version != version)
+            || offset > state.manual_compactions.len()
+        {
+            return Err(Error::Invalid("stale detached cursor".into()));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            if snapshot.key_version(&Self::key(state.id))? != Some(version) {
+                return Err(Error::Invalid("stale detached cursor".into()));
+            }
+            let end = offset
+                .saturating_add(limit)
+                .min(state.manual_compactions.len());
+            let mut ids = Vec::new();
+            for record in state
+                .manual_compactions
+                .iter()
+                .rev()
+                .skip(offset)
+                .take(end - offset)
+            {
+                if Self::detached_index_in_snapshot(snapshot, &state, authority, record.id)?
+                    .is_some()
+                {
+                    ids.push(record.id);
+                }
+            }
+            Ok(DetachedCompactionPage {
+                operation_ids: ids,
+                next: (end < state.manual_compactions.len()).then_some(DetachedCompactionCursor {
+                    version,
+                    offset: end,
+                }),
+            })
+        })
+    }
+
+    /// Return a bounded inventory snapshot; no returned ID is activated.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_compaction_ids(
+        &self,
+        conversation: Uuid,
+        operation: Uuid,
+    ) -> Result<Vec<Uuid>, Error> {
+        let entry = self
+            .owner
+            .store()
+            .get_bounded(&deferred_index_key(conversation, operation), 16 * 1024)?
+            .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
+        let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+        if index.version != 1
+            || index.conversation != conversation
+            || index.operation != operation
+            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            || index.ids.iter().any(Uuid::is_nil)
+            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+        {
+            return Err(Error::Invalid("invalid deferred index".into()));
+        }
+        Ok(index.ids)
+    }
+
+    /// Persist one checked inventory after Applied. This is evidence only and
+    /// deliberately does not promote, schedule, or consume any submission.
+    /// Any later promotion must independently revalidate all recorded versions.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn prove_deferred_compaction_applied(
+        &mut self,
+        conversation: Uuid,
+        operation: Uuid,
+        host_route: &str,
+        expected_ids: &[Uuid],
+    ) -> Result<DeferredCompactionProof, Error> {
+        let index_key = deferred_index_key(conversation, operation);
+        let proof_key = deferred_proof_key(conversation, operation);
+        loop {
+            let (state, version) = self.load(conversation)?;
+            if state.abort_requested
+                || !matches!(state.phase, Phase::Idle)
+                || !state.manual_compactions.iter().any(|op| {
+                    op.id == operation
+                        && op.status.has_deferred_fence()
+                        && *op.status.outcome() == ManualCompactionStatus::Applied
+                })
+            {
+                return Err(Error::Invalid("compaction is not idle and applied".into()));
+            }
+            let entry = self
+                .owner
+                .store()
+                .get_bounded(&index_key, 16 * 1024)?
+                .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
+            let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+            if index.version != 1
+                || index.conversation != conversation
+                || index.operation != operation
+                || index.ids.is_empty()
+                || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+                || index.ids.iter().any(Uuid::is_nil)
+                || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+                || index.ids != expected_ids
+                || index.host_route != host_route
+                || index.model != state.config.model
+                || index.provider_adapter != state.provider_adapter
+            {
+                return Err(Error::Invalid(
+                    "deferred selection or route mismatch".into(),
+                ));
+            }
+            let mut checks = vec![
+                Check {
+                    key: Self::key(conversation),
+                    expected: Expected::Version(version),
+                },
+                Check {
+                    key: index_key.clone(),
+                    expected: Expected::Version(entry.version),
+                },
+            ];
+            let mut receipts = Vec::with_capacity(index.ids.len());
+            for id in &index.ids {
+                if state.submissions.iter().any(|s| s.id == *id)
+                    || state.application_writes.iter().any(|w| w.id == *id)
+                {
+                    return Err(Error::Invalid(
+                        "deferred ID conflicts with existing work".into(),
+                    ));
+                }
+                let key = deferred_compaction_key(*id);
+                let receipt = self
+                    .owner
+                    .store()
+                    .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
+                let input = record.receipt();
+                if !record.valid_payload(index.foreground_bound)
+                    || input.id != *id
+                    || input.conversation != conversation
+                    || input.operation != operation
+                    || input.model != index.model
+                    || input.provider_adapter != index.provider_adapter
+                    || input.host_route != index.host_route
+                {
+                    return Err(Error::Invalid("deferred receipt mismatch".into()));
+                }
+                checks.push(Check {
+                    key,
+                    expected: Expected::Version(receipt.version),
+                });
+                receipts.push((*id, receipt.version));
+            }
+            let proof = DeferredCompactionProof {
+                conversation,
+                operation,
+                model: index.model,
+                provider_adapter: index.provider_adapter,
+                host_route: index.host_route,
+                applied_state_version: version,
+                index_version: entry.version,
+                receipt_versions: receipts,
+            };
+            let encoded = serde_json::to_vec(&proof)?;
+            if let Some(existing) = self.owner.store().get_bounded(&proof_key, 16 * 1024)? {
+                if existing.value != encoded {
+                    return Err(Error::Invalid("deferred proof mismatch".into()));
+                }
+                checks.push(Check {
+                    key: proof_key.clone(),
+                    expected: Expected::Version(existing.version),
+                });
+                match self.owner.store().commit(&checks, &[]) {
+                    Ok(()) => return Ok(proof),
+                    Err(durable_store::Error::Conflict { .. }) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            checks.push(Check {
+                key: proof_key.clone(),
+                expected: Expected::Missing,
+            });
+            match self.owner.store().commit(
+                &checks,
+                &[Mutation::Put {
+                    key: proof_key.clone(),
+                    value: encoded,
+                }],
+            ) {
+                Ok(()) => return Ok(proof),
+                Err(durable_store::Error::Conflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Read one staged text receipt by caller-supplied ID, even after abort or reopen.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_compaction_input(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<DeferredCompactionInput>, Error> {
+        Ok(match self.read_deferred_compaction_record(id)? {
+            Some(StoredDeferredCompactionInput::Text(input)) => Some(input),
+            _ => None,
+        })
+    }
+
+    /// Read the retained ordered blocks and preparation notes, including a
+    /// detached fitted input whose activation was blocked.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_compaction_fitted_input(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<DeferredCompactionFittedInput>, Error> {
+        Ok(match self.read_deferred_compaction_record(id)? {
+            Some(StoredDeferredCompactionInput::Fitted(input)) => Some(input),
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn read_deferred_compaction_record(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<StoredDeferredCompactionInput>, Error> {
+        self.owner.store().with_read_snapshot(|snapshot| {
+            let Some(entry) =
+                snapshot.get_bounded(&deferred_compaction_key(id), MAX_DEFERRED_FITTED_BYTES)?
+            else {
+                return Ok(None);
+            };
+            let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+            let input = record.receipt();
+            if input.id != id {
+                return Err(Error::Invalid("deferred input identity mismatch".into()));
+            }
+            let index_entry = snapshot
+                .get_bounded(
+                    &deferred_index_key(input.conversation, input.operation),
+                    16 * 1024,
+                )?
+                .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
+            let index: DeferredCompactionIndex = serde_json::from_slice(&index_entry.value)?;
+            if index.conversation != input.conversation
+                || index.operation != input.operation
+                || !index.ids.contains(&id)
+            {
+                return Err(Error::Invalid("deferred index mismatch".into()));
+            }
+            if index.foreground_bound {
+                return Err(Error::Invalid(
+                    "foreground receipt requires authority".into(),
+                ));
+            }
+            Ok(Some(record))
+        })
+    }
+
     /// Start an idle manual compaction and return its durable operation ID.
     /// None means there is no older complete turn to compact.
     pub fn request_manual_compaction(
@@ -18247,7 +20490,84 @@ impl Harness {
         keep_recent_tokens: usize,
         instructions: Option<&str>,
     ) -> Result<Option<Uuid>, Error> {
+        self.request_manual_compaction_impl(
+            id,
+            keep_recent_tokens,
+            instructions,
+            false,
+            false,
+            None,
+        )
+    }
+    /// Admit a manual compaction whose transient provider errors are retried.
+    /// This policy is persisted with the preparation and survives reopening.
+    /// Before opening the store with a version without this policy, settle the
+    /// operation or restore a backup from before admission.
+    pub fn request_manual_compaction_with_provider_retry(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+    ) -> Result<Option<Uuid>, Error> {
+        self.request_manual_compaction_impl(id, keep_recent_tokens, instructions, true, false, None)
+    }
+    /// Reserve a format-fenced compaction for detached receipt storage.
+    /// No execution authority is granted by this method.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn request_manual_compaction_with_deferred_fence(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+        retry: bool,
+    ) -> Result<Option<Uuid>, Error> {
+        self.request_manual_compaction_impl(id, keep_recent_tokens, instructions, retry, true, None)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn request_foreground_manual_compaction(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+        retry: bool,
+    ) -> Result<Option<Uuid>, Error> {
+        self.request_manual_compaction_impl(
+            authority.conversation,
+            keep_recent_tokens,
+            instructions,
+            retry,
+            true,
+            Some(authority),
+        )
+    }
+
+    fn request_manual_compaction_impl(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+        retry: bool,
+        fenced: bool,
+        #[cfg(feature = "experimental-compaction-deferred")] authority: Option<
+            &DeferredCompactionAuthority,
+        >,
+        #[cfg(not(feature = "experimental-compaction-deferred"))] _authority: Option<()>,
+    ) -> Result<Option<Uuid>, Error> {
         let (mut c, version) = self.load(id)?;
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if let Some(authority) = authority
+            && (!self.owns_compaction_authority(authority)
+                || authority.conversation != id
+                || c.config.model != authority.model
+                || c.provider_adapter.as_deref() != Some(authority.adapter_id.as_str()))
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        #[cfg(not(feature = "experimental-compaction-deferred"))]
+        if fenced {
+            return Err(Error::Invalid("deferred compaction unavailable".into()));
+        }
         if !c.content_blocks.is_empty()
             && (!c.occurrence_epoch_proven
                 || c.transcript.is_none()
@@ -18289,11 +20609,24 @@ impl Harness {
         } else {
             preparation
         };
+        let preparation = if retry {
+            preparation.with_provider_retry()
+        } else {
+            preparation
+        };
         let generation = *c.context_generation.get_or_insert_with(Uuid::new_v4);
         let operation_id = Uuid::new_v4();
+        #[cfg(feature = "experimental-compaction-deferred")]
+        let status = if fenced {
+            ManualCompactionStatus::ForegroundDeferredV1(Box::new(ManualCompactionStatus::Running))
+        } else {
+            ManualCompactionStatus::Running
+        };
+        #[cfg(not(feature = "experimental-compaction-deferred"))]
+        let status = ManualCompactionStatus::Running;
         c.manual_compactions.push(ManualCompaction {
             id: operation_id,
-            status: ManualCompactionStatus::Running,
+            status,
         });
         c.active_manual_compaction = Some(operation_id);
         c.phase = Phase::CompactionHook {
@@ -18575,6 +20908,7 @@ impl Harness {
                 return Err(Error::Invalid("empty submission notification key".into()));
             }
             let busy = c.active.is_some()
+                || c.has_selective_run()
                 || pending_failure_continuation(&c)
                 || matches!(
                     c.phase,
@@ -18599,6 +20933,7 @@ impl Harness {
                         placed: false,
                     });
             let place_now = !hold_if_idle
+                && !c.has_selective_run()
                 && matches!(c.phase, Phase::Idle | Phase::FailedIdle)
                 && !c.abort_requested
                 && c.active.is_none()
@@ -18611,6 +20946,9 @@ impl Harness {
                 && !c.has_unheld_queued_input();
             if let Some(binding) = &mut entry_binding {
                 binding.placed = place_now;
+            }
+            if place_now {
+                c.release_selective_held_for_explicit_run();
             }
             c.submissions.push(Submission {
                 kind: SubmissionKind::Input,
@@ -18646,7 +20984,7 @@ impl Harness {
                         .insert(message_index, binding.message_id);
                 }
                 c.auto_compaction_attempted = false;
-                c.retry_state = RetryState::default();
+                c.retry_state = ConversationModelRetry::default();
                 c.overflow_compaction_attempted = false;
                 c.phase = Phase::ModelReady { turns: 0 };
                 if !c.held_inputs.is_empty() {
@@ -18769,6 +21107,7 @@ impl Harness {
                 return Err(Error::Invalid("empty submission notification key".into()));
             }
             if c.active.is_some()
+                || c.has_selective_run()
                 || c.abort_requested
                 || pending_failure_continuation(&c)
                 || c.pending_independent_summary.is_some()
@@ -18794,6 +21133,7 @@ impl Harness {
             for marker in std::mem::take(&mut c.pending_resets) {
                 place_reset(&mut c, marker);
             }
+            c.release_selective_held_for_explicit_run();
             place_queued(&mut c, true);
             let sid = Uuid::new_v4();
             c.submissions.push(Submission {
@@ -18814,7 +21154,7 @@ impl Harness {
             c.failure_continuation_inputs.clear();
             c.active = Some(sid);
             c.auto_compaction_attempted = false;
-            c.retry_state = RetryState::default();
+            c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
             c.phase = Phase::ModelReady { turns: 0 };
             let merge = self.merge_admissions;
@@ -19483,7 +21823,17 @@ impl Harness {
             }
             let mut withdrawn = Vec::new();
             for (state, _) in &mut states {
+                #[cfg(feature = "experimental-compaction-deferred")]
+                let mut protected = state.selective_protected_held.clone();
+                #[cfg(feature = "experimental-compaction-deferred")]
+                if state.selective_run.is_some() {
+                    protected.extend(state.held_inputs.iter().copied());
+                }
                 for submission in &mut state.submissions {
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    if protected.contains(&submission.id) {
+                        continue;
+                    }
                     if submission.status == Status::Queued && submission.on_abort != OnAbort::Keep {
                         withdrawn.push(WithdrawnInput {
                             conversation_id: state.id,
@@ -19517,7 +21867,7 @@ impl Harness {
                 })
                 .collect();
             let (summary_checks, summary_mutations) =
-                crate::summary_store::SummaryStore::new(store)
+                crate::summary_store::SummaryStore::with_cache(store, &self.summary_scan_cache)
                     .prepare_owned_abort(&conversations, &pending_writes)
                     .map_err(|error| {
                         if matches!(error, crate::summary_store::Error::Store(_)) {
@@ -19795,7 +22145,9 @@ impl Harness {
                     Phase::CompactionHook { preparation, .. }
                     | Phase::CompactionReady { preparation, .. }
                     | Phase::CompactionRunning { preparation, .. }
-                    | Phase::CompactionAbandoned { preparation, .. } => preparation.matches_blocks(
+                    | Phase::CompactionAbandoned { preparation, .. }
+                    | Phase::CompactionRetryAccounting { preparation, .. }
+                    | Phase::CompactionRetryWait { preparation, .. } => preparation.matches_blocks(
                         &c.messages,
                         &c.content_blocks,
                         c.context_generation,
@@ -19824,6 +22176,7 @@ impl Harness {
                             .iter()
                             .any(|entry| entry.request_id == request_id)
                     {
+                        c.record_partial_context(request_id, c.active, &partial.text);
                         c.aborted_generations.push(AbortedGeneration {
                             request_id,
                             text: partial.text.clone(),
@@ -19842,11 +22195,13 @@ impl Harness {
                     preparation,
                     request_id,
                     restarts,
+                    retry,
                 } => {
                     c.phase = Phase::CompactionAbandoned {
                         preparation,
                         request_id,
                         restarts: restarts.saturating_add(1),
+                        retry,
                     };
                 }
                 Phase::ToolRunning {
@@ -21058,9 +23413,12 @@ impl Harness {
             }
         }
         // Keep the conversation marked until all owned cleanup has finished.
-        let summaries = crate::summary_store::SummaryStore::new(self.owner.store())
-            .list()
-            .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
+        let summaries = crate::summary_store::SummaryStore::with_cache(
+            self.owner.store(),
+            &self.summary_scan_cache,
+        )
+        .list()
+        .map_err(|e| Error::Invalid(format!("summary abort lookup: {e}")))?;
         if let Some(summary) = summaries.into_iter().find(|s| {
             s.operation.session_id() == c.id
                 && s.operation.is_live_owned()
@@ -21126,7 +23484,8 @@ impl Harness {
                     Some((*request_id, UsageReport::Unconfirmed, None))
                 }
                 Phase::CompactionRunning { request_id, .. }
-                | Phase::CompactionAbandoned { request_id, .. } => {
+                | Phase::CompactionAbandoned { request_id, .. }
+                | Phase::CompactionRetryAccounting { request_id, .. } => {
                     Some((*request_id, UsageReport::Unconfirmed, None))
                 }
                 Phase::Accounting {
@@ -21162,16 +23521,18 @@ impl Harness {
                     .iter()
                     .any(|p| p.request_id == request_id)
             {
+                let submission = match c.phase {
+                    Phase::ModelRunning { .. }
+                    | Phase::AbandonedModel { .. }
+                    | Phase::FailedModel { .. }
+                    | Phase::Accounting { .. } => c.active,
+                    _ => None,
+                };
+                c.record_partial_context(request_id, submission, &partial.text);
                 c.aborted_generations.push(AbortedGeneration {
                     request_id,
                     text: partial.text.clone(),
-                    submission: match c.phase {
-                        Phase::ModelRunning { .. }
-                        | Phase::AbandonedModel { .. }
-                        | Phase::FailedModel { .. }
-                        | Phase::Accounting { .. } => c.active,
-                        _ => None,
-                    },
+                    submission,
                     terminal: true,
                 });
             }
@@ -21910,6 +24271,12 @@ impl Harness {
                 }
                 return Ok(());
             }
+            #[cfg(feature = "experimental-compaction-deferred")]
+            if c.selective_run.is_some() && !self.has_compaction_input_authority(&c)? {
+                return Err(Error::Invalid(
+                    "selective run requires a validated foreground route".into(),
+                ));
+            }
             // A completed run's final boundary follows its after-run hook.
             // A yield continuation still places pending writes before resuming.
             let finish_run_before_summary = match &c.phase {
@@ -22048,7 +24415,7 @@ impl Harness {
                         return Ok(());
                     }
                     c.auto_compaction_attempted = false;
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     c.phase = Phase::ModelReady { turns: 0 };
                     // This placement has no external work in flight. If a
@@ -22117,6 +24484,7 @@ impl Harness {
                             c.phase = Phase::CompactionReady {
                                 preparation,
                                 restarts: 0,
+                                retry: ConversationModelRetry::default(),
                             }
                         }
                         crate::extension::BeforeCompact::Decline => {
@@ -22146,21 +24514,24 @@ impl Harness {
                 Phase::CompactionReady {
                     preparation,
                     restarts,
+                    retry,
                 } => {
                     c.phase = Phase::CompactionRunning {
                         preparation,
                         request_id: Uuid::new_v4(),
                         restarts,
+                        retry,
                     };
                     self.save(&c, Expected::Version(version))?;
                 }
                 Phase::CompactionRunning {
                     preparation,
                     request_id,
-                    ..
+                    restarts,
+                    mut retry,
                 } => {
-                    let result = match fenced_poll(
-                        (*preparation).summarize(
+                    let generation = match fenced_poll(
+                        preparation.collect_summary(
                             self.options.model.as_ref(),
                             request_id,
                             id,
@@ -22173,6 +24544,39 @@ impl Harness {
                     .ok_or(Error::Interrupted)?
                     {
                         Ok(value) => value,
+                        Err(error) => {
+                            if !preparation.retries_provider_errors() {
+                                self.failed = true;
+                                return Err(error.into());
+                            }
+                            if cancel.is_cancelled()
+                                || matches!(error, pi_rs_core::Error::Cancelled)
+                            {
+                                self.failed = true;
+                                return Err(Error::Interrupted);
+                            }
+                            let decision = Failure::from_error(&error)
+                                .map_or(Decision::Stop, |failure| {
+                                    retry.failed(RetryPolicy::default(), failure, unix_ms())
+                                });
+                            if preparation.retries_provider_errors()
+                                && matches!(decision, Decision::WaitUntil(_))
+                            {
+                                c.phase = Phase::CompactionRetryAccounting {
+                                    preparation,
+                                    request_id,
+                                    restarts,
+                                    retry,
+                                };
+                                self.save(&c, Expected::Version(version))?;
+                                continue;
+                            }
+                            self.failed = true;
+                            return Err(error.into());
+                        }
+                    };
+                    let result = match preparation.finish(generation) {
+                        Ok(result) => result,
                         Err(error) => {
                             self.failed = true;
                             return Err(error.into());
@@ -22188,6 +24592,7 @@ impl Harness {
                     preparation,
                     request_id,
                     restarts,
+                    retry,
                 } => {
                     let settlement = self
                         .options
@@ -22210,7 +24615,61 @@ impl Harness {
                         c.phase = Phase::CompactionReady {
                             preparation,
                             restarts,
+                            retry,
                         };
+                    }
+                    self.save(&c, Expected::Version(version))?;
+                }
+                Phase::CompactionRetryAccounting {
+                    preparation,
+                    request_id,
+                    restarts,
+                    retry,
+                } => {
+                    let settlement = self
+                        .options
+                        .model
+                        .record_usage(request_id, &UsageReport::Unconfirmed);
+                    tokio::select! { biased;
+                        _ = cancel.cancelled() => { self.failed = true; return Err(Error::Interrupted); },
+                        result = tokio::time::timeout(Duration::from_secs(120), settlement) => match result {
+                            Ok(Ok(())) => (), Ok(Err(error)) => { self.failed = true; return Err(error.into()); },
+                            Err(_) => { self.failed = true; return Err(Error::Interrupted); }
+                        }
+                    }
+                    c.phase = Phase::CompactionRetryWait {
+                        preparation,
+                        restarts,
+                        retry,
+                    };
+                    self.save(&c, Expected::Version(version))?;
+                }
+                Phase::CompactionRetryWait {
+                    preparation,
+                    restarts,
+                    mut retry,
+                } => {
+                    match retry.poll(unix_ms()) {
+                        Decision::WaitUntil(deadline) => {
+                            if self.execution_gate.is_some() {
+                                return Ok(());
+                            }
+                            tokio::select! { biased;
+                                _ = cancel.cancelled() => { self.failed = true; return Err(Error::Interrupted); },
+                                _ = tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(unix_ms()))) => (),
+                            }
+                            continue;
+                        }
+                        Decision::Ready => {
+                            c.phase = Phase::CompactionReady {
+                                preparation,
+                                restarts,
+                                retry,
+                            }
+                        }
+                        _ => {
+                            return Err(Error::Invalid("compaction retry deadline missing".into()));
+                        }
                     }
                     self.save(&c, Expected::Version(version))?;
                 }
@@ -22282,6 +24741,8 @@ impl Harness {
                             place_reset(&mut c, reset);
                         }
                     }
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    let mut deferred_batch = None;
                     if c.active_manual_compaction.is_some() {
                         if let Some((messages, (system_end, first_kept))) =
                             self.apply_manual_compaction_target(&c, &result)?
@@ -22295,6 +24756,13 @@ impl Harness {
                             }
                             c.messages = messages;
                             c.context_generation = Some(Uuid::new_v4());
+                            #[cfg(feature = "experimental-compaction-deferred")]
+                            {
+                                let operation =
+                                    c.active_manual_compaction.expect("manual compaction");
+                                deferred_batch = self
+                                    .seal_deferred_compaction_batch(&mut c, operation, version)?;
+                            }
                             finish_manual_compaction(&mut c, ManualCompactionStatus::Applied)?;
                         } else {
                             finish_manual_compaction(&mut c, ManualCompactionStatus::Stale)?;
@@ -22330,6 +24798,16 @@ impl Harness {
                     // commits after this snapshot, never merged over it.
                     let merge = self.merge_admissions;
                     self.merge_admissions = false;
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    let saved = self.save_composed_locked(
+                        &c,
+                        Expected::Version(version),
+                        None,
+                        &[],
+                        &[],
+                        deferred_batch.as_ref(),
+                    );
+                    #[cfg(not(feature = "experimental-compaction-deferred"))]
                     let saved = self.save(&c, Expected::Version(version));
                     self.merge_admissions = merge;
                     match saved {
@@ -22637,7 +25115,7 @@ impl Harness {
                             session_id: id,
                             request_id,
                             turn: turns,
-                            retries: c.retry_state.retries_scheduled,
+                            retries: c.retry_state.state.retries_scheduled,
                             restarts,
                         };
                         let mut body = fenced_poll(
@@ -22790,6 +25268,7 @@ impl Harness {
                                     .iter()
                                     .any(|entry| entry.request_id == request_id)
                             {
+                                c.record_partial_context(request_id, c.active, &progress.text);
                                 c.aborted_generations.push(AbortedGeneration {
                                     request_id,
                                     text: progress.text.clone(),
@@ -23038,7 +25517,7 @@ impl Harness {
                         self.save(&c, Expected::Version(version))?;
                         continue;
                     }
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     if response.is_truncated() && !response.calls.is_empty() {
                         c.messages.push(response.assistant_message());
@@ -25958,6 +28437,12 @@ pub struct Scheduler {
     reporter: Option<tokio::task::JoinHandle<()>>,
     foreground_worker: Option<tokio::task::JoinHandle<()>>,
     progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    published_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    fork_snapshot_packing: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    transcript_packing: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    published_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_generation_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    inline_tool_progress_retention: Option<tokio::task::JoinHandle<Result<(), Error>>>,
     reporter_error: Arc<std::sync::Mutex<Option<String>>>,
     worker_errors: Arc<std::sync::Mutex<HashMap<Uuid, String>>>,
     summary_tasks: HashMap<Uuid, SummaryTask>,
@@ -26053,15 +28538,16 @@ impl Scheduler {
             let state = self.harness.conversation(conversation)?;
             let result = if let Some(item) = state.submissions.iter().find(|s| s.id == submission) {
                 match &item.status {
-                    Status::Done { answer } => Some(match item.kind {
-                        SubmissionKind::Input => SubmissionSettlement::Input {
+                    Status::Done { answer } => Some(if item.kind.is_input() {
+                        SubmissionSettlement::Input {
                             answer: answer.clone(),
                             answer_id: state.answer_id(submission),
-                        },
-                        SubmissionKind::Continue => SubmissionSettlement::Continue {
+                        }
+                    } else {
+                        SubmissionSettlement::Continue {
                             answer: answer.clone(),
                             answer_id: state.answer_id(submission),
-                        },
+                        }
                     }),
                     Status::Unanswered { reason } => Some(SubmissionSettlement::Unanswered {
                         kind: item.kind,
@@ -26185,196 +28671,224 @@ impl Scheduler {
             return Err(Error::Failed);
         }
         let store = owner.store();
-        let snapshot = store.list_prefixes(&[
-            crate::task_store::PREFIX,
-            crate::ownership_edge::PREFIX,
-            b"runtime/conversation/",
-            crate::summary_store::PREFIX,
-        ])?;
-        let mut records = Vec::new();
-        let mut edges = Vec::new();
-        let mut snapshots = HashMap::new();
-        let mut summaries = Vec::new();
-        for (key, entry) in snapshot {
-            if key.starts_with(crate::task_store::PREFIX) {
-                records.push(
-                    crate::task_store::decode(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("task list: {e}")))?,
-                );
-            } else if key.starts_with(crate::ownership_edge::PREFIX) {
-                edges.push(
-                    crate::ownership_edge::decode(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("ownership edges: {e}")))?,
-                );
-            } else if key.starts_with(crate::summary_store::PREFIX) {
-                summaries.push(
-                    crate::summary_store::decode_entry(&key, entry)
-                        .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?,
-                );
-            } else {
-                snapshots.insert(key, entry);
-            }
-        }
-        let by_id: HashMap<_, _> = records.iter().map(|r| (r.task.id(), r)).collect();
-        let all_roots = root.is_none();
-        let mut conversations = VecDeque::new();
-        if let Some(root) = root {
-            conversations.push_back(root);
-        } else {
-            let owned: HashSet<_> = edges.iter().map(|edge| edge.edge.child).collect();
-            for (key, entry) in &snapshots {
-                let conversation: Conversation = serde_json::from_slice(&entry.value)?;
-                if *key != Harness::key(conversation.id) {
-                    return Err(Error::Invalid("conversation identity mismatch".into()));
-                }
-                if !owned.contains(&conversation.id) {
-                    conversations.push_back(conversation.id);
-                }
-            }
-        }
-        let mut tasks = VecDeque::new();
-        let mut seen_conversations = HashSet::new();
-        let mut seen_tasks = HashSet::new();
-        let mut background_tasks = VecDeque::new();
-        let mut background_conversations = VecDeque::new();
-        let mut busy = false;
-        let mut tasks_pending = false;
-        while !conversations.is_empty() || !tasks.is_empty() {
-            while let Some(id) = conversations.pop_front() {
-                if !seen_conversations.insert(id) {
-                    continue;
-                }
-                let entry = snapshots.get(&Harness::key(id)).ok_or(Error::NotFound)?;
-                let conversation: Conversation = serde_json::from_slice(&entry.value)?;
-                busy |= conversation.is_idle_wait_busy() || conversation.abort_requested;
-                busy |= summaries.iter().any(|summary| {
-                    summary.operation.auto_place()
-                        && summary.operation.session_id() == id
-                        && (summary.operation.is_live_owned()
-                            || self
-                                .summary_tasks
-                                .get(&summary.operation.id())
-                                .is_some_and(|task| !task.join.is_finished()))
-                });
-                for record in &records {
-                    if record.task.owner() == &TaskOwner::Conversation(id) {
-                        if record.task.is_background() {
-                            background_tasks.push_back(record.task.id());
-                        } else {
-                            tasks.push_back(record.task.id());
-                        }
-                    }
-                }
-            }
-            while let Some(id) = tasks.pop_front() {
-                if !seen_tasks.insert(id) {
-                    continue;
-                }
-                let record = by_id.get(&id).ok_or(Error::NotFound)?;
-                tasks_pending |= !record.task.is_terminal();
-                for child in &records {
-                    if child.task.owner() == &TaskOwner::Task(id) {
-                        if child.task.is_background() {
-                            background_tasks.push_back(child.task.id());
-                        } else {
-                            tasks.push_back(child.task.id());
-                        }
-                    }
-                }
-                for edge in edges.iter().filter(|edge| edge.edge.task == id) {
-                    if edge.edge.task_owner != *record.task.owner() {
-                        return Err(Error::Invalid("ownership edge owner mismatch".into()));
-                    }
-                    if edge.edge.mode == Mode::Foreground {
-                        conversations.push_back(edge.edge.child);
-                    } else {
-                        background_conversations.push_back(edge.edge.child);
-                    }
-                }
-            }
-        }
-        if all_roots {
-            // Distinguish deliberately excluded background subtrees from broken
-            // ownership chains. An unresolved foreground chain must not make a
-            // harness-wide idle wait succeed.
-            for edge in &edges {
-                let record = by_id.get(&edge.edge.task).ok_or(Error::NotFound)?;
-                if edge.edge.task_owner != *record.task.owner()
-                    || !snapshots.contains_key(&Harness::key(edge.edge.child))
-                {
-                    return Err(Error::Invalid("invalid ownership edge".into()));
-                }
-            }
-            // An orphaned background task remains outside ordinary idle, but
-            // a cyclic ownership chain is not evidence of a valid boundary.
-            for record in records.iter().filter(|record| record.task.is_background()) {
-                let mut current = TaskOwner::Task(record.task.id());
-                let mut chain = Vec::new();
-                loop {
-                    if chain.contains(&current) {
-                        return Err(Error::Invalid("cyclic ownership graph".into()));
-                    }
-                    chain.push(current.clone());
-                    match current {
-                        TaskOwner::Task(id) => match by_id.get(&id) {
-                            Some(parent) => current = parent.task.owner().clone(),
-                            None => break,
+        crate::summary_store::SummaryStore::with_cache(store, &self.harness.summary_scan_cache)
+            .with_cached_read(
+                &self.harness.summary_scan_cache,
+                |error| Error::Invalid(format!("summary idle lookup: {error}")),
+                true,
+                |snapshot, mut summaries, _| -> Result<(bool, bool), Error> {
+                    let mut records = Vec::new();
+                    let mut edges = Vec::new();
+                    let mut snapshots = HashMap::new();
+                    let unlimited = i64::MAX as usize;
+                    snapshot.visit_prefixes_bounded(
+                        &[
+                            (crate::task_store::PREFIX, unlimited, unlimited),
+                            (crate::ownership_edge::PREFIX, unlimited, unlimited),
+                            (b"runtime/conversation/", unlimited, unlimited),
+                        ],
+                        |key, entry| -> Result<(), Error> {
+                            if key.starts_with(crate::task_store::PREFIX) {
+                                records.push(
+                                    crate::task_store::decode(&key, entry)
+                                        .map_err(|e| Error::Invalid(format!("task list: {e}")))?,
+                                );
+                            } else if key.starts_with(crate::ownership_edge::PREFIX) {
+                                edges.push(crate::ownership_edge::decode(&key, entry).map_err(
+                                    |e| Error::Invalid(format!("ownership edges: {e}")),
+                                )?);
+                            } else {
+                                snapshots.insert(key, entry);
+                            }
+                            Ok(())
                         },
-                        TaskOwner::Conversation(id) => {
-                            match edges.iter().find(|edge| edge.edge.child == id) {
-                                Some(edge) => current = TaskOwner::Task(edge.edge.task),
-                                None => break,
+                    )?;
+                    for (&id, task) in &self.summary_tasks {
+                        if task.join.is_finished()
+                            || summaries.iter().any(|s| s.operation.id() == id)
+                        {
+                            continue;
+                        }
+                        let key = crate::summary_store::SummaryStore::key(id);
+                        if let Some(entry) = snapshot
+                            .get_bounded(&key, crate::summary_store::MAX_DISCOVERY_RECORD_BYTES)?
+                        {
+                            let record = crate::summary_store::decode_entry(&key, entry)
+                                .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?;
+                            record
+                                .operation
+                                .is_terminal_for_scan()
+                                .map_err(|e| Error::Invalid(format!("summary idle lookup: {e}")))?;
+                            summaries.push(record);
+                        }
+                    }
+                    let by_id: HashMap<_, _> = records.iter().map(|r| (r.task.id(), r)).collect();
+                    let all_roots = root.is_none();
+                    let mut conversations = VecDeque::new();
+                    if let Some(root) = root {
+                        conversations.push_back(root);
+                    } else {
+                        let owned: HashSet<_> = edges.iter().map(|edge| edge.edge.child).collect();
+                        for (key, entry) in &snapshots {
+                            let conversation: Conversation = serde_json::from_slice(&entry.value)?;
+                            if *key != Harness::key(conversation.id) {
+                                return Err(Error::Invalid(
+                                    "conversation identity mismatch".into(),
+                                ));
+                            }
+                            if !owned.contains(&conversation.id) {
+                                conversations.push_back(conversation.id);
                             }
                         }
                     }
-                }
-                background_tasks.push_back(record.task.id());
-            }
-            let mut background_seen_tasks = HashSet::new();
-            let mut background_seen_conversations = HashSet::new();
-            while !background_tasks.is_empty() || !background_conversations.is_empty() {
-                while let Some(id) = background_tasks.pop_front() {
-                    if !background_seen_tasks.insert(id) {
-                        continue;
-                    }
-                    for child in &records {
-                        if child.task.owner() == &TaskOwner::Task(id) {
-                            background_tasks.push_back(child.task.id());
+                    let mut tasks = VecDeque::new();
+                    let mut seen_conversations = HashSet::new();
+                    let mut seen_tasks = HashSet::new();
+                    let mut background_tasks = VecDeque::new();
+                    let mut background_conversations = VecDeque::new();
+                    let mut busy = false;
+                    let mut tasks_pending = false;
+                    while !conversations.is_empty() || !tasks.is_empty() {
+                        while let Some(id) = conversations.pop_front() {
+                            if !seen_conversations.insert(id) {
+                                continue;
+                            }
+                            let entry = snapshots.get(&Harness::key(id)).ok_or(Error::NotFound)?;
+                            let conversation: Conversation = serde_json::from_slice(&entry.value)?;
+                            busy |=
+                                conversation.is_idle_wait_busy() || conversation.abort_requested;
+                            busy |= summaries.iter().any(|summary| {
+                                summary.operation.auto_place()
+                                    && summary.operation.session_id() == id
+                                    && (summary.operation.is_live_owned()
+                                        || self
+                                            .summary_tasks
+                                            .get(&summary.operation.id())
+                                            .is_some_and(|task| !task.join.is_finished()))
+                            });
+                            for record in &records {
+                                if record.task.owner() == &TaskOwner::Conversation(id) {
+                                    if record.task.is_background() {
+                                        background_tasks.push_back(record.task.id());
+                                    } else {
+                                        tasks.push_back(record.task.id());
+                                    }
+                                }
+                            }
+                        }
+                        while let Some(id) = tasks.pop_front() {
+                            if !seen_tasks.insert(id) {
+                                continue;
+                            }
+                            let record = by_id.get(&id).ok_or(Error::NotFound)?;
+                            tasks_pending |= !record.task.is_terminal();
+                            for child in &records {
+                                if child.task.owner() == &TaskOwner::Task(id) {
+                                    if child.task.is_background() {
+                                        background_tasks.push_back(child.task.id());
+                                    } else {
+                                        tasks.push_back(child.task.id());
+                                    }
+                                }
+                            }
+                            for edge in edges.iter().filter(|edge| edge.edge.task == id) {
+                                if edge.edge.task_owner != *record.task.owner() {
+                                    return Err(Error::Invalid(
+                                        "ownership edge owner mismatch".into(),
+                                    ));
+                                }
+                                if edge.edge.mode == Mode::Foreground {
+                                    conversations.push_back(edge.edge.child);
+                                } else {
+                                    background_conversations.push_back(edge.edge.child);
+                                }
+                            }
                         }
                     }
-                    for edge in edges.iter().filter(|edge| edge.edge.task == id) {
-                        background_conversations.push_back(edge.edge.child);
-                    }
-                }
-                while let Some(id) = background_conversations.pop_front() {
-                    if !background_seen_conversations.insert(id) {
-                        continue;
-                    }
-                    for record in &records {
-                        if record.task.owner() == &TaskOwner::Conversation(id) {
+                    if all_roots {
+                        // Distinguish deliberately excluded background subtrees from broken
+                        // ownership chains. An unresolved foreground chain must not make a
+                        // harness-wide idle wait succeed.
+                        for edge in &edges {
+                            let record = by_id.get(&edge.edge.task).ok_or(Error::NotFound)?;
+                            if edge.edge.task_owner != *record.task.owner()
+                                || !snapshots.contains_key(&Harness::key(edge.edge.child))
+                            {
+                                return Err(Error::Invalid("invalid ownership edge".into()));
+                            }
+                        }
+                        // An orphaned background task remains outside ordinary idle, but
+                        // a cyclic ownership chain is not evidence of a valid boundary.
+                        for record in records.iter().filter(|record| record.task.is_background()) {
+                            let mut current = TaskOwner::Task(record.task.id());
+                            let mut chain = Vec::new();
+                            loop {
+                                if chain.contains(&current) {
+                                    return Err(Error::Invalid("cyclic ownership graph".into()));
+                                }
+                                chain.push(current.clone());
+                                match current {
+                                    TaskOwner::Task(id) => match by_id.get(&id) {
+                                        Some(parent) => current = parent.task.owner().clone(),
+                                        None => break,
+                                    },
+                                    TaskOwner::Conversation(id) => {
+                                        match edges.iter().find(|edge| edge.edge.child == id) {
+                                            Some(edge) => current = TaskOwner::Task(edge.edge.task),
+                                            None => break,
+                                        }
+                                    }
+                                }
+                            }
                             background_tasks.push_back(record.task.id());
                         }
+                        let mut background_seen_tasks = HashSet::new();
+                        let mut background_seen_conversations = HashSet::new();
+                        while !background_tasks.is_empty() || !background_conversations.is_empty() {
+                            while let Some(id) = background_tasks.pop_front() {
+                                if !background_seen_tasks.insert(id) {
+                                    continue;
+                                }
+                                for child in &records {
+                                    if child.task.owner() == &TaskOwner::Task(id) {
+                                        background_tasks.push_back(child.task.id());
+                                    }
+                                }
+                                for edge in edges.iter().filter(|edge| edge.edge.task == id) {
+                                    background_conversations.push_back(edge.edge.child);
+                                }
+                            }
+                            while let Some(id) = background_conversations.pop_front() {
+                                if !background_seen_conversations.insert(id) {
+                                    continue;
+                                }
+                                for record in &records {
+                                    if record.task.owner() == &TaskOwner::Conversation(id) {
+                                        background_tasks.push_back(record.task.id());
+                                    }
+                                }
+                            }
+                        }
+                        if records.iter().any(|record| {
+                            !record.task.is_terminal()
+                                && !seen_tasks.contains(&record.task.id())
+                                && !background_seen_tasks.contains(&record.task.id())
+                        }) || snapshots.keys().any(|key| {
+                            serde_json::from_slice::<Conversation>(&snapshots[key].value)
+                                .map(|conversation| {
+                                    !seen_conversations.contains(&conversation.id)
+                                        && !background_seen_conversations.contains(&conversation.id)
+                                })
+                                .unwrap_or(true)
+                        }) {
+                            return Err(Error::Invalid(
+                                "unreachable foreground ownership graph".into(),
+                            ));
+                        }
                     }
-                }
-            }
-            if records.iter().any(|record| {
-                !record.task.is_terminal()
-                    && !seen_tasks.contains(&record.task.id())
-                    && !background_seen_tasks.contains(&record.task.id())
-            }) || snapshots.keys().any(|key| {
-                serde_json::from_slice::<Conversation>(&snapshots[key].value)
-                    .map(|conversation| {
-                        !seen_conversations.contains(&conversation.id)
-                            && !background_seen_conversations.contains(&conversation.id)
-                    })
-                    .unwrap_or(true)
-            }) {
-                return Err(Error::Invalid(
-                    "unreachable foreground ownership graph".into(),
-                ));
-            }
-        }
-        Ok((busy || tasks_pending, tasks_pending))
+                    Ok((busy || tasks_pending, tasks_pending))
+                },
+            )
     }
     /// Must be called inside a Tokio runtime. Recovers and schedules all
     /// persisted conversations, including work admitted by an earlier owner.
@@ -26395,6 +28909,128 @@ impl Scheduler {
         adapter: Arc<dyn crate::model::ProviderAdapter>,
     ) -> Result<Self, Error> {
         Self::open_paused_configured(path, options, Some(adapter))
+    }
+
+    /// Validate the selected saved conversation after acquiring ownership and
+    /// before recovering any conversations or scheduling work.
+    pub fn open_paused_validating_conversation(
+        path: impl AsRef<Path>,
+        options: Options,
+        adapter: Option<Arc<dyn crate::model::ProviderAdapter>>,
+        id: Uuid,
+        check: impl FnOnce(&Conversation) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Invalid("scheduler requires a Tokio runtime".into()))?;
+        let mut harness = Harness::open_paused_checked(path, options, |harness| {
+            check(&harness.conversation(id)?)
+        })?;
+        if let Some(adapter) = adapter {
+            harness.install_provider_adapter(adapter)?;
+        }
+        let mut scheduler = Self::with_harness(harness, None, Vec::new());
+        scheduler.start_reporter();
+        Ok(scheduler)
+    }
+
+    /// Bind a capability to this owner, the selected conversation and its exact
+    /// installed adapter. `validate_route` must check the saved route against
+    /// this foreground host's configuration; do not take it from RPC input.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_compaction_authority(
+        &self,
+        id: Uuid,
+        validate_route: impl FnOnce(&str) -> Result<(), Error>,
+    ) -> Result<DeferredCompactionAuthority, Error> {
+        self.harness
+            .deferred_compaction_authority(id, validate_route)
+    }
+
+    /// Allow this owner to run foreground inputs after matching manual
+    /// compaction. A reopened owner must validate its route and arm again
+    /// before it can drive an unfinished selective run.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn arm_foreground_compaction_inputs(
+        &self,
+        authority: DeferredCompactionAuthority,
+    ) -> Result<(), Error> {
+        self.harness.arm_foreground_compaction_inputs(authority)
+    }
+
+    /// Persist an input under the validated foreground route of an active
+    /// compaction. The caller supplies an idempotent submission ID to reconcile
+    /// a lost acknowledgement. This records an input without dispatching it.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn stage_foreground_compaction_input(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submission: Uuid,
+        content: String,
+        mode: InputMode,
+    ) -> Result<(), Error> {
+        let receipt = self
+            .harness
+            .foreground_compaction_receipt(authority, operation, submission, content, mode)?;
+        self.harness
+            .stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(receipt), true)
+    }
+
+    /// Read the handoff recorded for one operation under the same validated
+    /// foreground authority, including after the companion reconnects.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn foreground_compaction_batch_status(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+    ) -> Result<DeferredCompactionBatchStatus, Error> {
+        self.harness
+            .foreground_compaction_batch_status(authority, operation)
+    }
+
+    /// Read one original payload only when this foreground batch is detached.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn foreground_detached_compaction_payload(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submission: Uuid,
+    ) -> Result<Option<DetachedCompactionPayload>, Error> {
+        self.harness
+            .foreground_detached_payload(authority, operation, submission)
+    }
+
+    /// Page over detached operations using a conversation-version-bound cursor.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn foreground_detached_compaction_page(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        cursor: Option<&DetachedCompactionCursor>,
+        limit: usize,
+    ) -> Result<DetachedCompactionPage, Error> {
+        self.harness
+            .foreground_detached_page(authority, cursor, limit)
+    }
+
+    /// Fit the ordered input blocks against the trusted foreground model's
+    /// current image profile and attach them to the active compaction.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_fitted_foreground_compaction_input(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submission: Uuid,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        mode: InputMode,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        self.harness
+            .stage_fitted_foreground_compaction_input(
+                authority, operation, submission, blocks, admission, mode, cancel,
+            )
+            .await
     }
 
     fn open_paused_configured(
@@ -26696,46 +29332,28 @@ impl Scheduler {
             ))?;
         }
         let foreground_receiver = if let Some((parent, config, allowed_tools)) = foreground {
-            validate_allowed_tools(&allowed_tools)?;
-            harness.conversation(parent)?;
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut worker = harness.worker();
-            worker.extensions =
-                Arc::new(std::sync::RwLock::new(crate::extension::Registry::default()));
-            let (extension, handler) = crate::foreground_subagent::extension(
-                worker,
+            let tasks = tasks.as_mut().ok_or_else(|| {
+                Error::Invalid("foreground extension requires task driver".into())
+            })?;
+            Some(Self::configure_foreground(
+                &harness,
+                tasks,
                 parent,
                 config,
                 allowed_tools,
-                sender,
-            );
-            if !tasks
-                .as_mut()
-                .ok_or_else(|| Error::Invalid("foreground extension requires task driver".into()))?
-                .register_shared(crate::foreground_subagent::KIND, true, handler)
-            {
-                return Err(Error::Invalid(
-                    "foreground task kind already registered".into(),
-                ));
-            }
-            tasks.as_mut().expect("task registry checked").set_abort(
-                crate::foreground_subagent::KIND,
-                |_: &crate::task::Task| {
-                    Ok(crate::task_scheduler::Step::Succeed(
-                        serde_json::Value::Null,
-                    ))
-                },
-            );
-            harness.install_extension(extension)?;
-            Some(receiver)
+                false,
+            )?)
         } else {
             None
         };
         let ids = harness.conversations()?;
         let (summaries, summary_blocked) = if let Some(identity) = &summary_provider {
-            crate::summary_store::SummaryStore::new(harness.owner.store())
-                .discover(identity)
-                .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
+            crate::summary_store::SummaryStore::with_cache(
+                harness.owner.store(),
+                &harness.summary_scan_cache,
+            )
+            .discover(identity)
+            .map_err(|e| Error::Invalid(format!("summary discovery: {e}")))?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -26766,6 +29384,141 @@ impl Scheduler {
         scheduler.start_reporter();
         Ok((scheduler, driver))
     }
+    fn configure_foreground(
+        harness: &Harness,
+        tasks: &mut crate::task_scheduler::Registry,
+        parent: Uuid,
+        config: Config,
+        allowed_tools: Option<Vec<String>>,
+        paused: bool,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Uuid>, Error> {
+        use crate::foreground_subagent::{self, Binding, KIND};
+
+        validate_config(&config)?;
+        validate_allowed_tools(&allowed_tools)?;
+        harness.conversation(parent)?;
+        let mut bindings = HashMap::from([(
+            parent,
+            Binding {
+                parent,
+                config,
+                allowed_tools,
+            },
+        )]);
+        // The driver validates pending task bindings across the store. Recover
+        // each binding from its saved adapter identity, even when the paused
+        // host will only schedule the selected conversation.
+        for id in harness.conversations()? {
+            if id == parent {
+                continue;
+            }
+            let (conversation, _) = harness.load(id)?;
+            let Phase::TaskPending {
+                identity: Some(identity),
+                ..
+            } = conversation.phase
+            else {
+                continue;
+            };
+            if identity.kind != KIND
+                || !conversation
+                    .extensions
+                    .contains(&foreground_subagent::extension_name(id))
+            {
+                continue;
+            }
+            let binding: Binding = serde_json::from_value(
+                identity
+                    .direct_binding()
+                    .cloned()
+                    .ok_or_else(|| Error::Invalid("foreground task binding missing".into()))?,
+            )?;
+            if binding.parent != id {
+                return Err(Error::Invalid(
+                    "foreground task owner binding mismatch".into(),
+                ));
+            }
+            validate_config(&binding.config)?;
+            validate_allowed_tools(&binding.allowed_tools)?;
+            bindings.insert(id, binding);
+        }
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut worker = harness.worker();
+        worker.extensions = Arc::new(std::sync::RwLock::new(crate::extension::Registry::default()));
+        let handler = foreground_subagent::handler(
+            worker,
+            bindings.clone(),
+            paused.then_some(parent),
+            sender,
+        );
+        if !tasks.register_shared(KIND, true, handler.clone()) {
+            return Err(Error::Invalid(
+                "foreground task kind already registered".into(),
+            ));
+        }
+        tasks.set_abort(crate::foreground_subagent::KIND, |_: &crate::task::Task| {
+            Ok(crate::task_scheduler::Step::Succeed(
+                serde_json::Value::Null,
+            ))
+        });
+        for binding in bindings.values() {
+            harness.install_extension(foreground_subagent::extension(binding, handler.clone()))?;
+        }
+        Ok(receiver)
+    }
+
+    /// Install a parent-bound foreground extension on a paused scheduler
+    /// before submitting or resuming any conversation. The host selects the
+    /// extension on the parent and must keep the returned driver running.
+    pub fn start_foreground_subagent(
+        &mut self,
+        parent: Uuid,
+        config: Config,
+        allowed_tools: Option<Vec<String>>,
+    ) -> Result<crate::task_driver::Driver, Error> {
+        if self.foreground_worker.is_some()
+            || !self.tasks.is_empty()
+            || self
+                .harness
+                .task_driver
+                .lock()
+                .map_err(|_| Error::Failed)?
+                .as_ref()
+                .and_then(|driver| driver.upgrade())
+                .is_some()
+        {
+            return Err(Error::Invalid(
+                "foreground subagent setup requires a paused scheduler before task dispatch".into(),
+            ));
+        }
+        // A task already waiting for its child's receipt will not invoke its
+        // handler on startup, so it cannot enqueue the child on the new channel.
+        let state = self.harness.conversation(parent)?;
+        let child = match state.phase {
+            Phase::TaskPending { task, .. } if !state.abort_requested => {
+                crate::foreground_subagent::waiting_child(&self.harness, parent, task)?
+            }
+            _ => None,
+        };
+        let mut tasks = crate::task_scheduler::Registry::default();
+        let receiver = Self::configure_foreground(
+            &self.harness,
+            &mut tasks,
+            parent,
+            config,
+            allowed_tools,
+            true,
+        )?;
+        let driver = self
+            .harness
+            .start_tasks_with_foreground_parent(tasks, Some(parent))?;
+        self.start_foreground_worker(receiver);
+        if let Some(child) = child {
+            self.schedule(child);
+        }
+        Ok(driver)
+    }
+
     fn with_harness(
         harness: Harness,
         summary_provider: Option<SummaryProviderIdentity>,
@@ -26783,6 +29536,12 @@ impl Scheduler {
             reporter: None,
             foreground_worker: None,
             progress_retention: None,
+            published_progress_retention: None,
+            fork_snapshot_packing: None,
+            transcript_packing: None,
+            published_generation_retention: None,
+            inline_generation_retention: None,
+            inline_tool_progress_retention: None,
             reporter_error: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -26939,6 +29698,17 @@ impl Scheduler {
         self.harness.active_branch_summaries(state)
     }
 
+    /// The history tree and statuses for its uniquely matched tool results.
+    #[doc(hidden)]
+    pub fn session_tree_with_tool_errors(
+        &self,
+        capture: &SessionEntryCursor,
+    ) -> Result<(SessionTree, HashMap<Uuid, bool>), Error> {
+        let tree = self.harness.session_tree(capture)?;
+        let errors = self.harness.session_tree_tool_errors(&tree)?;
+        Ok((tree, errors))
+    }
+
     pub fn session_entries(
         &self,
         cursor: &SessionEntryCursor,
@@ -26997,6 +29767,50 @@ impl Scheduler {
     pub fn view_status(&self, id: Uuid) -> Result<ConversationStatusView, Error> {
         self.harness.view_status(id)
     }
+    /// Stable identities aligned with this exact conversation snapshot.
+    pub fn message_render_ids(&self, state: &Conversation) -> Result<Vec<Option<Uuid>>, Error> {
+        self.harness.message_render_ids(state)
+    }
+
+    /// Resolve identities at the authenticated observation boundary, not the
+    /// latest conversation boundary, which may already have been compacted.
+    pub fn committed_message_render_ids(
+        &self,
+        frame: &CommittedViewFrame,
+    ) -> Result<Vec<Option<Uuid>>, Error> {
+        let verified = self
+            .harness
+            .committed_view_frame(frame.cursor.conversation, frame.cursor.position)?;
+        if verified.value != frame.value {
+            return Err(Error::Invalid(
+                "committed observation does not match its cursor".into(),
+            ));
+        }
+        let mut key = b"durable/observer/".to_vec();
+        key.extend_from_slice(frame.cursor.conversation.as_bytes());
+        key.extend_from_slice(b"/r");
+        key.extend_from_slice(&frame.cursor.position.to_be_bytes());
+        let entry = self
+            .harness
+            .owner
+            .store()
+            .get(&key)?
+            .ok_or(Error::NotFound)?;
+        let value: serde_json::Value = serde_json::from_slice(&entry.value)?;
+        let cursor = serde_json::from_value(value["_transcript"].clone())?;
+        let (occurrences, _, ids) = self.harness.read_transcript_blocks_and_render_ids(
+            frame.cursor.conversation,
+            cursor,
+            true,
+        )?;
+        let messages: Vec<Message> = serde_json::from_value(frame.value["messages"].clone())?;
+        if occurrences != messages {
+            return Err(Error::Invalid(
+                "observation transcript does not match snapshot".into(),
+            ));
+        }
+        Ok(ids)
+    }
     pub fn tool_progress_events(
         &self,
         attempt_id: Uuid,
@@ -27029,6 +29843,25 @@ impl Scheduler {
             conversation: id,
             position: head.0,
         })
+    }
+    /// Read authenticated submission statuses without expanding the transcript.
+    pub fn committed_view_submissions(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<Vec<Submission>, Error> {
+        let value = self
+            .harness
+            .committed_view_record(cursor.conversation, cursor.position)?;
+        Ok(serde_json::from_value(value["submissions"].clone())?)
+    }
+
+    /// Read one authenticated committed observation by its exact position.
+    pub fn committed_view_at(
+        &self,
+        cursor: &CommittedViewCursor,
+    ) -> Result<CommittedViewFrame, Error> {
+        self.harness
+            .committed_view_frame(cursor.conversation, cursor.position)
     }
     /// Read the next committed view without waiting for a future observation.
     pub fn next_committed_view(
@@ -27216,6 +30049,33 @@ impl Scheduler {
         self.harness
             .prune_finished_checkpointable_progress(task, limit)
     }
+    pub fn transcript_packing_start(&self) -> Result<TranscriptPackingCursor, Error> {
+        self.harness.transcript_packing_start()
+    }
+
+    pub fn pack_transcript_history(
+        &self,
+        cursor: &TranscriptPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<TranscriptPackingPage, Error> {
+        self.harness.pack_transcript_history(cursor, limit)
+    }
+
+    pub fn fork_snapshot_packing_due(
+        &self,
+        retain_for: Duration,
+    ) -> Result<Option<ForkSnapshotPackingCursor>, Error> {
+        self.harness.fork_snapshot_packing_due(retain_for)
+    }
+
+    pub fn pack_fork_snapshot_history(
+        &self,
+        cursor: &ForkSnapshotPackingCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ForkSnapshotPackingPage, Error> {
+        self.harness.pack_fork_snapshot_history(cursor, limit)
+    }
+
     pub fn progress_history_from_now(
         &self,
         conversation: Uuid,
@@ -27359,6 +30219,119 @@ impl Scheduler {
                 .request_manual_compaction(id, keep_recent_tokens, instructions)?;
         if operation.is_some() {
             self.schedule(id);
+        }
+        Ok(operation)
+    }
+
+    /// Admit and schedule a manual compaction with persisted provider retry opt-in.
+    /// Before opening the store with a version without this policy, settle the
+    /// operation or restore a backup from before admission.
+    pub fn request_manual_compaction_with_provider_retry(
+        &mut self,
+        id: Uuid,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+    ) -> Result<Option<Uuid>, Error> {
+        let operation = self.harness.request_manual_compaction_with_provider_retry(
+            id,
+            keep_recent_tokens,
+            instructions,
+        )?;
+        if operation.is_some() {
+            self.schedule(id);
+        }
+        Ok(operation)
+    }
+
+    /// Cancel only a retry-enabled standalone manual compaction at its durable
+    /// retry wait. At this boundary no provider future remains live and the
+    /// failed request's usage has already been settled. An operation that has
+    /// progressed beyond the wait is never cancelled by an old request.
+    pub async fn cancel_waiting_manual_compaction(
+        &mut self,
+        id: Uuid,
+        operation: Uuid,
+    ) -> Result<bool, Error> {
+        let snapshot = self.harness.conversation(id)?;
+        if snapshot.active_manual_compaction != Some(operation) {
+            return Ok(false);
+        }
+        if !matches!(snapshot.phase, Phase::CompactionRetryWait { .. }) {
+            return Err(Error::Invalid(
+                "compaction can only be cancelled while waiting to retry".into(),
+            ));
+        }
+        let control = self.harness.owner.conversation_controls().get(id);
+        let _worker = tokio::time::timeout(Duration::from_millis(250), control.worker.lock())
+            .await
+            .map_err(|_| Error::Invalid("compaction is advancing; try cancelling again".into()))?;
+        for _ in 0..8 {
+            let (mut state, version) = self.harness.load(id)?;
+            if state.active_manual_compaction != Some(operation) {
+                return Ok(false);
+            }
+            if state.active.is_some()
+                || state.compaction_return_turns.is_some()
+                || state.abort_requested
+            {
+                return Err(Error::Invalid(
+                    "standalone compaction is not cancellable at this boundary".into(),
+                ));
+            }
+            match &state.phase {
+                Phase::CompactionRetryWait {
+                    preparation, retry, ..
+                } if preparation.retries_provider_errors() && retry.state.deadline_ms.is_some() => {
+                }
+                _ => {
+                    return Err(Error::Invalid(
+                        "compaction can only be cancelled while waiting to retry".into(),
+                    ));
+                }
+            }
+            finish_manual_compaction(&mut state, ManualCompactionStatus::Aborted)?;
+            state.phase = Phase::Idle;
+            let merge = self.harness.merge_admissions;
+            self.harness.merge_admissions = false;
+            let saved = self.harness.save(&state, Expected::Version(version));
+            self.harness.merge_admissions = merge;
+            match saved {
+                Ok(()) => {
+                    // Each parked driver registers its waiter while holding
+                    // this same worker lock, so no notification can be lost.
+                    self.harness
+                        .owner
+                        .conversation_controls()
+                        .retry_wait_wake(id)
+                        .notify_waiters();
+                    return Ok(true);
+                }
+                Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Invalid(
+            "compaction cancellation conflicted repeatedly".into(),
+        ))
+    }
+
+    /// Admit a foreground compaction whose detached inputs are fenced from older readers.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn request_foreground_manual_compaction(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        keep_recent_tokens: usize,
+        instructions: Option<&str>,
+        retry: bool,
+    ) -> Result<Option<Uuid>, Error> {
+        let operation = self.harness.request_foreground_manual_compaction(
+            authority,
+            keep_recent_tokens,
+            instructions,
+            retry,
+        )?;
+        if operation.is_some() {
+            self.schedule(authority.conversation);
         }
         Ok(operation)
     }
@@ -28359,9 +31332,12 @@ impl Scheduler {
             .clone()
             .ok_or_else(|| Error::Invalid("summary provider identity is not configured".into()))?;
         if auto_place {
-            crate::summary_store::SummaryStore::new(self.harness.owner.store())
-                .ensure_creation_capacity()
-                .map_err(|e| self.summary_store_error(e))?;
+            crate::summary_store::SummaryStore::with_cache(
+                self.harness.owner.store(),
+                &self.harness.summary_scan_cache,
+            )
+            .ensure_creation_capacity()
+            .map_err(|e| self.summary_store_error(e))?;
         }
         let (state, version) = self.harness.load_for_summary_placement(conversation)?;
         let busy_ok = allow_busy
@@ -28693,6 +31669,7 @@ impl Scheduler {
         let cancel = self.reporter_cancel.clone();
         self.progress_retention = Some(tokio::spawn(async move {
             let mut after = Vec::new();
+            let mut after_orphans = Vec::new();
             while !cancel.is_cancelled() {
                 crate::progress_retention::sweep(
                     reader.owner.store(),
@@ -28700,6 +31677,245 @@ impl Scheduler {
                     unix_ms(),
                     retain_ms,
                 )?;
+                crate::progress_retention::sweep_orphaned_observations(
+                    reader.owner.store(),
+                    &mut after_orphans,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Opt into expiry of new published checkpointable progress payloads.
+    ///
+    /// The format opt-in is persisted so every writer uses the same storage,
+    /// including after reopen. Reattach the worker after reopening to continue
+    /// collection. Legacy inline frames, tool outcomes and fork data stay readable.
+    pub fn start_published_checkpointable_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid published progress retention".into()))?;
+        if interval.is_zero() || self.published_progress_retention.is_some() {
+            return Err(Error::Invalid(
+                "published progress retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        crate::published_progress_retention::enable(reader.owner.store())?;
+        let cancel = self.reporter_cancel.clone();
+        self.published_progress_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                crate::published_progress_retention::sweep(
+                    reader.owner.store(),
+                    &mut after,
+                    unix_ms(),
+                    retain_ms,
+                )?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Losslessly pack aged fork evidence in bounded background passes.
+    /// Reattach after reopening to resume from the last completed page.
+    pub fn start_fork_snapshot_packing(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid fork snapshot retention".into()))?;
+        if interval.is_zero() || self.fork_snapshot_packing.is_some() {
+            return Err(Error::Invalid(
+                "fork snapshot packing needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let owner = self.harness.owner.clone();
+        let cancel = self.reporter_cancel.clone();
+        self.fork_snapshot_packing = Some(tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    owner
+                        .store()
+                        .sweep_fork_snapshot_history(unix_ms(), retain_ms, 4)
+                })
+                .await
+                .map_err(|error| {
+                    Error::Invalid(format!("fork snapshot packing worker: {error}"))
+                })??;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Losslessly pack transcript entries after the observed retention period.
+    /// Reattach after reopening to resume the persisted sweep.
+    pub fn start_transcript_packing(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid transcript retention".into()))?;
+        if interval.is_zero() || self.transcript_packing.is_some() {
+            return Err(Error::Invalid(
+                "transcript packing needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let owner = self.harness.owner.clone();
+        let cancel = self.reporter_cancel.clone();
+        self.transcript_packing = Some(tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                let owner = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    owner
+                        .store()
+                        .sweep_transcript_history(unix_ms(), retain_ms, 4)
+                })
+                .await
+                .map_err(|error| Error::Invalid(format!("transcript packing worker: {error}")))??;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Opt into expiry of newly published running model partials after the
+    /// generation's completion or abort is observed. Reattach after reopening.
+    /// Terminal checkpoints and legacy inline frames keep their original data.
+    pub fn start_published_generation_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        use crate::published_progress_retention::generation as retention;
+
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid generation progress retention".into()))?;
+        if interval.is_zero() || self.published_generation_retention.is_some() {
+            return Err(Error::Invalid(
+                "generation progress retention needs a nonzero interval and one worker".into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        retention::enable(reader.owner.store())?;
+        let cancel = self.reporter_cancel.clone();
+        self.published_generation_retention = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            while !cancel.is_cancelled() {
+                retention::sweep(reader.owner.store(), &mut after, unix_ms(), retain_ms)?;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => (),
+                }
+            }
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    /// Retire old inline model partials after observing their terminal state.
+    /// The worker is opt-in and the age observations survive reopen. After
+    /// retirement, history readers must support the inline expiration record.
+    pub fn start_inline_generation_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Generation,
+            retain_for,
+            interval,
+        )
+    }
+
+    /// Retire inline ordinary and checkpointable tool reports after observing
+    /// their terminal evidence. The collector preserves the terminal records
+    /// and leaves each original progress cursor at the same commit.
+    pub fn start_inline_tool_progress_retention(
+        &mut self,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.start_inline_progress_retention(
+            crate::published_progress_retention::inline::Scope::Tools,
+            retain_for,
+            interval,
+        )
+    }
+
+    fn start_inline_progress_retention(
+        &mut self,
+        scope: crate::published_progress_retention::inline::Scope,
+        retain_for: Duration,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        use crate::published_progress_retention::inline::{self, Scope};
+
+        let retain_ms = u64::try_from(retain_for.as_millis())
+            .ok()
+            .filter(|time| *time > 0)
+            .ok_or_else(|| Error::Invalid("invalid inline progress retention".into()))?;
+        let worker = match scope {
+            Scope::Generation => &mut self.inline_generation_retention,
+            Scope::Tools => &mut self.inline_tool_progress_retention,
+        };
+        if interval.is_zero() || worker.is_some() {
+            return Err(Error::Invalid(
+                "inline progress retention needs a nonzero interval and one worker per scope"
+                    .into(),
+            ));
+        }
+        let reader = self.harness.worker();
+        let cancel = self.reporter_cancel.clone();
+        *worker = Some(tokio::spawn(async move {
+            let mut after = Vec::new();
+            let mut after_attempts = Vec::new();
+            while !cancel.is_cancelled() {
+                let now = unix_ms();
+                inline::sweep(reader.owner.store(), &mut after, scope, now, retain_ms)?;
+                if matches!(scope, Scope::Tools) {
+                    inline::sweep_tool_attempts(
+                        reader.owner.store(),
+                        &mut after_attempts,
+                        now,
+                        retain_ms,
+                    )?;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(interval) => (),
@@ -28996,7 +32212,18 @@ impl Scheduler {
         {
             error.get_or_insert(Error::Invalid(format!("foreground scheduler task: {e}")));
         }
-        if let Some(worker) = self.progress_retention.take() {
+        for worker in [
+            self.progress_retention.take(),
+            self.published_progress_retention.take(),
+            self.fork_snapshot_packing.take(),
+            self.transcript_packing.take(),
+            self.published_generation_retention.take(),
+            self.inline_generation_retention.take(),
+            self.inline_tool_progress_retention.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             match worker.await {
                 Ok(Ok(())) => (),
                 Ok(Err(e)) => {
@@ -29506,7 +32733,8 @@ pub(crate) async fn drive_scheduled<'a>(
     activity: crate::worker_activity::Guard,
 ) -> Result<(), Error> {
     activity.set(crate::worker_activity::WorkerPhase::Running);
-    let next_poll = worker.owner.conversation_controls().get(id).next_poll;
+    let owner = worker.owner.clone();
+    let next_poll = owner.conversation_controls().get(id).next_poll;
     if cancel.is_cancelled() {
         return Ok(());
     }
@@ -29646,6 +32874,7 @@ pub(crate) async fn drive_scheduled<'a>(
                     .unwrap_or(false),
                 Phase::TaskPending { .. }
                 | Phase::RetryWait { .. }
+                | Phase::CompactionRetryWait { .. }
                 | Phase::ToolGateSleeping { .. }
                 | Phase::HookTasksWaiting { .. }
                 | Phase::YieldTasksWaiting { .. }
@@ -29667,12 +32896,29 @@ pub(crate) async fn drive_scheduled<'a>(
             Phase::RetryWait { .. } => Duration::from_millis(
                 state
                     .retry_state
+                    .state
                     .deadline_ms
                     .ok_or_else(|| Error::Invalid("retry deadline missing".into()))?
                     .saturating_sub(unix_ms()),
             ),
+            Phase::CompactionRetryWait { ref retry, .. } => Duration::from_millis(
+                retry
+                    .state
+                    .deadline_ms
+                    .ok_or_else(|| Error::Invalid("compaction retry deadline missing".into()))?
+                    .saturating_sub(unix_ms()),
+            ),
             _ => Duration::from_secs(1),
         };
+        // A driver parked for a manual retry belongs to that operation only.
+        // Once it is settled or replaced, the old deadline must not drive
+        // unrelated later work when it wakes.
+        let parked_manual_compaction = match state.phase {
+            Phase::CompactionRetryWait { .. } => state.active_manual_compaction,
+            _ => None,
+        };
+        let retry_wait_wake =
+            parked_manual_compaction.map(|_| owner.conversation_controls().retry_wait_wake(id));
         let deadline = now
             .checked_add(interval)
             .unwrap_or_else(|| now + Duration::from_secs(1));
@@ -29682,11 +32928,24 @@ pub(crate) async fn drive_scheduled<'a>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .expect("deadline set while holding worker lock");
+            // Register before releasing the worker lock, which the scoped
+            // canceller also holds while committing and notifying.
+            let wake = retry_wait_wake.as_ref().map(|wake| wake.notified());
+            tokio::pin!(wake);
+            if let Some(waiter) = wake.as_mut().as_pin_mut() {
+                waiter.enable();
+            }
             // No dispatch future remains live at this persisted wait boundary.
             drop(guard.take());
             activity.set(crate::worker_activity::WorkerPhase::Waiting);
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
+                _ = async {
+                    match wake.as_mut().as_pin_mut() {
+                        Some(waiter) => waiter.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => (),
                 _ = tokio::time::sleep_until(deadline) => (),
             }
             *guard = Some(tokio::select! {
@@ -29696,6 +32955,11 @@ pub(crate) async fn drive_scheduled<'a>(
             });
             activity.set(crate::worker_activity::WorkerPhase::Running);
             if cancel.is_cancelled() {
+                return Ok(());
+            }
+            if let Some(operation) = parked_manual_compaction
+                && worker.conversation(id)?.active_manual_compaction != Some(operation)
+            {
                 return Ok(());
             }
             let deadline = next_poll
@@ -30764,8 +34028,13 @@ fn finish_manual_compaction(
             .iter_mut()
             .find(|operation| operation.id == id)
             .ok_or_else(|| Error::Invalid("missing active manual compaction".into()))?;
-        if operation.status != ManualCompactionStatus::Running {
+        if *operation.status.outcome() != ManualCompactionStatus::Running {
             return Err(Error::Invalid("manual compaction already settled".into()));
+        }
+        #[cfg(feature = "experimental-compaction-deferred")]
+        if operation.status.has_deferred_fence() {
+            operation.status = ManualCompactionStatus::ForegroundDeferredV1(Box::new(status));
+            return Ok(());
         }
         operation.status = status;
     }
@@ -30802,6 +34071,8 @@ fn pending_failure_continuation(c: &Conversation) -> bool {
 // Final boundaries select each mode independently; post-tool boundaries select only steers.
 fn place_queued(c: &mut Conversation, final_boundary: bool) -> bool {
     let starting_run = c.active.is_none();
+    #[cfg(feature = "experimental-compaction-deferred")]
+    let selected = c.selective_run.as_ref().map(|scope| scope.ids.clone());
     let mut steer = false;
     let mut follow = false;
     let mut placed = false;
@@ -30818,6 +34089,17 @@ fn place_queued(c: &mut Conversation, final_boundary: bool) -> bool {
             break;
         }
         for submission in &mut c.submissions {
+            #[cfg(feature = "experimental-compaction-deferred")]
+            if c.selective_protected_held.contains(&submission.id) {
+                continue;
+            }
+            #[cfg(feature = "experimental-compaction-deferred")]
+            if selected.as_ref().map_or_else(
+                || submission.kind.is_deferred_compaction_input(),
+                |ids| !ids.contains(&submission.id),
+            ) {
+                continue;
+            }
             if submission.status != Status::Queued
                 || (starting_run && c.held_inputs.contains(&submission.id) != held_steering)
             {
@@ -30874,7 +34156,18 @@ fn place_queued(c: &mut Conversation, final_boundary: bool) -> bool {
 }
 
 fn finish_answer(c: &mut Conversation, answer: String) {
-    c.held_inputs.clear();
+    #[cfg(feature = "experimental-compaction-deferred")]
+    let selective = c.selective_run.is_some();
+    #[cfg(not(feature = "experimental-compaction-deferred"))]
+    let selective = false;
+    #[cfg(feature = "experimental-compaction-deferred")]
+    if selective {
+        c.selective_protected_held
+            .extend(c.held_inputs.iter().copied());
+    }
+    if !selective {
+        clear_ordinary_held_inputs(c);
+    }
     let answer_id = Uuid::new_v4();
     c.active = None;
     for s in &mut c.submissions {
@@ -30886,10 +34179,33 @@ fn finish_answer(c: &mut Conversation, answer: String) {
         }
     }
     c.phase = Phase::Idle;
+    #[cfg(feature = "experimental-compaction-deferred")]
+    if c.selective_run.as_ref().is_some_and(|scope| {
+        !c.submissions
+            .iter()
+            .any(|s| s.status == Status::Queued && scope.ids.contains(&s.id))
+    }) {
+        c.selective_run = None;
+    }
 }
+fn clear_ordinary_held_inputs(c: &mut Conversation) {
+    #[cfg(feature = "experimental-compaction-deferred")]
+    c.held_inputs.retain(|id| {
+        c.selective_protected_held.contains(id)
+            || c.submissions
+                .iter()
+                .any(|s| s.id == *id && s.kind.is_deferred_compaction_input())
+    });
+    #[cfg(not(feature = "experimental-compaction-deferred"))]
+    c.held_inputs.clear();
+}
+
 fn apply_failed_run_policy(c: &mut Conversation) {
     match c.after_failed_run {
-        AfterFailedRun::Keep => {}
+        AfterFailedRun::Keep => {
+            #[cfg(feature = "experimental-compaction-deferred")]
+            park_selective_run(c);
+        }
         AfterFailedRun::Continue => {
             // Ordered resets, summaries and writes need their existing boundary
             // processing before inputs can be placed in the transcript.
@@ -30904,26 +34220,61 @@ fn apply_failed_run_policy(c: &mut Conversation) {
                 if place_queued(c, true) {
                     c.run_failure = failure;
                     c.auto_compaction_attempted = false;
-                    c.retry_state = RetryState::default();
+                    c.retry_state = ConversationModelRetry::default();
                     c.overflow_compaction_attempted = false;
                     c.phase = Phase::ModelReady { turns: 0 };
                 } else {
                     c.phase = Phase::Idle;
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    park_selective_run(c);
                 }
                 return;
             }
+            #[cfg(feature = "experimental-compaction-deferred")]
+            let selected = c.selective_run.as_ref().map(|scope| scope.ids.clone());
             c.failure_continuation_inputs = c
                 .submissions
                 .iter()
                 .filter(|s| s.status == Status::Queued && !c.held_inputs.contains(&s.id))
+                .filter(|_submission| {
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    if selected
+                        .as_ref()
+                        .is_some_and(|ids| !ids.contains(&_submission.id))
+                    {
+                        return false;
+                    }
+                    true
+                })
                 .map(|s| s.id)
                 .collect();
             c.phase = Phase::Idle;
         }
         AfterFailedRun::Withdraw => {
-            c.held_inputs.clear();
+            #[cfg(feature = "experimental-compaction-deferred")]
+            if c.selective_run.is_some() {
+                c.selective_protected_held
+                    .extend(c.held_inputs.iter().copied());
+            }
+            #[cfg(feature = "experimental-compaction-deferred")]
+            let selected = c.selective_run.take().map(|scope| scope.ids);
+            #[cfg(not(feature = "experimental-compaction-deferred"))]
+            let selected: Option<Vec<Uuid>> = None;
+            if selected.is_none() {
+                clear_ordinary_held_inputs(c);
+            }
             for s in &mut c.submissions {
-                if s.status == Status::Queued {
+                #[cfg(feature = "experimental-compaction-deferred")]
+                if c.selective_protected_held.contains(&s.id) {
+                    continue;
+                }
+                if s.status == Status::Queued
+                    && selected.as_ref().map_or_else(
+                        || !s.kind.is_deferred_compaction_input(),
+                        |ids| ids.contains(&s.id),
+                    )
+                {
+                    c.held_inputs.remove(&s.id);
                     s.status = Status::Unanswered {
                         reason: "run_failed".into(),
                     };
@@ -30932,6 +34283,19 @@ fn apply_failed_run_policy(c: &mut Conversation) {
         }
     }
 }
+#[cfg(feature = "experimental-compaction-deferred")]
+fn park_selective_run(c: &mut Conversation) {
+    if let Some(scope) = c.selective_run.take() {
+        c.selective_protected_held
+            .extend(c.held_inputs.iter().copied());
+        for s in &c.submissions {
+            if s.status == Status::Queued && scope.ids.contains(&s.id) {
+                c.held_inputs.insert(s.id);
+            }
+        }
+    }
+}
+
 fn has_post_abort_input(c: &Conversation, retained: &[Uuid]) -> bool {
     c.submissions.iter().any(|submission| {
         submission.status == Status::Queued
@@ -30946,6 +34310,8 @@ fn finish_abort(c: &mut Conversation) {
     let has_later_input = has_post_abort_input(c, &c.abort_retained_inputs);
     c.abort_retained_inputs.clear();
     finish_failure(c, "aborted".into(), FailureCause::Aborted);
+    #[cfg(feature = "experimental-compaction-deferred")]
+    park_selective_run(c);
     if has_later_input
         || c.application_writes
             .iter()
@@ -31142,6 +34508,530 @@ mod scheduler_tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Semaphore;
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn selective_fixture() -> (Conversation, Uuid, Uuid, Uuid) {
+        let mut c = Harness::empty_conversation(Uuid::new_v4(), config());
+        let held_steer = Uuid::new_v4();
+        let held_follow = Uuid::new_v4();
+        let selected = Uuid::new_v4();
+        let run = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        for (id, content, mode, held) in [
+            (held_steer, "old steer", InputMode::Steer, true),
+            (held_follow, "old follow", InputMode::FollowUp, true),
+            (selected, "selected", InputMode::FollowUp, false),
+        ] {
+            c.submissions.push(Submission {
+                kind: if id == selected {
+                    SubmissionKind::DeferredCompactionInputV1 { run, operation }
+                } else {
+                    SubmissionKind::Input
+                },
+                id,
+                request_id: None,
+                content: content.into(),
+                image_notes: vec![],
+                input_blocks: None,
+                on_abort: OnAbort::Withdraw,
+                status: Status::Queued,
+            });
+            c.input_modes.insert(id, mode);
+            if held {
+                c.held_inputs.insert(id);
+            }
+        }
+        c.selective_run = Some(SelectiveRunScope {
+            run,
+            operation,
+            ids: vec![selected],
+        });
+        (c, held_steer, held_follow, selected)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn fork_drops_unplaced_selective_work_and_keeps_committed_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut harness = Harness::open_paused(&db, options(placement_model())).unwrap();
+        let parent = harness.create_conversation(config()).unwrap();
+        let (_, version) = harness.load(parent).unwrap();
+        let (mut state, held, _, selected) = selective_fixture();
+        state.id = parent;
+        state.messages.push(Message::User {
+            content: "committed parent text".into(),
+        });
+        state.manual_compactions.push(ManualCompaction {
+            id: state.selective_run.as_ref().unwrap().operation,
+            status: ManualCompactionStatus::ForegroundDeferredV1(Box::new(
+                ManualCompactionStatus::Applied,
+            )),
+        });
+        state.selective_protected_held.insert(held);
+        harness.save(&state, Expected::Version(version)).unwrap();
+
+        let child = harness.fork(parent).unwrap();
+        drop(harness);
+        let harness = Harness::open_paused(&db, options(placement_model())).unwrap();
+        let fork = harness
+            .conversation(child)
+            .expect("fork must reopen without the parent's pending scope");
+        assert_eq!(fork.messages, state.messages);
+        assert!(fork.submissions.is_empty());
+        assert!(fork.manual_compactions.is_empty());
+        assert!(fork.selective_run.is_none());
+        assert!(fork.selective_protected_held.is_empty());
+        assert!(fork.held_inputs.is_empty());
+        assert!(!fork.has_runnable_input());
+        let source = harness.conversation(parent).unwrap();
+        assert_eq!(source.selective_run.as_ref().unwrap().ids, [selected]);
+        assert!(source.selective_protected_held.contains(&held));
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn selective_scope_preserves_held_across_failure_policies_and_abort() {
+        for policy in [
+            AfterFailedRun::Keep,
+            AfterFailedRun::Continue,
+            AfterFailedRun::Withdraw,
+        ] {
+            let (mut c, steer, follow, selected) = selective_fixture();
+            let initial = Uuid::new_v4();
+            c.admit_initial_input(initial, "initial".into());
+            c.selective_run.as_mut().unwrap().ids.insert(0, initial);
+            c.after_failed_run = policy;
+            finish_failure(&mut c, "failure".into(), FailureCause::ModelError);
+            apply_failed_run_policy(&mut c);
+            assert!(c.held_inputs.contains(&steer) && c.held_inputs.contains(&follow));
+            assert_eq!(
+                c.submissions.iter().find(|s| s.id == steer).unwrap().status,
+                Status::Queued
+            );
+            assert_eq!(
+                c.submissions
+                    .iter()
+                    .find(|s| s.id == follow)
+                    .unwrap()
+                    .status,
+                Status::Queued
+            );
+            let selected_status = &c
+                .submissions
+                .iter()
+                .find(|s| s.id == selected)
+                .unwrap()
+                .status;
+            match policy {
+                AfterFailedRun::Keep => {
+                    assert_eq!(*selected_status, Status::Queued);
+                    assert!(c.held_inputs.contains(&selected));
+                }
+                AfterFailedRun::Continue => assert_eq!(*selected_status, Status::Running),
+                AfterFailedRun::Withdraw => {
+                    assert!(matches!(selected_status, Status::Unanswered { .. }))
+                }
+            }
+        }
+        let (mut c, steer, follow, selected) = selective_fixture();
+        assert!(place_queued(&mut c, true));
+        finish_abort(&mut c);
+        assert!(c.held_inputs.contains(&steer) && c.held_inputs.contains(&follow));
+        assert!(matches!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == selected)
+                .unwrap()
+                .status,
+            Status::Unanswered { .. }
+        ));
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn selective_scope_survives_reopen_and_only_places_selected_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = placement_model();
+        model.release.add_permits(1);
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let (_, version) = h.load(id).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        c.id = id;
+        c.provider_adapter = Some("test/auto-block".into());
+        let run = c.selective_run.as_ref().unwrap().run;
+        h.save(&c, Expected::Version(version)).unwrap();
+        drop(h);
+        let mut h = Harness::open_paused(&path, options(model)).unwrap();
+        assert_eq!(
+            h.conversation(id)
+                .unwrap()
+                .selective_run
+                .as_ref()
+                .unwrap()
+                .run,
+            run
+        );
+        let cancel = CancellationToken::new();
+        assert!(
+            matches!(h.drive(id, &cancel).await, Err(Error::Invalid(message))
+            if message.contains("validated foreground route"))
+        );
+        let adapter = Arc::new(AutoBlockAdapter {
+            calls: 0.into(),
+            overflow: false,
+            requests: Default::default(),
+        });
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let authority = h.deferred_compaction_authority(id, |_| Ok(())).unwrap();
+        h.arm_foreground_compaction_inputs(authority).unwrap();
+        h.resume(&cancel).await.unwrap();
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+        let c = h.conversation(id).unwrap();
+        assert!(matches!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == selected)
+                .unwrap()
+                .status,
+            Status::Done { .. }
+        ));
+        for held in [steer, follow] {
+            assert!(c.held_inputs.contains(&held));
+            assert_eq!(
+                c.submissions.iter().find(|s| s.id == held).unwrap().status,
+                Status::Queued
+            );
+        }
+        assert!(
+            c.messages
+                .iter()
+                .all(|m| !format!("{m:?}").contains("old steer")
+                    && !format!("{m:?}").contains("old follow"))
+        );
+        assert!(c.selective_run.is_none());
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn selective_input_wire_kind_fences_the_entire_scope_and_history() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyKind {
+            Input,
+            Continue,
+        }
+
+        let (mut state, _, _, selected) = selective_fixture();
+        let check = |state: &Conversation| {
+            for submission in &state.submissions {
+                let wire = serde_json::to_value(submission.kind).unwrap();
+                assert_eq!(
+                    serde_json::from_value::<LegacyKind>(wire).is_err(),
+                    submission.id == selected
+                );
+            }
+        };
+        check(&state);
+        assert!(place_queued(&mut state, true));
+        check(&state);
+        finish_answer(&mut state, "done".into());
+        assert!(state.selective_run.is_none());
+        check(&state);
+    }
+
+    #[cfg(all(unix, feature = "experimental-compaction-deferred"))]
+    #[test]
+    fn earlier_companion_cannot_open_a_checkpoint_with_selective_input() {
+        let Some(binary) = std::env::var_os("PI_OLD_DURABLE_COMPANION") else {
+            return;
+        };
+        use durable_store::Store;
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let endpoint = "http://127.0.0.1:1/v1/responses";
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let config = Config {
+            model: format!(
+                "fixture|openai-responses:{:x}",
+                Sha256::digest(endpoint.as_bytes())
+            ),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        };
+        let id = h.create_conversation(config.clone()).unwrap();
+        drop(h);
+        let probe = || {
+            std::process::Command::new(&binary)
+                .env("OPENAI_API_KEY", "unused-local-fixture")
+                .arg("--db")
+                .arg(&path)
+                .args(["--endpoint", endpoint, "--rpc", "--conversation"])
+                .arg(id.to_string())
+                .output()
+                .unwrap()
+        };
+        let control = probe();
+        assert!(
+            control.status.success(),
+            "{}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+
+        let (mut state, _, _, _) = selective_fixture();
+        state.id = id;
+        state.config = config;
+        let key = Harness::key(id);
+        let write_and_probe = |state: &Conversation| {
+            let store = Store::open(&path).unwrap();
+            let prior = store.get(&key).unwrap().unwrap();
+            store
+                .commit(
+                    &[Check {
+                        key: key.clone(),
+                        expected: Expected::Version(prior.version),
+                    }],
+                    &[Mutation::Put {
+                        key: key.clone(),
+                        value: serde_json::to_vec(state).unwrap(),
+                    }],
+                )
+                .unwrap();
+            let before = store.get(&key).unwrap().unwrap();
+            drop(store);
+            let rejected = probe();
+            let error = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                !rejected.status.success(),
+                "old companion accepted a selective checkpoint"
+            );
+            assert!(error.contains("deferred_compaction_input_v1"), "{error}");
+            let after = Store::open(&path).unwrap().get(&key).unwrap().unwrap();
+            assert_eq!(before.version, after.version);
+            assert_eq!(before.value, after.value);
+        };
+        write_and_probe(&state);
+        assert!(place_queued(&mut state, true));
+        state.phase = Phase::ModelReady { turns: 0 };
+        write_and_probe(&state);
+        finish_answer(&mut state, "done".into());
+        write_and_probe(&state);
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn selective_scope_queues_normal_admission_and_rejects_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let (_, version) = h.load(id).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        c.id = id;
+        h.save(&c, Expected::Version(version)).unwrap();
+        let ordinary = h.submit(id, None, "ordinary".into()).unwrap();
+        assert!(h.submit_continue(id, None).is_err());
+        drop(h);
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (mut c, version) = h.load(id).unwrap();
+        assert_eq!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == ordinary)
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        assert!(place_queued(&mut c, true));
+        assert_eq!(c.active, Some(selected));
+        assert_eq!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == ordinary)
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        assert!(c.held_inputs.contains(&steer) && c.held_inputs.contains(&follow));
+        h.save(&c, Expected::Version(version)).unwrap();
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn deferred_kind_without_scope_is_not_placed_by_ordinary_run() {
+        let (mut c, _, _, deferred) = selective_fixture();
+        c.selective_run = None;
+        let ordinary = Uuid::new_v4();
+        let mut input = c
+            .submissions
+            .iter()
+            .find(|s| s.id == deferred)
+            .unwrap()
+            .clone();
+        input.kind = SubmissionKind::Input;
+        input.id = ordinary;
+        input.content = "ordinary".into();
+        c.submissions.push(input);
+        c.input_modes.insert(ordinary, InputMode::FollowUp);
+        assert!(place_queued(&mut c, true));
+        assert_eq!(c.active, Some(ordinary));
+        assert_eq!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == deferred)
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        assert!(
+            c.messages
+                .iter()
+                .all(|m| !format!("{m:?}").contains("selected"))
+        );
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn automatic_followup_failure_and_abort_preserve_earlier_held() {
+        for abort in [false, true] {
+            let (mut c, steer, follow, _) = selective_fixture();
+            let ordinary = Uuid::new_v4();
+            let mut queued = c.submissions[2].clone();
+            queued.kind = SubmissionKind::Input;
+            queued.id = ordinary;
+            queued.content = "ordinary".into();
+            c.submissions.push(queued);
+            c.input_modes.insert(ordinary, InputMode::FollowUp);
+            assert!(place_queued(&mut c, true));
+            finish_answer(&mut c, "selected result".into());
+            assert!(place_queued(&mut c, true));
+            assert_eq!(c.active, Some(ordinary));
+            if abort {
+                finish_abort(&mut c);
+            } else {
+                c.after_failed_run = AfterFailedRun::Withdraw;
+                finish_failure(&mut c, "failed".into(), FailureCause::ModelError);
+                apply_failed_run_policy(&mut c);
+            }
+            for id in [steer, follow] {
+                assert_eq!(
+                    c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                    Status::Queued
+                );
+                assert!(c.held_inputs.contains(&id));
+                assert!(c.selective_protected_held.contains(&id));
+            }
+        }
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn real_abort_preserves_scoped_older_held_inputs_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let (_, version) = h.load(id).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        c.id = id;
+        h.save(&c, Expected::Version(version)).unwrap();
+        h.request_abort(id).unwrap();
+        h.resume(&CancellationToken::new()).await.unwrap();
+        drop(h);
+        let h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let c = h.conversation(id).unwrap();
+        for id in [steer, follow] {
+            assert_eq!(
+                c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Queued
+            );
+            assert!(c.held_inputs.contains(&id));
+            assert!(c.selective_protected_held.contains(&id));
+        }
+        assert!(matches!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == selected)
+                .unwrap()
+                .status,
+            Status::Unanswered { .. }
+        ));
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn scoped_followup_preserves_held_until_later_explicit_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = placement_model();
+        model.release.add_permits(8);
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        let (_, version) = h.load(id).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        c.id = id;
+        c.provider_adapter = Some("test/auto-block".into());
+        h.save(&c, Expected::Version(version)).unwrap();
+        let ordinary = h.submit(id, None, "concurrent ordinary".into()).unwrap();
+        drop(h);
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let adapter = Arc::new(AutoBlockAdapter {
+            calls: 0.into(),
+            overflow: false,
+            requests: Default::default(),
+        });
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let authority = h.deferred_compaction_authority(id, |_| Ok(())).unwrap();
+        h.arm_foreground_compaction_inputs(authority).unwrap();
+        h.resume(&CancellationToken::new()).await.unwrap();
+        let c = h.conversation(id).unwrap();
+        for id in [selected, ordinary] {
+            assert!(matches!(
+                c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Done { .. }
+            ));
+        }
+        for id in [steer, follow] {
+            assert_eq!(
+                c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Queued
+            );
+            assert!(c.held_inputs.contains(&id));
+            assert!(c.selective_protected_held.contains(&id));
+        }
+        let selected_index = c
+            .messages
+            .iter()
+            .position(|m| format!("{m:?}").contains("selected"))
+            .unwrap();
+        let ordinary_index = c
+            .messages
+            .iter()
+            .position(|m| format!("{m:?}").contains("concurrent ordinary"))
+            .unwrap();
+        assert!(selected_index < ordinary_index);
+        drop(h);
+        let mut h = Harness::open_paused(&path, options(model)).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(
+            c.selective_protected_held.contains(&steer)
+                && c.selective_protected_held.contains(&follow)
+        );
+        h.submit(id, None, "later explicit".into()).unwrap();
+        h.resume(&CancellationToken::new()).await.unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(c.selective_protected_held.is_empty());
+        for id in [steer, follow] {
+            assert!(matches!(
+                c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Done { .. }
+            ));
+        }
+    }
+
     #[test]
     fn failed_run_record_round_trips_with_settled_inputs() {
         let mut c = Harness::empty_conversation(Uuid::new_v4(), config());
@@ -31297,6 +35187,102 @@ mod scheduler_tests {
             system_prompt: "".into(),
             max_output_tokens: 10,
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_manual_retry_cancel_fences_id_and_preserves_held_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler =
+            Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
+        let id = scheduler.create_conversation(config()).unwrap();
+        let (mut initial, version) = scheduler.harness.load(id).unwrap();
+        initial.messages = vec![
+            Message::User {
+                content: "old".into(),
+            },
+            Message::User {
+                content: "new".into(),
+            },
+        ];
+        scheduler
+            .harness
+            .save(&initial, Expected::Version(version))
+            .unwrap();
+        let operation = scheduler
+            .harness
+            .request_manual_compaction_with_provider_retry(id, 0, None)
+            .unwrap()
+            .unwrap();
+        let (mut state, version) = scheduler.harness.load(id).unwrap();
+        let Phase::CompactionHook { preparation, .. } = state.phase else {
+            panic!("expected hook")
+        };
+        state.phase = Phase::CompactionRetryWait { preparation, restarts: 0,
+            retry: serde_json::from_value(serde_json::json!({"retries_scheduled":1,"deadline_ms":4102444800000_u64,"started_at_ms":4102444798000_u64})).unwrap() };
+        scheduler
+            .harness
+            .save(&state, Expected::Version(version))
+            .unwrap();
+        let held = scheduler
+            .stage_input(id, "held".into(), InputMode::FollowUp)
+            .unwrap();
+        let before = scheduler.conversation(id).unwrap();
+        let control = scheduler.harness.owner.conversation_controls().get(id);
+        let guard = control.worker.lock().await;
+        assert!(
+            scheduler
+                .cancel_waiting_manual_compaction(id, operation)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert!(
+            !scheduler
+                .cancel_waiting_manual_compaction(id, Uuid::new_v4())
+                .await
+                .unwrap()
+        );
+        scheduler.schedule(id);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if scheduler.worker_activity().snapshot().iter().any(|worker| {
+                    worker.id == id && worker.phase == crate::worker_activity::WorkerPhase::Waiting
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker did not park");
+        assert!(
+            scheduler
+                .cancel_waiting_manual_compaction(id, operation)
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(2), scheduler.wait(id))
+            .await
+            .expect("cancelled worker did not wake")
+            .unwrap();
+        let after = scheduler.conversation(id).unwrap();
+        assert_eq!(
+            after.manual_compactions[0].status,
+            ManualCompactionStatus::Aborted
+        );
+        assert_eq!(
+            serde_json::to_value(&before.submissions).unwrap(),
+            serde_json::to_value(&after.submissions).unwrap()
+        );
+        assert_eq!(before.held_inputs, after.held_inputs);
+        assert!(after.held_inputs.contains(&held));
+        assert!(
+            !scheduler
+                .cancel_waiting_manual_compaction(id, operation)
+                .await
+                .unwrap()
+        );
+        scheduler.shutdown().await.unwrap();
     }
 
     #[test]
@@ -35389,7 +39375,7 @@ mod scheduler_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let model = placement_model();
-        let (id, child, ids, expected);
+        let (id, child, ids, expected, expected_render);
         {
             let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
             id = h.create_conversation(config()).unwrap();
@@ -35413,6 +39399,8 @@ mod scheduler_tests {
             }
             h.save(&c, Expected::Version(version)).unwrap();
             let source = h.conversation(id).unwrap();
+            expected_render = h.message_render_ids(&source).unwrap();
+            assert_ne!(expected_render[0], expected_render[1]);
             expected = h
                 .resolved_occurrences(id, source.transcript.clone().unwrap())
                 .unwrap();
@@ -35427,6 +39415,7 @@ mod scheduler_tests {
                 .unwrap();
             let forked = h.conversation(child).unwrap();
             assert_eq!(forked.messages.len(), 1);
+            assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
             assert_eq!(forked.content_blocks[&0], c.content_blocks[&0]);
             assert_eq!(
                 h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -35442,6 +39431,7 @@ mod scheduler_tests {
         let mut h = Harness::open_paused(&path, options(model)).unwrap();
         let forked = h.conversation(child).unwrap();
         let marker = forked.transcript.clone().unwrap();
+        assert_eq!(h.message_render_ids(&forked).unwrap(), expected_render[..1]);
         assert_eq!(forked.content_blocks[&0].message_id, ids[0]);
         assert_eq!(
             h.resolved_occurrences(child, forked.transcript.unwrap())
@@ -36346,6 +40336,7 @@ mod scheduler_tests {
                     preparation,
                     request_id: Uuid::new_v4(),
                     restarts: 0,
+                    retry: ConversationModelRetry::default(),
                 };
                 h.save(&c, Expected::Version(version)).unwrap();
                 if abort {
@@ -37822,6 +41813,81 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
+    async fn foreground_idle_counts_only_owned_terminal_summary_workers_until_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler =
+            Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
+        let root = scheduler.create_conversation(config()).unwrap();
+        let unrelated = scheduler.create_conversation(config()).unwrap();
+        let id = Uuid::new_v4();
+        let prep = crate::compact::prepare(
+            &[
+                Message::User {
+                    content: "old".into(),
+                },
+                Message::User {
+                    content: "recent".into(),
+                },
+            ],
+            "test",
+            64,
+            0,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let store = scheduler.harness.owner.store();
+        let summaries = crate::summary_store::SummaryStore::new(store);
+        summaries.create(id, root, prep).unwrap();
+        let key = crate::summary_store::SummaryStore::key(id);
+        let entry = store.get(&key).unwrap().unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&entry.value).unwrap();
+        json["auto_place"] = serde_json::json!(true);
+        store
+            .commit(
+                &[durable_store::Check {
+                    key: key.clone(),
+                    expected: Expected::Version(entry.version),
+                }],
+                &[durable_store::Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&json).unwrap(),
+                }],
+            )
+            .unwrap();
+        let record = summaries.get(id).unwrap().unwrap();
+        summaries.begin_abort(id, record.version).unwrap();
+        let record = summaries.get(id).unwrap().unwrap();
+        summaries.finish_abort(id, record.version, None).unwrap();
+        let join = tokio::spawn(async {
+            std::future::pending::<Result<(), crate::summary_worker::Error>>().await
+        });
+        scheduler.summary_tasks.insert(
+            id,
+            SummaryTask {
+                cancel: CancellationToken::new(),
+                join,
+            },
+        );
+        assert_eq!(
+            scheduler.foreground_busy(Some(root)).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            scheduler.foreground_busy(Some(unrelated)).unwrap(),
+            (false, false)
+        );
+        let task = scheduler.summary_tasks.remove(&id).unwrap();
+        task.join.abort();
+        let _ = task.join.await;
+        assert_eq!(
+            scheduler.foreground_busy(Some(root)).unwrap(),
+            (false, false)
+        );
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn idle_wait_includes_pending_reset_at_idle_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let model = Arc::new(GatedModel {
@@ -38301,6 +42367,7 @@ mod scheduler_tests {
             manual_compactions: vec![],
             active_manual_compaction: None,
             aborted_generations: vec![],
+            partial_context_proof: None,
             resets: vec![],
             pending_resets: vec![],
             pending_reset_blocks: Default::default(),
@@ -38313,9 +42380,13 @@ mod scheduler_tests {
             round_added_tools: Vec::new(),
             input_modes: HashMap::new(),
             held_inputs: BTreeSet::new(),
+            #[cfg(feature = "experimental-compaction-deferred")]
+            selective_run: None,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            selective_protected_held: BTreeSet::new(),
             answer_ids: HashMap::new(),
             auto_compaction_attempted: false,
-            retry_state: RetryState::default(),
+            retry_state: ConversationModelRetry::default(),
             overflow_compaction_attempted: false,
             compaction_return_turns: None,
             active: None,
@@ -41022,6 +45093,10 @@ mod scheduler_tests {
             .unwrap();
         let (mut state, version) = h.load(id).unwrap();
         assert_eq!(state.messages, legacy.messages);
+        assert_eq!(
+            h.message_render_ids(&state).unwrap(),
+            vec![None; state.messages.len()]
+        );
         state.messages.push(Message::User {
             content: "new".into(),
         });
@@ -41037,6 +45112,10 @@ mod scheduler_tests {
             content: "new".into(),
         });
         h.save(&state, Expected::Version(version)).unwrap();
+        let migrated = h.conversation(id).unwrap();
+        let render_ids = h.message_render_ids(&migrated).unwrap();
+        assert!(render_ids.iter().all(Option::is_some));
+        assert_ne!(render_ids[0], render_ids[1]);
         let history = h
             .history(
                 id,
@@ -41050,7 +45129,9 @@ mod scheduler_tests {
         );
         drop(h);
         let h = Harness::open_paused(&path, options(model)).unwrap();
-        assert_eq!(h.conversation(id).unwrap().messages, state.messages);
+        let reopened = h.conversation(id).unwrap();
+        assert_eq!(reopened.messages, state.messages);
+        assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
     #[test]
     fn input_entry_metadata_survives_legacy_transcript_migration() {

@@ -84,6 +84,20 @@ pub enum AgentInput {
         message: QueuedMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Persist external model usage through the session owner.
+    AppendUsage {
+        record: Box<crate::UsageRecord>,
+        session_id: Option<Uuid>,
+        run: crate::CancellationToken,
+        callback: Option<crate::CancellationToken>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    /// Start a queued continuation if the active run has just settled.
+    #[doc(hidden)]
+    EnqueueAndContinue {
+        message: QueuedMessage,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     EnqueueCustom {
         message: crate::QueuedCustomMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
@@ -112,6 +126,14 @@ impl<T: Into<QueuedMessage>> From<T> for AgentInput {
     fn from(message: T) -> Self {
         Self::Message(message.into())
     }
+}
+
+/// The committed steering and follow-up queue of the selected session branch.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SessionQueueSnapshot {
+    pub inputs: Vec<QueuedMessage>,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
 }
 
 /// A queued message extends the existing text input without changing its shape.
@@ -482,6 +504,7 @@ pub enum ModelApi {
     AnthropicMessages,
     GoogleGenerativeAi,
     GoogleVertex,
+    GoogleInteractions,
     BedrockConverseStream,
     PiMessages,
 }
@@ -496,6 +519,7 @@ impl ModelApi {
             "anthropic-messages" => Some(Self::AnthropicMessages),
             "google-generative-ai" => Some(Self::GoogleGenerativeAi),
             "google-vertex" => Some(Self::GoogleVertex),
+            "google-interactions" => Some(Self::GoogleInteractions),
             "bedrock-converse-stream" => Some(Self::BedrockConverseStream),
             "pi-messages" => Some(Self::PiMessages),
             _ => None,
@@ -511,6 +535,7 @@ impl ModelApi {
             Self::AnthropicMessages => "anthropic-messages",
             Self::GoogleGenerativeAi => "google-generative-ai",
             Self::GoogleVertex => "google-vertex",
+            Self::GoogleInteractions => "google-interactions",
             Self::BedrockConverseStream => "bedrock-converse-stream",
             Self::PiMessages => "pi-messages",
         }
@@ -813,6 +838,13 @@ enum OpenAiRemovalReason {
     Prefix,
 }
 
+/// Display metadata for the model ID supplied in a request.
+#[derive(Clone, Debug)]
+pub struct SystemPromptIdentity {
+    pub name: String,
+    pub provider: String,
+}
+
 /// Canonical provider and model names reported by the host adapter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedModelIdentity {
@@ -895,6 +927,13 @@ impl ProviderReplay {
             .is_some_and(|block| block["type"] == "pi-rs:pi-messages-origin")
         {
             return api == ModelApi::PiMessages;
+        }
+        if self
+            .blocks
+            .first()
+            .is_some_and(|block| block["type"] == "pi-rs:google-interactions-origin")
+        {
+            return api == ModelApi::GoogleInteractions;
         }
         // Mistral may record a compatibility reasoning block alongside its
         // native content envelope. The envelope defines the route for both.
@@ -1218,6 +1257,12 @@ pub fn validate_prepared_tool_dispatch<'a>(
 
 #[async_trait::async_trait]
 pub trait Model: Send + Sync {
+    /// Name this model ID in a structured prompt built with Registry::compose_system_prompt.
+    /// Return only display metadata, without credentials or routing details.
+    fn system_prompt_identity(&self, _model: &str) -> Option<SystemPromptIdentity> {
+        None
+    }
+
     /// Whether the effective route can represent system instructions in conversation order.
     fn supports_mid_conversation_system_messages(&self, _model: &str) -> bool {
         false
@@ -1290,6 +1335,11 @@ pub trait Model: Send + Sync {
     /// Effective context capacity, when the provider can discover it.
     async fn context_window(&self, _model: &str) -> Option<u32> {
         None
+    }
+
+    /// Whether to reduce the output allowance to the unused context capacity.
+    fn fit_output_to_context(&self, _model: &str) -> bool {
+        false
     }
 
     /// Smallest positive output budget accepted by this adapter.

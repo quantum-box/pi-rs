@@ -1,6 +1,8 @@
 //! Styled, terminal-safe transcript rendering shared by all themes.
+use std::borrow::Cow;
 use std::io::Write;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use crossterm::{
@@ -15,10 +17,21 @@ use syntect::{
     highlighting::{Color as SyntaxColor, StyleModifier, Theme as SyntaxTheme, ThemeItem},
     parsing::SyntaxSet,
 };
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
-use super::{color::ColorMode, theme::Theme};
+use crate::backend::TranscriptMarkdownKind;
+
+use super::{
+    cell_width::{grapheme_width, text_width},
+    color::ColorMode,
+    markdown_spaces::{include_line_indent, paragraph_gap_blank_rows, strip_html_comments},
+    theme::Theme,
+};
+
+mod streaming_markdown;
+pub(crate) use streaming_markdown::StreamingMarkdownCache;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -190,19 +203,10 @@ impl Line {
 
     pub fn mark_cursor(&mut self, column: usize) {
         let mut used = 0;
-        let mut offset = 0;
-        let mut cursor = None;
-        'spans: for span in &self.spans {
-            for (start, grapheme) in span.text.grapheme_indices(true) {
-                let size = UnicodeWidthStr::width(grapheme);
-                if column < used + size {
-                    cursor = Some(offset + start..offset + start + grapheme.len());
-                    break 'spans;
-                }
-                used += size;
-            }
-            offset += span.text.len();
-        }
+        let cursor = DisplayGraphemes::new(&self.spans).find_map(|(bytes, cells)| {
+            used += cells;
+            (column < used).then_some(bytes)
+        });
         if let Some(bytes) = cursor {
             self.style_bytes(bytes, |span| span.inverse = !span.inverse);
         } else {
@@ -217,6 +221,43 @@ impl Line {
         }
     }
 
+    pub(crate) fn link_ranges(&self, width: usize) -> Vec<(Range<usize>, Arc<str>)> {
+        if !self.spans.iter().any(|span| span.hyperlink.is_some()) {
+            return Vec::new();
+        }
+        let mut glyphs = StyledGraphemes::new(&self.spans);
+        let mut links: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+        let mut columns = 0..0;
+        for span in &self.spans {
+            for (_, cells) in glyphs.pieces(&span.text) {
+                if let Some(cells) = cells {
+                    columns = columns.end..columns.end + cells;
+                    if columns.end > width {
+                        return links;
+                    }
+                }
+                let Some(url) = span.hyperlink.as_ref().filter(|url| !url.starts_with('-')) else {
+                    continue;
+                };
+                if columns.is_empty() {
+                    continue;
+                }
+                if let Some((range, previous)) = links.last_mut() {
+                    // A split glyph can occupy only one target range.
+                    if range.end > columns.start {
+                        continue;
+                    }
+                    if range.end == columns.start && previous == url {
+                        range.end = columns.end;
+                        continue;
+                    }
+                }
+                links.push((columns.clone(), url.clone()));
+            }
+        }
+        links
+    }
+
     pub fn draw(&self, out: &mut impl Write, width: usize, mode: ColorMode) -> std::io::Result<()> {
         let background = mode.encode(self.background.unwrap_or(Color::Reset));
         queue!(
@@ -225,8 +266,22 @@ impl Line {
             SetBackgroundColor(background)
         )?;
         let mut used = 0;
+        let mut end = 0;
+        for (bytes, cells) in DisplayGraphemes::new(&self.spans) {
+            if used + cells > width {
+                break;
+            }
+            used += cells;
+            end = bytes.end;
+        }
+        let mut remaining = end;
         let mut active_link: Option<(&Arc<str>, Option<&Arc<Osc8>>)> = None;
         for span in &self.spans {
+            if remaining == 0 && !span.text.is_empty() {
+                break;
+            }
+            let len = remaining.min(span.text.len());
+            remaining -= len;
             let link = span.hyperlink.as_ref().map(|url| (url, span.osc8.as_ref()));
             if link != active_link {
                 if let Some((_, metadata)) = active_link {
@@ -301,14 +356,7 @@ impl Line {
             if span.hidden {
                 queue!(out, SetAttribute(Attribute::Hidden))?;
             }
-            for grapheme in span.text.graphemes(true) {
-                let size = UnicodeWidthStr::width(grapheme);
-                if used + size > width {
-                    break;
-                }
-                queue!(out, Print(grapheme))?;
-                used += size;
-            }
+            queue!(out, Print(&span.text[..len]))?;
             if span.blink {
                 queue!(out, SetAttribute(Attribute::NoBlink))?;
             }
@@ -403,6 +451,10 @@ pub enum Entry {
         kind: crate::config::NoticeKind,
         text: String,
     },
+    CacheWarm {
+        cost: Option<f64>,
+        note: Option<String>,
+    },
     Changelog(crate::changelog::Notice),
     Status(String),
     Warning(String),
@@ -420,7 +472,7 @@ pub enum Entry {
     CustomMessage {
         id: u64,
         custom_type: String,
-        text: String,
+        text: TranscriptMarkdown,
         images: Vec<std::sync::Arc<super::images::InlineAttachment>>,
         rendered: Option<pi_rs::RenderedCustomMessage>,
     },
@@ -460,6 +512,8 @@ pub struct TranscriptOptions<'a> {
     pub mermaid: super::mermaid::Mermaid,
     pub code_block_indent: Option<&'a str>,
     pub hyperlinks: bool,
+    pub link_cwd: Option<&'a Path>,
+    pub show_link_urls: bool,
     pub hidden_thinking_label: Option<&'a str>,
     pub expand_key: Option<crossterm::event::KeyEvent>,
 }
@@ -508,8 +562,8 @@ impl Entry {
     pub fn markdown(
         &self,
         show_thinking: bool,
-    ) -> Option<(pi_rs::MarkdownMessageType, &TranscriptMarkdown)> {
-        use pi_rs::MarkdownMessageType::{Assistant, AssistantThinking, User};
+    ) -> Option<(TranscriptMarkdownKind, &TranscriptMarkdown)> {
+        use TranscriptMarkdownKind::{Assistant, AssistantThinking, Custom, User};
         match self {
             Self::User(text) => Some((User, text)),
             Self::Skill {
@@ -519,13 +573,21 @@ impl Entry {
             Self::Thinking { text, expanded } if expanded.unwrap_or(show_thinking) => {
                 Some((AssistantThinking, text))
             }
+            Self::CustomMessage {
+                text,
+                rendered: None,
+                ..
+            } => Some((Custom, text)),
             _ => None,
         }
     }
 
     pub fn markdown_mut(&mut self) -> Option<&mut TranscriptMarkdown> {
         match self {
-            Self::User(text) | Self::Assistant(text) | Self::Thinking { text, .. } => Some(text),
+            Self::User(text)
+            | Self::Assistant(text)
+            | Self::Thinking { text, .. }
+            | Self::CustomMessage { text, .. } => Some(text),
             Self::Skill { user, .. } => user.as_mut(),
             _ => None,
         }
@@ -538,6 +600,29 @@ impl Entry {
         expand_tools: bool,
         show_thinking: bool,
         options: TranscriptOptions<'_>,
+    ) -> Vec<Line> {
+        self.render_with_markdown_cache(theme, width, expand_tools, show_thinking, options, None)
+    }
+
+    pub(crate) fn render_streaming(
+        &self,
+        theme: &Theme,
+        width: usize,
+        show_thinking: bool,
+        options: TranscriptOptions<'_>,
+        cache: &mut StreamingMarkdownCache,
+    ) -> Vec<Line> {
+        self.render_with_markdown_cache(theme, width, false, show_thinking, options, Some(cache))
+    }
+
+    fn render_with_markdown_cache(
+        &self,
+        theme: &Theme,
+        width: usize,
+        expand_tools: bool,
+        show_thinking: bool,
+        options: TranscriptOptions<'_>,
+        cache: Option<&mut StreamingMarkdownCache>,
     ) -> Vec<Line> {
         let padding = options.padding.min(width.saturating_sub(1) / 2);
         let inner = width.saturating_sub(2 * padding).max(1);
@@ -554,6 +639,17 @@ impl Entry {
                 };
                 return wrap(&[Span::themed(text, theme, role)], width);
             }
+            Self::CacheWarm { cost, note } => {
+                if !options
+                    .notices
+                    .shows(crate::config::NoticeKind::CacheWarming)
+                {
+                    return Vec::new();
+                }
+                let text = crate::cache_stats::format_warm_notice(*cost, note.as_deref());
+                let text = crate::interactive::plain_notice_text(&text);
+                return wrap(&[Span::themed(&text, theme, "muted")], width);
+            }
             Self::Changelog(notice) => {
                 let border = Line::themed(&"─".repeat(inner), theme, "border");
                 let mut lines = vec![Line::default(), border.clone()];
@@ -568,15 +664,7 @@ impl Entry {
                         title.bold = true;
                         lines.extend(wrap(&[title], inner));
                         lines.push(Line::default());
-                        lines.extend(markdown_at_depth(
-                            body,
-                            theme,
-                            inner,
-                            0,
-                            options.mermaid,
-                            options.hyperlinks,
-                            false,
-                        ));
+                        lines.extend(transcript_markdown(body, theme, inner, options, false));
                         lines.push(Line::default());
                     }
                     crate::changelog::Notice::ExtensionsCondensed(updates) => {
@@ -660,8 +748,7 @@ impl Entry {
                 lines
             }
             Self::Assistant(text) => {
-                let mut lines =
-                    transcript_markdown(text.at_width(inner), theme, inner, options, false);
+                let mut lines = message_markdown(text, theme, inner, options, cache);
                 lines.push(Line::default());
                 lines
             }
@@ -690,7 +777,8 @@ impl Entry {
                     label.bold = true;
                     lines.extend(wrap(&[label], inner));
                     lines.push(Line::default());
-                    let mut body = transcript_markdown(text, theme, inner, options, false);
+                    let mut body =
+                        transcript_markdown(text.at_width(inner), theme, inner, options, false);
                     custom_message_base_style(&mut body, theme);
                     lines.extend(body);
                     lines.push(Line::default());
@@ -780,9 +868,15 @@ impl Entry {
                     .trim_matches(crate::resources::is_prompt_space)
                     .is_empty()
                 {
+                    if let Some(cache) = cache {
+                        cache.clear();
+                    }
                     return vec![];
                 }
                 let mut lines = if !expanded.unwrap_or(show_thinking) {
+                    if let Some(cache) = cache {
+                        cache.clear();
+                    }
                     let label = options.hidden_thinking_label.unwrap_or("Thinking...");
                     if label
                         .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
@@ -797,15 +891,15 @@ impl Entry {
                     // Pi renders thinking as Markdown, but deliberately excludes it
                     // from the Mermaid transformer. Only default text inherits the
                     // thinking style; explicit Markdown roles keep their colors.
-                    let mut lines = transcript_markdown(
-                        text.at_width(inner),
+                    let mut lines = message_markdown(
+                        text,
                         theme,
                         inner,
                         TranscriptOptions {
                             mermaid: super::mermaid::Mermaid::Off,
                             ..options
                         },
-                        false,
+                        cache,
                     );
                     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
                         if span.base_text {
@@ -1182,62 +1276,180 @@ pub fn wrap(spans: &[Span], width: usize) -> Vec<Line> {
     wrap_bounded(spans, width, usize::MAX)
 }
 
+fn display_text(spans: &[Span]) -> Cow<'_, str> {
+    match spans {
+        [] => Cow::Borrowed(""),
+        [span] => Cow::Borrowed(&span.text),
+        _ => Cow::Owned(spans.iter().map(|span| span.text.as_str()).collect()),
+    }
+}
+
+/// Segment a contiguous prefix, extending it only when its last grapheme needs
+/// more input. Keeping the prefix contiguous lets the cursor see all Unicode
+/// context without treating a style boundary as a grapheme boundary.
+struct DisplayGraphemes<'a> {
+    cursor: GraphemeCursor,
+    prefix: Cow<'a, str>,
+    spans: std::slice::Iter<'a, Span>,
+    tail: &'a str,
+}
+
+impl<'a> DisplayGraphemes<'a> {
+    fn new(spans: &'a [Span]) -> Self {
+        let length = spans.iter().map(|span| span.text.len()).sum();
+        let mut spans = spans.iter();
+        let first = spans
+            .find(|span| !span.text.is_empty())
+            .map_or("", |span| span.text.as_str());
+        Self {
+            cursor: GraphemeCursor::new(0, length, true),
+            prefix: Cow::Borrowed(first),
+            spans,
+            tail: "",
+        }
+    }
+
+    fn extend_prefix(&mut self) {
+        if self.tail.is_empty() {
+            self.tail = &self
+                .spans
+                .find(|span| !span.text.is_empty())
+                .expect("incomplete cursor has more display text")
+                .text;
+        }
+        // Bound lookahead into the next span. The cursor retains its progress
+        // even if a single cluster needs many such extensions.
+        let mut length = self.tail.len().min(128);
+        while !self.tail.is_char_boundary(length) {
+            length -= 1;
+        }
+        let (part, rest) = self.tail.split_at(length);
+        match &mut self.prefix {
+            Cow::Borrowed(prefix) => {
+                let mut text = String::with_capacity(prefix.len() + length);
+                text.push_str(prefix);
+                text.push_str(part);
+                self.prefix = Cow::Owned(text);
+            }
+            Cow::Owned(prefix) => prefix.push_str(part),
+        }
+        self.tail = rest;
+    }
+}
+
+impl Iterator for DisplayGraphemes<'_> {
+    type Item = (Range<usize>, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.cursor.cur_cursor();
+        loop {
+            match self.cursor.next_boundary(&self.prefix, 0) {
+                Ok(Some(end)) => {
+                    return Some((start..end, grapheme_width(&self.prefix[start..end])));
+                }
+                Ok(None) => return None,
+                Err(GraphemeIncomplete::NextChunk) => self.extend_prefix(),
+                Err(_) => unreachable!("display prefix always starts at byte zero"),
+            }
+        }
+    }
+}
+
+/// Project a displayed grapheme back into its original styled pieces. Only
+/// the first piece advances the terminal column.
+struct StyledGraphemes<'a> {
+    glyphs: DisplayGraphemes<'a>,
+    offset: usize,
+    glyph_end: usize,
+}
+
+impl<'a> StyledGraphemes<'a> {
+    fn new(spans: &'a [Span]) -> Self {
+        Self {
+            glyphs: DisplayGraphemes::new(spans),
+            offset: 0,
+            glyph_end: 0,
+        }
+    }
+
+    fn pieces(&mut self, text: &'a str) -> impl Iterator<Item = (&'a str, Option<usize>)> + '_ {
+        let span_start = self.offset;
+        let span_end = span_start + text.len();
+        std::iter::from_fn(move || {
+            if self.offset == span_end {
+                return None;
+            }
+            let cells = if self.offset == self.glyph_end {
+                let (bytes, cells) = self.glyphs.next().expect("span is in the display text");
+                self.glyph_end = bytes.end;
+                Some(cells)
+            } else {
+                None
+            };
+            let end = span_end.min(self.glyph_end);
+            let piece = &text[self.offset - span_start..end - span_start];
+            self.offset = end;
+            Some((piece, cells))
+        })
+    }
+}
+
 fn wrap_bounded(spans: &[Span], width: usize, limit: usize) -> Vec<Line> {
     let width = width.max(1);
     let mut lines = vec![Line::default()];
     let mut used = 0;
-    let mut full = false;
+    let mut glyphs = StyledGraphemes::new(spans);
+    let mut show_glyph = false;
     for span in spans {
         if span.text.is_empty() && span.search_text.is_some() {
             lines.last_mut().unwrap().spans.push(span.clone());
             continue;
         }
-        let mut fragment = span.clone();
-        fragment.text.clear();
-        fragment.search_text = span.search_text.as_ref().map(|_| String::new());
-        search_graphemes(span.searchable(), |range, grapheme| {
-            if full {
-                return;
-            }
-            let size = UnicodeWidthStr::width(grapheme);
-            let source = &span.searchable()[range];
-            let (before_newline, after_newline) = if grapheme == "\n" {
-                source.split_once('\n').unwrap_or(("", ""))
-            } else {
-                ("", "")
-            };
-            if let Some(raw) = &mut fragment.search_text {
-                raw.push_str(before_newline);
-            }
-            if grapheme == "\n" || (used + size > width && used > 0) {
-                lines.last_mut().unwrap().spans.push(fragment.clone());
-                if lines.len() == limit {
-                    full = true;
-                    return;
-                }
-                fragment.text.clear();
-                if let Some(raw) = &mut fragment.search_text {
-                    raw.clear();
-                }
-                lines.push(Line::default());
-                used = 0;
-                if grapheme == "\n" {
-                    if let Some(raw) = &mut fragment.search_text {
-                        raw.push_str(after_newline);
+        let mut fragment = span.fragment(
+            String::new(),
+            span.search_text.as_ref().map(|_| String::new()),
+        );
+        let mut cursor = SearchCursor::new(span);
+        let mut offset = 0;
+        for (piece, cells) in glyphs.pieces(&span.text) {
+            offset += piece.len();
+            let raw = cursor
+                .take_until(offset, offset == span.text.len())
+                .unwrap_or(piece);
+            if let Some(cells) = cells {
+                let newline = piece == "\n";
+                if newline || (used + cells > width && used > 0) {
+                    let (before, after) = if newline {
+                        raw.split_once('\n').unwrap_or_default()
+                    } else {
+                        ("", "")
+                    };
+                    if let Some(search) = &mut fragment.search_text {
+                        search.push_str(before);
                     }
-                    return;
+                    lines.last_mut().unwrap().spans.push(fragment.clone());
+                    if lines.len() == limit {
+                        return lines;
+                    }
+                    fragment.text.clear();
+                    if let Some(search) = &mut fragment.search_text {
+                        search.clear();
+                        search.push_str(after);
+                    }
+                    lines.push(Line::default());
+                    used = 0;
+                }
+                show_glyph = !newline && cells <= width;
+                if show_glyph {
+                    used += cells;
                 }
             }
-            if size <= width {
-                fragment.text.push_str(grapheme);
-                if let Some(raw) = &mut fragment.search_text {
-                    raw.push_str(source);
+            if show_glyph {
+                fragment.text.push_str(piece);
+                if let Some(search) = &mut fragment.search_text {
+                    search.push_str(raw);
                 }
-                used += size;
             }
-        });
-        if full {
-            break;
         }
         lines.last_mut().unwrap().spans.push(fragment);
     }
@@ -1262,11 +1474,15 @@ impl<'a> SearchCursor<'a> {
     }
 
     fn take(&mut self, end: usize) -> Option<&'a str> {
+        self.take_until(end, true)
+    }
+
+    fn take_until(&mut self, end: usize, trailing_controls: bool) -> Option<&'a str> {
         let source = self.source?;
         let start = self.raw_offset;
         while self.raw_offset < source.len() {
             let ch = source[self.raw_offset..].chars().next().unwrap();
-            if self.visible_offset >= end && ch != '\u{85}' {
+            if self.visible_offset >= end && (!trailing_controls || ch != '\u{85}') {
                 break;
             }
             self.raw_offset += ch.len_utf8();
@@ -1318,14 +1534,24 @@ fn javascript_whitespace(ch: char) -> bool {
 }
 
 fn wrap_word_row(spans: &[Span], width: usize) -> Vec<Line> {
-    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
     // Keep control-only spans and embedded breaks in the existing wrapper.
     if width < 2
-        || spans
-            .iter()
-            .any(|span| span.text.is_empty() && span.search_text.is_some())
-        || text.contains(['\n', '\r', '\t'])
-        || text.width() <= width
+        || spans.iter().any(|span| {
+            (span.text.is_empty() && span.search_text.is_some())
+                || span.text.contains(['\n', '\r', '\t'])
+        })
+    {
+        return wrap(spans, width);
+    }
+    let text = display_text(spans);
+    // More than `width` ASCII spaces already exceed the row, even with
+    // contextual ligatures elsewhere. Only compute the full width if needed.
+    if text
+        .bytes()
+        .filter(|&byte| byte == b' ')
+        .nth(width)
+        .is_none()
+        && text_width(&text) <= width
     {
         return wrap(spans, width);
     }
@@ -1406,14 +1632,14 @@ fn wrapped_ranges(text: &str, width: usize) -> Option<Vec<Range<usize>>> {
     let mut row_start = 0;
     let mut used = 0;
     while let Some((start, first)) = glyphs.next() {
-        let mut token_width = first.width();
+        let mut token_width = grapheme_width(first);
         if !is_cjk(first) {
             let space = first == " ";
             while let Some(&(_, next)) = glyphs.peek() {
                 if (next == " ") != space || is_cjk(next) {
                     break;
                 }
-                token_width += next.width();
+                token_width += grapheme_width(next);
                 glyphs.next();
             }
         }
@@ -1430,7 +1656,7 @@ fn wrapped_ranges(text: &str, width: usize) -> Option<Vec<Range<usize>>> {
         }
         if token_width > width && !whitespace {
             for (offset, glyph) in text[start..end].grapheme_indices(true) {
-                let size = glyph.width();
+                let size = grapheme_width(glyph);
                 if size > width {
                     return None;
                 }
@@ -1562,7 +1788,14 @@ fn tmux_hyperlinks() -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let timeout = Duration::from_millis(250);
+    // This fixture checks capability reloads, so let its fake tmux finish under load.
+    #[cfg(all(test, unix))]
+    let timeout = match std::env::var("PI_RS_TEST_TERMINAL_DEADLINES").as_deref() {
+        Ok("tmux-hyperlinks") => Duration::from_secs(5),
+        _ => timeout,
+    };
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1616,9 +1849,12 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .flatten()
-                    .flat_map(|span| span.text.graphemes(true))
-                    .map(UnicodeWidthStr::width)
+                    .map(|cell| {
+                        DisplayGraphemes::new(cell)
+                            .map(|(_, cells)| cells)
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1640,11 +1876,7 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| {
-                        cell.iter()
-                            .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                            .sum()
-                    })
+                    .map(|cell| DisplayGraphemes::new(cell).map(|(_, cells)| cells).sum())
                     .max()
                     .unwrap_or(1)
                     .max(1)
@@ -1662,7 +1894,7 @@ impl Table {
                     .map(|cell| {
                         let text: String = cell.iter().map(|span| span.text.as_str()).collect();
                         text.split_whitespace()
-                            .map(UnicodeWidthStr::width)
+                            .map(|word| word.graphemes(true).map(grapheme_width).sum())
                             .max()
                             .unwrap_or(1)
                             .min(30)
@@ -1717,10 +1949,9 @@ impl Table {
                         .get(line_index)
                         .map(|line| line.spans.as_slice())
                         .unwrap_or(&[]);
-                    let used: usize = spans
-                        .iter()
-                        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                        .sum();
+                    // Match the cells advanced by Line::draw, including
+                    // grapheme boundaries within contextual ligatures.
+                    let used = DisplayGraphemes::new(spans).map(|(_, cells)| cells).sum();
                     let padding = widths[column].saturating_sub(used);
                     let left = match self.alignments[column] {
                         Alignment::Right => padding,
@@ -1757,7 +1988,7 @@ fn user_lines(
     for line in &mut lines {
         line.background = Some(theme.color("userMessageBg"));
         for span in &mut line.spans {
-            if span.color == theme.color("text") && !span.dim {
+            if span.base_text {
                 span.color = theme.color("userMessageText");
                 span.dim = theme.is_dim("userMessageText");
             }
@@ -1782,6 +2013,100 @@ fn markdown(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
 
 fn safe_hyperlink(url: &str) -> bool {
     !url.is_empty() && !url.chars().any(char::is_control)
+}
+
+fn openable_markdown_url(href: &str) -> bool {
+    safe_hyperlink(href)
+        && href.split_once(':').is_some_and(|(scheme, _)| {
+            ["http", "https", "mailto", "file"]
+                .iter()
+                .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn markdown_file_path(cwd: &Path, file: &str) -> Option<std::path::PathBuf> {
+    let path = pi_rs_workbench::normalize_path(file).ok()?;
+    // The session has already resolved its working directory. A relative
+    // directory here is a filesystem path, including any literal tilde.
+    let root: Cow<'_, Path> = if cwd.is_absolute() {
+        Cow::Borrowed(cwd)
+    } else {
+        Cow::Owned(std::path::absolute(cwd).ok()?)
+    };
+    #[cfg(windows)]
+    let path = {
+        use std::path::{Component, Prefix};
+
+        let mut parts = path.components();
+        // A drive-relative target on the session's drive uses that session's
+        // directory, even if the host process has a different current directory.
+        if !path.has_root()
+            && let Some(Component::Prefix(prefix)) = parts.next()
+            && let Prefix::Disk(drive) = prefix.kind()
+        {
+            if let Some(Component::Prefix(base)) = root.components().next()
+                && matches!(
+                    base.kind(),
+                    Prefix::Disk(base_drive) | Prefix::VerbatimDisk(base_drive)
+                        if drive.eq_ignore_ascii_case(&base_drive)
+                )
+            {
+                parts.as_path().to_owned()
+            } else {
+                std::path::absolute(&path).ok()?
+            }
+        } else {
+            path
+        }
+    };
+    Some(pi_rs_workbench::resolve_local_path(&root, &path))
+}
+
+fn resolve_markdown_link<'a>(href: &'a str, cwd: Option<&Path>) -> Option<Cow<'a, str>> {
+    if openable_markdown_url(href) {
+        return Some(Cow::Borrowed(href));
+    }
+    let cwd = cwd?;
+    if !safe_hyperlink(href) {
+        return None;
+    }
+    static LINE_SUFFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?::[0-9]+(?::[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)\z")
+            .expect("Markdown link line suffix")
+    });
+    let file = LINE_SUFFIX.replace(href, "");
+    if file.is_empty() {
+        return None;
+    }
+    let path = markdown_file_path(cwd, &file)?;
+    if !path.exists() {
+        return None;
+    }
+    let url = reqwest::Url::from_file_path(path).ok()?;
+    Some(Cow::Owned(url.to_string()))
+}
+
+struct MarkdownLink {
+    href: String,
+    label: String,
+    raw_label: Option<String>,
+    openable: bool,
+    email_autolink: bool,
+    hyperlink: Option<Arc<str>>,
+}
+
+fn link_target(label: &str, href: &str, show: bool) -> Option<String> {
+    if !show || label == href {
+        return None;
+    }
+    if let Some(address) = href.strip_prefix("mailto:")
+        && (address == label || bare_links(label).iter().any(|(range, destination)| {
+            *range == (0..label.len()) && destination.as_deref() == Some(href)
+        }))
+    {
+        return None;
+    }
+    Some(format!(" ({href})"))
 }
 
 fn osc8_destination(enabled: bool, url: &str) -> Option<Arc<str>> {
@@ -1999,17 +2324,7 @@ pub(super) fn bare_links(text: &str) -> Vec<(Range<usize>, Option<String>)> {
         if end > start {
             let label = &text[start..end];
             let href = if email {
-                let (local, domain) = label.rsplit_once('@').expect("email candidate");
-                let mut encoded = String::new();
-                for b in local.bytes() {
-                    if b.is_ascii_alphanumeric() || b"-._~!$'()*+;".contains(&b) {
-                        encoded.push(char::from(b));
-                    } else {
-                        use std::fmt::Write as _;
-                        write!(encoded, "%{b:02X}").expect("write to String");
-                    }
-                }
-                format!("mailto:{encoded}@{domain}")
+                email_href(label)
             } else if label.starts_with("www.") {
                 format!("http://{label}")
             } else {
@@ -2020,6 +2335,23 @@ pub(super) fn bare_links(text: &str) -> Vec<(Range<usize>, Option<String>)> {
         offset = end.max(start + 1);
     }
     links
+}
+
+fn email_href(address: &str) -> String {
+    use std::fmt::Write as _;
+
+    let (local, domain) = address.rsplit_once('@').expect("email candidate");
+    let mut href = String::from("mailto:");
+    for b in local.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$'()*+;".contains(&b) {
+            href.push(char::from(b));
+        } else {
+            write!(href, "%{b:02X}").expect("write to String");
+        }
+    }
+    href.push('@');
+    href.push_str(domain);
+    href
 }
 
 // Marked identifies bare links before parsing inline formatting. Protect the
@@ -2221,9 +2553,27 @@ fn blank_list_separator(line: &str, quote_depth: usize) -> bool {
 struct MarkdownOptions<'a> {
     mermaid: super::mermaid::Mermaid,
     hyperlinks: bool,
+    link_cwd: Option<&'a Path>,
+    show_link_urls: bool,
     preserve_source: bool,
     code_block_indent: &'a str,
     terminal_block: bool,
+}
+
+fn message_markdown(
+    text: &TranscriptMarkdown,
+    theme: &Theme,
+    width: usize,
+    options: TranscriptOptions<'_>,
+    mut cache: Option<&mut StreamingMarkdownCache>,
+) -> Vec<Line> {
+    let source = text.at_width(width);
+    if source != text.original
+        && let Some(cache) = cache.take()
+    {
+        cache.clear();
+    }
+    transcript_markdown_cached(source, theme, width, options, false, cache)
 }
 
 fn transcript_markdown(
@@ -2233,6 +2583,17 @@ fn transcript_markdown(
     options: TranscriptOptions<'_>,
     preserve_source: bool,
 ) -> Vec<Line> {
+    transcript_markdown_cached(text, theme, width, options, preserve_source, None)
+}
+
+fn transcript_markdown_cached(
+    text: &str,
+    theme: &Theme,
+    width: usize,
+    options: TranscriptOptions<'_>,
+    preserve_source: bool,
+    cache: Option<&mut StreamingMarkdownCache>,
+) -> Vec<Line> {
     render_markdown(
         text,
         theme,
@@ -2241,15 +2602,19 @@ fn transcript_markdown(
         MarkdownOptions {
             mermaid: options.mermaid,
             hyperlinks: options.hyperlinks,
+            link_cwd: options.link_cwd,
+            show_link_urls: options.show_link_urls,
             preserve_source,
             code_block_indent: options
                 .code_block_indent
                 .unwrap_or(crate::config::DEFAULT_CODE_BLOCK_INDENT),
             terminal_block: true,
         },
+        cache,
     )
 }
 
+#[cfg(test)]
 fn markdown_at_depth(
     text: &str,
     theme: &Theme,
@@ -2267,20 +2632,25 @@ fn markdown_at_depth(
         MarkdownOptions {
             mermaid,
             hyperlinks,
+            link_cwd: None,
+            show_link_urls: false,
             preserve_source,
             code_block_indent: crate::config::DEFAULT_CODE_BLOCK_INDENT,
             terminal_block: true,
         },
+        None,
     )
 }
 
 fn render_markdown(
-    text: &str,
+    raw: &str,
     theme: &Theme,
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    cache: Option<&mut StreamingMarkdownCache>,
 ) -> Vec<Line> {
+    let text = raw;
     // Pi expands tabs before lexing Markdown, including fenced code. Use the
     // same normalized text for block parsing and reference definitions.
     let normalized = text
@@ -2298,6 +2668,7 @@ fn render_markdown(
         width,
         depth,
         markdown,
+        cache.map(|cache| (raw, cache)),
     )
 }
 
@@ -2307,6 +2678,7 @@ fn markdown_at_depth_with_refs(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Vec<Line> {
     let parsed = super::markdown_spaces::inline_indented_comments(parsed);
     let parsed = parsed.as_ref();
@@ -2316,6 +2688,7 @@ fn markdown_at_depth_with_refs(
         width,
         depth,
         markdown,
+        streaming,
     ) {
         return lines;
     }
@@ -2330,6 +2703,7 @@ fn markdown_at_depth_with_refs(
             width,
             depth,
             markdown,
+            None,
         );
     }
     let mut lines = Vec::new();
@@ -2342,6 +2716,7 @@ fn markdown_at_depth_with_refs(
             width,
             depth,
             markdown,
+            Some(block.source.start),
         );
         append_math_section(&mut lines, before);
         let raw = &text[block.source.clone()];
@@ -2349,11 +2724,7 @@ fn markdown_at_depth_with_refs(
         let rendered = (!block.pending)
             .then(|| super::math_parser::render(expression, true))
             .flatten()
-            .filter(|value| {
-                value
-                    .lines()
-                    .all(|line| UnicodeWidthStr::width(line) <= width)
-            })
+            .filter(|value| value.lines().all(|line| text_width(line) <= width))
             .unwrap_or_else(|| super::math_parser::trim_js(raw).to_owned());
         append_math_section(
             &mut lines,
@@ -2368,6 +2739,7 @@ fn markdown_at_depth_with_refs(
         width,
         depth,
         markdown,
+        None,
     );
     append_math_section(&mut lines, after);
     lines
@@ -2383,11 +2755,24 @@ fn markdown_with_block_spacing(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    streaming: Option<(&str, &mut StreamingMarkdownCache)>,
 ) -> Option<Vec<Line>> {
     use super::markdown_spaces::{BlockFlavor, BlockTokenKind};
     if text.trim().is_empty() {
+        if let Some((_, cache)) = streaming {
+            cache.clear();
+        }
         return Some(Vec::new());
     }
+    let mut reuse = streaming.and_then(|(raw, cache)| {
+        cache.begin(
+            raw,
+            (text, parsed, reference_source),
+            theme,
+            width,
+            markdown,
+        )
+    });
     let mut tokens = super::markdown_spaces::block_inventory(parsed)?;
     for index in (0..tokens.len()).rev() {
         let Some(token) = tokens.get(index) else {
@@ -2426,6 +2811,24 @@ fn markdown_with_block_spacing(
     if tokens.len() > 1024 || text.len().saturating_mul(count) > 1024 * 1024 {
         return None;
     }
+    let last = reuse.as_ref().and_then(|_| {
+        tokens.iter().rposition(|token| {
+            matches!(token.kind, BlockTokenKind::Block(_) | BlockTokenKind::Math)
+        })
+    });
+    if let Some(frame) = &reuse
+        && (tokens.iter().any(|token| {
+            matches!(
+                token.kind,
+                BlockTokenKind::Math | BlockTokenKind::Definition
+            )
+        }) || !tokens[..last.unwrap_or(0)].iter().any(|token| {
+            token.kind == BlockTokenKind::Block(BlockFlavor::Paragraph)
+                && frame.candidate(&token.range)
+        }) || !empty_streaming_references(reference_source))
+    {
+        reuse = None;
+    }
     let mut lines = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if super::strike::frame_expired() {
@@ -2440,25 +2843,33 @@ fn markdown_with_block_spacing(
                 let rendered = (!token.pending)
                     .then(|| super::math_parser::render(expression, true))
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .lines()
-                            .all(|line| UnicodeWidthStr::width(line) <= width)
-                    })
+                    .filter(|value| value.lines().all(|line| text_width(line) <= width))
                     .unwrap_or_else(|| {
                         super::math_parser::trim_js(&text[token.range.clone()]).to_owned()
                     });
                 lines.extend(wrap(&[Span::themed(rendered, theme, "text")], width));
             }
             BlockTokenKind::Block(flavor) => {
-                let masked = masked_math_segment(parsed, token.range.clone());
-                let mut block_lines = markdown_plain_at_depth(
-                    (text, &masked, reference_source),
-                    theme,
-                    width,
-                    depth,
-                    markdown,
-                );
+                let render = || {
+                    let masked = masked_math_segment(parsed, token.range.clone());
+                    markdown_plain_at_depth(
+                        (text, &masked, reference_source),
+                        theme,
+                        width,
+                        depth,
+                        markdown,
+                        None,
+                    )
+                };
+                let mut block_lines = if flavor == BlockFlavor::Paragraph
+                    && last.is_some_and(|last| index < last)
+                    && let Some(frame) = &mut reuse
+                    && frame.candidate(&token.range)
+                {
+                    frame.block(token.range.clone(), render)
+                } else {
+                    render()
+                };
                 // Masking preserves source newlines after the HTML token for
                 // offset stability; Marked trims them from HTML output.
                 if flavor == BlockFlavor::Html {
@@ -2487,7 +2898,24 @@ fn markdown_with_block_spacing(
     if lines.is_empty() {
         lines.push(Line::default());
     }
+    if let Some(frame) = reuse {
+        frame.finish();
+    }
     Some(lines)
+}
+
+fn empty_streaming_references(source: &str) -> bool {
+    if !source.as_bytes().contains(&b'[') {
+        return true;
+    }
+    // Only the empty authoritative map is reusable. Leave footnote syntax
+    // to the ordinary renderer even when it has no link definitions.
+    !source.as_bytes().windows(2).any(|bytes| bytes == b"[^")
+        && Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS)
+            .reference_definitions()
+            .iter()
+            .next()
+            .is_none()
 }
 
 // Preserve offsets into the original message. Reference links are resolved
@@ -2513,24 +2941,6 @@ fn append_math_section(output: &mut Vec<Line>, mut next: Vec<Line>) {
         output.push(Line::default());
     }
     output.append(&mut next);
-}
-
-fn strip_html_comments(html: &str) -> std::borrow::Cow<'_, str> {
-    let Some(first) = html.find("<!--") else {
-        return html.into();
-    };
-    let mut result = html[..first].to_owned();
-    let mut rest = &html[first + 4..];
-    while let Some(end) = rest.find("-->") {
-        rest = &rest[end + 3..];
-        let Some(start) = rest.find("<!--") else {
-            result.push_str(rest);
-            break;
-        };
-        result.push_str(&rest[..start]);
-        rest = &rest[start + 4..];
-    }
-    result.into()
 }
 
 // Replace only complete inline events within list math ranges. Containers stay
@@ -2972,10 +3382,13 @@ fn markdown_plain_at_depth(
     width: usize,
     depth: usize,
     markdown: MarkdownOptions<'_>,
+    following_math_start: Option<usize>,
 ) -> Vec<Line> {
     let MarkdownOptions {
         mermaid,
         hyperlinks,
+        link_cwd,
+        show_link_urls,
         preserve_source,
         code_block_indent,
         terminal_block,
@@ -3009,6 +3422,10 @@ fn markdown_plain_at_depth(
     let mut table_cell_start = None;
     let mut links = Vec::new();
     let mut previous_paragraph_end = None;
+    let mut paragraph_gap_comments = Vec::new();
+    let paragraph_spacing = |end, start, comments: &[Range<usize>], next_is_list| {
+        paragraph_gap_blank_rows(parsed, end..start, &definition_ranges, comments, next_is_list)
+    };
     let mut last_heading_separator = None;
     let mut last_code_separator = None;
     let mut last_rule_separator = None;
@@ -3068,6 +3485,9 @@ fn markdown_plain_at_depth(
             let html = strip_html_comments(&html);
             let html = html.trim();
             if html.is_empty() {
+                if lists.is_empty() && previous_paragraph_end.is_some() {
+                    paragraph_gap_comments.push(include_line_indent(parsed, range.start)..range.end);
+                }
                 continue;
             }
             Some(html.to_owned())
@@ -3129,6 +3549,37 @@ fn markdown_plain_at_depth(
         if starts_item_block && let Some(after_math) = item_after_math.last_mut() {
             *after_math = false;
         }
+        // Handle the paragraph gap before dispatching the next visible block.
+        // A comment-only HTML block has already been skipped above.
+        let starts_block = matches!(
+            &event,
+            Event::Start(
+                Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::BlockQuote(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::List(_)
+                    | Tag::Table(_)
+                    | Tag::HtmlBlock
+            ) | Event::Rule
+        );
+        let paragraph_gap_rows = if lists.is_empty() && starts_block {
+            let rows = previous_paragraph_end.take().and_then(|end| {
+                paragraph_spacing(
+                    end,
+                    include_line_indent(parsed, range.start),
+                    &paragraph_gap_comments,
+                    matches!(&event, Event::Start(Tag::List(_))),
+                )
+            });
+            paragraph_gap_comments.clear();
+            rows
+        } else {
+            None
+        };
+        if let Some(rows) = paragraph_gap_rows {
+            lines.resize_with(lines.len() + rows, Line::default);
+        }
         if let Some(html) = html {
             // Preserve a leading item marker, but finish any preceding text
             // before drawing the visible remainder of this HTML block.
@@ -3144,26 +3595,9 @@ fn markdown_plain_at_depth(
             continue;
         }
         let is_text = matches!(&event, Event::Text(_));
-        if lists.is_empty()
-            && matches!(
-                &event,
-                Event::Start(Tag::Heading { .. } | Tag::BlockQuote(_))
-            )
-            && let Some(end) = previous_paragraph_end.take()
-            && end <= range.start
-            && text[end..range.start].trim().is_empty()
-        {
-            lines.push(Line::default());
-        }
         match event {
             Event::Start(Tag::Paragraph) if lists.is_empty() => {
-                if let Some(end) = previous_paragraph_end.take()
-                    && end <= range.start
-                    && text[end..range.start].trim().is_empty()
-                {
-                    lines.push(Line::default());
-                }
-                let start = super::markdown_spaces::include_line_indent(text, range.start);
+                let start = include_line_indent(text, range.start);
                 if start != range.start {
                     spans.push(Span::themed(&text[start..range.start], theme, "text"));
                 }
@@ -3171,6 +3605,7 @@ fn markdown_plain_at_depth(
             Event::Start(Tag::Table(alignments)) => {
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
                 if lists.is_empty()
+                    && paragraph_gap_rows.is_none()
                     && lines
                         .last()
                         .is_some_and(|line| line.spans.iter().any(|span| !span.text.is_empty()))
@@ -3199,7 +3634,14 @@ fn markdown_plain_at_depth(
                     lines.extend(table.render(theme, width));
                 }
             }
-            Event::Start(Tag::Link { dest_url, id, .. }) => {
+            Event::Start(Tag::Link { link_type, dest_url, id, .. }) => {
+                // Pulldown gives us the mailbox itself for angle-bracketed email.
+                let email_autolink = link_type == pulldown_cmark::LinkType::Email;
+                let dest_url = if email_autolink {
+                    email_href(&dest_url).into()
+                } else {
+                    dest_url
+                };
                 let raw_label = id.strip_prefix("\0pi-marked-label:").map(|label| {
                     if restore_comment_spaces {
                         label.replace(comment_prefix, " ")
@@ -3207,27 +3649,32 @@ fn markdown_plain_at_depth(
                         label.to_owned()
                     }
                 });
-                links.push((dest_url.into_string(), String::new(), raw_label));
+                let url = resolve_markdown_link(&dest_url, link_cwd);
+                let openable = url.is_some();
+                let hyperlink = url.and_then(|url| osc8_destination(hyperlinks, &url));
+                links.push(MarkdownLink {
+                    href: dest_url.into_string(),
+                    label: String::new(),
+                    raw_label,
+                    openable,
+                    email_autolink,
+                    hyperlink,
+                });
             }
             Event::End(TagEnd::Link) => {
-                if let Some((url, label, raw_label)) = links.pop() {
-                    let label = raw_label.as_deref().unwrap_or(&label);
-                    let comparable_url = url.strip_prefix("mailto:").unwrap_or(&url);
-                    let is_bare_mail = url.starts_with("mailto:")
-                        && bare_links(label).iter().any(|(range, destination)| {
-                            range.start == 0
-                                && range.end == label.len()
-                                && destination.as_deref() == Some(url.as_str())
-                        });
-                    if (!hyperlinks || !safe_hyperlink(&url))
-                        && label != url
-                        && label != comparable_url
-                        && !is_bare_mail
-                    {
-                        let mut suffix = Span::themed(format!(" ({url})"), theme, "mdLinkUrl");
-                        suffix.strikethrough = strikethrough > 0;
-                        spans.push(suffix);
-                    }
+                if let Some(link) = links.pop()
+                    && !link.email_autolink
+                    && let Some(target) = link_target(
+                        link.raw_label.as_deref().unwrap_or(&link.label),
+                        &link.href,
+                        show_link_urls || !hyperlinks || !link.openable,
+                    )
+                {
+                    let mut suffix = Span::themed(target, theme, "mdLinkUrl");
+                    suffix.bold = bold > 0;
+                    suffix.italic = italic > 0;
+                    suffix.strikethrough = strikethrough > 0;
+                    spans.push(suffix);
                 }
             }
             Event::Start(Tag::Strikethrough) => strikethrough += 1,
@@ -3243,7 +3690,6 @@ fn markdown_plain_at_depth(
                 {
                     flush(&mut spans, &mut lines, width, item_prefixes.last());
                 }
-                previous_paragraph_end = None;
                 heading = level as usize;
                 if heading >= 3 {
                     let mut prefix =
@@ -3275,13 +3721,6 @@ fn markdown_plain_at_depth(
                     list_code_start = Some((lines.len(), marker, unclosed));
                 }
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
-                if lists.is_empty()
-                    && let Some(end) = previous_paragraph_end.take()
-                    && end <= range.start
-                    && text[end..range.start].trim().is_empty()
-                {
-                    lines.push(Line::default());
-                }
                 tilde_indent = (matches!(&kind, CodeBlockKind::Fenced(_))
                     && text[range.clone()].starts_with("~~~"))
                 .then(|| {
@@ -3304,7 +3743,7 @@ fn markdown_plain_at_depth(
                     let block_width = width.saturating_sub(
                         item_prefixes
                             .last()
-                            .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                            .map_or(0, |prefix| text_width(&prefix.text)),
                     );
                     if fenced && terminal_block && range.end == text.len() {
                         trim_partial_closing_fence(&text[range.clone()], &mut code_text);
@@ -3355,7 +3794,7 @@ fn markdown_plain_at_depth(
                     let mut indent_width = 0;
                     let mut indent_end = 0;
                     for (offset, grapheme) in indent.grapheme_indices(true) {
-                        let next_width = indent_width + UnicodeWidthStr::width(grapheme);
+                        let next_width = indent_width + grapheme_width(grapheme);
                         if next_width > indent_limit {
                             break;
                         }
@@ -3525,7 +3964,7 @@ fn markdown_plain_at_depth(
                     .saturating_sub(
                         item_prefixes
                             .last()
-                            .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                            .map_or(0, |prefix| text_width(&prefix.text)),
                     )
                     .max(1);
                 let bordered = available_width >= 3;
@@ -3543,6 +3982,7 @@ fn markdown_plain_at_depth(
                                 && !text.ends_with('\n'),
                             ..markdown
                         },
+                        None,
                     )
                 } else {
                     wrap(&[Span::themed(body, theme, "mdQuote")], content_width)
@@ -3635,27 +4075,28 @@ fn markdown_plain_at_depth(
                     } else {
                         merged.as_str()
                     };
-                    if let Some((_, label, _)) = links.last_mut() {
-                        label.push_str(displayed);
+                    if let Some(link) = links.last_mut() {
+                        link.label.push_str(displayed);
                     }
+                    let openable = links.last().is_some_and(|link| link.openable);
                     let mut span = Span::themed(
                         displayed,
                         theme,
                         if heading > 0 {
                             "mdHeading"
-                        } else if !links.is_empty() {
+                        } else if openable {
                             "mdLink"
                         } else {
                             "text"
                         },
                     );
                     span.bold = bold > 0 || heading > 0;
-                    span.underline = heading == 1 || !links.is_empty();
+                    span.underline = heading == 1 || openable;
                     span.hyperlink = links
                         .last()
-                        .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                        .and_then(|link| link.hyperlink.clone());
                     span.italic = italic > 0;
-                    span.thinking_link = heading == 0 && !links.is_empty();
+                    span.thinking_link = heading == 0 && openable;
                     span.strikethrough = strikethrough > 0;
                     if is_text
                         && links.is_empty()
@@ -3694,18 +4135,29 @@ fn markdown_plain_at_depth(
                             };
                             let mut link = span.clone();
                             link.set_source(&label);
-                            link.color = theme.color("mdLink");
-                            link.base_text = false;
-                            link.thinking_link = heading == 0;
-                            link.dim = theme.is_dim("mdLink");
-                            link.underline = true;
-                            link.hyperlink = osc8_destination(hyperlinks, &url);
+                            let resolved = resolve_markdown_link(&url, link_cwd);
+                            let openable = resolved.is_some();
+                            if let Some(resolved) = resolved {
+                                link.color = theme.color("mdLink");
+                                link.base_text = false;
+                                link.thinking_link = heading == 0;
+                                link.dim = theme.is_dim("mdLink");
+                                link.underline = true;
+                                link.hyperlink = osc8_destination(hyperlinks, &resolved);
+                            }
                             spans.push(link);
-                            if (!hyperlinks || !safe_hyperlink(&url))
-                                && label != url
-                                && !url.starts_with("mailto:")
+                            if !url.starts_with("mailto:")
+                                && let Some(target) = link_target(
+                                    &label,
+                                    &url,
+                                    show_link_urls || !hyperlinks || !openable,
+                                )
                             {
-                                spans.push(Span::themed(format!(" ({url})"), theme, "mdLinkUrl"));
+                                let mut suffix = Span::themed(target, theme, "mdLinkUrl");
+                                suffix.bold = bold > 0;
+                                suffix.italic = italic > 0;
+                                suffix.strikethrough = strikethrough > 0;
+                                spans.push(suffix);
                             }
                             cursor = link_range.end;
                         }
@@ -3723,27 +4175,28 @@ fn markdown_plain_at_depth(
                     .filter(|token| !token.pending && token.raw_len == raw.len())
                     .and_then(|token| super::math_parser::render(&raw[token.text], false))
                     .unwrap_or_else(|| raw.to_string());
-                if let Some((_, label, _)) = links.last_mut() {
-                    label.push_str(&raw);
+                if let Some(link) = links.last_mut() {
+                    link.label.push_str(&raw);
                 }
+                let openable = links.last().is_some_and(|link| link.openable);
                 let mut span = Span::themed(
                     rendered,
                     theme,
                     if heading > 0 {
                         "mdHeading"
-                    } else if !links.is_empty() {
+                    } else if openable {
                         "mdLink"
                     } else {
                         "text"
                     },
                 );
                 span.bold = bold > 0 || heading > 0;
-                span.underline = heading == 1 || !links.is_empty();
+                span.underline = heading == 1 || openable;
                 span.hyperlink = links
                     .last()
-                    .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                    .and_then(|link| link.hyperlink.clone());
                 span.italic = italic > 0;
-                span.thinking_link = heading == 0 && !links.is_empty();
+                span.thinking_link = heading == 0 && openable;
                 span.strikethrough = strikethrough > 0;
                 spans.push(span);
             }
@@ -3777,17 +4230,13 @@ fn markdown_plain_at_depth(
                 let available = width.saturating_sub(
                     item_prefixes
                         .last()
-                        .map_or(0, |prefix| UnicodeWidthStr::width(prefix.text.as_str())),
+                        .map_or(0, |prefix| text_width(&prefix.text)),
                 );
                 let expression = super::math_parser::trim_js(&block.expression);
                 let rendered = (!block.pending)
                     .then(|| super::math_parser::render(expression, true))
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .lines()
-                            .all(|line| UnicodeWidthStr::width(line) <= available)
-                    })
+                    .filter(|value| value.lines().all(|line| text_width(line) <= available))
                     .unwrap_or_else(|| super::math_parser::trim_js(&block.raw).to_owned());
                 spans.push(Span::themed(rendered, theme, "text"));
                 flush(&mut spans, &mut lines, width, item_prefixes.last());
@@ -3804,14 +4253,14 @@ fn markdown_plain_at_depth(
                 } else {
                     text
                 };
-                if let Some((_, label, _)) = links.last_mut() {
-                    label.push_str(&text);
+                if let Some(link) = links.last_mut() {
+                    link.label.push_str(&text);
                 }
                 let mut span = Span::themed(text, theme, "mdCode");
-                span.underline = heading == 1 || !links.is_empty();
+                span.underline = heading == 1 || links.last().is_some_and(|link| link.openable);
                 span.hyperlink = links
                     .last()
-                    .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                    .and_then(|link| link.hyperlink.clone());
                 span.bold = bold > 0 || heading > 0;
                 span.italic = italic > 0;
                 span.strikethrough = strikethrough > 0;
@@ -3843,13 +4292,13 @@ fn markdown_plain_at_depth(
                     continuation.push_str(&" ".repeat(spaces));
                 }
                 if !continuation.is_empty() {
-                    if soft && let Some((_, label, _)) = links.last_mut() {
-                        label.push_str(&continuation);
+                    if soft && let Some(link) = links.last_mut() {
+                        link.label.push_str(&continuation);
                     }
                     let mut span = Span::themed(continuation, theme, "text");
                     span.hyperlink = links
                         .last()
-                        .and_then(|(url, _, _)| osc8_destination(hyperlinks, url));
+                        .and_then(|link| link.hyperlink.clone());
                     spans.push(span);
                 }
             }
@@ -3914,7 +4363,7 @@ fn markdown_plain_at_depth(
                     if spans.as_slice() != [prefix.clone()] {
                         flush(&mut spans, &mut lines, width, Some(prefix));
                     }
-                    let indent = prefix.text.width().min(width.saturating_sub(1));
+                    let indent = text_width(&prefix.text).min(width.saturating_sub(1));
                     let rule_width = width.saturating_sub(indent).min(80);
                     spans.push(Span::themed("─".repeat(rule_width), theme, "mdHr"));
                     flush(&mut spans, &mut lines, width, Some(prefix));
@@ -3923,12 +4372,6 @@ fn markdown_plain_at_depth(
                     }
                 } else {
                     flush(&mut spans, &mut lines, width, None);
-                    if let Some(end) = previous_paragraph_end.take()
-                        && end <= range.start
-                        && text[end..range.start].trim().is_empty()
-                    {
-                        lines.push(Line::default());
-                    }
                     lines.push(Line::themed(&"─".repeat(width.min(80)), theme, "mdHr"));
                     last_rule_separator = Some(lines.len());
                     lines.push(Line::default());
@@ -3959,6 +4402,12 @@ fn markdown_plain_at_depth(
     if last_rule_separator == lines.len().checked_sub(1) && last_rule_separator.is_some() {
         lines.pop();
     }
+    // Display math is rendered outside the Markdown event stream.
+    if let (Some(end), Some(start)) = (previous_paragraph_end, following_math_start)
+        && let Some(rows) = paragraph_spacing(end, start, &paragraph_gap_comments, false)
+    {
+        lines.resize_with(lines.len() + rows, Line::default);
+    }
     lines
 }
 // Marked removes each list container's indent only when the source line
@@ -3984,7 +4433,7 @@ fn prefix_item_block(
     marker: bool,
     width: usize,
 ) {
-    let indent = UnicodeWidthStr::width(prefix.text.as_str()).min(width.saturating_sub(1));
+    let indent = text_width(&prefix.text).min(width.saturating_sub(1));
     let block: Vec<_> = lines.drain(start..).collect();
     let mut first = true;
     for line in block {
@@ -4008,7 +4457,7 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
     }
     if let Some(prefix) = prefix {
         let has_marker = spans.first() == Some(prefix);
-        let indent = UnicodeWidthStr::width(prefix.text.as_str()).min(width.saturating_sub(1));
+        let indent = text_width(&prefix.text).min(width.saturating_sub(1));
         let body = if has_marker {
             &spans[1..]
         } else {
@@ -4036,6 +4485,399 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_reference_spacing_survives_expired_frame_budget() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n\nafter\n\nfinal",
+                &["head", "", "before", "", "", "after", "", "final", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/  \n",
+                    "  [unused]:\n  https://unused.invalid/  \nafter",
+                ),
+                &["head", "", "before", "", "after", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\nbefore\n\n[ref]: https://example.invalid/\n",
+                    "  [REF]: https://ignored.invalid/  \n",
+                    "\n \n\n[unused]: https://unused.invalid/\n \n\nafter",
+                ),
+                &["head", "", "before", "", "", "", "after", ""],
+            ),
+            (
+                concat!(
+                    "[head][ref]\n\n[ref]: https://example.invalid/\n\nbefore",
+                    "\n\n[REF]: https://ignored.invalid/\n\n\n \nafter",
+                ),
+                &["head", "", "", "before", "", "", "after", ""],
+            ),
+        ];
+        for (source, expected) in cases {
+            let entry = Entry::Assistant(source.into());
+            let live = entry.render_streaming(
+                &theme,
+                96,
+                true,
+                options,
+                &mut StreamingMarkdownCache::default(),
+            );
+            let settled = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                entry.render(&theme, 96, false, true, options)
+            };
+            let text = live
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(text, expected, "{source:?}");
+            assert_eq!(
+                live[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/"),
+                "{source:?}"
+            );
+            assert_eq!(
+                settled.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                live.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_reference_and_comment_spacing_survives_expired_frame_budget() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                "[before][r]\n\n[r]: https://example.invalid/\n\n<!-- note -->\n\nafter",
+                2,
+            ),
+            (
+                "[before][r]\n\n[r]: https://example.invalid/\n\n   <!-- indented -->\n\nafter",
+                2,
+            ),
+            (
+                "[before][r]\n\n<!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+                2,
+            ),
+            (
+                concat!(
+                    "[before][r]\n\n[r]: https://example.invalid/\n\n",
+                    "  <!-- first\n\ncomment -->\n\n<!-- second -->\n\n",
+                    "[R]: https://ignored.invalid/\n\nafter",
+                ),
+                3,
+            ),
+        ];
+        for (source, blanks) in cases {
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, options);
+            let normal = render();
+            let expired = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+            assert_eq!(normal.len(), blanks + 3, "{source:?}");
+            assert_eq!(
+                normal[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/"),
+                "{source:?}"
+            );
+            assert!(normal[1..=blanks].iter().all(|line| line.spans.is_empty()));
+            assert_eq!(normal[blanks + 1].spans[0].text, "after", "{source:?}");
+            assert_eq!(
+                expired.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                normal.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_adjacent_indented_comment_preserves_reference_spacing_after_deadline() {
+        let theme = Theme::system();
+        for source in [
+            "before\n  <!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+            "before\n   <!-- note -->\n\n[r]: https://example.invalid/\n\nafter",
+        ] {
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+            let normal = render();
+            let expired = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+
+            let text = normal
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                text.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
+                ["before", "", "", "", "after", ""],
+                "{source:?}"
+            );
+            assert_eq!(
+                expired.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                normal.iter().map(|line| &line.spans).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_reference_and_comment_spacing_before_nonparagraph_blocks() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let prefixes = [
+            (
+                "[Guide][r]\n  <!-- adjacent note -->\n\n[r]: https://example.invalid/\n\n",
+                3,
+            ),
+            (
+                "[Guide][r]\n\n[r]: https://example.invalid/\n\n<!-- note -->\n\n",
+                2,
+            ),
+        ];
+        let blocks = [
+            ("## Next", "Next"),
+            ("~~~text\nNext\n~~~", "```text"),
+            ("| Next |\n| --- |\n| item |", "┌"),
+            ("- Next", "- Next"),
+            ("> Next", "│ Next"),
+            ("---", "─"),
+            ("<div>Next</div>", "<div>Next</div>"),
+            ("$$x^2$$", "x²"),
+        ];
+        for (prefix, blanks) in prefixes {
+            for (block, marker) in blocks {
+                let source = format!("{prefix}{block}");
+                let entry = Entry::Assistant(source.clone().into());
+                let render = || entry.render(&theme, 96, false, true, options);
+                let normal = render();
+                let fallback = {
+                    let _budget = crate::ui::strike::expired_frame_budget();
+                    render()
+                };
+                assert_eq!(
+                    normal[0].spans[0].hyperlink.as_deref(),
+                    Some("https://example.invalid/"),
+                    "{source:?}"
+                );
+                assert!(
+                    normal[1..=blanks].iter().all(|row| row
+                        .spans
+                        .iter()
+                        .all(|span| span.text.trim().is_empty())),
+                    "{source:?}"
+                );
+                let first_block_row: String = normal[blanks + 1]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert!(
+                    first_block_row.starts_with(marker),
+                    "{source:?}: {first_block_row:?}"
+                );
+                let mut expected = normal;
+                if block == "$$x^2$$" {
+                    assert_eq!(
+                        expected[blanks + 1].spans,
+                        [Span::themed(marker, &theme, "text")],
+                        "{source:?}"
+                    );
+                    expected[blanks + 1].spans = vec![Span::themed(block, &theme, "text")];
+                }
+                assert_eq!(
+                    fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                    expected.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_large_comment_gap_keeps_blank_rows_before_heading_and_paragraph() {
+        let theme = Theme::system();
+        let options = TranscriptOptions {
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let comment = "x".repeat(65_536);
+        for block in ["## Next", "Next"] {
+            let source = format!(
+                "[Guide][r]\n\n[r]: https://example.invalid/\n\n<!-- {comment} -->\n\n{block}"
+            );
+            let entry = Entry::Assistant(source.into());
+            let render = || entry.render(&theme, 96, false, true, options);
+            let normal = render();
+            let fallback = {
+                let _budget = crate::ui::strike::expired_frame_budget();
+                render()
+            };
+            assert_eq!(
+                fallback
+                    .iter()
+                    .map(|row| display_text(&row.spans))
+                    .collect::<Vec<_>>(),
+                ["Guide", "", "", "Next", ""],
+                "{block}"
+            );
+            assert_eq!(
+                fallback[0].spans[0].hyperlink.as_deref(),
+                Some("https://example.invalid/")
+            );
+            assert_eq!(
+                fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                normal.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_large_comment_gaps_keep_blank_rows_across_math_segments() {
+        let comment = "x".repeat(36 * 1024);
+        let source = format!(
+            "First\n\n[a]: /first\n\n<!-- {comment} -->\n\n$$x^2$$\n\n\
+             Second\n\n[b]: /second\n\n<!-- {comment} -->\n\n## Next"
+        );
+        let theme = Theme::system();
+        let entry = Entry::Assistant(source.into());
+        let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+        let mut expected = render();
+        let fallback = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            render()
+        };
+        assert_eq!(
+            expected
+                .iter()
+                .map(|row| display_text(&row.spans))
+                .collect::<Vec<_>>(),
+            ["First", "", "", "x²", "", "Second", "", "", "Next", ""]
+        );
+        assert_eq!(expected[3].spans, [Span::themed("x²", &theme, "text")]);
+        expected[3].spans = vec![Span::themed("$$x^2$$", &theme, "text")];
+        assert_eq!(
+            fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+            expected.iter().map(|row| &row.spans).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn assistant_duplicate_definition_and_adjacent_comment_keep_list_tight() {
+        let source = concat!(
+            "[r]: https://example.invalid/\n[Guide][r]\n",
+            "<!-- note -->\n[R]: https://ignored.invalid/\n- Next",
+        );
+        let theme = Theme::system();
+        let entry = Entry::Assistant(source.into());
+        let render = || entry.render(&theme, 96, false, true, TranscriptOptions::default());
+        let normal = render();
+        let fallback = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            render()
+        };
+        assert_eq!(normal.len(), 3);
+        assert_eq!(display_text(&normal[1].spans), "- Next");
+        assert_eq!(
+            fallback.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+            normal.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn long_assistant_reference_rows_match_live_and_settled_across_frame_budget() {
+        use crate::ui::mermaid::Mermaid;
+
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        let paragraphs: String = (0..20)
+            .map(|index| format!("Terminal paragraph {index}\n\n"))
+            .collect();
+        let entry = Entry::Assistant(
+            format!(
+                "[Head][fixture]\n\n{paragraphs}Visible\n\n\
+                 [fixture]: https://example.invalid/\n\nResolved\n\nComplete"
+            )
+            .into(),
+        );
+        let live_options = TranscriptOptions {
+            padding: 1,
+            hyperlinks: false,
+            mermaid: Mermaid::Streaming,
+            ..Default::default()
+        };
+        let settled_options = TranscriptOptions {
+            mermaid: Mermaid::Final,
+            ..live_options
+        };
+        let live = || {
+            entry.render_streaming(
+                &theme,
+                96,
+                true,
+                live_options,
+                &mut StreamingMarkdownCache::default(),
+            )
+        };
+        let settled = || entry.render(&theme, 96, false, true, settled_options);
+        let expected = live();
+        let settled_rows = settled();
+        let (expired_live, expired_settled) = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            (live(), settled())
+        };
+
+        assert_eq!(expected.len(), 49);
+        assert_eq!(
+            expected[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            " Head (https://example.invalid/)"
+        );
+        for (path, rows) in [
+            ("settled", settled_rows),
+            ("expired live", expired_live),
+            ("expired settled", expired_settled),
+        ] {
+            assert_eq!(rows.len(), expected.len(), "{path}");
+            for (index, (row, expected)) in rows.iter().zip(&expected).enumerate() {
+                assert_eq!(row.spans, expected.spans, "{path} row {index}");
+                assert_eq!(row.background, expected.background, "{path} row {index}");
+                assert_eq!(row.image, expected.image, "{path} row {index}");
+            }
+        }
+    }
 
     #[test]
     fn markdown_preserves_indentation_around_html_comments() {
@@ -6982,10 +7824,11 @@ mod tests {
     #[test]
     fn completed_numbered_edits_keep_the_pi_panel_layout_when_tools_collapse() {
         let theme = Theme::system();
-        let output = (1..=14)
+        let mut output = (1..=14)
             .map(|number| format!("+{number:>2} content-{number}"))
             .collect::<Vec<_>>()
             .join("\n");
+        output.push_str("\n-15     foo\n+15     bar foo");
         let entry = Entry::Tool {
             id: "edit-14".into(),
             call_id: None,
@@ -7029,11 +7872,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(text[..4], ["", " edit sample.txt", "", " + 1 content-1"]);
-        assert_eq!(text[16..], [" +14 content-14", "", ""]);
+        assert_eq!(
+            text[16..],
+            [
+                " +14 content-14",
+                " -15     foo",
+                " +15     bar foo",
+                "",
+                ""
+            ]
+        );
         assert!(collapsed[1].spans[1].bold);
         assert_eq!(collapsed[1].spans[2].color, theme.color("accent"));
-        assert_eq!(collapsed[17].background, Some(theme.color("toolSuccessBg")));
-        assert!(collapsed[18].background.is_none());
+        assert!(collapsed[17].spans.iter().all(|span| !span.inverse));
+        assert!(
+            collapsed[18]
+                .spans
+                .iter()
+                .any(|span| span.inverse && span.text == "bar ")
+        );
+        assert_eq!(collapsed[19].background, Some(theme.color("toolSuccessBg")));
+        assert!(collapsed[20].background.is_none());
     }
 
     #[test]
@@ -7786,6 +8645,342 @@ mod tests {
     }
 
     #[test]
+    fn markdown_links_encode_angle_bracket_email_local_parts() {
+        let theme = Theme::system();
+        for (address, destination, struck) in [
+            (
+                "dev%2Bops@example.com",
+                "mailto:dev%252Bops@example.com",
+                false,
+            ),
+            (
+                "dev%2Bops@example.com",
+                "mailto:dev%252Bops@example.com",
+                true,
+            ),
+            ("dev#ops@example.com", "mailto:dev%23ops@example.com", false),
+            ("dev?ops@local", "mailto:dev%3Fops@local", false),
+            ("foo/bar@example.com", "mailto:foo%2Fbar@example.com", false),
+        ] {
+            let source = if struck {
+                format!("~~<{address}>~~")
+            } else {
+                format!("<{address}>")
+            };
+            let entry = Entry::Assistant(source.into());
+            for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                let rows = entry.render(
+                    &theme,
+                    100,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        hyperlinks,
+                        show_link_urls,
+                        ..Default::default()
+                    },
+                );
+                let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+                assert_eq!(
+                    spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>(),
+                    address
+                );
+                assert!(
+                    spans.iter().all(|span| {
+                        span.underline
+                            && span.color == theme.color("mdLink")
+                            && span.strikethrough == struck
+                            && span.hyperlink.as_deref() == hyperlinks.then_some(destination)
+                    }),
+                    "{address}: {spans:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_links_preserve_explicit_mailto_destinations() {
+        let href = "mailto:dev%2Bops@example.com";
+        for (source, label) in [
+            (format!("[Contact]({href})"), "Contact"),
+            (format!("~~[Contact]({href})~~"), "Contact"),
+            (format!("~~<{href}>~~"), href),
+        ] {
+            let rows = Entry::Assistant(source.into()).render(
+                &Theme::system(),
+                100,
+                false,
+                true,
+                TranscriptOptions {
+                    hyperlinks: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                rows.iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| { span.text == label && span.hyperlink.as_deref() == Some(href) })
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_link_resolution_uses_the_session_directory_and_strips_line_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let file = cwd.join("@source #1.md");
+        std::fs::write(&file, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(&file).unwrap().to_string();
+        assert!(file_url.ends_with("/@source%20%231.md"), "{file_url}");
+        for href in [
+            "@source #1.md",
+            "./@source #1.md:12",
+            "not-created/../@source #1.md:12",
+            "@source #1.md:12:3",
+            "@source #1.md#L12",
+            "@source #1.md#L12-L14",
+            "@source #1.md#L12-14",
+            file.to_str().unwrap(),
+        ] {
+            assert_eq!(
+                resolve_markdown_link(href, Some(&cwd)).as_deref(),
+                Some(file_url.as_str()),
+                "{href:?}"
+            );
+        }
+        for href in ["HTTPS://pi.dev/", "mailto:a@b.c", "file:///elsewhere"] {
+            assert_eq!(resolve_markdown_link(href, Some(&cwd)).as_deref(), Some(href));
+        }
+        for href in ["", "#L12", "#section", "missing.md", "vscode://file/notes.md",
+            "ftp://example.test/x", "https://example.test/\x1b]0;bad"]
+        {
+            assert!(resolve_markdown_link(href, Some(&cwd)).is_none(), "{href:?}");
+        }
+        assert!(resolve_markdown_link("@source #1.md", None).is_none());
+    }
+
+    #[test]
+    fn markdown_links_resolve_relative_session_directories_before_opening() {
+        let file = std::env::current_dir().unwrap().join("Cargo.toml");
+        let url = reqwest::Url::from_file_path(file).unwrap().to_string();
+        for dir in [".", "missing/.."] {
+            assert_eq!(
+                resolve_markdown_link("Cargo.toml:4", Some(Path::new(dir))).as_deref(),
+                Some(url.as_str()),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn markdown_links_resolve_drive_relative_targets_against_the_session() {
+        let root = Path::new(r"C:\session\work");
+        for path in ["c:notes.md", "C:notes.md"] {
+            assert_eq!(markdown_file_path(root, path).unwrap(), root.join("notes.md"));
+        }
+    }
+
+    #[test]
+    fn markdown_links_style_openable_labels_and_show_original_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let file = cwd.join("AGENTS.md");
+        std::fs::write(&file, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(&file).unwrap().to_string();
+        let entry = Entry::Assistant(
+            "[Source](AGENTS.md:12:3) [*Missing*](missing.md) [Web](https://pi.dev/) <mail@example.com> foo/bar@example.com ftp://example.com/pub".into(),
+        );
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                let options = TranscriptOptions {
+                    hyperlinks,
+                    link_cwd: Some(&cwd),
+                    show_link_urls,
+                    ..Default::default()
+                };
+                let rows = entry.render(&theme, 150, false, true, options);
+                let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+                let find = |text: &str| {
+                    spans.iter().copied().find(|span| span.text == text).unwrap_or_else(|| {
+                        panic!("missing {text:?} in {spans:?}");
+                    })
+                };
+                for (label, url) in [
+                    ("Source", file_url.as_str()),
+                    ("Web", "https://pi.dev/"),
+                    ("mail@example.com", "mailto:mail@example.com"),
+                    ("foo/bar@example.com", "mailto:foo%2Fbar@example.com"),
+                ] {
+                    let span = find(label);
+                    assert_eq!(span.color, theme.color("mdLink"));
+                    assert!(span.underline);
+                    assert_eq!(span.hyperlink.as_deref(), hyperlinks.then_some(url));
+                }
+                let missing = find("Missing");
+                assert_eq!(missing.color, theme.color("text"));
+                assert!(missing.italic && !missing.underline && missing.hyperlink.is_none());
+                assert_eq!(find(" (missing.md)").color, theme.color("mdLinkUrl"));
+                let ftp = find("ftp://example.com/pub");
+                assert_eq!(ftp.color, theme.color("text"));
+                assert!(!ftp.underline && ftp.hyperlink.is_none());
+
+                let mut output = Vec::new();
+                for row in &rows {
+                    row.draw(&mut output, 150, ColorMode::TrueColor).unwrap();
+                }
+                let output = String::from_utf8(output).unwrap();
+                assert_eq!(output.contains(&format!("\x1b]8;;{file_url}\x1b\\")), hyperlinks);
+                assert_eq!(output.contains(" (AGENTS.md:12:3)"), !hyperlinks || show_link_urls);
+                assert_eq!(output.contains(" (https://pi.dev/)"), !hyperlinks || show_link_urls);
+                assert!(!output.contains(" (mailto:mail@example.com)"));
+                assert!(!output.contains(" (mailto:foo%2Fbar@example.com)"));
+                assert!(!output.contains("\x1b]8;;missing.md"));
+            }
+
+            let mut custom: serde_json::Value = serde_json::from_str(source).unwrap();
+            custom["colors"]["mdLinkUrl"] = custom["vars"]["text"].clone();
+            custom["colors"]["userMessageText"] = serde_json::json!("#ff0000");
+            let theme = Theme::parse(&custom.to_string(), None).unwrap();
+            let rows = Entry::user("[Missing](missing.md)".into()).render(
+                &theme, 80, false, true, TranscriptOptions { hyperlinks: true, ..Default::default() },
+            );
+            let spans: Vec<_> = rows.iter().flat_map(|line| &line.spans).collect();
+            assert!(spans.iter().any(|span| span.text == "Missing"
+                && span.color == theme.color("userMessageText") && !span.underline));
+            assert!(spans.iter().any(|span| span.text == " (missing.md)"
+                && span.color == theme.color("mdLinkUrl") && span.hyperlink.is_none()));
+        }
+    }
+
+    #[test]
+    fn markdown_link_targets_inherit_surrounding_emphasis() {
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for (markdown, target, expected_style) in [
+                (
+                    "**[Bold](https://example.com)**",
+                    " (https://example.com)",
+                    (true, false, false),
+                ),
+                (
+                    "*[Italic](https://example.com)*",
+                    " (https://example.com)",
+                    (false, true, false),
+                ),
+                (
+                    "~~**[Struck](https://example.com)**~~",
+                    " (https://example.com)",
+                    (true, false, true),
+                ),
+                (
+                    "*www.example.com*",
+                    " (http://www.example.com)",
+                    (false, true, false),
+                ),
+            ] {
+                let rows = Entry::Assistant(markdown.into()).render(
+                    &theme,
+                    100,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        hyperlinks: true,
+                        show_link_urls: true,
+                        ..Default::default()
+                    },
+                );
+                let suffix = rows
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.text == target)
+                    .unwrap_or_else(|| panic!("missing target in {markdown}"));
+                assert_eq!(
+                    (suffix.bold, suffix.italic, suffix.strikethrough),
+                    expected_style,
+                    "{markdown}",
+                );
+                assert_eq!(suffix.color, theme.color("mdLinkUrl"));
+                assert!(!suffix.underline && suffix.hyperlink.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn changelog_markdown_uses_transcript_link_options_in_both_themes() {
+        use crate::changelog::Notice;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let source = cwd.join("source.md");
+        std::fs::write(&source, "").unwrap();
+        let file_url = reqwest::Url::from_file_path(source).unwrap();
+        let notes = "[Release](https://pi.dev/changelog)\n\n[Source](source.md#L12-L14)";
+        let entries = [
+            Entry::Changelog(Notice::Full(notes.into())),
+            Entry::Changelog(Notice::ExtensionsFull(notes.into())),
+        ];
+
+        for source in [
+            include_str!("../../assets/themes/dark.json"),
+            include_str!("../../assets/themes/light.json"),
+        ] {
+            let theme = Theme::parse(source, None).unwrap();
+            for entry in &entries {
+                for (hyperlinks, show_link_urls) in [(true, false), (true, true), (false, false)] {
+                    let options = TranscriptOptions {
+                        hyperlinks,
+                        link_cwd: Some(&cwd),
+                        show_link_urls,
+                        ..Default::default()
+                    };
+                    let rows = entry.render(&theme, 100, false, true, options);
+                    for (label, href, destination) in [
+                        (
+                            "Release",
+                            "https://pi.dev/changelog",
+                            "https://pi.dev/changelog",
+                        ),
+                        ("Source", "source.md#L12-L14", file_url.as_str()),
+                    ] {
+                        let label = rows
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text == label)
+                            .expect("changelog link label");
+                        assert_eq!(label.color, theme.color("mdLink"));
+                        assert!(label.underline);
+                        assert_eq!(
+                            label.hyperlink.as_deref(),
+                            hyperlinks.then_some(destination)
+                        );
+
+                        let target = format!(" ({href})");
+                        let suffix = rows
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text == target);
+                        assert_eq!(
+                            suffix.map(|span| (span.color, span.hyperlink.as_deref())),
+                            (!hyperlinks || show_link_urls)
+                                .then_some((theme.color("mdLinkUrl"), None)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn osc8_links_wrap_and_close_before_padding() {
         let lines = markdown_at_depth(
             "[**documentation**](https://example.com)",
@@ -7917,6 +9112,168 @@ mod tests {
             false
         ));
     }
+    #[test]
+    fn table_padding_uses_the_same_cells_as_terminal_drawing() {
+        let theme = Theme::system();
+        let lines = markdown("| xx |\n| --- |\n| **ل**ا |", &theme, 6);
+        let data = lines
+            .iter()
+            .find(|line| line.spans.iter().any(|span| span.text == "ل"))
+            .unwrap();
+        assert!(data.spans.iter().any(|span| span.text == "ل" && span.bold));
+        let mut output = Vec::new();
+        data.draw(&mut output, 6, ColorMode::Indexed).unwrap();
+        assert_eq!(
+            strip_shell_ansi(&String::from_utf8(output).unwrap()),
+            "│ لا │"
+        );
+    }
+
+    #[test]
+    fn display_prefix_keeps_full_grapheme_context_without_copying_unread_text() {
+        for text in ["🇯🇵🇺🇸🇯\u{301}B", "e\u{301}👩🏽‍💻", "क्\u{200d}ष", "\r\nلا"]
+        {
+            let expected: Vec<_> = text
+                .grapheme_indices(true)
+                .map(|(start, glyph)| (start..start + glyph.len(), grapheme_width(glyph)))
+                .collect();
+            // Try each two-span split, and also put every code point in its own span.
+            for (split, _) in text.char_indices() {
+                let spans = [
+                    Span::new("", Color::Reset),
+                    Span {
+                        text: text[..split].into(),
+                        ..Span::new("", Color::Reset)
+                    },
+                    Span {
+                        text: text[split..].into(),
+                        ..Span::new("", Color::Reset)
+                    },
+                ];
+                assert_eq!(
+                    DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
+                    expected,
+                    "{text:?} at {split}"
+                );
+            }
+            let spans: Vec<_> = text
+                .chars()
+                .map(|ch| Span {
+                    text: ch.to_string(),
+                    ..Span::new("", Color::Reset)
+                })
+                .collect();
+            assert_eq!(
+                DisplayGraphemes::new(&spans).collect::<Vec<_>>(),
+                expected,
+                "{text:?}"
+            );
+        }
+        let suffix = format!("{}🇵{}", "\u{301}".repeat(129), "x".repeat(64 * 1024));
+        let spans = [
+            Span::new("🇯", Color::Reset),
+            Span::new(suffix, Color::Reset),
+        ];
+        let mut glyphs = DisplayGraphemes::new(&spans);
+        assert_eq!(glyphs.next(), Some((0..262, 2)));
+        assert_eq!(glyphs.next(), Some((262..266, 2)));
+        assert!(glyphs.prefix.len() < 512);
+    }
+
+    #[test]
+    fn regional_indicator_review_styled_flag_is_atomic() {
+        let theme = Theme::system();
+        let source = "**🇯**🇵";
+        let text = |line: &Line| {
+            line.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let expected = "🇯🇵";
+        let rendered = markdown(source, &theme, 2);
+        let visible: Vec<_> = rendered
+            .iter()
+            .map(text)
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(visible, [expected]);
+        let styled = &rendered[0].spans;
+        assert!(styled.iter().any(|span| span.text == "🇯" && span.bold));
+        assert!(styled.iter().any(|span| span.text == "🇵" && !span.bold));
+
+        let mut line = Line::plain("🇯", Color::Green);
+        line.spans[0].bold = true;
+        line.spans.push(Span::new("🇵", Color::Red));
+        line.spans[1].hyperlink = Some("https://example.test/".into());
+        line.spans.push(Span::new("B", Color::Blue));
+        for width in [1, 2, 3] {
+            let mut output = Vec::new();
+            line.draw(&mut output, width, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(
+                strip_shell_ansi(&output).trim_end(),
+                ["", "", expected, "🇯🇵B"][width]
+            );
+            assert_eq!(output.contains("https://example.test/"), width >= 2);
+        }
+        assert!(line.link_ranges(1).is_empty());
+        assert_eq!(
+            line.link_ranges(2),
+            [(0..2, "https://example.test/".into())]
+        );
+        for col in [0, 1, 2] {
+            let mut marked = line.clone();
+            marked.mark_cursor(col);
+            let inverse: String = marked
+                .spans
+                .iter()
+                .filter(|span| span.inverse)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(inverse, if col < 2 { expected } else { "B" });
+            assert!(
+                marked
+                    .spans
+                    .iter()
+                    .any(|span| span.text == "🇵" && span.hyperlink.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn regional_indicator_width_wraps_marks_cursor_and_clips() {
+        for glyph in ["🇯", "🇯🇵", "界"] {
+            let text = format!("A{glyph}B");
+            let mut line = Line::plain(&text, Color::Green);
+            let wrapped = wrap_words(&line.spans, 3);
+            let prefix = format!("A{glyph}");
+            let rows: Vec<String> = wrapped
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(rows, [prefix.as_str(), "B"]);
+
+            let mut output = Vec::new();
+            line.draw(&mut output, 3, ColorMode::Indexed).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains(&prefix));
+            assert!(!output.contains('B'));
+
+            line.mark_cursor(2);
+            let marked = line.spans.iter().find(|span| span.inverse).unwrap();
+            assert_eq!(marked.text, glyph);
+            assert_eq!(marked.color, Color::Green);
+        }
+
+        let line = Line::plain("e\u{301}·B", Color::Green);
+        let mut output = Vec::new();
+        line.draw(&mut output, 2, ColorMode::Indexed).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("e\u{301}·"));
+        assert!(!output.contains('B'));
+    }
+
     #[test]
     fn wraps_styles_without_splitting_graphemes_or_allowing_escapes() {
         let lines = wrap(&[Span::new("日本👩‍💻\x1b[31m", Color::Green)], 4);

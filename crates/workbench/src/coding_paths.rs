@@ -64,6 +64,47 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+/// Find a saved session's working directory, keeping existing literal paths.
+pub fn resolve_session_workspace(value: &str) -> Result<PathBuf> {
+    let literal = Path::new(value);
+    let has_parent = literal
+        .components()
+        .any(|part| part == Component::ParentDir);
+    if literal.is_dir() {
+        if !has_parent {
+            return Ok(literal.to_owned());
+        }
+        // Follow a symlink only when ".." climbs out of it. Canonicalizing
+        // the entire path would also dereference a later alias and change
+        // the base of relative links such as "../notes.md".
+        let mut cwd = PathBuf::new();
+        for part in std::path::absolute(literal)?.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cwd.is_symlink() {
+                        cwd = cwd.canonicalize()?;
+                    }
+                    cwd.pop();
+                }
+                _ => cwd.push(part.as_os_str()),
+            }
+        }
+        return Ok(cwd);
+    }
+    let normalized = if is_home_relative(value) {
+        Some(normalize_session_directory(value)?)
+    } else if has_parent {
+        // Pi resolves dot components even when an intermediate directory is absent.
+        Some(resolve(Path::new(""), &std::path::absolute(literal)?))
+    } else {
+        None
+    };
+    normalized
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| Error::Config("session working directory no longer exists".into()))
+}
+
 fn is_home_relative(value: &str) -> bool {
     value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\"))
 }
@@ -95,7 +136,7 @@ fn input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Result<P
     plain_input_with_policy(value.strip_prefix('@').unwrap_or(&value), home, remote)
 }
 
-fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
     plain_input_with_policy(value, home, false)
 }
 
@@ -142,7 +183,7 @@ fn validate_file_url_path(path: &str, windows: bool) -> Result<()> {
     pi_rs_file_url::validate_path(path, windows).map_err(Error::Config)
 }
 
-pub(super) fn resolve(root: &Path, input: &Path) -> PathBuf {
+pub fn resolve(root: &Path, input: &Path) -> PathBuf {
     let absolute = if input.is_absolute() {
         input.to_path_buf()
     } else {
@@ -234,6 +275,23 @@ pub fn windows_shell_path(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_workspace_preserves_aliases_not_crossed_by_a_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("real/project");
+        std::fs::create_dir_all(project.join("child")).unwrap();
+        std::os::unix::fs::symlink("real/project", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("project", root.join("real/other")).unwrap();
+        let workspace =
+            |cwd: &str| resolve_session_workspace(root.join(cwd).to_str().unwrap()).unwrap();
+        assert_eq!(workspace("real/../alias"), root.join("alias"));
+        assert_eq!(workspace("alias/child/.."), root.join("alias"));
+        assert_eq!(workspace("alias/.."), root.join("real"));
+        assert_eq!(workspace("alias/../other"), root.join("real/other"));
+    }
 
     #[test]
     fn file_url_validation_matches_node_separator_and_utf8_rules() {

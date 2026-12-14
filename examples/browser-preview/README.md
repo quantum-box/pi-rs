@@ -27,7 +27,8 @@ shell access are not provided.
 The preview also contains optional Tachyon Model Gateway and localhost Ollama
 adapters. Tachyon requires the user's token and tenant access; the Ollama path
 may require browser and server origin permissions. Credentials are kept in page
-memory and are not included in the session journal.
+memory and are not included in the session journal. The preview installs each
+connection as a Fetch adapter on its own WASM session.
 
 ## OpenAI API
 
@@ -37,8 +38,13 @@ from the browser to `https://api.openai.com/v1/responses`; API charges
 apply. The key stays in page memory and is cleared on navigation or reload.
 Conversation history is stored in browser local storage, without the key.
 The OpenAI session includes the `add_numbers` demonstration tool. Ask the
-agent to add two numbers using the tool to inspect its call and result. The
-chat does not provide filesystem or shell tools.
+agent to add two numbers using the tool to inspect its call and result.
+
+For a vision-capable OpenAI model, use **画像を添付** to send images with or
+without text. The preview accepts up to two PNG, JPEG, or WebP files per
+prompt, each up to 1 MiB. Images are sent to the OpenAI Responses API and
+stored with the conversation in browser localStorage. The browser-local,
+Ollama, and Tachyon demo connections accept text.
 
 The UI uses React, Vite, Tailwind and installed AI Elements components. To
 rebuild the UI after editing it, run `npm ci && npm run build` in this directory.
@@ -47,5 +53,6 @@ It builds the preview SDK in release mode and checks every output file against
 the Cloudflare Pages 25 MiB per-file limit. CI also exercises the generated
 SDK in Chrome. Set `PI_PREVIEW_USE_EXISTING_TOOLCHAIN=1` to use an already
 installed Rust 1.89.0, WASM target, and wasm-bindgen-cli 0.2.130.
-CI also opens the built preview in Chrome and exercises its browser-model
-worker with stubbed model runtimes, without downloading a model or using a GPU.
+CI also opens the built preview in Chrome to exercise the browser-model worker
+with stubbed runtimes and send an image to a mocked OpenAI endpoint. These
+checks require no GPU, model download, or API key.

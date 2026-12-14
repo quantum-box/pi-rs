@@ -106,7 +106,8 @@
       "type": "object",
       "properties": {
         "codeBlockIndent": { "type": "string", "default": "  " },
-        "mermaid": { "enum": ["off", "final", "streaming"] }
+        "mermaid": { "enum": ["off", "final", "streaming"] },
+        "showLinkUrls": { "type": "boolean", "default": false }
       }
     },
     "terminal": {
@@ -125,6 +126,10 @@
       }
     },
     "collapseChangelog": { "type": "boolean" },
+    "radiusIntroShown": {
+      "type": "boolean",
+      "description": "Whether the Radius fullscreen intro has played. Remove to play it again."
+    },
     "quietStartup": {
       "enum": [false, "header", true]
     },

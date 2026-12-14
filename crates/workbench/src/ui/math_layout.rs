@@ -1,6 +1,6 @@
 //! Native port of Pi v1.5.0 terminal math layout (`packages/tui/src/latex.ts`).
 //! Copyright (c) 2025 Mario Zechner; MIT, see assets/PI-LICENSE.
-use unicode_width::UnicodeWidthStr;
+use super::cell_width::text_width as width;
 
 pub(super) const MARKER_START: char = '\u{f0000}';
 pub(super) const MARKER_END: char = '\u{f0001}';
@@ -53,9 +53,6 @@ pub(super) fn marker(index: usize) -> String {
     format!("{MARKER_START}{index}{MARKER_END}")
 }
 
-fn width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
-}
 fn padded(line: &str, cells: usize, centered: bool) -> String {
     let padding = cells.saturating_sub(width(line));
     let left = if centered { padding / 2 } else { 0 };

@@ -64,6 +64,7 @@ pub(crate) fn replace_assistant_replay_text(
                 && block["thought"] != true
                 && !(block["text"] == "" && block["thoughtSignature"].is_string())
         }
+        ModelApi::GoogleInteractions => block["type"] == "model_output",
         ModelApi::OpenaiResponses | ModelApi::OpenaiCodexResponses => {
             block["type"] == "message" || block["role"] == "assistant"
         }
@@ -90,6 +91,10 @@ pub(crate) fn replace_assistant_replay_text(
         });
         let block = match api {
             ModelApi::GoogleGenerativeAi | ModelApi::GoogleVertex => json!({"text":text}),
+            ModelApi::GoogleInteractions => {
+                json!({"type":"model_output","content":[{"type":"text","text":text}]})
+            }
+
             ModelApi::OpenaiResponses | ModelApi::OpenaiCodexResponses => {
                 json!({"role":"assistant","content":text})
             }
@@ -112,6 +117,9 @@ pub(crate) fn replacement_replay(
         return None;
     };
     let api = metadata.provider_api?;
+    if api == ModelApi::GoogleInteractions {
+        return None;
+    }
     let identity = if matches!(
         api,
         ModelApi::AnthropicMessages

@@ -37,6 +37,7 @@ mod codex_auth;
 mod config;
 mod copilot_auth;
 mod extension_ui;
+mod google_ai_ultra_auth;
 mod http_proxy;
 mod image_policy;
 mod interactive;
@@ -48,6 +49,7 @@ mod meta_auth;
 mod model_auth;
 mod model_listing;
 mod model_profiles;
+mod model_sampling;
 mod model_selection;
 mod model_thinking_levels;
 mod models_json;
@@ -114,6 +116,8 @@ struct Cli {
     selection_discovery_pending: bool,
     #[arg(skip)]
     discovered_models: Vec<(String, String)>,
+    #[arg(skip)]
+    llama_chat_catalog: Option<std::sync::Arc<operation_models::LlamaChatCatalog>>,
     #[arg(skip)]
     rpc_model_images: RpcModelImages,
     #[arg(skip)]
@@ -393,6 +397,13 @@ struct VerifiedLocalCatalog {
     models: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelChangeMode {
+    Idle,
+    IdleWithFreshCatalog,
+    Live,
+}
+
 impl Cli {
     fn resume_requires_existing(&self) -> bool {
         self.bound_resume_paths(&self.session).is_some()
@@ -489,6 +500,92 @@ impl Cli {
             )
     }
 
+    fn llama_chat_model(&self) -> Option<&operation_models::LlamaChatModel> {
+        self.llama_chat_model_for(&self.provider, &self.model)
+    }
+
+    fn llama_chat_model_for(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<&operation_models::LlamaChatModel> {
+        let catalog = self.llama_chat_catalog.as_ref()?;
+        let endpoint = self.model_endpoint_for(provider, Some(model));
+        if catalog.matches(self, provider, endpoint) {
+            catalog.models.get(model)
+        } else {
+            None
+        }
+    }
+
+    fn uses_llama_chat_router(&self) -> bool {
+        self.provider.id() == "llama.cpp"
+            && self
+                .model_profiles
+                .llama_router(self.model_endpoint_for(&self.provider, Some(&self.model)))
+                .is_some()
+    }
+
+    async fn load_llama_chat_catalog(&mut self, cache_policy: operation_models::LlamaCachePolicy) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_llama_chat_catalog(cache_policy).await;
+        }
+    }
+
+    async fn refresh_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        let Some(provider) = self.model_profiles.provider("llama.cpp") else {
+            return;
+        };
+        let selected = provider == self.provider && !self.model.is_empty();
+        let endpoint = if selected {
+            self.model_endpoint_for(&provider, Some(&self.model))
+        } else {
+            self.endpoint_for(&provider)
+        };
+        if !selected
+            && self
+                .llama_chat_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.matches(self, &provider, endpoint))
+        {
+            return;
+        }
+        let probe = selected && self.allow_model_probes();
+        if let Some(catalog) =
+            operation_models::llama_chat_models(self, &provider, endpoint, probe, cache_policy)
+                .await
+        {
+            self.llama_chat_catalog = Some(catalog);
+        }
+    }
+
+    fn load_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.llama_chat_model().is_none() {
+            self.refresh_selected_llama_chat_catalog(cache_policy);
+        }
+    }
+
+    fn refresh_selected_llama_chat_catalog(
+        &mut self,
+        cache_policy: operation_models::LlamaCachePolicy,
+    ) {
+        if self.uses_llama_chat_router() {
+            let mut selected = self.clone();
+            if let Ok(catalog) = model_selection::discover_models(move || async move {
+                selected.refresh_llama_chat_catalog(cache_policy).await;
+                Ok(selected.llama_chat_catalog)
+            }) {
+                self.llama_chat_catalog = catalog;
+            }
+        }
+    }
+
     fn effective_context_window(&self) -> Option<u32> {
         self.context_window.or_else(|| {
             self.model_profiles
@@ -501,6 +598,7 @@ impl Cli {
         self.model_profiles
             .model(&self.provider, &self.model)
             .and_then(|model| model.max_tokens)
+            .or_else(|| self.llama_chat_model().map(|model| model.context_window))
             .map_or(self.max_output_tokens, |max| {
                 self.max_output_tokens.min(max)
             })
@@ -595,6 +693,9 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
+        if provider.is_google_ai_ultra() {
+            return self.configured_model_credential(provider, endpoint);
+        }
         self.model_override_token(provider, endpoint)
             .map(model_auth::Credential::Literal)
             .or_else(|| self.configured_model_credential(provider, endpoint))
@@ -614,8 +715,26 @@ impl Cli {
         provider: &Provider,
         endpoint: &str,
     ) -> Option<model_auth::Credential> {
-        self.model_keys
-            .credential(provider, endpoint)
+        if provider.is_google_ai_ultra() {
+            return (profiles.google_ai_ultra_enabled() && endpoint == provider.default_endpoint())
+                .then(|| self.model_keys.credential(provider, endpoint))
+                .flatten()
+                .cloned();
+        }
+        let saved = self.model_keys.credential(provider, endpoint);
+        if provider.id() == "llama.cpp"
+            && let Some(expected) = profiles.llama_router(endpoint)
+        {
+            // A generated route has no models.json authorization for an unbound key.
+            return saved.cloned().or_else(|| {
+                let (root, key) =
+                    operation_models::configured_llama_chat_router(&self.model_keys, |name| {
+                        std::env::var(name).ok()
+                    })?;
+                (root == *expected).then_some(key).flatten()
+            });
+        }
+        saved
             .or_else(|| {
                 self.model_keys
                     .custom_credential(provider, endpoint, profiles)
@@ -709,6 +828,12 @@ impl Cli {
         Option<model_auth::Credential>,
         model_profiles::RequestHeaders,
     ) {
+        if provider.is_google_ai_ultra() {
+            return (
+                self.configured_model_credential_for_profiles(profiles, provider, endpoint),
+                model_profiles::RequestHeaders::default(),
+            );
+        }
         let inline = self.model_override_token(provider, endpoint);
         let env = inline
             .is_none()
@@ -743,36 +868,58 @@ impl Cli {
         direct: bool,
     ) -> Result<providers::Client> {
         let endpoint = self.model_endpoint_for(provider, model);
+        let llama_router = (provider.id() == "llama.cpp")
+            .then(|| self.model_profiles.llama_router(endpoint))
+            .flatten();
+        let direct = direct || llama_router.is_some_and(operation_models::plain_http_loopback);
         let adapter = model.map_or_else(
             || provider.adapter(),
             |model| self.model_profiles.model_adapter(provider, model),
         );
+        let direct = if provider.is_google_ai_ultra() {
+            self.model_profiles.check_google_ai_ultra_configuration()?;
+            provider.check_google_ai_ultra_route(adapter, endpoint)?;
+            if self.model_override_token(provider, endpoint).is_some() {
+                return Err(Error::Config(
+                    "Google AI Ultra requires account sign-in. Omit the model key override.".into(),
+                ));
+            }
+            if let Some(model) = model.filter(|model| !model.is_empty())
+                && !self.model_profiles.has_model_definition(provider, model)
+            {
+                return Err(Error::Config("unknown Google AI Ultra model".into()));
+            }
+            true
+        } else {
+            direct
+        };
         let (credential, settings) =
             self.model_request_authorization(&self.model_profiles, provider, endpoint, model);
-        if model.is_some_and(str::is_empty)
+        let client = if model.is_some_and(str::is_empty)
             || settings.has_command()
             || credential
                 .as_ref()
                 .is_some_and(model_auth::Credential::requires_resolution)
         {
-            return providers::Client::deferred(
-                provider.clone(),
-                adapter,
-                endpoint,
-                credential,
-                settings,
-            )
-            .with_http_settings_for_route(&self.settings, None, direct);
-        }
-        let token = credential
-            .as_ref()
-            .and_then(model_auth::Credential::literal)
-            .map(str::to_owned);
-        let headers = settings.static_headers(provider, token.as_deref())?;
-        provider
-            .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
-            .with_headers(headers)
-            .with_http_settings_for_route(&self.settings, settings.environment(), direct)
+            providers::Client::deferred(provider.clone(), adapter, endpoint, credential, settings)
+                .with_http_settings_for_route(&self.settings, None, direct)?
+        } else {
+            let token = credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal)
+                .map(str::to_owned);
+            let headers = settings.static_headers(provider, token.as_deref())?;
+            provider
+                .connect_for_credential(adapter, endpoint, token, credential.as_ref())?
+                .with_headers(headers)
+                .with_http_settings_for_route(&self.settings, settings.environment(), direct)?
+        };
+        // A llama.cpp router does not serve Ollama's native capability endpoints.
+        Ok(if llama_router.is_some() {
+            client.with_context_probes(false)
+        } else {
+            client
+        })
     }
 
     fn activate_provider(&mut self, provider: Provider, model: Option<&str>) -> Result<()> {
@@ -1035,7 +1182,18 @@ impl Cli {
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
     ) -> Result<()> {
-        let selected = self.prepare_model_change(provider, model, thinking, source)?;
+        self.change_model_in_mode(provider, model, thinking, source, ModelChangeMode::Idle)
+    }
+
+    fn change_model_in_mode(
+        &mut self,
+        provider: Provider,
+        model: String,
+        thinking: Option<String>,
+        source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
+    ) -> Result<()> {
+        let selected = self.prepare_model_change(provider, model, thinking, source, mode)?;
         selected.record_model_selection(&mut selected.open_session()?)?;
         *self = selected;
         Ok(())
@@ -1047,6 +1205,7 @@ impl Cli {
         model: String,
         thinking: Option<String>,
         source: pi_rs::ModelSelectSource,
+        mode: ModelChangeMode,
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
@@ -1054,6 +1213,12 @@ impl Cli {
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
+        let cache = operation_models::LlamaCachePolicy::ReadWrite;
+        match mode {
+            ModelChangeMode::Idle => selected.refresh_selected_llama_chat_catalog(cache),
+            ModelChangeMode::IdleWithFreshCatalog => selected.load_selected_llama_chat_catalog(cache),
+            ModelChangeMode::Live => {}
+        }
         if thinking.is_some() {
             selected.thinking = thinking;
         } else {
@@ -1069,15 +1234,18 @@ impl Cli {
             }
             selected.apply_model_thinking_defaults();
         }
-        thinking::adjust(&mut selected);
-        let level = selected.thinking.as_deref().unwrap_or("off");
-        if previous_level != level {
-            selected
-                .selection_events
-                .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
-                    level: level.to_owned(),
-                    previous_level,
-                });
+        // The live worker refreshes router capability on the selected route.
+        if !(mode == ModelChangeMode::Live && selected.uses_llama_chat_router()) {
+            thinking::adjust(&mut selected);
+            let level = selected.thinking.as_deref().unwrap_or("off");
+            if previous_level != level {
+                selected
+                    .selection_events
+                    .push(pi_rs::LifecycleEvent::ThinkingLevelSelect {
+                        level: level.to_owned(),
+                        previous_level,
+                    });
+            }
         }
         if self.provider != selected.provider || self.model != selected.model {
             selected
@@ -1721,6 +1889,12 @@ impl Cli {
             }
         }
         self.selection_workspace = Some(self.workspace.clone());
+        if let Some(catalog) = catalogs
+            .iter()
+            .find_map(|catalog| catalog.llama_chat.clone())
+        {
+            self.llama_chat_catalog = Some(catalog);
+        }
         self.discovered_models = catalogs
             .iter()
             .flat_map(|catalog| {
@@ -1889,7 +2063,7 @@ enum Command {
     },
     /// Sign in with OAuth and save an endpoint-bound credential.
     Login {
-        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic"])]
+        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
         provider: String,
         #[arg(long)]
         device_code: bool,
@@ -1911,7 +2085,7 @@ enum Command {
     },
     /// Remove a saved provider credential.
     Logout {
-        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic"])]
+        #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
         provider: String,
     },
     Run {
@@ -2341,6 +2515,17 @@ async fn run_cli(
             .unwrap_or_default();
         let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
         let managed_worker = matches!(args.command, Some(Command::Serve));
+        if !args.model_profiles.google_ai_ultra_enabled()
+            && (args.provider_argument.as_deref().is_some_and(|name| {
+                name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+            }) || (args.model_explicit
+                && args.provider_argument.is_none()
+                && args.model.split_once('/').is_some_and(|(name, _)| {
+                    name.eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
+                })))
+        {
+            return Err(google_ai_ultra_auth::setup_error());
+        }
         if catalog_fallback && !managed_worker {
             if !explicit_endpoint && inline {
                 return Err(Error::Config(
@@ -2759,6 +2944,9 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
+    args.llama_chat_catalog = catalogs
+        .iter()
+        .find_map(|catalog| catalog.llama_chat.clone());
     args.discovered_models = catalogs
         .iter()
         .flat_map(|catalog| {
@@ -2907,6 +3095,11 @@ async fn execute(
             args.model_explicit = model_explicit;
             args.thinking_explicit = thinking_explicit;
         }
+        args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+            .await;
+        if args.uses_llama_chat_router() {
+            thinking::adjust(&mut args);
+        }
         return backend::run(args, ready).await;
     }
     if let Some(Command::Mcp { command }) = args.command.as_ref() {
@@ -2948,6 +3141,9 @@ async fn execute(
                     "--enterprise-url requires github-copilot".into(),
                 ));
             }
+            if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                args.model_profiles.check_google_ai_ultra_configuration()?;
+            }
             let login = auth_login::oauth(
                 &args.settings,
                 provider,
@@ -2974,6 +3170,8 @@ async fn execute(
                 xai_auth::logout().await?
             } else if provider == "kimi-coding" {
                 kimi_auth::logout().await?
+            } else if provider == pi_rs::google::AI_ULTRA_PROVIDER_ID {
+                model_auth::remove(&Provider::google_ai_ultra())?
             } else if matches!(
                 provider.as_str(),
                 "openrouter" | "anthropic" | "github-copilot" | "openai-codex"
@@ -3150,12 +3348,7 @@ async fn execute(
     }
     let requested_workspace = args.workspace.clone();
     if let Some(cwd) = session.working_directory() {
-        args.workspace = PathBuf::from(cwd);
-        if !args.workspace.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     } else if !matches!(
         command,
         Command::Inspect
@@ -3326,6 +3519,8 @@ async fn execute(
         _ => {}
     }
     args.restore_session_model(&session)?;
+    args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
     if !args.model.is_empty() {
         thinking::adjust(&mut args);
         args.record_automatic_model_selection(&mut session)?;
@@ -3356,21 +3551,36 @@ async fn execute(
             json_session,
         )
         .await?;
+    let mut usage_entries = backend::JsonUsageEntries::new(&args);
+    let mut observer = |event: Notification<'_>| {
+        usage_entries.observe(&args, &event);
+        observe(event, args.trace);
+    };
     runtime
-        .discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup)
+        .discover_resources_observed(
+            &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
+        )
         .await?;
-    run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+    if !matches!(command, Command::Run { .. } | Command::Resume) {
+        run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
+    }
+        use pi_rs::ExtensionCommandSubmission as Submission;
+        let mut extension_input = None;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            let trigger = runtime.agent(&args, &session).extension_command_with_trigger(
+            let submission = runtime.agent(&args, &session).extension_command_with_submission(
                 &mut session, extension_id, extension_command, arguments,
-                &mut |event| observe(event, args.trace),
+                &mut observer,
             )?;
-            if !trigger { return Ok(()); }
+            match submission {
+                Submission::Handled => return Ok(()),
+                Submission::TriggerCustomMessage => {}
+                Submission::UserMessage(input) => extension_input = Some(input),
+            }
             if !args.model_explicit && args.model_is_literal && !args.model.is_empty() {
                 args.verify_saved_model_route().await?;
             }
@@ -3378,6 +3588,9 @@ async fn execute(
                 args.verify_default_provider_route()?;
                 let catalog = model_selection::catalog(&args, args.provider.clone(), args.allow_endpoint_probes(args.endpoint_for(&args.provider))).await?;
                 args.model = model_selection::default_for_provider(&args.provider, &catalog.models).cloned().ok_or_else(|| Error::Config("no model is available for the selected provider; pass --model".into()))?;
+                if let Some(catalog) = catalog.llama_chat {
+                    args.llama_chat_catalog = Some(catalog);
+                }
                 args.bind_initial_model_endpoint();
                 if !args.thinking_explicit { args.apply_model_thinking_defaults(); }
                 thinking::adjust(&mut args);
@@ -3386,14 +3599,23 @@ async fn execute(
                 runtime = runtime::configure(&args, false).await?;
                 session.set_auto_compaction_control(runtime.auto_compaction.clone());
                 session.set_retry_control(runtime.retry.clone());
-                runtime.discover_resources(&args, &mut session, pi_rs::ResourceDiscoveryReason::Startup).await?;
-                run_pending_custom_trigger(&args, &runtime, &mut session).await?;
+                let mut observer = |event: Notification<'_>| {
+                    usage_entries.observe(&args, &event);
+                    observe(event, args.trace);
+                };
+                runtime.discover_resources_observed(
+                    &args, &mut session, pi_rs::ResourceDiscoveryReason::Startup, &mut observer,
+                ).await?;
+                run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await?;
             }
             command = Command::Resume;
         }
         let registry = &runtime.registry;
         let agent = runtime.agent(&args, &session);
-        let mut observer = |event: Notification<'_>| observe(event, args.trace);
+        let mut observer = |event: Notification<'_>| {
+            usage_entries.observe(&args, &event);
+            observe(event, args.trace);
+        };
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
     install_ctrl_c(move || signal.cancel()).await;
@@ -3463,7 +3685,7 @@ async fn execute(
                 ).await,
                 None => agent.compact_configured_with_host(&mut session, summary, &cancel, &mut observer).await,
             };
-            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session).await;
+            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await;
             return compacted.and(triggered);
         }
         Command::Compact {
@@ -3477,7 +3699,7 @@ async fn execute(
                     &mut session, &cancel, &mut observer, None, instructions.as_deref(),
                 ).await,
             };
-            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session).await;
+            let triggered = run_pending_custom_trigger(&args, &runtime, &mut session, &mut observer).await;
             return compacted.and(triggered);
         }
         Command::Run { prompt } => Some(prompt),
@@ -3486,9 +3708,26 @@ async fn execute(
     };
     let mut initial_images = args.initial_images.clone();
     let mut last_answer = None;
-    let inputs = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some));
-    for (index, mut input) in inputs.enumerate() {
-        let mut images = std::mem::take(&mut initial_images);
+    let startup_trigger = if input.is_none() && args.run_id.is_some() {
+        None
+    } else {
+        pending_cli_trigger(&args, &session)
+    };
+    let supersedes_resume = extension_input.is_none()
+        && input.is_none()
+        && startup_trigger.is_some_and(|id| session.tree_trigger_handoff_target(id).is_none());
+    let (_startup_sender, mut startup_inputs) = mpsc::channel(1);
+    let startup = startup_trigger.map(|id| (None, None, Some(id)));
+    let prompts = std::iter::once(input).chain(follow_up_prompts.into_iter().map(Some))
+        .enumerate()
+        .filter(|(index, _)| !supersedes_resume || *index != 0)
+        .map(|(index, prompt)| (Some(index), prompt, None));
+    for (index, mut input, mut input_trigger) in startup.into_iter().chain(prompts) {
+        let mut images = if index == Some(0) {
+            std::mem::take(&mut initial_images)
+        } else {
+            Vec::new()
+        };
         let mut stream = (args.mode == Some(OutputMode::Json)).then(|| {
             if pi_style_invocation && !args.trace {
                 rpc_events::Stream::compact_json()
@@ -3500,6 +3739,7 @@ async fn execute(
         let mut event_observer = |event: pi_rs::AgentEvent<'_>| {
             match event {
                 pi_rs::AgentEvent::Notification(event) => {
+                    usage_entries.observe(&args, &event);
                     if let Notification::Committed(record) = &event
                         && let Event::ModelFinished { metadata, .. } = &record.event
                     {
@@ -3524,19 +3764,23 @@ async fn execute(
             }
         };
         let mut observer = |event: Notification<'_>| event_observer(pi_rs::AgentEvent::Notification(event));
+        let mut command_input = if index == Some(0) { extension_input.take() } else { None };
         if let Some(prompt) = &mut input {
-            if index == 0 && skip_initial_prompt {
+            if index == Some(0) && skip_initial_prompt {
                 continue;
             }
-            if index == 0 && prompt.starts_with('/')
+            if index == Some(0) && prompt.starts_with('/')
                 && let Some(run_id) = args.run_id
                 && session.records().iter().any(|record| record.run_id == Some(run_id))
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            if images.is_empty() && let Some(trigger) = agent.try_extension_command_with_trigger(&mut session, prompt, &mut observer)? {
-                if !trigger { continue; }
-                input = None;
+            if images.is_empty() && let Some(submission) = agent.try_extension_command_with_submission(&mut session, prompt, false, &mut observer).map_err(pi_rs::CommandDispatchError::into_error)? {
+                match submission {
+                    Submission::Handled => continue,
+                    Submission::TriggerCustomMessage => input = None,
+                    Submission::UserMessage(event) => command_input = Some(event),
+                }
             } else {
             if registry.has_input_hooks() {
                 let event = pi_rs::InputEvent {
@@ -3545,31 +3789,53 @@ async fn execute(
                     source: pi_rs::InputSource::Interactive,
                     streaming_behavior: None,
                 };
-                let states = session.extension_states();
                 let prepared = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = registry.prepare_input(event, &states) => result?,
+                    result = registry.prepare_input_in_session(event, &mut session, &mut observer) => result?,
                 };
-                let Some(prepared) = prepared else { continue };
-                *prompt = prepared.text;
-                images = prepared.images;
+                if let Some(prepared) = prepared {
+                    *prompt = prepared.text;
+                    images = prepared.images;
+                } else if let Some(run_id) = session.pending_custom_trigger() {
+                    input_trigger = Some(run_id);
+                    input = None;
+                    images = Vec::new();
+                } else {
+                    continue;
+                }
             }
-            if let Some(expanded) = runtime.resources.expand(prompt) {
+            if let Some(prompt) = &mut input
+                && let Some(expanded) = runtime.resources.expand(prompt)
+            {
                 *prompt = expanded;
             }
             }
         }
-        let run_id = if index == 0 {
-            args.run_id.or_else(|| {
-                input.is_none().then(|| {
-                    session.pending_extension_boundary_run()
-                        .or_else(|| session.pending_before_agent_start_run())
-                }).flatten()
-            })
-        } else {
-            None
-        }.unwrap_or_else(Uuid::new_v4);
+        if let Some(event) = command_input {
+            if let Some(event) = agent.prepare_extension_user_input_in_session(&mut session, event, &cancel, &mut observer).await? {
+                input = Some(event.text);
+                images = event.images;
+            } else if let Some(run_id) = session.pending_custom_trigger() {
+                input_trigger = Some(run_id);
+                input = None;
+                images = Vec::new();
+            } else {
+                continue;
+            }
+        }
+        let run_id = input_trigger.or_else(|| {
+            if index == Some(0) {
+                args.run_id.or_else(|| {
+                    input.is_none().then(|| {
+                        session.pending_extension_boundary_run()
+                            .or_else(|| session.pending_before_agent_start_run())
+                    }).flatten()
+                })
+            } else {
+                None
+            }
+        }).unwrap_or_else(Uuid::new_v4);
         let image_record = if images.is_empty() {
             None
         } else {
@@ -3585,8 +3851,15 @@ async fn execute(
         if let Some(record) = image_record {
             observer(Notification::Committed(record));
         }
+        // Preliminary startup turns can run on another branch. Keep prompt
+        // inputs buffered for the requested run while sharing cancellation.
+        let run_inputs = if index.is_none() && !supersedes_resume {
+            &mut startup_inputs
+        } else {
+            &mut receiver
+        };
         let answer = agent.run_correlated_with_events(
-            &mut session, run_id, input, &mut receiver, &cancel, &mut event_observer,
+            &mut session, run_id, input, run_inputs, &cancel, &mut event_observer,
         ).await;
         if let Some(stream) = &mut stream {
             let aborted = matches!(&answer, Err(Error::Cancelled));
@@ -3780,22 +4053,26 @@ fn observe_with_stream(event: Notification<'_>, trace: bool, json_stream: bool) 
     }
 }
 
+fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {
+    if session.pending_extension_boundary_run().is_some()
+        || session.pending_before_agent_start_run().is_some()
+    {
+        return None;
+    }
+    session
+        .pending_custom_trigger()
+        .filter(|id| args.run_id != Some(*id))
+}
+
 async fn run_pending_custom_trigger(
     args: &Cli,
     runtime: &runtime::Runtime,
     session: &mut Session,
+    observer: &mut pi_rs::Observer<'_>,
 ) -> Result<()> {
-    if session.pending_extension_boundary_run().is_some()
-        || session.pending_before_agent_start_run().is_some()
-    {
-        return Ok(());
-    }
-    let Some(run_id) = session.pending_custom_trigger() else {
+    let Some(run_id) = pending_cli_trigger(args, session) else {
         return Ok(());
     };
-    if args.run_id == Some(run_id) {
-        return Ok(());
-    }
     let agent = runtime.agent(args, session);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
     let answer = agent
@@ -3805,7 +4082,7 @@ async fn run_pending_custom_trigger(
             None,
             &mut inputs,
             &CancellationToken::new(),
-            &mut |event| observe(event, args.trace),
+            observer,
         )
         .await?;
     output(json!({"type":"answer", "content":answer}));
@@ -3953,6 +4230,7 @@ fn metadata(record: &pi_rs::Record) -> Value {
             metadata.reasoning = None;
             json!({"event": "model_finished", "request_id": request_id, "metadata": metadata, "usage": usage, "failure": failure})
         }
+        Event::UsageRecorded { record } => json!({"event":"usage_recorded","record":record}),
         Event::CacheWarm {
             metadata,
             usage,

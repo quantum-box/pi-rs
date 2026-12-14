@@ -67,8 +67,9 @@ jobs:
   native:
     name: Native tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Unix jobs also run the serial Durable crash and recovery suites.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || matrix.os == 'macos-latest' && 90 || 75 }}
+    # Both Unix runners need time for the serial Durable and terminal suites
+    # followed by the native SDK examples, even on a cold cache.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -110,10 +111,44 @@ jobs:
             workspace+=(--exclude pi-rs-durable --exclude durable-store)
           fi
           cargo +1.89.0 test --locked "${workspace[@]}" --all-features
+      - name: Test Durable fork in a real terminal
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo +1.89.0 build --locked -p pi-rs-durable --features text-cli --bin pi-rs-durable
+          export PI_RS_RUN_DURABLE_PTY=1
+          export PI_RS_TEST_DURABLE_BIN="$GITHUB_WORKSPACE/target/debug/pi-rs-durable"
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+            grep -Fx 'durable_real_companion_tree_fork_preserves_regular_scrollback: test'
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact durable_real_companion_tree_fork_preserves_regular_scrollback
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+            grep -Fx 'durable_real_companion_tree_fork_preserves_image: test'
+          cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact durable_real_companion_tree_fork_preserves_image
       - name: Test native SDK host example
         run: |
           cargo +1.89.0 test --locked --example native_sdk_host
           cargo +1.89.0 test --locked -p pi-rs-ollama --example sdk_chat
+
+  terminal-libtest-stable:
+    name: Terminal runner (stable Linux)
+    if: ${{ !inputs.platform || inputs.platform == 'all' || inputs.platform == 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cmd-format: rustup run stable {0}
+          key: terminal-libtest
+      - name: Compare terminal runner with stable libtest
+        env:
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target/terminal-intermediates
+        run: cargo +stable test --locked -p pi-rs-workbench --test terminal -- terminal_runner_ --test-threads=1
 
   tauri-sdk-fixture:
     name: Tauri SDK fixture (macOS mock)

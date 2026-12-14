@@ -1,5 +1,8 @@
 //! Parent-bound foreground delegation backed by a durable tool task.
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use pi_rs_core::ToolSpec;
 use serde_json::{Value, json};
@@ -7,8 +10,8 @@ use uuid::Uuid;
 
 use crate::{
     extension::Extension,
-    runtime::{Config, Harness},
-    task::{Checkpoint, Task, TaskOwner, WaitFor},
+    runtime::{Config, Error, Harness, SubmissionNotify},
+    task::{Checkpoint, Task, TaskOwner, TaskState, WaitFor},
     task_scheduler::{Handler, Step},
     task_store::TaskStore,
     task_tool::TaskTool,
@@ -17,27 +20,71 @@ use crate::{
 pub(crate) const PREFIX: &str = "pi-rs.foreground-subagent/";
 pub(crate) const KIND: &str = "pi-rs.foreground-subagent";
 const SIGNAL: &str = "answered";
+const CHILD_KEY: &str = "child";
 
 /// Name of the foreground extension selected on its bound parent.
 pub fn extension_name(parent: Uuid) -> String {
     format!("{PREFIX}{parent}")
 }
 
-pub(crate) fn extension(
-    harness: Harness,
+pub(crate) fn waiting_child(
+    harness: &Harness,
     parent: Uuid,
-    config: Config,
-    allowed_tools: Option<Vec<String>>,
+    task: Uuid,
+) -> Result<Option<Uuid>, Error> {
+    let store = harness.subagent_store()?;
+    let Some(stored) = TaskStore::new(store)
+        .load(task)
+        .map_err(crate::task_scheduler::Error::from)?
+    else {
+        return Ok(None);
+    };
+    let owner = TaskOwner::Conversation(parent);
+    if stored.task.owner() != &owner
+        || stored.task.kind() != Some(KIND)
+        || !stored.task.is_task_tool()
+        || stored.task.abort_requested()
+        || !matches!(
+            stored.task.state(),
+            TaskState::Waiting(WaitFor::TypedSignal(_))
+        )
+    {
+        return Ok(None);
+    }
+    crate::owned_subagent::reserved_foreground_child(
+        store,
+        &owner,
+        CHILD_KEY,
+        &SubmissionNotify {
+            task_id: task,
+            key: SIGNAL.into(),
+        },
+    )
+    .map(Some)
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Binding {
+    pub(crate) parent: Uuid,
+    pub(crate) config: Config,
+    pub(crate) allowed_tools: Option<Vec<String>>,
+}
+
+pub(crate) fn handler(
+    harness: Harness,
+    bindings: HashMap<Uuid, Binding>,
+    active_parent: Option<Uuid>,
     schedule: tokio::sync::mpsc::UnboundedSender<Uuid>,
-) -> (Extension, Arc<dyn Handler>) {
-    let binding = json!({"parent": parent, "config": config, "allowed_tools": allowed_tools});
-    let handler: Arc<dyn Handler> = Arc::new(Foreground {
+) -> Arc<dyn Handler> {
+    Arc::new(Foreground {
         harness: Mutex::new(harness),
-        parent,
-        config,
-        allowed_tools,
+        bindings,
+        active_parent,
         schedule,
-    });
+    })
+}
+
+pub(crate) fn extension(binding: &Binding, handler: Arc<dyn Handler>) -> Extension {
     let adapter = Arc::new(
         TaskTool::new(
             ToolSpec {
@@ -51,33 +98,33 @@ pub(crate) fn extension(
             KIND,
             true,
             1,
-            handler.clone(),
+            handler,
         )
-        .with_direct_binding(binding),
+        .with_direct_binding(json!(binding)),
     );
-    (
-        Extension {
-            name: extension_name(parent),
-            tools: vec![adapter.register().tool],
-            ..Extension::default()
-        },
-        handler,
-    )
+    Extension {
+        name: extension_name(binding.parent),
+        tools: vec![adapter.register().tool],
+        ..Extension::default()
+    }
 }
 
 struct Foreground {
     harness: Mutex<Harness>,
-    parent: Uuid,
-    config: Config,
-    allowed_tools: Option<Vec<String>>,
+    bindings: HashMap<Uuid, Binding>,
+    active_parent: Option<Uuid>,
     schedule: tokio::sync::mpsc::UnboundedSender<Uuid>,
 }
 
 impl Handler for Foreground {
     fn run(&self, task: &Task) -> Result<Step, String> {
-        if task.owner() != &TaskOwner::Conversation(self.parent) {
+        let TaskOwner::Conversation(parent) = task.owner() else {
             return Err("foreground subagent task has a different owner".into());
-        }
+        };
+        let binding = self
+            .bindings
+            .get(parent)
+            .ok_or("foreground subagent owner is not registered")?;
         let content = task
             .input()
             .get("task")
@@ -95,10 +142,10 @@ impl Handler for Foreground {
         let admission = match harness.submit_task_owned_subagent_notified(
             task.id(),
             task.owner().clone(),
-            "child",
-            self.config.clone(),
+            CHILD_KEY,
+            binding.config.clone(),
             content.into(),
-            self.allowed_tools.clone(),
+            binding.allowed_tools.clone(),
             SIGNAL.into(),
         ) {
             Ok(admission) => admission,
@@ -139,9 +186,11 @@ impl Handler for Foreground {
                 json!({"foreground_error": format!("Subagent ended: {}", receipt["status"].as_str().unwrap_or("unknown"))}),
             ));
         }
-        self.schedule
-            .send(admission.child)
-            .map_err(|_| "foreground scheduler stopped")?;
+        if self.active_parent.is_none_or(|active| active == *parent) {
+            self.schedule
+                .send(admission.child)
+                .map_err(|_| "foreground scheduler stopped")?;
+        }
         Ok(Step::Wait {
             checkpoint: Checkpoint {
                 phase: "waiting".into(),
@@ -290,13 +339,19 @@ mod tests {
         let scheduler = harness.attach_tasks(Registry::default()).unwrap();
         let publication = scheduler.failure_publication();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let handler = Foreground {
-            harness: Mutex::new(harness.worker()),
-            parent,
-            config: config(),
-            allowed_tools: Some(vec![]),
-            schedule: sender,
-        };
+        let handler = handler(
+            harness.worker(),
+            HashMap::from([(
+                parent,
+                Binding {
+                    parent,
+                    config: config(),
+                    allowed_tools: Some(vec![]),
+                },
+            )]),
+            Some(parent),
+            sender,
+        );
         publication.test_set_published(task.id(), true);
         assert!(matches!(
             handler.run(&task).unwrap(),
@@ -317,6 +372,159 @@ mod tests {
         ));
         let child = receiver.try_recv().unwrap();
         assert_eq!(harness.conversation(child).unwrap().submissions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paused_foreground_dispatch_skips_other_owner_until_selected() {
+        use crate::task_store::Save;
+        let dir = tempfile::tempdir().unwrap();
+        let opts = || Options {
+            model: Arc::new(ModelStub {
+                parent_dispatches: Arc::new(AtomicUsize::new(0)),
+                child_dispatches: Arc::new(AtomicUsize::new(0)),
+            }),
+            tools: vec![],
+            restart_limit: 3,
+            max_turns: 3,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        };
+        let mut harness = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+        let parent_a = harness.create_conversation(config()).unwrap();
+        let parent_b = harness.create_conversation(config()).unwrap();
+        // B sorts before A in the task store, so an unscoped driver would
+        // attempt B before the positive-control A.
+        let task = |parent, sequence| {
+            Task::new(
+                Uuid::from_u128(sequence),
+                TaskOwner::Conversation(parent),
+                Checkpoint {
+                    phase: "start".into(),
+                    data: Value::Null,
+                },
+                3,
+            )
+            .unwrap()
+            .registered_versioned(KIND.into(), true, 1, json!({"task":"work"}))
+            .unwrap()
+        };
+        let task_a = task(parent_a, 2);
+        let task_b = task(parent_b, 1);
+        let mut abort_b = task(parent_b, 3);
+        abort_b.request_abort().unwrap();
+        let other = Task::new(
+            Uuid::from_u128(4),
+            TaskOwner::Conversation(parent_b),
+            Checkpoint {
+                phase: "initial".into(),
+                data: Value::Null,
+            },
+            3,
+        )
+        .unwrap()
+        .registered("other.kind".into(), true);
+        let store = TaskStore::new(harness.subagent_store().unwrap());
+        store
+            .save(&[
+                Save::Create(&task_a),
+                Save::Create(&task_b),
+                Save::Create(&abort_b),
+                Save::Create(&other),
+            ])
+            .unwrap();
+        let before_b = store.load(task_b.id()).unwrap().unwrap();
+        let bindings = HashMap::from([parent_a, parent_b].map(|parent| {
+            (
+                parent,
+                Binding {
+                    parent,
+                    config: config(),
+                    allowed_tools: Some(vec![]),
+                },
+            )
+        }));
+        let (send_a, mut receive_a) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        assert!(registry.register_shared(
+            KIND,
+            true,
+            handler(harness.worker(), bindings.clone(), Some(parent_a), send_a)
+        ));
+        assert!(registry.set_abort(KIND, |_: &Task| Ok(Step::Succeed(Value::Null))));
+        assert!(
+            registry.register("other.kind", true, |_: &Task| Ok(Step::Succeed(
+                Value::Null
+            )))
+        );
+        let mut scheduler = harness.attach_tasks(registry).unwrap();
+        scheduler.restrict_foreground_dispatch(parent_a).unwrap();
+        let driver = crate::task_driver::Driver::start(scheduler);
+        let child_a = tokio::time::timeout(std::time::Duration::from_secs(5), receive_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(harness.conversation(child_a).unwrap().submissions.len(), 1);
+        until(|| {
+            matches!(
+                driver.get(task_a.id()).unwrap().unwrap().state(),
+                crate::task::TaskState::Waiting(_)
+            )
+        })
+        .await;
+        until(|| {
+            driver.get(other.id()).unwrap().unwrap().is_terminal()
+                && driver.get(abort_b.id()).unwrap().unwrap().is_terminal()
+        })
+        .await;
+        assert_eq!(
+            driver.get(abort_b.id()).unwrap().unwrap().state(),
+            &crate::task::TaskState::Cancelled
+        );
+        assert!(
+            !driver
+                .wake_snapshot(crate::runtime::wall_time_millis())
+                .unwrap()
+                .active
+        );
+        driver.shutdown().unwrap();
+        let after_b = store.load(task_b.id()).unwrap().unwrap();
+        assert_eq!(after_b.version, before_b.version);
+        assert_eq!(after_b.task, before_b.task);
+        assert_eq!(
+            harness
+                .subagent_store()
+                .unwrap()
+                .list(b"runtime/conversation/")
+                .unwrap()
+                .len(),
+            3
+        );
+
+        drop(harness);
+        let harness = Harness::open_paused(dir.path().join("db"), opts()).unwrap();
+        let (send_b, mut receive_b) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        assert!(registry.register_shared(
+            KIND,
+            true,
+            handler(harness.worker(), bindings, Some(parent_b), send_b)
+        ));
+        let mut scheduler = harness.attach_tasks(registry).unwrap();
+        scheduler.restrict_foreground_dispatch(parent_b).unwrap();
+        let driver = crate::task_driver::Driver::start(scheduler);
+        let child_b = tokio::time::timeout(std::time::Duration::from_secs(5), receive_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(child_b, child_a);
+        assert_eq!(harness.conversation(child_b).unwrap().submissions.len(), 1);
+        until(|| {
+            matches!(
+                driver.get(task_b.id()).unwrap().unwrap().state(),
+                crate::task::TaskState::Waiting(_)
+            )
+        })
+        .await;
+        driver.shutdown().unwrap();
     }
 
     #[tokio::test]
