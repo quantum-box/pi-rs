@@ -17,6 +17,7 @@ pub struct LsStat {
 /// access policy and stops work when an operation future is dropped.
 #[async_trait::async_trait]
 pub trait LsOperations: Send + Sync {
+    /// A missing entry can be reported as false or an I/O NotFound error.
     async fn exists(&self, path: &Path) -> Result<bool>;
     async fn stat(&self, path: &Path) -> Result<LsStat>;
     /// Return entry names, not absolute or relative paths.
@@ -323,9 +324,20 @@ impl Tool for RemoteLs {
                 if cancellation.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if exists? {
-                    found = Some(candidate.clone());
-                    break;
+                match exists {
+                    Ok(true) => {
+                        found = Some(candidate.clone());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        return Err(Error::Config(format!(
+                            "Could not check {}: {error}",
+                            candidate.display()
+                        )));
+                    }
                 }
             }
             let path = found.ok_or_else(|| {

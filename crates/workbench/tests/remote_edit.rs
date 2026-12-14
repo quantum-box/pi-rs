@@ -392,6 +392,16 @@ struct SpellingBackend {
     accesses: Mutex<Vec<PathBuf>>,
     denied: Option<PathBuf>,
     write_gate: Option<WriteGate>,
+    lookup_gate: Option<(PathBuf, LookupGate)>,
+}
+
+#[derive(Default)]
+struct LookupGate {
+    identity_started: tokio::sync::Notify,
+    resume_identity: tokio::sync::Notify,
+    access_started: tokio::sync::Notify,
+    resume_access: tokio::sync::Notify,
+    write_identity: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -404,6 +414,12 @@ struct WriteGate {
 #[async_trait::async_trait]
 impl EditOperations for SpellingBackend {
     async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
+        if let Some((written, gate)) = &self.lookup_gate
+            && path == written.as_path()
+        {
+            gate.identity_started.notify_one();
+            gate.resume_identity.notified().await;
+        }
         if let Some(gate) = &self.write_gate
             && self.files.lock().unwrap().contains_key(path)
         {
@@ -414,6 +430,12 @@ impl EditOperations for SpellingBackend {
 
     async fn access(&self, path: &Path) -> Result<()> {
         self.accesses.lock().unwrap().push(path.to_owned());
+        if let Some((written, gate)) = &self.lookup_gate
+            && path == written.as_path()
+        {
+            gate.access_started.notify_one();
+            gate.resume_access.notified().await;
+        }
         if self.denied.as_deref() == Some(path) {
             return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
         }
@@ -435,6 +457,15 @@ impl EditOperations for SpellingBackend {
 
 #[async_trait::async_trait]
 impl WriteOperations for SpellingBackend {
+    async fn resource_identity(&self, path: &Path) -> Result<PathBuf> {
+        if let Some((_, gate)) = &self.lookup_gate
+            && self.files.lock().unwrap().contains_key(path)
+        {
+            gate.write_identity.notify_one();
+        }
+        Ok(path.to_owned())
+    }
+
     async fn mkdir(&self, _: &Path) -> Result<()> {
         Ok(())
     }
@@ -576,6 +607,63 @@ async fn remote_edit_waits_for_a_write_to_its_fallback_before_accessing_it() {
     assert!(matches!(write_result, Outcome::Succeeded(_)));
     assert!(matches!(edit_result, Outcome::SucceededWithDetails { .. }));
     assert_eq!(backend.files.lock().unwrap()[&path], "edited");
+}
+
+#[tokio::test]
+async fn remote_edit_reserves_its_fallback_before_a_later_write() {
+    let root = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let fallback = "meeting notes.md";
+    let path = root.path().join(fallback);
+    let backend = Arc::new(SpellingBackend {
+        files: Mutex::new(BTreeMap::from([(path.clone(), "before".into())])),
+        lookup_gate: Some((root.path().join(written), LookupGate::default())),
+        ..Default::default()
+    });
+    let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+    let write = create_write_tool(root.path(), backend.clone()).unwrap();
+    let other_backend = Arc::new(SpellingBackend::default());
+    let isolated_write = create_write_tool(root.path(), other_backend.clone()).unwrap();
+    let (_, gate) = backend.lookup_gate.as_ref().unwrap();
+    let ctx = || context(CancellationToken::new());
+
+    let (edited, written) = tokio::time::timeout(Duration::from_secs(2), async {
+        let edit_task = tokio::spawn(async move {
+            edit.invoke(
+                json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]}),
+                ctx(),
+            )
+            .await
+        });
+
+        gate.identity_started.notified().await;
+        let later_write = write.invoke(json!({"path":fallback, "content":"replacement"}), ctx());
+        let release_lookup = async {
+            let isolated = isolated_write
+                .invoke(json!({"path":fallback, "content":"isolated"}), ctx())
+                .await;
+            assert!(matches!(isolated, Outcome::Succeeded(_)));
+            gate.resume_identity.notify_one();
+
+            gate.access_started.notified().await;
+            gate.write_identity.notified().await;
+            let disjoint = write
+                .invoke(json!({"path":"other.md", "content":"disjoint"}), ctx())
+                .await;
+            assert!(matches!(disjoint, Outcome::Succeeded(_)));
+            assert_eq!(backend.files.lock().unwrap()[&path], "before");
+            gate.resume_access.notify_one();
+        };
+        let (written, ()) = tokio::join!(biased; later_write, release_lookup);
+        (edit_task.await.unwrap(), written)
+    })
+    .await
+    .expect("independent writes must finish while the edit is held");
+
+    assert!(matches!(edited, Outcome::SucceededWithDetails { .. }));
+    assert!(matches!(written, Outcome::Succeeded(_)));
+    assert_eq!(backend.files.lock().unwrap()[&path], "replacement");
+    assert_eq!(other_backend.files.lock().unwrap()[&path], "isolated");
 }
 
 struct AliasedStore(Store);

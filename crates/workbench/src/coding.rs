@@ -1429,13 +1429,18 @@ struct RemoteWriteTool {
     remote_home: Option<PathBuf>,
 }
 
-// Local operations participate in the existing OS-file lock shared with edits.
-// Remote operations are serialized per backend allocation and path, rather
-// than treating identical paths in unrelated stores as the same resource.
-struct InjectedWriteGuard {
-    _local: Option<std::fs::File>,
-    _remote: Option<tokio::sync::OwnedMutexGuard<()>>,
-    local_target: Option<PathBuf>,
+#[derive(Default)]
+struct InjectedMutationGuard {
+    local: Option<(std::fs::File, PathBuf)>,
+    _remote: Option<MutationTurn>,
+}
+
+impl InjectedMutationGuard {
+    fn target<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.local
+            .as_ref()
+            .map_or(path, |(_, target)| target.as_path())
+    }
 }
 
 fn canonical_local_target(path: &Path) -> Result<PathBuf> {
@@ -1485,48 +1490,52 @@ fn notify_local_lock_resolved(path: &Path) {
     }
 }
 
-async fn injected_mutation_lock(
-    identity: usize,
-    uses_local_filesystem: bool,
+async fn injected_local_mutation_lock(
     path: &Path,
-    resource_identity: PathBuf,
     cancellation: &pi_rs::CancellationToken,
-) -> Result<InjectedWriteGuard> {
-    if uses_local_filesystem {
-        let path = path.to_owned();
-        let token = cancellation.clone();
-        let (file, target) = tokio::task::spawn_blocking(move || {
-            let target = canonical_local_target(&path)?;
-            #[cfg(test)]
-            notify_local_lock_resolved(&path);
-            let file = mutation_lock(&target, &token)?;
-            Ok::<_, Error>((file, target))
-        })
-        .await
-        .map_err(|error| Error::Config(error.to_string()))??;
-        Ok(InjectedWriteGuard {
-            _local: Some(file),
-            _remote: None,
-            local_target: Some(target),
-        })
-    } else {
-        type Key = (usize, PathBuf);
-        type WeakLock = std::sync::Weak<tokio::sync::Mutex<()>>;
-        static LOCKS: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<Key, WeakLock>>,
-        > = std::sync::OnceLock::new();
-        let key = (identity, resource_identity);
+) -> Result<(std::fs::File, PathBuf)> {
+    let path = path.to_owned();
+    let token = cancellation.clone();
+    tokio::task::spawn_blocking(move || {
+        let target = canonical_local_target(&path)?;
+        #[cfg(test)]
+        notify_local_lock_resolved(&path);
+        let file = mutation_lock(&target, &token)?;
+        Ok((file, target))
+    })
+    .await
+    .map_err(|error| Error::Config(error.to_string()))?
+}
+
+struct RemoteMutationRegistration {
+    backend: usize,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RemoteMutationRegistration {
+    async fn acquire<T: ?Sized>(
+        operations: &Arc<T>,
+        local: bool,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<Option<Self>> {
+        if local {
+            return Ok(None);
+        }
+
+        // Acquire before spawning the worker to preserve invocation order on this backend.
+        type Registrations =
+            std::collections::HashMap<usize, std::sync::Weak<tokio::sync::Mutex<()>>>;
+        static REGISTRATIONS: std::sync::LazyLock<std::sync::Mutex<Registrations>> =
+            std::sync::LazyLock::new(Default::default);
+        let backend = Arc::as_ptr(operations) as *const () as usize;
         let lock = {
-            let mut locks = LOCKS
-                .get_or_init(Default::default)
-                .lock()
-                .expect("remote write locks");
+            let mut locks = REGISTRATIONS.lock().expect("remote mutation registrations");
             locks.retain(|_, lock| lock.strong_count() != 0);
-            if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            if let Some(lock) = locks.get(&backend).and_then(std::sync::Weak::upgrade) {
                 lock
             } else {
                 let lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(key, Arc::downgrade(&lock));
+                locks.insert(backend, Arc::downgrade(&lock));
                 lock
             }
         };
@@ -1535,11 +1544,25 @@ async fn injected_mutation_lock(
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             guard = lock.lock_owned() => guard,
         };
-        Ok(InjectedWriteGuard {
-            _local: None,
-            _remote: Some(guard),
-            local_target: None,
-        })
+        Ok(Some(Self {
+            backend,
+            _guard: guard,
+        }))
+    }
+
+    async fn wait(
+        self,
+        resources: impl IntoIterator<Item = PathBuf>,
+        cancellation: &pi_rs::CancellationToken,
+    ) -> Result<MutationTurn> {
+        let turn = MutationTurn::register(
+            resources
+                .into_iter()
+                .map(|path| MutationKey::Remote(self.backend, path)),
+        );
+        drop(self);
+        turn.wait(cancellation).await?;
+        Ok(turn)
     }
 }
 
@@ -1565,27 +1588,24 @@ impl Tool for RemoteWriteTool {
             let cancellation = context.cancellation.child_token();
             let _guard = cancellation.clone().drop_guard();
             let operations = self.operations.clone();
-            // The detached worker owns the lock while an operation is in flight.
-            // Dropping the caller never releases it before a backend has settled.
+            let registration = RemoteMutationRegistration::acquire(
+                &operations,
+                operations.uses_local_filesystem(),
+                &cancellation,
+            )
+            .await?;
+            // The detached worker holds the mutation guard until in-flight operations settle.
             let worker = tokio::spawn(async move {
-                let local = operations.uses_local_filesystem();
                 check_mutation_cancelled(&cancellation)?;
-                let resource = if local {
-                    path.clone()
+                let mut guard = InjectedMutationGuard::default();
+                if let Some(registration) = registration {
+                    let resource = operations.resource_identity(&path).await?;
+                    guard._remote = Some(registration.wait([resource], &cancellation).await?);
                 } else {
-                    operations.resource_identity(&path).await?
-                };
+                    guard.local = Some(injected_local_mutation_lock(&path, &cancellation).await?);
+                }
                 check_mutation_cancelled(&cancellation)?;
-                let _lock = injected_mutation_lock(
-                    Arc::as_ptr(&operations) as *const () as usize,
-                    local,
-                    &path,
-                    resource,
-                    &cancellation,
-                )
-                .await?;
-                check_mutation_cancelled(&cancellation)?;
-                let path = _lock.local_target.as_deref().unwrap_or(&path);
+                let path = guard.target(&path);
                 let parent = path
                     .parent()
                     .ok_or_else(|| Error::Config("file needs a parent".into()))?;
@@ -1799,34 +1819,48 @@ struct RemoteEditTool {
 }
 
 async fn lock_remote_edit_path<'a>(
-    operations: &Arc<dyn EditOperations>,
+    operations: &dyn EditOperations,
     candidates: &'a [RemoteFileCandidate],
+    registration: Option<RemoteMutationRegistration>,
     cancellation: &pi_rs::CancellationToken,
-) -> Result<(&'a RemoteFileCandidate, InjectedWriteGuard)> {
-    let local = operations.uses_local_filesystem();
-    let identity = Arc::as_ptr(operations) as *const () as usize;
+) -> Result<(&'a RemoteFileCandidate, InjectedMutationGuard)> {
+    let local = registration.is_none();
+    let mut guard = InjectedMutationGuard::default();
+    let mut identity_errors = Vec::new();
+    if let Some(registration) = registration {
+        let mut resources = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            check_mutation_cancelled(cancellation)?;
+            let (resource, error) = match operations.resource_identity(&candidate.path).await {
+                Ok(resource) => (resource, None),
+                Err(error) if resources.is_empty() => return Err(error),
+                // A failed alternate identity only matters if the lookup reaches it.
+                Err(error) => (candidate.path.clone(), Some(error)),
+            };
+            resources.push(resource);
+            identity_errors.push(error);
+        }
+        guard._remote = Some(registration.wait(resources, cancellation).await?);
+    }
+
+    let mut identity_errors = identity_errors.into_iter();
     let mut missing = None;
-    // Probe under the same lock used by writes. Keep the chosen lock through
-    // the whole edit, and release an absent candidate before locking the next.
     for candidate in candidates {
         check_mutation_cancelled(cancellation)?;
-        let path = &candidate.path;
-        let resource = if local {
-            path.clone()
-        } else {
-            operations.resource_identity(path).await?
-        };
+        if let Some(error) = identity_errors.next().flatten() {
+            return Err(error);
+        }
+        if local {
+            guard.local = Some(injected_local_mutation_lock(&candidate.path, cancellation).await?);
+        }
         check_mutation_cancelled(cancellation)?;
-        let lock = injected_mutation_lock(identity, local, path, resource, cancellation).await?;
-        check_mutation_cancelled(cancellation)?;
-        let access = operations
-            .access(lock.local_target.as_deref().unwrap_or(path))
-            .await;
+        let access = operations.access(guard.target(&candidate.path)).await;
         check_mutation_cancelled(cancellation)?;
         match access {
-            Ok(()) => return Ok((candidate, lock)),
+            Ok(()) => return Ok((candidate, guard)),
             Err(error) if remote_path_missing(&error) => {
                 missing.get_or_insert(error);
+                guard.local = None;
             }
             Err(error) => return Err(remote_edit_access_error(&candidate.spelling, error)),
         }
@@ -1876,10 +1910,21 @@ impl Tool for RemoteEditTool {
             let _guard = cancellation.clone().drop_guard();
             let operations = self.operations.clone();
             let options = self.options;
+            let registration = RemoteMutationRegistration::acquire(
+                &operations,
+                operations.uses_local_filesystem(),
+                &cancellation,
+            )
+            .await?;
             let worker = tokio::spawn(async move {
-                let (candidate, lock) =
-                    lock_remote_edit_path(&operations, &candidates, &cancellation).await?;
-                let path = lock.local_target.as_deref().unwrap_or(&candidate.path);
+                let (candidate, guard) = lock_remote_edit_path(
+                    operations.as_ref(),
+                    &candidates,
+                    registration,
+                    &cancellation,
+                )
+                .await?;
+                let path = guard.target(&candidate.path);
                 let bytes = operations.read_file(path).await?;
                 check_mutation_cancelled(&cancellation)?;
                 let original =
@@ -2749,7 +2794,8 @@ impl Tool for CodingTool {
                 if self.unrestricted
                     && (matches!(self.kind, Kind::Grep | Kind::List)
                         || (matches!(self.kind, Kind::Find)
-                            && message.starts_with("[fd error]: "))) =>
+                            && (message.starts_with("[fd error]: ")
+                                || message.starts_with("Could not check ")))) =>
             {
                 Outcome::Failed(message)
             }
@@ -3155,7 +3201,13 @@ impl CodingTool {
         cancellation: &pi_rs::CancellationToken,
     ) -> Result<(String, PathBuf)> {
         self.check_input(value)?;
-        crate::coding_paths::lookup(&self.root, value, Some(cancellation))
+        let probe =
+            if self.unrestricted && matches!(self.kind, Kind::List | Kind::Grep | Kind::Find) {
+                crate::coding_paths::Probe::Search
+            } else {
+                crate::coding_paths::Probe::File
+            };
+        crate::coding_paths::lookup(&self.root, value, Some(cancellation), probe)
     }
 
     fn canonical_path(&self, path: &Path) -> Result<PathBuf> {
@@ -3545,7 +3597,7 @@ impl CodingTool {
         .await
         .map_err(|error| Error::Config(error.to_string()))??;
 
-        let turn = LocalMutationTurn::register(keys);
+        let turn = MutationTurn::register(keys.into_iter().map(MutationKey::Local));
         drop(registration);
         turn.wait(&cancellation).await?;
         tokio::task::spawn_blocking(move || {
@@ -4662,20 +4714,27 @@ fn string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::Config(format!("{name} must be a string")))
 }
 
-type LocalMutationQueues =
-    std::collections::HashMap<PathBuf, std::collections::VecDeque<Arc<tokio::sync::Notify>>>;
-static LOCAL_MUTATION_QUEUES: std::sync::LazyLock<std::sync::Mutex<LocalMutationQueues>> =
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MutationKey {
+    Local(PathBuf),
+    Remote(usize, PathBuf),
+}
+
+type MutationQueues =
+    std::collections::HashMap<MutationKey, std::collections::VecDeque<Arc<tokio::sync::Notify>>>;
+static MUTATION_QUEUES: std::sync::LazyLock<std::sync::Mutex<MutationQueues>> =
     std::sync::LazyLock::new(Default::default);
 
-struct LocalMutationTurn {
-    keys: Vec<PathBuf>,
+struct MutationTurn {
+    keys: std::collections::HashSet<MutationKey>,
     notify: Arc<tokio::sync::Notify>,
 }
 
-impl LocalMutationTurn {
-    fn register(keys: Vec<PathBuf>) -> Self {
+impl MutationTurn {
+    fn register(keys: impl IntoIterator<Item = MutationKey>) -> Self {
+        let keys: std::collections::HashSet<_> = keys.into_iter().collect();
         let notify = Arc::new(tokio::sync::Notify::new());
-        let mut queues = LOCAL_MUTATION_QUEUES.lock().expect("local mutation queues");
+        let mut queues = MUTATION_QUEUES.lock().expect("mutation queues");
         for key in &keys {
             queues
                 .entry(key.clone())
@@ -4689,7 +4748,7 @@ impl LocalMutationTurn {
         loop {
             check_mutation_cancelled(cancellation)?;
             let ready = {
-                let queues = LOCAL_MUTATION_QUEUES.lock().expect("local mutation queues");
+                let queues = MUTATION_QUEUES.lock().expect("mutation queues");
                 self.keys.iter().all(|key| {
                     Arc::ptr_eq(
                         queues[key].front().expect("registered mutation"),
@@ -4709,9 +4768,9 @@ impl LocalMutationTurn {
     }
 }
 
-impl Drop for LocalMutationTurn {
+impl Drop for MutationTurn {
     fn drop(&mut self) {
-        let mut queues = LOCAL_MUTATION_QUEUES.lock().expect("local mutation queues");
+        let mut queues = MUTATION_QUEUES.lock().expect("mutation queues");
         for key in &self.keys {
             let queue = queues.get_mut(key).expect("registered mutation queue");
             if Arc::ptr_eq(queue.front().expect("registered mutation"), &self.notify) {
@@ -7665,6 +7724,87 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn local_read_and_search_tools_choose_path_spellings_in_order() {
+        for unrestricted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let written_dir = "meeting\u{3000}notes";
+            let plain_dir = "meeting notes";
+            let written_marker = "unicode-only.txt";
+            let plain_marker = "plain-only.txt";
+            for (name, marker) in [(written_dir, written_marker), (plain_dir, plain_marker)] {
+                let directory = root.path().join(name).join("files");
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::write(directory.join("shared.txt"), format!("needle {marker}")).unwrap();
+                std::fs::write(directory.join(marker), "").unwrap();
+            }
+
+            let tools = if unrestricted {
+                CodingTools::local(root.path())
+            } else {
+                CodingTools::new(root.path())
+            }
+            .unwrap()
+            .tools();
+            let directory = format!("{written_dir}/files");
+            let calls = [
+                ("read", json!({"path":format!("{directory}/shared.txt")})),
+                ("ls", json!({"path":directory})),
+                ("grep", json!({"path":directory,"pattern":"needle"})),
+                ("find", json!({"path":directory,"pattern":"*.txt"})),
+            ];
+            let call = async |name: &str, args: &Value| {
+                let tool = tools.iter().find(|tool| tool.spec().name == name).unwrap();
+                let args = tool.prepare_arguments(args.clone()).await.unwrap();
+                tool.invoke(
+                    args,
+                    ToolContext {
+                        operation_id: uuid::Uuid::nil(),
+                        cancellation: pi_rs::CancellationToken::new(),
+                    },
+                )
+                .await
+            };
+            let check_choice = async |selected: &str, other: &str| {
+                for (name, args) in &calls {
+                    let result = call(name, args).await;
+                    let output = result.tool_content();
+                    assert!(
+                        !result.is_error() && output.contains(selected) && !output.contains(other),
+                        "{name}, unrestricted={unrestricted}, expected {selected}: {result:?}"
+                    );
+                }
+            };
+
+            check_choice(written_marker, plain_marker).await;
+            let written_path = root.path().join(written_dir);
+            std::fs::remove_dir_all(&written_path).unwrap();
+            check_choice(plain_marker, written_marker).await;
+
+            #[cfg(unix)]
+            {
+                // The same input now hits ENOTDIR while the plain-space candidate still works.
+                std::fs::write(&written_path, "not a directory").unwrap();
+                for (name, args) in &calls {
+                    let result = call(name, args).await;
+                    if unrestricted && *name != "read" {
+                        let detail = result.tool_content();
+                        assert!(
+                            detail.starts_with("Could not check ")
+                                && detail.contains(written_dir)
+                                && detail.contains("ENOTDIR: not a directory, lstat"),
+                            "{name}: {result:?}"
+                        );
+                    }
+                    assert!(
+                        result.is_error() && !result.tool_content().contains(plain_marker),
+                        "{name}, unrestricted={unrestricted}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn file_tools_share_path_normalization_and_reader_fallbacks() {
         let root = tempfile::tempdir().unwrap();
@@ -7890,12 +8030,13 @@ mod tests {
     #[tokio::test]
     async fn local_mutation_queue_orders_overlaps_and_releases_cancelled_turns() {
         let root = tempfile::tempdir().unwrap();
-        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| root.path().join(name));
+        let [a, b, c, d] =
+            ["a", "b", "c", "d"].map(|name| MutationKey::Local(root.path().join(name)));
         let token = pi_rs::CancellationToken::new();
-        let first = LocalMutationTurn::register(vec![a.clone(), b.clone()]);
-        let second = LocalMutationTurn::register(vec![b, c.clone()]);
-        let third = LocalMutationTurn::register(vec![a, c]);
-        let disjoint = LocalMutationTurn::register(vec![d]);
+        let first = MutationTurn::register([a.clone(), b.clone()]);
+        let second = MutationTurn::register([b, c.clone()]);
+        let third = MutationTurn::register([a, c]);
+        let disjoint = MutationTurn::register([d]);
 
         first.wait(&token).await.unwrap();
         disjoint.wait(&token).await.unwrap();

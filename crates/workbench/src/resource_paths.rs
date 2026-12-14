@@ -1,7 +1,7 @@
 //! Resource discovery keeps user and trusted-project paths in their own scopes.
 use std::path::{Path, PathBuf};
 
-use pi_rs::{Error, Result};
+use pi_rs::{Error, Result, trim_ecmascript_whitespace};
 
 use super::{Cli, packages};
 
@@ -59,7 +59,7 @@ pub(super) fn project_protection_roots(
             {
                 continue;
             }
-            let path = absolute(project, entry);
+            let path = configured_path(project, entry);
             let path = if kind == Kind::Skill {
                 normalize_resource_path(&path)
             } else {
@@ -260,7 +260,7 @@ pub fn resolve(
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
-            let path = absolute(&base, entry);
+            let path = configured_path(&base, entry);
             if !skill_file_is_markdown(kind, &path, warnings) {
                 continue;
             }
@@ -411,6 +411,16 @@ fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
             paths.push(path);
         }
     }
+}
+fn configured_path(base: &Path, entry: &str) -> PathBuf {
+    // Pi trims plain settings paths after classifying the entry. Keep native
+    // positive glob spellings as configured.
+    let path = if has_pattern(entry) {
+        entry
+    } else {
+        trim_ecmascript_whitespace(entry)
+    };
+    absolute(base, path)
 }
 fn absolute(base: &Path, value: &str) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
@@ -660,6 +670,88 @@ pub(super) fn skill_files(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod glob_tests {
     use super::*;
+
+    #[test]
+    fn settings_paths_trim_outer_ecmascript_whitespace_in_each_scope() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let user = root.join("agent");
+        let workspace = root.join("workspace");
+        let project = workspace.join(".pi");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(project.join("\u{3000}native-glob")).unwrap();
+        for name in [
+            "meeting\u{3000}notes.md",
+            "\u{3000}meeting\u{3000}notes.md",
+            "meeting notes.md",
+            "\u{0085}preserved.md",
+            "\u{3000}native-glob/item.md",
+        ] {
+            std::fs::write(project.join(name), "fixture").unwrap();
+        }
+        std::fs::write(user.join("user.md"), "fixture").unwrap();
+        let user_settings = user.join("settings.json");
+        std::fs::write(
+            &user_settings,
+            json!({"prompts": ["\t\u{feff}user.md \u{3000}"]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            json!({"prompts": [
+                "\u{3000}meeting\u{3000}notes.md",
+                "meeting\u{3000}notes.md ",
+                "\u{0085}preserved.md",
+                "\u{3000}native-glob/*.md",
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.trusted = true;
+        args.settings =
+            super::super::config::Settings::load_from_paths(&workspace, true, &user_settings)
+                .unwrap();
+        args.workspace = workspace;
+        let mut warnings = Vec::new();
+        let paths = resolve(&args, Kind::Prompt, &[], &[], &mut warnings).unwrap();
+        assert_eq!(
+            paths,
+            [
+                project.join("meeting\u{3000}notes.md"),
+                project.join("\u{0085}preserved.md"),
+                project.join("\u{3000}native-glob/item.md"),
+                user.join("user.md"),
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_protection_covers_trimmed_settings_paths() {
+        let project = Path::new("/workspace/.pi");
+        let settings = serde_json::json!({
+            "extensions": ["notes", "todo", "builtin:mcp", "-builtin:mcp", " notes "],
+            "prompts": ["\u{3000}custom/review.md ", "!ignored.md"],
+        });
+        assert_eq!(
+            project_protection_roots(&settings, project).unwrap(),
+            [
+                project.join("extensions"),
+                project.join("notes"),
+                project.join("skills"),
+                project.join("prompts"),
+                project.join("custom/review.md"),
+                project.join("themes"),
+            ]
+        );
+    }
+
     #[test]
     fn escaped_verbatim_prefix_matches_disk_and_unc_glob_paths() {
         for (pattern, candidate) in [

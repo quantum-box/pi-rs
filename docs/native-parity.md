@@ -1960,9 +1960,11 @@ and preserves permissions, but cannot provide atomic comparison. The default
 built-in local edit retains its existing behavior.
 Local adapters bind operations to the canonical target used for their shared
 filesystem lock, so retargeting the original symlink while waiting cannot redirect
-the mutation. Remote edits and writes share a lock only when both trait objects use the same
-backend `Arc` allocation and resolve aliases to the same resource identity.
-Distinct backend objects have separate locks. Locks remain held until in-flight
+the mutation. Remote edits reserve all candidate resource identities before
+checking access. A later write to any of those identities waits for the edit.
+The operations must use the same backend `Arc` allocation and map aliases to
+the same resource identity. Unrelated identities can proceed after the edit
+has registered its candidates. Distinct backend objects have separate queues. Locks remain held until in-flight
 operations settle, including after a caller drops its future. The backend must
 enforce its own access policy, and scoped profiles reject custom operations.
 
@@ -5087,21 +5089,30 @@ Unrestricted local tools pass failures to the model and JSON/RPC clients
 as error-marked text with the tool's diagnostic. Direct and programmatic calls
 keep their native outcome representation.
 
-The file tools preserve a leading `@` and share Pi-style normalization for
-home-directory paths, file URLs and Unicode space variants. Windows input also accepts drive
+The file tools preserve a leading `@`, spaces and the spelling of new names.
+They expand home-directory paths and file URLs. Windows input also accepts drive
 paths written in Git Bash, Cygwin and WSL form, with case-insensitive `mnt` and
-`cygdrive` prefixes as in Pi. Dot segments resolve before file
-lookup. Existing canonical-path checks and parent traversal restrictions remain
-in the workspace-scoped profile.
+`cygdrive` prefixes as in Pi. Dot segments resolve before file lookup. The
+workspace-scoped profile retains its canonical-path and parent traversal checks.
 
-Only reads try the reference's filename alternatives when the exact path is
-missing: screenshot AM/PM spacing, NFD Unicode, curly apostrophes and the combined
-NFD/apostrophe variant. Writes and edits use the requested normalized name.
-CLI attachments share the read resolver, so early canonicalization no longer
-prevents these alternatives from working.
+As in [Pi's path resolver](https://github.com/earendil-works/pi/blob/ffb491c4f7041999b8d01fed3483b2e57d4e5835/packages/coding-agent/src/core/tools/path-utils.ts),
+`read`, `edit`, `ls`, `grep`, `find` and CLI attachments try the spelling as
+written first. The next candidates use screenshot AM/PM spacing, NFD accents,
+curly apostrophes and the combined NFD/apostrophe spelling. The same sequence
+with Unicode spaces changed to plain spaces comes last. Only the supplied name
+varies, including the path of a file URL. The home and workspace directories
+do not vary. Multiple spellings of the same resolved path are checked once.
+A missing entry permits a fallback. An inaccessible entry, an invalid parent
+or a dangling local symlink stops the search. The tool reports the selected
+name or the original spelling if none exists. `write` uses the supplied name.
 
-Tests cover normalization, file URLs, Windows drive forms, read-alternative
-precedence, attachment resolution and the distinction between read and edit.
+Configured resource paths follow Pi's settings rules. Plain entries lose
+surrounding ECMAScript whitespace but preserve internal spaces. Native
+resource globs and explicit SDK grants keep their own spelling.
+Package manifests do not use the tools' fallback search.
+
+Tests cover exact and alternate names, file URLs, Windows drive forms,
+attachment resolution, injected operations and overlapping edits and writes.
 A five-call CLI tool round trip matched the pinned Pi read tool for the same
 mention, file URL, screenshot-spacing, apostrophe and NFD inputs. Workspace
 tests and all-target Clippy passed. Windows path conversion is unit-tested; interactive Windows acceptance remains

@@ -3,9 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Result};
 
-pub(super) fn normalize(value: &str) -> Result<PathBuf> {
-    input(value, home().as_deref().map(Path::new))
-}
+pub(super) use normalize_plain as normalize;
 
 /// Normalize a filesystem path while preserving its spaces.
 pub fn normalize_plain(value: &str) -> Result<PathBuf> {
@@ -116,10 +114,6 @@ fn home() -> Option<std::ffi::OsString> {
     home
 }
 
-pub(super) fn input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
-    plain_input(value, home)
-}
-
 pub(super) fn remote_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
     plain_input_with_policy(value, home, true)
 }
@@ -203,40 +197,63 @@ pub(super) fn resolve_remote(root: &Path, input: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Resolve only the spelling supplied to the tool. Do not vary a workspace
-/// or home directory that happens to contain a matching quote or space.
+/// Choose an existing name for a file. The subsequent file operation owns
+/// any access errors, so the common single-name case needs no extra stat.
 pub(super) fn existing(root: &Path, value: &str) -> Result<(String, PathBuf)> {
-    lookup(root, value, None)
+    lookup(root, value, None, Probe::File)
+}
+
+pub(super) enum Probe {
+    File,
+    Search,
 }
 
 pub(super) fn lookup(
     root: &Path,
     value: &str,
     cancellation: Option<&pi_rs::CancellationToken>,
+    probe: Probe,
 ) -> Result<(String, PathBuf)> {
-    let mut tried = Vec::new();
+    let cancelled = || cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled);
     let spellings = pi_rs_file_url::tool_spellings(value);
+    let single_file = matches!(probe, Probe::File) && spellings.len() == 1;
+    let mut tried = Vec::new();
     for spelling in spellings {
-        if cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled) {
+        if cancelled() {
             return Err(Error::Cancelled);
         }
         let path = resolve(root, &normalize(&spelling)?);
+        if single_file {
+            return Ok((spelling, path));
+        }
         if tried.contains(&path) {
             continue;
         }
-        // A dangling symlink is an entry too. On any other error keep this
-        // spelling so the calling tool can report its own access diagnostic.
-        let missing = matches!(std::fs::symlink_metadata(&path), Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound);
-        if cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled) {
+        // A dangling symlink is an entry too. Only ENOENT permits a fallback.
+        let result = std::fs::symlink_metadata(&path);
+        if cancelled() {
             return Err(Error::Cancelled);
         }
-        if !missing {
-            return Ok((spelling, path));
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tried.push(path),
+            Err(e) if matches!(probe, Probe::Search) => return Err(lookup_failure(&path, e)),
+            _ => return Ok((spelling, path)),
         }
-        tried.push(path);
     }
-    Ok((value.to_owned(), tried.swap_remove(0)))
+    // If every candidate was absent, name the original in the diagnostic.
+    Ok((value.to_owned(), resolve(root, &normalize(value)?)))
+}
+
+fn lookup_failure(path: &Path, error: std::io::Error) -> Error {
+    let reason = match error.kind() {
+        std::io::ErrorKind::NotADirectory => "ENOTDIR: not a directory",
+        std::io::ErrorKind::PermissionDenied => "EACCES: permission denied",
+        _ => return Error::Config(format!("Could not check {}: {error}", path.display())),
+    };
+    Error::Config(format!(
+        "Could not check {0}: {reason}, lstat '{0}'",
+        path.display()
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -328,11 +345,11 @@ mod tests {
     #[test]
     fn windows_file_url_decodes_idn_unc_host() {
         assert_eq!(
-            input("file://xn--n3h/share/a%20b", None).unwrap(),
+            plain_input("file://xn--n3h/share/a%20b", None).unwrap(),
             PathBuf::from(r"\\☃\share\a b")
         );
         assert_eq!(
-            input("file:///C:/hello", None).unwrap(),
+            plain_input("file:///C:/hello", None).unwrap(),
             PathBuf::from(r"C:\hello")
         );
     }
@@ -347,11 +364,11 @@ mod tests {
         let escaped = file_url.replace("folder/note.txt", "folder%2Fnote.txt");
         assert_ne!(escaped, file_url);
         assert!(
-            matches!(input(&escaped, None), Err(Error::Config(message)) if message.contains("encoded"))
+            matches!(plain_input(&escaped, None), Err(Error::Config(message)) if message.contains("encoded"))
         );
-        assert_eq!(input(&file_url, None).unwrap(), nested);
+        assert_eq!(plain_input(&file_url, None).unwrap(), nested);
         assert_eq!(
-            input(&format!("{file_url}?ignored=%2F#%FF"), None).unwrap(),
+            plain_input(&format!("{file_url}?ignored=%2F#%FF"), None).unwrap(),
             nested
         );
     }
@@ -360,29 +377,32 @@ mod tests {
     fn normalizes_tool_paths_without_stripping_at_or_trimming() {
         let home = Path::new("/home/example");
         assert_eq!(
-            input("@some\u{202f}file", Some(home)).unwrap(),
+            plain_input("@some\u{202f}file", Some(home)).unwrap(),
             Path::new("@some\u{202f}file")
         );
         assert_eq!(
-            input("@@literal", Some(home)).unwrap(),
+            plain_input("@@literal", Some(home)).unwrap(),
             Path::new("@@literal")
         );
         assert_eq!(
-            input(" spaced ", Some(home)).unwrap(),
+            plain_input(" spaced ", Some(home)).unwrap(),
             Path::new(" spaced ")
         );
-        assert_eq!(input("~", Some(home)).unwrap(), home);
-        assert_eq!(input("~/notes", Some(home)).unwrap(), home.join("notes"));
+        assert_eq!(plain_input("~", Some(home)).unwrap(), home);
         assert_eq!(
-            input("~someone/notes", Some(home)).unwrap(),
+            plain_input("~/notes", Some(home)).unwrap(),
+            home.join("notes")
+        );
+        assert_eq!(
+            plain_input("~someone/notes", Some(home)).unwrap(),
             Path::new("~someone/notes")
         );
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("space name");
         let url = reqwest::Url::from_file_path(&file).unwrap();
-        assert_eq!(input(url.as_str(), None).unwrap(), file);
-        assert!(input("~/notes", None).is_err());
-        assert!(input("file://%invalid", None).is_err());
+        assert_eq!(plain_input(url.as_str(), None).unwrap(), file);
+        assert!(plain_input("~/notes", None).is_err());
+        assert!(plain_input("file://%invalid", None).is_err());
     }
 
     #[test]
@@ -423,11 +443,11 @@ mod tests {
     #[test]
     fn local_tool_input_normalizes_mixed_case_shell_prefixes() {
         assert_eq!(
-            input("/MnT/c/notes\u{202f}file.txt", None).unwrap(),
+            plain_input("/MnT/c/notes\u{202f}file.txt", None).unwrap(),
             Path::new("C:\\notes\u{202f}file.txt")
         );
         assert_eq!(
-            input("/CYGDRIVE/d/notes.txt", None).unwrap(),
+            plain_input("/CYGDRIVE/d/notes.txt", None).unwrap(),
             Path::new("D:\\notes.txt")
         );
     }

@@ -19,6 +19,7 @@ pub struct FindOptions {
 /// Implementations must honor the limit and stop work when a future is dropped.
 #[async_trait::async_trait]
 pub trait FindOperations: Send + Sync {
+    /// A missing entry can be reported as false or an I/O NotFound error.
     async fn exists(&self, path: &Path) -> Result<bool>;
     async fn glob(&self, pattern: &str, cwd: &Path, options: FindOptions) -> Result<Vec<PathBuf>>;
 }
@@ -418,9 +419,20 @@ impl Tool for RemoteFind {
                 if cancellation.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if exists? {
-                    found = Some(candidate.clone());
-                    break;
+                match exists {
+                    Ok(true) => {
+                        found = Some(candidate.clone());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        return Err(Error::Config(format!(
+                            "Could not check {}: {error}",
+                            candidate.display()
+                        )));
+                    }
                 }
             }
             let path = found.ok_or_else(|| {

@@ -80,12 +80,20 @@ fn forms(input: &str) -> Vec<String> {
 fn variants(input: &str, out: &mut Vec<String>) {
     static AM_PM: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r" (?i:(AM|PM))\.").expect("AM/PM pattern"));
-    let nfd: String = input.nfd().collect();
     out.push(input.to_owned());
-    out.push(AM_PM.replace_all(input, "\u{202f}$1.").into_owned());
-    out.push(nfd.clone());
-    out.push(input.replace('\'', "’"));
-    out.push(nfd.replace('\'', "’"));
+    if let std::borrow::Cow::Owned(adjusted) = AM_PM.replace_all(input, "\u{202f}$1.") {
+        out.push(adjusted);
+    }
+    let nfd: String = input.nfd().collect();
+    if nfd != input {
+        out.push(nfd.clone());
+    }
+    if input.contains('\'') {
+        out.push(input.replace('\'', "’"));
+        if nfd != input {
+            out.push(nfd.replace('\'', "’"));
+        }
+    }
 }
 
 #[cfg(test)]

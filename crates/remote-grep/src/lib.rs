@@ -518,8 +518,6 @@ impl Tool for RemoteGrep {
                     }
                     Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
-                    // Keep the existing diagnostic when there is only one resolved spelling.
-                    Err(_) if candidates.len() == 1 => return Err(missing()),
                     Err(error) => {
                         return Err(Error::Config(format!(
                             "Could not check {}: {error}",
@@ -557,6 +555,9 @@ impl Tool for RemoteGrep {
                         None=>open=false,
                     },
                     result=&mut search=>{
+                        if cancellation.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
                         result?;
                         while let Ok(item)=receiver.try_recv(){append_match(&mut output,item,&path,directory,context,&cancellation).await?;if output.matches>=limit{reached=true;backend_cancel.cancel();break;}}
                         break;

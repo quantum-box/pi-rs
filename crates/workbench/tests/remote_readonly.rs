@@ -472,7 +472,8 @@ async fn remote_searches_keep_existing_spelling_and_vary_only_the_input() {
 
 #[tokio::test]
 async fn remote_searches_try_distinct_resolved_spellings_in_order() {
-    let path = "ignored\u{3000}/../d'\u{a0}AM.txt";
+    // Varying AM in the discarded component produces a duplicate resolved path.
+    let path = "ignored AM.txt/../d'\u{a0}AM.txt";
     let candidates = [
         "d'\u{a0}AM.txt",
         "d\u{2019}\u{a0}AM.txt",
@@ -587,38 +588,64 @@ async fn remote_searches_stop_at_an_existing_file_or_a_probe_failure() {
     for name in SEARCH_TOOLS {
         let (outcome, calls) = invoke_search(name, path, &denied, context()).await;
         assert!(
-            matches!(outcome, Outcome::Failed(ref text) if text.contains("probe denied")),
+            matches!(outcome, Outcome::Failed(ref text)
+                if *text == format!("Could not check {}: probe denied", curly.display())),
             "{name}: {outcome:?}"
         );
-        if name == "grep" {
-            assert!(
-                matches!(outcome, Outcome::Failed(ref text) if text.contains(curly.to_string_lossy().as_ref())),
-                "{outcome:?}"
-            );
-        }
         assert_eq!(
             calls,
-            [("probe", written.clone()), ("probe", curly.clone())]
+            [("probe", written.clone()), ("probe", curly.clone())],
+            "{name}"
         );
     }
 
-    let exists_error = Arc::new(SearchBackend {
+    let missing = Arc::new(SearchBackend {
         entries: [
-            (
-                written.clone(),
-                Err(IoError::new(ErrorKind::NotFound, "backend lookup failed")),
-            ),
-            (plain, Ok(true)),
+            (written.clone(), Err(IoError::from(ErrorKind::NotFound))),
+            (plain.clone(), Ok(true)),
         ]
         .into(),
         ..SearchBackend::default()
     });
-    for name in ["find", "ls"] {
-        let (outcome, calls) = invoke_search(name, path, &exists_error, context()).await;
+    for name in SEARCH_TOOLS {
+        let (outcome, calls) = invoke_search(name, path, &missing, context()).await;
         assert!(
-            matches!(outcome, Outcome::Failed(ref text) if text.contains("backend lookup failed"))
+            matches!(outcome, Outcome::Succeeded(_)),
+            "{name}: {outcome:?}"
         );
-        assert_eq!(calls, [("probe", written.clone())], "{name}");
+        let mut expected = vec![
+            ("probe", written.clone()),
+            ("probe", curly.clone()),
+            ("probe", plain.clone()),
+        ];
+        expected.extend(search_steps(name, &plain));
+        assert_eq!(calls, expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn remote_searches_report_non_missing_errors_even_with_one_resolved_path() {
+    use std::io::{Error as IoError, ErrorKind};
+
+    let resolved = search_root().join("parent/child");
+    let backend = Arc::new(SearchBackend {
+        entries: [(
+            resolved.clone(),
+            Err(IoError::new(ErrorKind::NotADirectory, "parent is a file")),
+        )]
+        .into(),
+        ..SearchBackend::default()
+    });
+    for name in SEARCH_TOOLS {
+        for input in ["parent/child", "ignored AM.txt/../parent/child"] {
+            let (outcome, calls) = invoke_search(name, input, &backend, context()).await;
+            assert!(
+                matches!(outcome, Outcome::Failed(ref text)
+                    if *text == format!("Could not check {}: parent is a file", resolved.display())),
+                "{name}: {outcome:?}"
+            );
+            assert_eq!(calls, [("probe", resolved.clone())], "{name}");
+        }
     }
 }
 
@@ -627,6 +654,13 @@ async fn remote_search_cancellation_stops_further_backend_calls() {
     let available = search_root().join("meeting notes");
     let missing = search_root().join("meeting\u{3000}notes");
     for name in SEARCH_TOOLS {
+        let ctx = context();
+        ctx.cancellation.cancel();
+        let backend = Arc::new(SearchBackend::default());
+        let (outcome, calls) = invoke_search(name, "meeting notes", &backend, ctx).await;
+        assert!(matches!(outcome, Outcome::Failed(ref text) if text == "Operation aborted"));
+        assert!(calls.is_empty(), "{name}: {calls:?}");
+
         for (input, path) in [
             ("meeting notes", &available),
             ("meeting\u{3000}notes", &missing),
@@ -655,5 +689,24 @@ async fn remote_search_cancellation_stops_further_backend_calls() {
         assert!(matches!(outcome, Outcome::Failed(ref text) if text == "Operation aborted"));
         expected.push((operation, available.clone()));
         assert_eq!(calls, expected);
+    }
+
+    for (name, operation) in [("find", "glob"), ("grep", "search")] {
+        let ctx = context();
+        let backend = Arc::new(SearchBackend {
+            entries: [(available.clone(), Ok(true))].into(),
+            cancel_on: Some((operation, ctx.cancellation.clone())),
+            ..SearchBackend::default()
+        });
+        let (outcome, calls) = invoke_search(name, "meeting notes", &backend, ctx).await;
+        assert!(
+            matches!(outcome, Outcome::Failed(ref text) if text == "Operation aborted"),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(
+            calls,
+            [("probe", available.clone()), (operation, available.clone())],
+            "{name}"
+        );
     }
 }

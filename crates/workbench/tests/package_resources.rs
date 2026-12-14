@@ -138,7 +138,8 @@ fn package_settings_and_manifest_preserve_unicode_spaces() {
     let manifest = json!({
         "pi": {"prompts": ["prompts/keep\u{3000}this.md", "prompts/missing\u{3000}name.md"]}
     });
-    write(&root, "package.json", &manifest.to_string());
+    // The SDK reads prompt declarations from the native package manifest.
+    write(&root, "pi-package.json", &manifest.to_string());
 
     let plan = resolve_local_package_grants(
         PackageSettingsLayer {
