@@ -652,12 +652,13 @@ impl DurableAsyncTool for AsyncTool {
         }
     }
 }
-struct MutableSpecTool {
+struct ClaimFixtureTool {
     inner: AsyncTool,
     changed: Arc<std::sync::atomic::AtomicBool>,
+    drop_subject: bool,
 }
 #[async_trait]
-impl Tool for MutableSpecTool {
+impl Tool for ClaimFixtureTool {
     fn spec(&self) -> ToolSpec {
         let mut spec = self.inner.spec();
         if self.changed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -665,12 +666,27 @@ impl Tool for MutableSpecTool {
         }
         spec
     }
+    async fn prepare_arguments(&self, arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        self.inner.prepare_arguments(arguments).await
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if self.drop_subject {
+            assert_eq!(arguments["path"], "parked/normalized");
+            return Err("parked subject unavailable".into());
+        }
+        self.inner.nested_call_subject(arguments)
+    }
+
     async fn invoke(&self, args: Value, context: ToolContext) -> Outcome {
         self.inner.invoke(args, context).await
     }
 }
 #[async_trait]
-impl DurableAsyncTool for MutableSpecTool {
+impl DurableAsyncTool for ClaimFixtureTool {
     async fn execute_durable(
         &self,
         args: Value,
@@ -1093,14 +1109,17 @@ async fn exercise_conversation_park_claim_with_late_publication(
         gate: if multilevel { None } else { Some(gate.clone()) },
         early: false,
     };
-    let leaf_tool: Arc<dyn DurableAsyncTool> = if case == "nested_claim_actual_busy_spec" {
-        Arc::new(MutableSpecTool {
-            inner: leaf_base,
-            changed: leaf_spec_changed.clone(),
-        })
-    } else {
-        Arc::new(leaf_base)
-    };
+    let drop_parked_subject = case == "nested_claim_actual_selected" && late_publication;
+    let leaf_tool: Arc<dyn DurableAsyncTool> =
+        if case == "nested_claim_actual_busy_spec" || drop_parked_subject {
+            Arc::new(ClaimFixtureTool {
+                inner: leaf_base,
+                changed: leaf_spec_changed.clone(),
+                drop_subject: drop_parked_subject,
+            })
+        } else {
+            Arc::new(leaf_base)
+        };
     let leaf_identity_tool: Arc<dyn Tool> = leaf_tool.clone();
     let leaf_identity = if case.starts_with("nested_claim_") {
         Some(
@@ -1794,13 +1813,29 @@ async fn exercise_conversation_park_claim_with_late_publication(
                 let child = tasks.load(child_id).unwrap().unwrap();
                 let (receipt, checks) =
                     crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
-                let expected = Ok(serde_json::Map::from_iter([(
-                    "path".into(),
-                    json!("parked/normalized"),
-                )]));
+                let expected = if drop_parked_subject {
+                    Err("parked subject unavailable".to_owned())
+                } else {
+                    Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("parked/normalized"),
+                    )]))
+                };
                 assert_eq!(receipt.nested_subject.as_ref(), Some(&expected));
                 assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
                 store.commit(&checks, &[]).unwrap();
+                let reports = scheduler.extension_reports().unwrap();
+                if drop_parked_subject {
+                    let [report] = reports.as_slice() else {
+                        panic!("expected one parked cancellation report: {reports:?}");
+                    };
+                    assert_eq!(report.operation_id, child_id);
+                    assert_eq!(report.phase, "subject_dropped");
+                    assert_eq!(report.reports[0].extension, "leaf");
+                    assert_eq!(report.reports[0].error, "parked subject unavailable");
+                } else {
+                    assert!(reports.is_empty());
+                }
                 scheduler.schedule(conversation);
                 let result = scheduler.wait(conversation).await;
                 if late_publication {
@@ -10962,6 +10997,9 @@ impl Tool for NestedWokenFixture {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if arguments["path"] == "nested/normalized" && self.name == "files__child" {
+            return Err("namespace subject unavailable".into());
+        }
         Ok(arguments["path"]
             .as_str()
             .map(|path| serde_json::Map::from_iter([("path".into(), json!(path))])))
@@ -11045,12 +11083,15 @@ impl DurableAsyncTool for NestedWokenFixture {
                 }
                 if self.directory.join("observe-subject").exists() {
                     let subject = host.child_subject(&call).await?;
-                    if subject
-                        != Some(Ok(serde_json::Map::from_iter([(
+                    let expected = if self.directory.join("namespace-only").exists() {
+                        Err("namespace subject unavailable".to_owned())
+                    } else {
+                        Ok(serde_json::Map::from_iter([(
                             "path".into(),
                             json!("nested/normalized"),
-                        )])))
-                    {
+                        )]))
+                    };
+                    if subject != Some(expected) {
                         return Err(format!("unexpected recovered subject: {subject:?}"));
                     }
                 }
@@ -12696,11 +12737,14 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
                     let value: Value = serde_json::from_slice(&entry.value).unwrap();
                     assert_eq!(value["version"], 2);
                     assert!(!value["after_result"].is_null());
-                    assert_eq!(
-                        value["nested_subject"],
+                    let expected = if namespace_only {
+                        json!({"Err":"namespace subject unavailable"})
+                    } else {
                         json!({"Ok":{"path":"nested/normalized"}})
-                    );
+                    };
+                    assert_eq!(value["nested_subject"], expected);
                     assert!(child.task.nested_cancel_subject().is_none());
+                    assert!(store.list(b"runtime/extension-report/").unwrap().is_empty());
                     break;
                 }
             }
@@ -12744,13 +12788,38 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
                 let value: Value = serde_json::from_slice(&entry.value).unwrap();
                 assert_eq!(value["version"], 2);
                 assert!(!value["after_result"].is_null());
-                assert_eq!(
-                    child.task.nested_cancel_subject(),
-                    Some(&Ok(serde_json::Map::from_iter([(
+                let expected = if namespace_only {
+                    Err("namespace subject unavailable".to_owned())
+                } else {
+                    Ok(serde_json::Map::from_iter([(
                         "path".into(),
-                        json!("nested/normalized")
-                    )])))
-                );
+                        json!("nested/normalized"),
+                    )]))
+                };
+                assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
+                let reports = store.list(b"runtime/extension-report/").unwrap();
+                if namespace_only {
+                    let [(key, entry)] = reports.as_slice() else {
+                        panic!("expected exactly one cancellation warning: {reports:?}");
+                    };
+                    let batch: crate::runtime::ExtensionReportBatch =
+                        serde_json::from_slice(&entry.value).unwrap();
+                    assert_eq!(batch.operation_id, child.task.id());
+                    assert_eq!(batch.phase, "subject_dropped");
+                    assert_eq!(batch.reports[0].extension, "files__child");
+                    assert_eq!(batch.reports[0].error, "namespace subject unavailable");
+                    assert_eq!(
+                        store.commit_for_version(key, entry.version).unwrap(),
+                        store
+                            .commit_for_version(
+                                &crate::task_store::key(child.task.id()),
+                                child.version
+                            )
+                            .unwrap()
+                    );
+                } else {
+                    assert!(reports.is_empty());
+                }
                 let key = crate::task_scheduler::woken_conversation_terminal_key(child.task.id());
                 let terminal = store
                     .get(&key)

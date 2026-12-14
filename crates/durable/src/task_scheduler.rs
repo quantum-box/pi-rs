@@ -1221,6 +1221,33 @@ pub(crate) struct ConversationCancelReceipt {
     pub nested_subject: Option<pi_rs_core::NestedToolSubject>,
 }
 
+fn stage_cancel_subject_report(
+    store: &durable_store::Store,
+    transaction: &mut task_store::OwnedBatch,
+    task: &Task,
+    conversation: Uuid,
+    tool: &crate::task_tool::Identity,
+) -> Result<(), Error> {
+    if let Some(Err(reason)) = task.nested_cancel_subject() {
+        crate::report::stage_batch(
+            store,
+            transaction,
+            &crate::runtime::ExtensionReportBatch {
+                conversation_id: conversation,
+                operation_id: task.id(),
+                phase: "subject_dropped".into(),
+                reports: vec![crate::extension::Report {
+                    extension: tool.tool_name().into(),
+                    operation: "subject".into(),
+                    error: reason.clone(),
+                }],
+            },
+        )
+        .map_err(|error| Error::Handler(error.to_string()))?;
+    }
+    Ok(())
+}
+
 fn valid_cancel_subject(subject: Option<&pi_rs_core::NestedToolSubject>, nested: bool) -> bool {
     match subject {
         None => true,
@@ -11727,6 +11754,13 @@ impl Scheduler {
                                     .ok_or(Error::Ownership)?
                                     .0
                                     .clone();
+                                stage_cancel_subject_report(
+                                    store,
+                                    &mut batch,
+                                    &next.task,
+                                    *conversation,
+                                    &identity,
+                                )?;
                                 let evidence = NestedCancelTerminalEvidence {
                                     version: 1,
                                     conversation: *conversation,
@@ -12018,6 +12052,16 @@ impl Scheduler {
                                     ..
                                 }) = after
                                 {
+                                    if let Some((identity, _, _)) = &reg.conversation_checkpointable
+                                    {
+                                        stage_cancel_subject_report(
+                                            store,
+                                            &mut batch,
+                                            &next.task,
+                                            conversation,
+                                            identity,
+                                        )?;
+                                    }
                                     let key = woken_conversation_terminal_key(running.task.id());
                                     let marker = WokenConversationCancelTerminalMarker {
                                         version: 1,
@@ -15485,6 +15529,17 @@ impl Scheduler {
                             ..
                         }) = after
                         {
+                            if let Some((identity, _, _)) = selected_reg
+                                .and_then(|reg| reg.conversation_checkpointable.as_ref())
+                            {
+                                stage_cancel_subject_report(
+                                    store,
+                                    &mut batch,
+                                    &next.task,
+                                    claim.conversation,
+                                    identity,
+                                )?;
+                            }
                             let key = woken_conversation_terminal_key(item.task.id());
                             let marker = WokenConversationCancelTerminalMarker {
                                 version: 1,
