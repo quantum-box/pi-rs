@@ -21,8 +21,8 @@ use super::Cli;
 #[derive(Default)]
 pub(super) struct Stream {
     compact_message_updates: bool,
-    rpc_agent_active: bool,
-    rpc_initial_images: Vec<Value>,
+    rpc_agent: RpcAgentState,
+    rpc_initial_messages: Vec<Value>,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -45,6 +45,14 @@ pub(super) struct Stream {
     retryable_failure: bool,
     retry_attempt: RetryAttempt,
     retry_end: Option<Value>,
+}
+
+#[derive(Default, PartialEq)]
+enum RpcAgentState {
+    #[default]
+    Idle,
+    Preparing,
+    Active,
 }
 
 #[derive(Default, PartialEq)]
@@ -82,35 +90,38 @@ impl Stream {
     }
 
     pub fn rpc_agent_active(&self) -> bool {
-        self.rpc_agent_active
+        self.rpc_agent == RpcAgentState::Active
     }
 
-    pub fn start_rpc_agent(&mut self, args: &Cli) -> Vec<Value> {
-        let images = std::mem::take(&mut self.rpc_initial_images);
-        self.reset();
-        self.rpc_agent_active = true;
-        images
-            .into_iter()
-            .flat_map(|event| self.observe(&event, args))
-            .collect()
+    pub fn prepare_rpc_agent(&mut self) {
+        self.rpc_agent = RpcAgentState::Preparing;
+    }
+
+    pub fn start_rpc_agent(&mut self) -> Vec<Value> {
+        *self = Self {
+            compact_message_updates: self.compact_message_updates,
+            rpc_agent: RpcAgentState::Active,
+            rpc_initial_messages: std::mem::take(&mut self.rpc_initial_messages),
+            ..Self::default()
+        };
+        let mut events = Vec::new();
+        if !self.rpc_initial_messages.is_empty() {
+            self.begin_turn(&mut events);
+            events.extend(self.flush_rpc_initial_messages());
+        }
+        events
+    }
+
+    pub fn flush_rpc_initial_messages(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        for message in std::mem::take(&mut self.rpc_initial_messages) {
+            self.message(message, &mut events);
+        }
+        events
     }
 
     pub fn set_request_thinking(&mut self, thinking: Option<String>) {
         self.request_thinking = thinking;
-    }
-
-    pub fn defer_rpc_initial_image(&mut self, event: &Value) -> bool {
-        // Resuming all follow-ups can journal multiple image prompts. Keep
-        // their message events after agent_start, while forwarding the journal
-        // record immediately.
-        if !self.rpc_agent_active
-            && event["type"] == "record"
-            && event["record"]["event"]["type"] == "user_with_images"
-        {
-            self.rpc_initial_images.push(event.clone());
-            return true;
-        }
-        false
     }
 
     pub fn aborted(&self) -> bool {
@@ -656,14 +667,18 @@ impl Stream {
     }
 
     fn user(&mut self, content: Value, events: &mut Vec<Value>) {
+        let message = json!({"role":"user","content":content,"timestamp":timestamp()});
+        if self.rpc_agent == RpcAgentState::Preparing {
+            // Resumed inputs can commit before agent_start. Defer their
+            // message events together while RPC forwards the raw records.
+            self.rpc_initial_messages.push(message);
+            return;
+        }
         if self.ended {
             self.finish_turn(events);
         }
         self.begin_turn(events);
-        self.message(
-            json!({"role":"user","content":content,"timestamp":timestamp()}),
-            events,
-        );
+        self.message(message, events);
     }
 
     fn message(&mut self, message: Value, events: &mut Vec<Value>) {
@@ -1324,17 +1339,19 @@ mod streaming_tool_tests {
                 input_id: None,
             },
         };
+        let args = Cli::parse_from(["pi"]);
         let mut stream = Stream::default();
+        stream.prepare_rpc_agent();
         let event = json!({"type":"record","record":record});
-        assert!(stream.defer_rpc_initial_image(&event));
+        assert!(stream.observe(&event, &args).is_empty());
         let mut next = event.clone();
         next["record"]["id"] = json!(3);
         next["record"]["parent"] = json!(2);
         next["record"]["event"]["content"] = json!("second prompt");
         next["record"]["event"]["images"][0]["data"] = json!("YW5vdGhlcg==");
-        assert!(stream.defer_rpc_initial_image(&next));
+        assert!(stream.observe(&next, &args).is_empty());
         assert!(stream.messages.is_empty());
-        let events = stream.start_rpc_agent(&Cli::parse_from(["pi"]));
+        let events = stream.start_rpc_agent();
         let kinds: Vec<_> = events
             .iter()
             .map(|event| event["type"].as_str().unwrap())
@@ -1355,9 +1372,9 @@ mod streaming_tool_tests {
             assert_eq!(events[2 + 2 * i]["message"], stream.messages[i]);
             assert_eq!(stream.messages[i]["content"][1]["data"], *data);
         }
-        assert!(!stream.defer_rpc_initial_image(&event));
+        assert_eq!(stream.observe(&event, &args).len(), 2);
         stream.reset();
-        assert!(stream.start_rpc_agent(&Cli::parse_from(["pi"])).is_empty());
+        assert!(stream.start_rpc_agent().is_empty());
     }
 
     #[test]

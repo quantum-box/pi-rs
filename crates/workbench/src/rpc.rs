@@ -312,6 +312,9 @@ pub(super) fn run(
                     emit(manual_compaction_end(&event, false))?;
                     emit(event)?;
                 }
+                for event in stream.flush_rpc_initial_messages() {
+                    emit(event)?;
+                }
                 if finished.busy && stream.rpc_agent_active() {
                     for event in stream.settle(false, status.success()) {
                         emit(event)?;
@@ -3036,6 +3039,7 @@ fn forward_event(
         }
         Some("agent_preparing") => {
             *busy = true;
+            stream.prepare_rpc_agent();
             Ok(())
         }
         Some("agent_started") => {
@@ -3045,7 +3049,7 @@ fn forward_event(
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
             emit(json!({"type":"agent_start"}))?;
-            for notification in stream.start_rpc_agent(args) {
+            for notification in stream.start_rpc_agent() {
                 emit(notification)?;
             }
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
@@ -3061,6 +3065,10 @@ fn forward_event(
         }
         Some("agent_settled") => {
             *busy = false;
+            // Queued input can be committed before a cancelled run starts.
+            for mapped in stream.flush_rpc_initial_messages() {
+                emit(mapped)?;
+            }
             if event["started"] != false {
                 for mapped in stream.settle(event["aborted"] == true, event["success"] == true) {
                     emit(mapped)?;
@@ -3077,10 +3085,8 @@ fn forward_event(
         }
         _ => {
             let suppress_summary_record = stream.suppress_summary_record(&event);
-            if !stream.defer_rpc_initial_image(&event) {
-                for mapped in stream.observe(&event, args) {
-                    emit(mapped)?;
-                }
+            for mapped in stream.observe(&event, args) {
+                emit(mapped)?;
             }
             if suppress_summary_record {
                 return Ok(());

@@ -912,8 +912,13 @@ roots.
 An image prompt acknowledged as started remains in the conversation if
 extension migration fails, including when cancellation arrives during migration.
 
-When resuming multiple queued image prompts, RPC emits each message's start
-and end in queue order after `agent_start`, with one `turn_start` for the group.
+When resuming queued text and image prompts together, RPC emits each
+message's start and end in queue order after `agent_start`, with one
+`turn_start` for the group. Both kinds of messages appear in `agent_end`.
+If cancellation precedes the start of a resumed run, RPC delivers the
+messages already committed to the session before `agent_settled`.
+Steering accepted during the final input drain continues the current run.
+Follow-up input remains queued for the next run.
 
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple

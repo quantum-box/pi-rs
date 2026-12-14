@@ -2789,11 +2789,19 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     rpc.send(json!({"type":"abort","id":"abort"}));
     rpc.send(json!({"type":"abort_retry","id":"barrier"}));
     let mut settled = false;
+    let mut user_events = Vec::new();
     loop {
         let event = rpc.next();
         assert_ne!(event["type"], "agent_start", "{event}");
+        assert_ne!(event["type"], "turn_start", "{event}");
+        assert_ne!(event["type"], "agent_end", "{event}");
+        if event["message"]["role"] == "user" {
+            assert_eq!(event["message"]["content"][0]["text"], "queued follow-up");
+            user_events.push(event["type"].as_str().unwrap().to_owned());
+        }
         if event["type"] == "agent_settled" {
             assert_eq!(event["aborted"], true, "{event}");
+            assert_eq!(user_events, ["message_start", "message_end"]);
             settled = true;
         }
         match event["id"].as_str() {
@@ -2980,6 +2988,164 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             "send accepted command_effects_classified_v1",
         ]
     );
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_resumed_extension_follow_ups_notify_image_and_text_in_queue_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    std::fs::write(root.join("settings.json"), r#"{"followUpMode":"all"}"#).unwrap();
+    let extension = root.join("mixed-follow-ups.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"mixed-follow-ups","dependencies":[],"commands":["mixed"],"tools":[],
+              "active_input_commands":["mixed"],"command_effects":True,
+              "command_failure_classification_v1":True}
+elif request["type"] == "command_effects_classified_v1":
+    # Synthetic 1x1 RGB PNG.
+    image = {"type":"image","mimeType":"image/png",
+             "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"}
+    result = {"Ok":{"actions":[
+        {"type":"send_user_message","message":{"deliverAs":"followUp",
+            "content":[{"type":"text","text":"image follow-up"},image]}},
+        {"type":"send_user_message","message":{"deliverAs":"followUp","content":"text follow-up"}}
+    ]}}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = loopback_model_with_input(root, &["text", "image"]);
+    let (first_request, first_started) = mpsc::channel();
+    let (release_first, first_gate) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = read_loopback_request(&listener);
+        write!(
+            first,
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+            )
+        )
+        .unwrap();
+        first.flush().unwrap();
+        first_request.send(()).unwrap();
+        first_gate.recv_timeout(Duration::from_secs(40)).unwrap();
+        drop(first);
+        let (resumed, _) = read_loopback_request(&listener);
+        write_loopback_response(
+            resumed,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+    });
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"first","message":"hold the first response"}));
+    assert_eq!(rpc.response("first")["data"]["disposition"], "started");
+    first_started.recv_timeout(Duration::from_secs(20)).unwrap();
+    rpc.send(json!({"type":"prompt","id":"mixed","message":"/mixed"}));
+    assert_eq!(rpc.response("mixed")["data"]["disposition"], "handled");
+    rpc.send(json!({"type":"abort","id":"abort"}));
+    assert_abort_response(&rpc.response("abort"), json!("abort"));
+    release_first.send(()).unwrap();
+
+    let mut started = false;
+    let mut committed = Vec::new();
+    let mut user_events = Vec::new();
+    let mut ended = Vec::new();
+    loop {
+        let event = rpc.next();
+        match event["type"].as_str() {
+            Some("record")
+                if matches!(
+                    event["record"]["event"]["type"].as_str(),
+                    Some("user_with_images" | "user")
+                ) =>
+            {
+                assert!(!started, "{event}");
+                committed.push(event["record"]["event"]["content"].clone());
+            }
+            Some("agent_start") => {
+                assert!(!started, "{event}");
+                started = true;
+            }
+            Some("message_start" | "message_end") if event["message"]["role"] == "user" => {
+                assert!(started, "{event}");
+                user_events.push(event);
+            }
+            Some("agent_end") => {
+                assert_eq!(event["success"], true, "{event}");
+                ended.extend(
+                    event["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|message| message["role"] == "user")
+                        .cloned(),
+                );
+            }
+            Some("agent_settled") => {
+                assert_eq!(event["aborted"], false, "{event}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        committed,
+        [json!("image follow-up"), json!("text follow-up")]
+    );
+    assert_eq!(ended.len(), 2);
+    assert_eq!(ended[0]["content"][0]["text"], "image follow-up");
+    assert_eq!(ended[0]["content"][1]["type"], "image");
+    assert_eq!(
+        ended[1]["content"],
+        json!([{"type":"text","text":"text follow-up"}])
+    );
+    assert_eq!(user_events.len(), 4);
+    for (pair, message) in user_events.chunks_exact(2).zip(ended) {
+        assert_eq!(pair[0]["type"], "message_start");
+        assert_eq!(pair[1]["type"], "message_end");
+        assert_eq!(pair[0]["message"], message);
+        assert_eq!(pair[1]["message"], message);
+    }
 
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
     assert_eq!(rpc.response("shutdown")["success"], true);

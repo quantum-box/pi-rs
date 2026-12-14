@@ -1868,21 +1868,28 @@ impl<'agent> Agent<'agent> {
                 return Err(error);
             }
             // The final turn can finish its last queue poll before a command
-            // returns. Give newly accepted steering a turn in this activity.
+            // returns. Give newly accepted steering still in the queue a turn
+            // in this activity.
             if result.is_ok()
                 && settled
                 && !cancel.is_cancelled()
-                && session.records()[before_drain..].iter().any(|record| {
-                    matches!(&record.event, Event::CustomMessageQueued { input }
-                        if input.delivery == crate::CustomMessageDelivery::Steer)
-                })
-                && session
+                && session.records().len() > before_drain
+                && (session.queued_input_records().any(|record| {
+                    record.id > before_drain as u64
+                        && matches!(
+                            &record.event,
+                            Event::InputQueued { input }
+                                | Event::InputQueuedWithImages {
+                                    input: QueuedMessage { input, .. },
+                                } if input.kind == InputKind::Steer
+                        )
+                }) || session
                     .queued_custom_messages()
                     .iter()
                     .any(|(record, input)| {
                         *record > before_drain as u64
                             && input.delivery == crate::CustomMessageDelivery::Steer
-                    })
+                    }))
             {
                 force_request = true;
                 start_new_activity = false;
@@ -15607,6 +15614,127 @@ mod tree_tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_continues_the_run_for_user_steering() {
+        for (kind, images) in [
+            (InputKind::Steer, Vec::new()),
+            (
+                InputKind::Steer,
+                vec![crate::ImageContent {
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+                    mime_type: "image/png".into(),
+                }],
+            ),
+            (InputKind::FollowUp, Vec::new()),
+        ] {
+            let model = LateCommandModel::default();
+            let registry = Registry::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    context_window: None,
+                    model_requests: 2,
+                    ..Limits::default()
+                },
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let (sender, mut inputs) = mpsc::channel(1);
+            let message = QueuedMessage {
+                input: crate::QueuedInput {
+                    id: Uuid::new_v4(),
+                    kind,
+                    content: "late user input".into(),
+                },
+                images,
+            };
+            let mut first_turn_finished = false;
+            let mut observer = |event: Notification<'_>| {
+                if let Notification::Committed(record) = event
+                    && matches!(record.event, Event::TurnFinished { .. })
+                    && !first_turn_finished
+                {
+                    first_turn_finished = true;
+                    model.hold_capacity.store(true, Ordering::SeqCst);
+                }
+            };
+
+            let (result, acknowledgement) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        run_id,
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        // Queue the input after the final turn polled both queues.
+                        model.capacity_started.notified().await;
+                        let acknowledgement = scope
+                            .admit(run_id)
+                            .unwrap()
+                            .try_enqueue_user_inputs(&sender, vec![message.clone()])
+                            .unwrap();
+                        model.release_capacity.notify_one();
+                        acknowledgement.await.unwrap()
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            acknowledgement.unwrap();
+            assert_eq!(result.unwrap(), "answer");
+
+            let requests = model.requests.lock().unwrap();
+            if kind == InputKind::FollowUp {
+                assert_eq!(requests.len(), 1);
+                assert_eq!(session.queued_inputs(), [message]);
+                continue;
+            }
+
+            assert_eq!(requests.len(), 2, "steering must continue the active run");
+            assert!(requests[1].messages.iter().any(|entry| match entry {
+                Message::User { content } => {
+                    content == &message.input.content && message.images.is_empty()
+                }
+                Message::UserWithImages { content, images } => {
+                    content == &message.input.content && images == &message.images
+                }
+                _ => false,
+            }));
+            assert!(session.queued_inputs().is_empty());
+            let events: Vec<_> = session
+                .records()
+                .iter()
+                .filter(|record| record.run_id == Some(run_id))
+                .filter_map(|record| match record.event {
+                    Event::ModelRequested { .. } => Some("request"),
+                    Event::User { input_id, .. } | Event::UserWithImages { input_id, .. }
+                        if input_id == Some(message.input.id) =>
+                    {
+                        Some("steering delivered")
+                    }
+                    Event::Run {
+                        state: RunState::Completed,
+                        ..
+                    } => Some("completed"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                events,
+                ["request", "steering delivered", "request", "completed"]
+            );
+        }
     }
 
     #[test]
