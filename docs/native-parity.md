@@ -1798,15 +1798,19 @@ performing a calculation does not start a wait. As in
 `api`, `searchTools`, `describeTool` and `describeNamespace` can wait for
 the named servers. A search across servers uses the tools already available.
 `api({query: "..."})` also lists servers it could not search yet. `ALL_TOOLS`
-remains a snapshot of the tools visible at script startup.
+remains a snapshot of the tools visible at script startup, and those names are
+own properties of `tools`. Discovering more names during a script leaves the
+startup list and membership unchanged.
 When shortening a tool name to the provider's length limit removes its namespace
 prefix, the alias stays associated with the server that published it. After
 discovery, scripts can call it by that exact registered name.
 Disabling the built-in tool search leaves script-only and deferred tools
 available to nested calls without adding their schemas to model requests.
 An exact tool name listed in `ALL_TOOLS` or returned by discovery calls its
-registered owner without waiting for other possible owners. It takes precedence
-over a generated alias. For an unresolved flat name such as
+registered owner without waiting for other possible owners. `describeTool` and
+`api` can also look up that exact name without waiting for another server.
+The exact name takes precedence over a generated alias. For an unresolved flat
+name such as
 `mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
 checks the nested-call limits before waiting for either catalog, then compares
 the original declarations from both before dispatch. Renaming a duplicate

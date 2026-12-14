@@ -254,6 +254,20 @@ def check_codemode_pending(cli, scenario):
         follow_up = []
         expected = []
         if has_docs:
+            check_embedded_lookup = r'''
+const callee = "tools." + key + "(";
+const entry = await describeTool(key);
+if (entry?.name !== key || !entry.declaration.includes(callee)) throw Error("wrong declaration for " + key);
+const signature = await api(key);
+if (!signature.includes(callee) || !signature.includes("// mcp__docs__v2\n")) throw Error(signature);
+'''
+            check_discovered = '''
+const hits = await searchTools("hello");
+const key = hits.find(tool => tool.name === "mcp__docs__v2__hello")?.name;
+if (!key) throw Error("missing discovered tool");
+if (ALL_TOOLS.some(tool => tool.name === key) || key in tools || Object.keys(tools).includes(key))
+    throw Error("discovery changed the startup snapshot");
+''' + check_embedded_lookup if embedded else ""
             call_tool = scenario == "codemode-named-call"
             operation = "tools.MCP.Docs.Hello({})" if call_tool else f'api("mcp__{doc_name}")'
             value = "result.content[0].text" if call_tool else "result"
@@ -271,6 +285,7 @@ const [result] = await Promise.all([
     pending,
     tools.write({{ path: "{doc_name}/release", content: "requested from QuickJS" }}),
 ]);
+{check_discovered}
 return {value};
 '''}))
             expected.append("late MCP greeting" if call_tool else f"mcp__{doc_name}__hello")
@@ -290,21 +305,27 @@ return "found arrived docs";
             elif embedded:
                 # docs is still blocked and could also own the flat key.
                 # The published docs__v2 declaration already identifies its owner.
-                follow_up.append(("codemode", {"code": '''
+                follow_up.append(("codemode", {"code": '''// @options: {"timeout_ms": 2000}
 let rejected = false;
 try { await tools.mcp.docs.v2.Hello({}); }
 catch (err) { rejected = err instanceof TypeError; }
 if (!rejected) throw Error("accepted an invented namespace for docs__v2");
 const key = "mcp__docs__v2__hello";
 if (ALL_TOOLS.filter(tool => tool.name === key).length !== 1) throw Error("missing or duplicate arrived tool");
+if (!(key in tools) || !Object.keys(tools).includes(key)) throw Error("missing exported tool");
+''' + check_embedded_lookup + '''
 return (await tools[key]({})).content[0].text;
 '''}))
                 expected.append("late MCP greeting")
             elif scenario == "codemode-next-script":
                 follow_up.append(("codemode", {"code": '''
-const matches = ALL_TOOLS.filter(tool => tool.name === "mcp__docs__hello");
+const key = "mcp__docs__hello";
+const matches = ALL_TOOLS.filter(tool => tool.name === key);
 if (matches.length !== 1) throw Error("missing or duplicate arrived tool in ALL_TOOLS");
 if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__slow__"))) throw Error("listed connecting tool");
+if (!(key in tools) || !Object.keys(tools).includes(key)) throw Error("missing exported tool");
+const connecting = "mcp__slow__hello";
+if (connecting in tools || Object.keys(tools).includes(connecting)) throw Error("exported connecting tool");
 return (await tools.mcp__docs__hello({})).content[0].text;
 '''}))
                 expected.append("late MCP greeting")

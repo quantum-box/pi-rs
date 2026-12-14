@@ -352,12 +352,15 @@
             if (flatTools === tools) flatTools = Object.assign(Object.create(null), tools);
             flatTools[key] = flatPrefix(key, tools[key]);
         }
-        // A discovered exact flat key can supersede a generated alias on the
-        // frozen view. Exact startup keys keep their original callables.
-        if (generatedAliases.length && flatTools === tools) {
+        // Startup arrivals are own properties of the flat view. Namespace
+        // views still use the original registered members and aliases.
+        if ((publishedOwners.size || generatedAliases.length) && flatTools === tools) {
             flatTools = Object.assign(Object.create(null), tools);
         }
+        for (const key of publishedOwners.keys()) flatTools[key] = publishedTool(key);
+        // Discovery can supersede a generated alias without adding keys.
         for (const key of generatedAliases) {
+            if (publishedOwners.has(key)) continue;
             const fallback = flatTools[key];
             Object.defineProperty(flatTools, key, { get: () => publishedTool(key) ?? fallback });
         }

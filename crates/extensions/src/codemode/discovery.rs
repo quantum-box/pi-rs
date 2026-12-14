@@ -5,14 +5,32 @@ use super::{
     script_tool_by_name,
 };
 use futures_util::future::join_all;
-use pi_rs_core::{CancellationToken, ExtensionResult, PendingToolNamespace, ToolHost};
-use std::sync::Arc;
+use pi_rs_core::{
+    CancellationToken, ExtensionResult, PendingToolNamespace, ScriptToolCatalog, ToolHost,
+};
+use std::sync::{Arc, Mutex};
 
 type Schemas = BTreeMap<String, Arc<Value>>;
 
-pub(super) struct Discovery {
+#[derive(Clone, Default)]
+pub(super) struct Catalog {
     pub(super) documents: Arc<Vec<SearchDocument>>,
     pub(super) schemas: Arc<Schemas>,
+}
+
+impl Catalog {
+    fn push(&mut self, document: SearchDocument, schema: Option<&Arc<Value>>) {
+        if let Some(schema) = schema {
+            Arc::make_mut(&mut self.schemas).insert(document.tool.name.clone(), schema.clone());
+        }
+        Arc::make_mut(&mut self.documents).push(document);
+    }
+}
+
+pub(super) struct Discovery {
+    pub(super) registered_count: usize,
+    // The startup catalog plus declarations actually returned to this script.
+    pub(super) visible: Mutex<Catalog>,
     pub(super) pending: Vec<PendingToolNamespace>,
     pub(super) host: Arc<dyn ToolHost>,
     pub(super) cancellation: CancellationToken,
@@ -47,7 +65,7 @@ enum Namespace<'a> {
 impl Discovery {
     // Use the same resolution for waiting and rendering. A folded match
     // cannot shadow an exact spelling, even when it connected earlier.
-    fn namespace(&self, selector: &str) -> Namespace<'_> {
+    fn namespace<'a>(&'a self, selector: &str, documents: &'a [SearchDocument]) -> Namespace<'a> {
         if is_builtin_namespace(selector) {
             return Namespace::One("builtin");
         }
@@ -56,8 +74,7 @@ impl Discovery {
         let wanted = target_name(selector);
         let mut best = 0;
         let mut names = BTreeSet::new();
-        let visible = self
-            .documents
+        let visible = documents
             .iter()
             .map(|d| d.namespace.as_str())
             .filter(|name| *name != "builtin")
@@ -194,7 +211,7 @@ impl Discovery {
             .await
     }
 
-    fn tool_owners(&self, selector: &str) -> BTreeSet<usize> {
+    fn tool_owners(&self, selector: &str, documents: &[SearchDocument]) -> BTreeSet<usize> {
         let path = selector.trim().replace(['.', '/'], "__");
         let bare = path.strip_prefix("mcp__").unwrap_or(&path);
         let wanted = target_name(selector);
@@ -227,7 +244,7 @@ impl Discovery {
                 consider(alias, Some(index), 2);
             }
         }
-        for doc in &*self.documents {
+        for doc in documents {
             if doc.namespace != "builtin" {
                 consider(&doc.namespace, None, 3);
             }
@@ -238,14 +255,14 @@ impl Discovery {
             .collect()
     }
 
-    fn named(&self, op: &str, args: &[Value]) -> BTreeSet<usize> {
+    fn named(&self, op: &str, args: &[Value], documents: &[SearchDocument]) -> BTreeSet<usize> {
         let mut indices = BTreeSet::new();
         let mut select = |selector: &Value, allow_tool: bool| {
             let Some(name) = selector.as_str().filter(|name| !name.trim().is_empty()) else {
                 return;
             };
             // An exact, already visible tool must not start any additional waits.
-            if allow_tool && self.documents.iter().any(|d| d.tool.name == name) {
+            if allow_tool && documents.iter().any(|d| d.tool.name == name) {
                 return;
             }
             // describeTool asks for a tool even if a server has exactly
@@ -253,7 +270,7 @@ impl Discovery {
             let target = if op == "tool" {
                 Namespace::Unknown
             } else {
-                self.namespace(name)
+                self.namespace(name, documents)
             };
             match target {
                 Namespace::One(target) => {
@@ -266,7 +283,7 @@ impl Discovery {
                     );
                 }
                 Namespace::Unknown if allow_tool => {
-                    indices.extend(self.tool_owners(name));
+                    indices.extend(self.tool_owners(name, documents));
                 }
                 _ => {}
             }
@@ -301,7 +318,11 @@ impl Discovery {
         op: &str,
         args: &[Value],
     ) -> ExtensionResult<(Value, BTreeMap<String, String>)> {
-        let named = self.named(op, args);
+        let named = self.named(
+            op,
+            args,
+            &self.visible.lock().expect("visible script tools").documents,
+        );
         // Poll the named attempts together. A search across all servers uses
         // only what has arrived, even if another script call is still waiting.
         let waits = named.iter().map(|&index| async move {
@@ -317,59 +338,25 @@ impl Discovery {
         let Some(waited) = waited.filter(|_| !self.cancellation.is_cancelled()) else {
             return Err("cancelled while waiting for tools".into());
         };
-        let mut arrivals = named
-            .iter()
-            .copied()
-            .zip(waited)
-            .collect::<BTreeMap<_, _>>();
-        let mut documents = self.documents.clone();
-        let mut schemas = self.schemas.clone();
-        let mut connecting = Vec::new();
-        let mut known = BTreeSet::new();
-        let mut arrived_owners = BTreeMap::new();
-        if !self.pending.is_empty() {
-            known.extend(self.documents.iter().map(|doc| doc.tool.name.clone()));
-        }
-        for (i, ns) in self.pending.iter().enumerate() {
-            let catalog = if let Some(Ok(catalog)) = arrivals.remove(&i) {
-                catalog
-            } else {
-                // Failed waits leave other selectors intact. A capped wait
-                // can still show its namespace as connecting.
-                match self.host.ready_tool_namespace(ns) {
-                    Ok(Some(catalog)) => catalog,
-                    Ok(None) => {
-                        connecting.push(ns.name.as_str());
-                        continue;
-                    }
-                    Err(_) => continue,
-                }
-            };
-            for tool in catalog.tools {
-                let detached = catalog.detached_names.contains(&tool.name);
-                if (!detached && tool_member(&tool.name, &ns.name).is_none())
-                    || !known.insert(tool.name.clone())
-                {
-                    continue;
-                }
-                arrived_owners.insert(tool.name.clone(), ns.name.clone());
-                if let Some(schema) = catalog.output_schemas.get(&tool.name) {
-                    Arc::make_mut(&mut schemas).insert(tool.name.clone(), schema.clone());
-                }
-                Arc::make_mut(&mut documents).push(SearchDocument {
-                    tool,
-                    namespace: ns.name.clone(),
-                });
-            }
-        }
+        let waited = named.into_iter().zip(waited).collect();
+        // A concurrent discovery may have exposed another name while we waited.
+        let mut visible = self.visible.lock().expect("visible script tools");
+        let (Catalog { documents, schemas }, connecting) =
+            self.with_arrivals(visible.clone(), waited);
+        let arrived = &documents[visible.documents.len()..];
+
         // Only names in the answer can take precedence over an unresolved flat path.
+        let mut arrived_owners: BTreeMap<_, _> = documents[self.registered_count..]
+            .iter()
+            .map(|doc| (doc.tool.name.as_str(), doc.namespace.as_str()))
+            .collect();
         let mut published_owners = BTreeMap::new();
         let mut record_owner = |name: &str| {
             if let Some((name, owner)) = arrived_owners.remove_entry(name) {
-                published_owners.insert(name, owner);
+                published_owners.insert(name.to_owned(), owner.to_owned());
             }
         };
-        let namespace = |name: &str| match self.namespace(name) {
+        let namespace = |name: &str| match self.namespace(name, &visible.documents) {
             Namespace::One(canonical) => canonical.to_owned(),
             // No exact name was found. Preserve the original spelling for
             // diagnostics without treating a folded collision as an owner.
@@ -387,7 +374,7 @@ impl Discovery {
                         *value = Value::String(namespace(name));
                     } else if let Some(name) = selector.as_str()
                         && !documents.iter().any(|d| d.tool.name == name)
-                        && !matches!(self.namespace(name), Namespace::Unknown)
+                        && !matches!(self.namespace(name, &visible.documents), Namespace::Unknown)
                     {
                         *selector = json!({"namespace":namespace(name)});
                     }
@@ -442,7 +429,73 @@ impl Discovery {
             }
             _ => return Err("unknown discovery operation".into()),
         };
+        for doc in arrived {
+            if published_owners.contains_key(&doc.tool.name) {
+                visible.push(doc.clone(), schemas.get(&doc.tool.name));
+            }
+        }
         Ok((answer, published_owners))
+    }
+
+    pub(super) fn snapshot_startup(&mut self) -> Arc<Vec<SearchDocument>> {
+        let initial = self
+            .visible
+            .get_mut()
+            .expect("visible script tools")
+            .clone();
+        let (startup, _) = self.with_arrivals(initial, BTreeMap::new());
+        let documents = startup.documents.clone();
+        *self.visible.get_mut().expect("visible script tools") = startup;
+        documents
+    }
+
+    fn with_arrivals(
+        &self,
+        mut visible: Catalog,
+        mut waited: BTreeMap<usize, ExtensionResult<ScriptToolCatalog>>,
+    ) -> (Catalog, Vec<&str>) {
+        let mut connecting = Vec::new();
+        if self.pending.is_empty() {
+            return (visible, connecting);
+        }
+        let mut known: BTreeSet<_> = visible
+            .documents
+            .iter()
+            .map(|doc| doc.tool.name.clone())
+            .collect();
+        for (i, ns) in self.pending.iter().enumerate() {
+            let catalog = if let Some(Ok(catalog)) = waited.remove(&i) {
+                catalog
+            } else {
+                // Failed waits leave other selectors intact. A capped wait
+                // can still show its namespace as connecting.
+                match self.host.ready_tool_namespace(ns) {
+                    Ok(Some(catalog)) => catalog,
+                    Ok(None) => {
+                        connecting.push(ns.name.as_str());
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+            };
+            for tool in catalog.tools {
+                let detached = catalog.detached_names.contains(&tool.name);
+                if (!detached && tool_member(&tool.name, &ns.name).is_none())
+                    || !known.insert(tool.name.clone())
+                {
+                    continue;
+                }
+                let schema = catalog.output_schemas.get(&tool.name);
+                visible.push(
+                    SearchDocument {
+                        tool,
+                        namespace: ns.name.clone(),
+                    },
+                    schema,
+                );
+            }
+        }
+        (visible, connecting)
     }
 }
 
@@ -539,8 +592,8 @@ fn render_api_with_pending(
 mod tests {
     use super::*;
     use crate::codemode::ScriptTool;
-    use pi_rs_core::{Outcome, ScriptToolCatalog, Tool, ToolContext, ToolSpec};
-    use std::{sync::Mutex, time::Duration};
+    use pi_rs_core::{Outcome, Tool, ToolContext, ToolSpec};
+    use std::time::Duration;
 
     const LONG_SERVER: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef";
     const SHORTENED_TOOL: &str = "mcp__abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx_abcdef01";
@@ -1016,8 +1069,14 @@ mod tests {
                 const key = "mcp__docs__v2__update";
                 await tools.read({{arrive: "mcp__docs__v2"}});
                 {lookup}
-                if (ALL_TOOLS.some(tool => tool.name === key)) throw Error("changed snapshot");
+                if (ALL_TOOLS.some(tool => tool.name === key) || key in tools ||
+                    Object.keys(tools).includes(key)) throw Error("changed snapshot");
                 await describeTool("read");
+                const entry = await describeTool(key);
+                if (entry?.name !== key || !entry.declaration.includes("chapter"))
+                    throw Error("wrong declaration");
+                if (!(await api(key)).includes("// mcp__docs__v2\n"))
+                    throw Error("wrong API owner");
                 if (await tools[key]() !== "arrived") throw Error("wrong discovered owner");
                 "#,
             ))
@@ -1045,7 +1104,10 @@ mod tests {
             r#"
             const key = "mcp__docs__v2__update";
             if (!ALL_TOOLS.some(tool => tool.name === key)) throw Error("missing startup listing");
+            if (!(key in tools) || !Object.keys(tools).includes(key)) throw Error("missing exported tool");
             await describeTool("read");
+            if ((await describeTool(key))?.name !== key) throw Error("wrong declaration");
+            if (!(await api(key)).includes("// mcp__docs__v2\n")) throw Error("wrong API owner");
             if (await tools[key]() !== "arrived") throw Error("wrong listed owner");
             "#,
         )
@@ -1332,9 +1394,9 @@ mod tests {
         let host = Late::with_servers(&["Docs", "docs", "docs__v2", "stalled"]);
         host.run(
             r#"
-            // Publish docs only. The exact flat name may also belong to
-            // docs__v2, but cannot belong to its folded neighbor Docs.
-            await describeNamespace("docs");
+            // Let docs arrive without exposing its tools to the script.
+            // The flat name could also belong to docs__v2, but not Docs.
+            await tools.read({arrive: "mcp__docs"});
             const key = "mcp__docs__v2__up_date";
             if ((await describeTool(key))?.name !== key) throw Error("wrong description");
             const declarations = await api(key);
@@ -1567,6 +1629,8 @@ mod tests {
             const hits = await searchTools("manual", {{namespace:{server}}});
             if (hits.length !== 1 || hits[0].name !== {key} || Object.hasOwn(hits[0], "declaration"))
                 throw Error("wrong search result");
+            if ({key} in tools || Object.keys(tools).includes({key})) throw Error("changed snapshot");
+            if ((await describeTool({key}))?.name !== {key}) throw Error("wrong description");
             if (await tools[{key}]() !== "arrived") throw Error("wrong route");
             "#
         ))
@@ -1574,6 +1638,10 @@ mod tests {
         host.run(&format!(
             r#"
             if (!ALL_TOOLS.some(tool => tool.name === {key})) throw Error("missing arrival");
+            if (!({key} in tools) || !Object.keys(tools).includes({key}))
+                throw Error("missing shortened key");
+            if (!(await api({key})).includes("tools." + {key} + "("))
+                throw Error("wrong declaration");
             if (await tools[{key}]() !== "arrived") throw Error("wrong captured route");
             "#
         ))
@@ -1593,8 +1661,8 @@ mod tests {
         let host = Late::with_servers(&["stalled"]);
         let cancellation = CancellationToken::new();
         let discovery = Discovery {
-            documents: Arc::default(),
-            schemas: Arc::default(),
+            registered_count: 0,
+            visible: Mutex::default(),
             pending: host.servers.clone(),
             host: host.clone(),
             cancellation: cancellation.clone(),
