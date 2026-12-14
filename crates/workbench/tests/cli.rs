@@ -1670,6 +1670,61 @@ fn malformed_settings_keep_other_scope_package_resources_in_rpc() {
 }
 
 #[test]
+fn cli_extension_package_resolves_doubled_home_separator() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let package_name = root.path().file_name().unwrap().to_str().unwrap();
+    let package = home.join(package_name);
+    std::fs::create_dir_all(package.join("prompts")).unwrap();
+    std::fs::write(
+        package.join("pi-package.json"),
+        r#"{"pi":{"prompts":["prompts"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("prompts/home-package.md"), "Package prompt").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_RS_HOME", root.path().join("agent"))
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+        .args(["--mode", "rpc", "--extension"])
+        .arg(format!("~//{package_name}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id":"commands","type":"get_commands"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|reply| reply["id"] == "commands")
+        .unwrap();
+    assert!(
+        reply["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "home-package"),
+        "{reply}"
+    );
+}
+
+#[test]
 fn new_rpc_session_recovers_queue_settings_per_scope() {
     for bad_global in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -12392,7 +12447,7 @@ fn rpc_discovered_prompt_reports_extension_source() {
 import json, sys
 request=json.load(sys.stdin)
 if request['type']=='describe': result={'id':'fixture','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True}
-elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['my\u3000prompts/discovered.md'],'themePaths':[]}
+elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['missing/../my\u3000prompts/discovered.md'],'themePaths':[]}
 else: result=None
 print(json.dumps({'version':1,'response':{'Ok':result}}))
 "##).unwrap();

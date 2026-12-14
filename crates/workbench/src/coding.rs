@@ -14,6 +14,7 @@ use pi_rs::{
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use unicode_normalization::UnicodeNormalization;
 
 pub use crate::shell_config::{ShellConfig, ShellContext, ShellSpawnContext, ShellSpawnHook};
 use crate::tool_output::js_number;
@@ -25,7 +26,7 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 /// Capability set for reading host-side transcripts produced by paired shell tools.
 /// Share this only between tools belonging to the same host/session.
 #[derive(Clone, Default)]
-pub struct ShellOutputStore(Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>);
+pub struct ShellOutputStore(Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>>);
 
 /// Tracks the selected model's image settings for tools kept across switches.
 #[derive(Clone, Default)]
@@ -1060,7 +1061,7 @@ impl RemoteReadTool {
         let candidates =
             remote_file_candidates(&self.tool.root, self.remote_home.as_deref(), name)?;
         let mut missing = None;
-        for candidate in candidates {
+        for mut candidate in candidates {
             if cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -1071,8 +1072,12 @@ impl RemoteReadTool {
                 .0
                 .lock()
                 .map_err(|_| Error::Config("shell output store poisoned".into()))?
-                .contains(&candidate.path);
-            if transcript {
+                .get(&candidate.path)
+                .cloned();
+            if let Some(published) = transcript {
+                // Always open the path supplied by the paired shell. Lexical
+                // resolution of ".." can differ from host filesystem traversal.
+                candidate.path = published;
                 return Ok((candidate, true));
             }
             let access = self.operations.access(&candidate.path).await;
@@ -1616,16 +1621,15 @@ impl RemoteMutationRegistration {
     ) -> Result<MutationGuard> {
         let mut keys = Vec::new();
         for (path, identity) in resources {
-            // The backend's casing rules can differ from the host's. Keep a
-            // comparison key even when identity resolves, so either side can
-            // have looked up the file before its creation. Known identities can
-            // share this spelling key while their exact keys stay exclusive.
+            // Keep spelling keys even when identity resolves, since either
+            // side may have looked up the file before its creation. Known
+            // identities share these keys while their exact keys stay exclusive.
             let mode = if identity.is_some() {
                 MutationMode::Shared
             } else {
                 MutationMode::Exclusive
             };
-            keys.push((MutationKey::remote_spelling(self.backend, &path), mode));
+            keys.extend(MutationKey::remote_spellings(self.backend, &path).map(|key| (key, mode)));
             keys.push((
                 MutationKey::Remote(self.backend, path),
                 MutationMode::Exclusive,
@@ -1947,7 +1951,9 @@ async fn lock_remote_edit_path<'a>(
                 let (identity, error) = match identity {
                     Ok(identity) => (Some(identity), None),
                     Err(error) if remote_path_missing(&error) => (None, None),
-                    Err(error) if identity_errors.is_empty() => return Err(error),
+                    Err(error) if identity_errors.is_empty() => {
+                        return Err(remote_edit_access_error(&candidate.spelling, error));
+                    }
                     Err(error) => (None, Some(error)),
                 };
                 resources.push((candidate.path.clone(), identity));
@@ -1962,7 +1968,7 @@ async fn lock_remote_edit_path<'a>(
     for candidate in candidates {
         check_mutation_cancelled(cancellation)?;
         if let Some(error) = identity_errors.next().flatten() {
-            return Err(error);
+            return Err(remote_edit_access_error(&candidate.spelling, error));
         }
         guard
             .lock_candidate(&candidate.path, cancellation)
@@ -2523,7 +2529,10 @@ impl RemoteShellTool {
                 .0
                 .lock()
                 .map_err(|_| Error::Config("shell output store poisoned".into()))?
-                .insert(path.clone());
+                .insert(
+                    crate::coding_paths::resolve(&self.tool.root, path),
+                    path.clone(),
+                );
         }
         if timed_out {
             return Err(Error::Config(shell_status(
@@ -4831,12 +4840,18 @@ impl MutationKey {
         Self::Local(key)
     }
 
-    fn remote_spelling(backend: usize, path: &Path) -> Self {
-        let key = match path.to_str() {
-            Some(path) => PathBuf::from(path.to_lowercase()),
-            None => PathBuf::from(path.as_os_str().to_ascii_lowercase()),
+    fn remote_spellings(backend: usize, path: &Path) -> [Self; 2] {
+        // Neither Unicode casing direction covers the other: σ and ς have
+        // the same uppercase, while ẞ and ß have the same lowercase.
+        let keys = match path.to_str() {
+            Some(path) => [path.to_lowercase(), path.to_uppercase()]
+                .map(|spelling| PathBuf::from(spelling.nfc().collect::<String>())),
+            None => [
+                PathBuf::from(path.as_os_str().to_ascii_lowercase()),
+                PathBuf::from(path.as_os_str().to_ascii_uppercase()),
+            ],
         };
-        Self::RemoteSpelling(backend, key)
+        keys.map(|key| Self::RemoteSpelling(backend, key))
     }
 }
 
@@ -8351,18 +8366,19 @@ mod tests {
     #[tokio::test]
     async fn remote_mutation_spelling_waits_for_an_unresolved_turn() {
         let root = tempfile::tempdir().unwrap();
-        let lower = MutationKey::remote_spelling(0, &root.path().join("file.txt"));
-        let upper = MutationKey::remote_spelling(0, &root.path().join("File.txt"));
-        let other = MutationKey::remote_spelling(0, &root.path().join("other.txt"));
         let token = pi_rs::CancellationToken::new();
-
-        let known_lower =
-            MutationTurn::register_with_modes([(lower.clone(), MutationMode::Shared)]);
-        let known_upper =
-            MutationTurn::register_with_modes([(upper.clone(), MutationMode::Shared)]);
-        let unresolved = MutationTurn::register_with_modes([(lower, MutationMode::Exclusive)]);
-        let later_known = MutationTurn::register_with_modes([(upper, MutationMode::Shared)]);
-        let disjoint = MutationTurn::register_with_modes([(other, MutationMode::Exclusive)]);
+        let register = |name, mode| {
+            MutationTurn::register_with_modes(
+                MutationKey::remote_spellings(0, &root.path().join(name)).map(|key| (key, mode)),
+            )
+        };
+        let lower = "ς-cafe\u{301}.txt";
+        let upper = "Σ-CAFÉ.TXT";
+        let known_lower = register(lower, MutationMode::Shared);
+        let known_upper = register(upper, MutationMode::Shared);
+        let unresolved = register(lower, MutationMode::Exclusive);
+        let later_known = register(upper, MutationMode::Shared);
+        let disjoint = register("other.txt", MutationMode::Exclusive);
 
         known_lower.wait(&token).await.unwrap();
         known_upper.wait(&token).await.unwrap();

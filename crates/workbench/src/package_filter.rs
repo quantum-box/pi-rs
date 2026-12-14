@@ -117,13 +117,20 @@ pub fn states(
 
 #[doc(hidden)]
 pub fn normalize_filter_home(home: &Path, suffix: &str) -> PathBuf {
+    normalize_filter_path(&join_filter_home(home, suffix))
+}
+
+#[doc(hidden)]
+pub fn join_filter_home(home: &Path, suffix: &str) -> PathBuf {
     // Node's path.join does not let a later absolute component replace home.
     let mut joined = home.as_os_str().to_owned();
     if !joined.is_empty() {
-        joined.push("/");
+        joined.push(std::path::MAIN_SEPARATOR_STR);
     }
+    #[cfg(windows)]
+    let suffix = suffix.replace('/', "\\");
     joined.push(suffix);
-    normalize_filter_path(Path::new(&joined))
+    PathBuf::from(joined)
 }
 
 #[doc(hidden)]

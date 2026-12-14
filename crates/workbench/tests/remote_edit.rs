@@ -412,17 +412,18 @@ struct SpellingBackend {
     files: Mutex<BTreeMap<PathBuf, String>>,
     accesses: Mutex<Vec<PathBuf>>,
     denied: Option<PathBuf>,
+    identity_denied: Option<PathBuf>,
     edit_identity_requires_existing_file: bool,
     write_identity_requires_existing_file: bool,
-    ignore_filename_case: bool,
+    filename_case: Option<fn(&str) -> String>,
     write_gate: Option<(PathBuf, WriteGate)>,
     lookup_gate: Option<(PathBuf, LookupGate)>,
 }
 
 impl SpellingBackend {
     fn file_key(&self, path: &Path) -> PathBuf {
-        if self.ignore_filename_case {
-            path.with_file_name(path.file_name().unwrap().to_str().unwrap().to_lowercase())
+        if let Some(filename_case) = self.filename_case {
+            path.with_file_name(filename_case(path.file_name().unwrap().to_str().unwrap()))
         } else {
             path.to_owned()
         }
@@ -453,6 +454,9 @@ impl EditOperations for SpellingBackend {
         {
             gate.identity_started.notify_one();
             gate.resume_identity.notified().await;
+        }
+        if self.identity_denied.as_deref() == Some(path) {
+            return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
         }
         let key = self.file_key(path);
         let exists = self.files.lock().unwrap().contains_key(&key);
@@ -684,6 +688,41 @@ async fn remote_edit_stops_on_denial_and_names_the_failed_candidate() {
 }
 
 #[tokio::test]
+async fn remote_edit_names_the_candidate_when_identity_is_denied() {
+    let root = tempfile::tempdir().unwrap();
+    let written = "meeting\u{3000}notes.md";
+    let fallback = "meeting notes.md";
+    let fallback_path = root.path().join(fallback);
+
+    for (denied, expected_accesses) in [
+        (written, vec![]),
+        (fallback, vec![root.path().join(written)]),
+    ] {
+        let backend = Arc::new(SpellingBackend {
+            files: Mutex::new(BTreeMap::from([(fallback_path.clone(), "before".into())])),
+            identity_denied: Some(root.path().join(denied)),
+            edit_identity_requires_existing_file: true,
+            ..Default::default()
+        });
+        let edit = compatible_tool(root.path(), backend.clone()).unwrap();
+        let result = edit
+            .invoke(
+                json!({"path":written, "edits":[{"oldText":"before", "newText":"after"}]}),
+                context(CancellationToken::new()),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Outcome::Failed(text)
+                if text == format!("Could not edit file: {denied}. Error code: EACCES.")
+        ));
+        assert_eq!(*backend.accesses.lock().unwrap(), expected_accesses);
+        assert_eq!(backend.files.lock().unwrap()[&fallback_path], "before");
+    }
+}
+
+#[tokio::test]
 async fn remote_edit_waits_for_a_write_to_its_fallback_before_accessing_it() {
     check_write_then_edit(false).await;
 }
@@ -758,12 +797,37 @@ async fn check_write_then_edit(create_exact: bool) {
 
 #[tokio::test]
 async fn remote_edit_waits_for_a_preceding_write_to_a_case_alias() {
+    check_write_then_edit_case_alias(
+        "meeting\u{3000}notes.md",
+        "Meeting\u{3000}notes.md",
+        str::to_lowercase,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn remote_edit_waits_for_a_preceding_write_to_an_uppercase_alias() {
+    check_write_then_edit_case_alias("Σ\u{3000}notes.md", "ς\u{3000}notes.md", str::to_uppercase)
+        .await;
+}
+
+#[tokio::test]
+async fn remote_edit_waits_for_a_preceding_write_to_a_lowercase_alias() {
+    check_write_then_edit_case_alias("ẞ\u{3000}notes.md", "ß\u{3000}notes.md", str::to_lowercase)
+        .await;
+}
+
+async fn check_write_then_edit_case_alias(
+    written: &'static str,
+    alias: &'static str,
+    filename_case: fn(&str) -> String,
+) {
     let root = tempfile::tempdir().unwrap();
-    let written = "meeting\u{3000}notes.md";
-    let alias = "Meeting\u{3000}notes.md";
-    let path = root.path().join(written);
-    let fallback = root.path().join("meeting notes.md");
-    let disjoint = root.path().join("other.md");
+    let path = root.path().join(filename_case(written));
+    let fallback = root
+        .path()
+        .join(filename_case(&alias.replace('\u{3000}', " ")));
+    let disjoint = root.path().join(filename_case("other.md"));
     let ctx = || context(CancellationToken::new());
 
     for write_identity_requires_existing_file in [false, true] {
@@ -771,7 +835,7 @@ async fn remote_edit_waits_for_a_preceding_write_to_a_case_alias() {
             files: Mutex::new(BTreeMap::from([(fallback.clone(), "before".into())])),
             edit_identity_requires_existing_file: true,
             write_identity_requires_existing_file,
-            ignore_filename_case: true,
+            filename_case: Some(filename_case),
             write_gate: Some((path.clone(), WriteGate::default())),
             ..Default::default()
         });

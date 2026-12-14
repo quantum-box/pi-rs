@@ -847,9 +847,10 @@ extension source, temporary scope, resolved file path, and executable base
 directory. Resource provenance in other surfaces remains in progress.
 Discovered resources identify inline and built-in extensions separately as
 `extension:inline:<id>` and `extension:builtin:<id>`.
-Extension-provided relative paths resolve from the session working directory;
-home-relative paths and local file URLs are accepted. A missing resource is
-reported without preventing other discovered resources from loading.
+Extension-provided relative paths resolve from the session working directory.
+The loader accepts home-relative paths and local file URLs and resolves dot
+segments before checking whether a resource exists. A missing resource is reported
+without preventing other discovered resources from loading.
 
 Completed tool arguments repair invalid string escapes and unescaped control
 characters as Pi does. For local coding tools, malformed JSON (including
@@ -3183,10 +3184,13 @@ basenames, as in Pi.
 
 Native executable extensions are discovered in user and trusted-project
 extension directories, and configured files or directories resolve from their
-own settings directory. CLI resource paths resolve from the working directory.
-Skills, prompt templates and themes use the same scoped discovery. Explicit
-CLI paths take precedence, followed by project resources and user resources.
-Canonical paths prevent duplicate loading through aliases.
+own settings directory. Settings entries are trimmed before literal lookup.
+Native positive globs use the original spelling as a pattern. CLI resource paths
+resolve from the working directory and expand home-relative paths such as
+`~//path` from the home directory. Skills, prompt templates and themes use the
+same scoped discovery. Explicit CLI paths take precedence, followed by project
+resources and user resources. Canonical paths prevent duplicate loading through
+aliases.
 
 Resource exclusions and exact inclusion overrides apply to configured roots
 and discovered paths. Built-in extension overrides retain separate user and

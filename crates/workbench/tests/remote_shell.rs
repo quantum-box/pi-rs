@@ -257,6 +257,8 @@ async fn remote_read_tries_published_transcripts_in_filename_order() {
         let root = tempfile::tempdir().unwrap();
         let logs = root.path().join("pi logs");
         std::fs::create_dir(&logs).unwrap();
+        // The published temporary path can include parent segments.
+        let logs = logs.join("..").join("pi logs");
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -300,7 +302,10 @@ async fn remote_read_tries_published_transcripts_in_filename_order() {
     };
     let published = Path::new(details["fullOutputPath"].as_str().unwrap());
     let logs = root.join("pi logs");
-    assert_eq!(published.parent(), Some(logs.as_path()));
+    assert_eq!(
+        published.parent().unwrap().canonicalize().unwrap(),
+        logs.canonicalize().unwrap()
+    );
     let variant_dir = Path::new("pi\u{a0}logs");
     let written = variant_dir.join(published.file_name().unwrap());
 

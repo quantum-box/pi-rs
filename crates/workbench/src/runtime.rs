@@ -1160,16 +1160,11 @@ fn resolve_discovered_path(
     path: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
-    let Some(text) = path.to_str() else {
-        return Ok(if path.is_absolute() {
-            path.to_owned()
-        } else {
-            cwd.join(path)
-        });
-    };
-    let text = pi_rs::trim_ecmascript_whitespace(text);
-    if text.starts_with("file://") {
-        let url = reqwest::Url::parse(text)
+    let text = path.to_str().map(pi_rs::trim_ecmascript_whitespace);
+    // Extension resource URLs are restricted to the local machine on Windows too.
+    #[cfg(windows)]
+    if let Some(url) = text.filter(|text| text.starts_with("file://")) {
+        let url = reqwest::Url::parse(url)
             .map_err(|error| pi_rs::Error::Config(format!("invalid resource URL: {error}")))?;
         if url
             .host_str()
@@ -1177,25 +1172,8 @@ fn resolve_discovered_path(
         {
             return Err(pi_rs::Error::Config("invalid local resource URL".into()));
         }
-        return url
-            .to_file_path()
-            .map_err(|_| pi_rs::Error::Config("invalid local resource URL".into()));
     }
-    if (text == "~" || text.starts_with("~/") || (cfg!(windows) && text.starts_with("~\\")))
-        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        let mut result = std::path::PathBuf::from(home);
-        if text.len() > 1 {
-            result.push(&text[2..]);
-        }
-        return Ok(result);
-    }
-    let path = std::path::Path::new(text);
-    Ok(if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
-    })
+    super::resource_paths::resolve_literal_path(cwd, text.map_or(path, std::path::Path::new))
 }
 
 struct LiveMcpCatalog {
@@ -2724,10 +2702,13 @@ mod resource_origin_tests {
             resolve_discovered_path(std::path::Path::new(url.as_str()), cwd).unwrap(),
             target
         );
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if let Some(home) = super::super::packages::filter_home_dir() {
+            let home = pi_rs_workbench::package_filter::normalize_filter_home(&home, "example");
+            let expected =
+                pi_rs_workbench::package_filter::normalize_filter_path(&cwd.join(home));
             assert_eq!(
                 resolve_discovered_path(std::path::Path::new("~/example"), cwd).unwrap(),
-                std::path::PathBuf::from(home).join("example")
+                expected
             );
         }
         assert!(
