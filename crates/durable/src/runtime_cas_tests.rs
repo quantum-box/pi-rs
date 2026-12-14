@@ -1269,6 +1269,46 @@ fn session_checkout_keeps_ordered_content_blocks_and_rejects_pending_input() {
 }
 
 #[test]
+fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound() {
+    let text = |id: u128, call: &str, with_blocks: bool| SessionMessageEntry {
+        history: MessageHistory {
+            id: Uuid::from_u128(id),
+            commit: 2,
+            origin: Uuid::nil(),
+            commit_boundary: true,
+        },
+        message: Message::Tool {
+            call_id: call.into(),
+            content: String::new(),
+            is_error: false,
+            is_structured: None,
+        },
+        blocks: with_blocks.then(Vec::new),
+        context_replacement: false,
+        compaction: None,
+        branch_summary: None,
+    };
+    let earlier = serde_json::json!({"call_id":"shared","operation_id":"old","is_error":true});
+    let messages = [
+        text(1, "shared", false),
+        text(2, "shared", true),
+        text(3, "unknown", false),
+        text(4, "ambiguous", false),
+        text(5, "ambiguous", false),
+    ];
+    let current = [
+        earlier.clone(),
+        serde_json::json!({"call_id":"shared","operation_id":"new","is_error":false}),
+        serde_json::json!({"call_id":"shared","operation_id":"block","content_block_id":Uuid::from_u128(2),"is_error":true}),
+        serde_json::json!({"call_id":"ambiguous","operation_id":"unbound","is_error":true}),
+    ];
+    assert_eq!(
+        session_observation_tool_errors(&messages, &[earlier], &current),
+        HashMap::from([(Uuid::from_u128(1), false), (Uuid::from_u128(2), true)]),
+    );
+}
+
+#[test]
 fn session_navigation_reedits_user_input_and_keeps_the_original_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

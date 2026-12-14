@@ -14,7 +14,12 @@ use super::{text_message, user_message};
 const UNKNOWN_TIMESTAMP: &str = "1970-01-01T00:00:00.000Z";
 
 pub(super) fn editor_draft(entry: &SessionMessageEntry) -> Value {
-    project_message(&entry.message, entry.blocks.as_deref(), &mut HashMap::new())
+    project_message(
+        &entry.message,
+        entry.blocks.as_deref(),
+        None,
+        &mut HashMap::new(),
+    )
 }
 
 pub(super) struct Snapshot {
@@ -23,15 +28,15 @@ pub(super) struct Snapshot {
 }
 
 pub(super) fn snapshot(scheduler: &Scheduler, id: Uuid) -> Result<Snapshot, String> {
-    let tree = scheduler
+    let (tree, errors) = scheduler
         .session_entries_start(id)
-        .and_then(|capture| scheduler.session_tree(&capture))
+        .and_then(|capture| scheduler.session_tree_with_tool_errors(&capture))
         .map_err(|error| error.to_string())?;
     let mut tool_names = HashMap::new();
     let entries = tree
         .entries
         .iter()
-        .map(|node| project(node, &mut tool_names))
+        .map(|node| project(node, errors.get(&node.entry.id()).copied(), &mut tool_names))
         .collect();
     Ok(Snapshot { tree, entries })
 }
@@ -105,7 +110,11 @@ impl Snapshot {
     }
 }
 
-fn project(node: &SessionTreeEntry, tool_names: &mut HashMap<String, String>) -> Value {
+fn project(
+    node: &SessionTreeEntry,
+    tool_error: Option<bool>,
+    tool_names: &mut HashMap<String, String>,
+) -> Value {
     if node.parent_id.is_none() {
         tool_names.clear();
     }
@@ -126,7 +135,7 @@ fn project(node: &SessionTreeEntry, tool_names: &mut HashMap<String, String>) ->
             } else {
                 json!({
                     "type": "message",
-                    "message": project_message(&entry.message, entry.blocks.as_deref(), tool_names)
+                    "message": project_message(&entry.message, entry.blocks.as_deref(), tool_error, tool_names)
                 })
             }
         }
@@ -175,6 +184,7 @@ fn timestamp(millis: i64) -> String {
 fn project_message(
     message: &Message,
     blocks: Option<&[Value]>,
+    tool_error: Option<bool>,
     tool_names: &mut HashMap<String, String>,
 ) -> Value {
     match message {
@@ -229,7 +239,7 @@ fn project_message(
             }
             message["toolCallId"] = json!(call_id);
             message["toolName"] = json!(tool_names.get(call_id).map_or("", String::as_str));
-            message["isError"] = json!(is_error);
+            message["isError"] = json!(tool_error.unwrap_or(*is_error));
             message
         }
     }
@@ -278,7 +288,7 @@ mod tests {
         let entries = tree
             .entries
             .iter()
-            .map(|node| project(node, &mut HashMap::new()))
+            .map(|node| project(node, None, &mut HashMap::new()))
             .collect();
         let snapshot = Snapshot { tree, entries };
         let rhs: Value = serde_json::from_str(snapshot.nested().unwrap().get()).unwrap();
@@ -310,7 +320,7 @@ mod tests {
         let entries = tree
             .entries
             .iter()
-            .map(|node| project(node, &mut HashMap::new()))
+            .map(|node| project(node, None, &mut HashMap::new()))
             .collect();
         let snapshot = Snapshot { tree, entries };
         let nested = snapshot.nested().unwrap();

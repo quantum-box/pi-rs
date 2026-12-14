@@ -7,8 +7,8 @@ use crate::{
 };
 
 /// Host-supplied display and capability information for a catalog model.
-/// These values are descriptive only: the catalog does not probe a provider or
-/// configure request limits, thinking, image support, costs, or authentication.
+/// These values describe the host's client without probing the provider.
+/// A virtual selection uses declared physical context and output ceilings when routing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CatalogModelInfo {
@@ -338,7 +338,8 @@ impl ModelCatalog {
             .ok_or_else(|| Error::Config("model is not registered in the catalog".into()))?;
         Ok(SessionBuilder::new(client, model)
             .provider(provider)?
-            .historical_model_resolver(Arc::new(self.clone())))
+            .historical_model_resolver(Arc::new(self.clone()))
+            .virtual_model_catalog(self.clone()))
     }
 
     /// Restore an exact catalog model when available. If a provider-qualified
@@ -368,7 +369,8 @@ impl ModelCatalog {
         };
         Ok(SessionBuilder::new(client, model)
             .provider(provider)?
-            .historical_model_resolver(Arc::new(resolver)))
+            .historical_model_resolver(Arc::new(resolver))
+            .virtual_model_catalog(self.clone()))
     }
 
     /// Explicitly bind a legacy, provider-less model name to a trusted client.

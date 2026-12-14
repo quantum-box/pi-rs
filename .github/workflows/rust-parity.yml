@@ -67,8 +67,9 @@ jobs:
   native:
     name: Native tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Unix jobs also run the serial Durable crash and recovery suites.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || matrix.os == 'macos-latest' && 90 || 75 }}
+    # Both Unix runners need time for the serial Durable and terminal suites
+    # followed by the native SDK examples, even on a cold cache.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 90 }}
     strategy:
       fail-fast: false
       matrix:
