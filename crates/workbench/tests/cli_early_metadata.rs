@@ -2367,6 +2367,7 @@ fn extension_help_survives_clustered_help_and_help_as_a_value() {
     let home = tempfile::tempdir().unwrap();
     let extension = home.path().join("fixture.sh");
     std::fs::write(&extension, r##"#!/bin/sh
+cat >/dev/null
 printf '%s\n' '{"version":1,"response":{"Ok":{"id":"metadata-fixture","dependencies":[],"commands":[],"tools":[],"flags":[{"name":"fixture-switch","default":false}]}}}'
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();

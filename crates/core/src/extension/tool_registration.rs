@@ -324,6 +324,20 @@ impl ToolHost for RegistrationHost {
             .await
     }
 
+    fn supports_usage_records(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.supports_usage_records())
+    }
+
+    async fn append_usage(&self, record: crate::UsageRecord) -> ExtensionResult<()> {
+        self.inner
+            .as_ref()
+            .ok_or("usage recording is unavailable")?
+            .append_usage(record)
+            .await
+    }
+
     fn supports_custom_entries(&self) -> bool {
         self.inner
             .as_ref()
