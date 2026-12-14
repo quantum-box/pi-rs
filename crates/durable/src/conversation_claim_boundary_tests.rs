@@ -535,6 +535,22 @@ impl Tool for AsyncTool {
             parameters: json!({"type":"object"}),
         }
     }
+    async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        if self.name == "leaf" && self.child.is_some() {
+            arguments["path"] = json!("parked/normalized");
+        }
+        Ok(arguments)
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        Ok(arguments["path"]
+            .as_str()
+            .map(|path| serde_json::Map::from_iter([("path".into(), json!(path))])))
+    }
+
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         panic!("ordinary invoke")
     }
@@ -1775,6 +1791,16 @@ async fn exercise_conversation_park_claim_with_late_publication(
                 );
             }
             if case == "nested_claim_actual_selected" {
+                let child = tasks.load(child_id).unwrap().unwrap();
+                let (receipt, checks) =
+                    crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
+                let expected = Ok(serde_json::Map::from_iter([(
+                    "path".into(),
+                    json!("parked/normalized"),
+                )]));
+                assert_eq!(receipt.nested_subject.as_ref(), Some(&expected));
+                assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
+                store.commit(&checks, &[]).unwrap();
                 scheduler.schedule(conversation);
                 let result = scheduler.wait(conversation).await;
                 if late_publication {
@@ -10402,6 +10428,7 @@ async fn exercise_woken_owned_graph_receipt(conflict: bool, graph_aba: u8) {
                     result: "callback returned".into(),
                     after_result: Some(after),
                     snapshot_version: Some(snapshot_version),
+                    nested_subject: None,
                 };
                 let receipt_key =
                     crate::task_scheduler::woken_conversation_receipt_key(root.task.id());
@@ -10924,6 +10951,22 @@ impl Tool for NestedWokenFixture {
             parameters: json!({"type":"object"}),
         }
     }
+    async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        if self.name != "root" && self.directory.join("observe-subject").exists() {
+            arguments["path"] = json!("nested/normalized");
+        }
+        Ok(arguments)
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        Ok(arguments["path"]
+            .as_str()
+            .map(|path| serde_json::Map::from_iter([("path".into(), json!(path))])))
+    }
+
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         panic!("durable path only")
     }
@@ -10999,6 +11042,17 @@ impl DurableAsyncTool for NestedWokenFixture {
                     }
                     std::fs::write(self.directory.join("read-twice-ok"), b"yes")
                         .map_err(|e| e.to_string())?;
+                }
+                if self.directory.join("observe-subject").exists() {
+                    let subject = host.child_subject(&call).await?;
+                    if subject
+                        != Some(Ok(serde_json::Map::from_iter([(
+                            "path".into(),
+                            json!("nested/normalized"),
+                        )])))
+                    {
+                        return Err(format!("unexpected recovered subject: {subject:?}"));
+                    }
                 }
                 let temporary = self.directory.join("observed-child.tmp");
                 std::fs::write(&temporary, format!("{result:?}")).map_err(|e| e.to_string())?;
@@ -12587,6 +12641,7 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
     }
     std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     std::fs::write(dir.path().join("observe-child"), b"yes").unwrap();
+    std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
     std::fs::write(dir.path().join("read-child-twice"), b"yes").unwrap();
     let launch = |resume: bool| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -12641,6 +12696,11 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
                     let value: Value = serde_json::from_slice(&entry.value).unwrap();
                     assert_eq!(value["version"], 2);
                     assert!(!value["after_result"].is_null());
+                    assert_eq!(
+                        value["nested_subject"],
+                        json!({"Ok":{"path":"nested/normalized"}})
+                    );
+                    assert!(child.task.nested_cancel_subject().is_none());
                     break;
                 }
             }
@@ -12684,6 +12744,13 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
                 let value: Value = serde_json::from_slice(&entry.value).unwrap();
                 assert_eq!(value["version"], 2);
                 assert!(!value["after_result"].is_null());
+                assert_eq!(
+                    child.task.nested_cancel_subject(),
+                    Some(&Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("nested/normalized")
+                    )])))
+                );
                 let key = crate::task_scheduler::woken_conversation_terminal_key(child.task.id());
                 let terminal = store
                     .get(&key)

@@ -511,6 +511,8 @@ pub(crate) struct WokenConversationCancelReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_subject: Option<pi_rs_core::NestedToolSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_version: Option<u64>,
 }
 
@@ -809,16 +811,22 @@ pub(crate) fn woken_conversation_receipt_key(task: Uuid) -> Vec<u8> {
     format!("durable/replay-safe-async/{task}/conversation-woken-cancel-receipt-v1").into_bytes()
 }
 
+struct WokenAfterCandidate {
+    subject: Option<pi_rs_core::NestedToolSubject>,
+    receipt_version: u64,
+    checks: Vec<durable_store::Check>,
+}
+
 /// Fetch a v2 after result while the original cleanup attempt remains running.
 /// The caller must additionally fence the selected registration, identity,
 /// conversation binding, descendants and terminal commit.
 #[allow(dead_code)]
-pub(crate) fn woken_after_candidate_checks(
+fn woken_after_candidate_checks(
     store: &durable_store::Store,
     task: &Task,
     claim: &WokenConversationCancelClaim,
     boundary: u64,
-) -> Result<(Value, u64, Vec<durable_store::Check>), String> {
+) -> Result<WokenAfterCandidate, String> {
     woken_after_candidate_checks_inner(store, task, claim, boundary, false)
 }
 
@@ -828,7 +836,7 @@ fn woken_after_candidate_checks_inner(
     claim: &WokenConversationCancelClaim,
     boundary: u64,
     nested: bool,
-) -> Result<(Value, u64, Vec<durable_store::Check>), String> {
+) -> Result<WokenAfterCandidate, String> {
     let mut checks = woken_conversation_claim_checks_inner(
         store,
         task,
@@ -844,7 +852,11 @@ fn woken_after_candidate_checks_inner(
         .ok_or("woken after receipt missing")?;
     let receipt: WokenConversationCancelReceipt =
         serde_json::from_slice(&entry.value).map_err(|_| "invalid woken after receipt")?;
-    if receipt.version != 2 || receipt.claim != *claim || receipt.result != "callback returned" {
+    if receipt.version != 2
+        || receipt.claim != *claim
+        || receipt.result != "callback returned"
+        || !valid_cancel_subject(receipt.nested_subject.as_ref(), nested)
+    {
         return Err("woken after receipt identity mismatch".into());
     }
     let result = receipt.after_result.ok_or("woken after result missing")?;
@@ -876,7 +888,11 @@ fn woken_after_candidate_checks_inner(
         entry.version,
         boundary,
     )?);
-    Ok((result, entry.version, checks))
+    Ok(WokenAfterCandidate {
+        subject: receipt.nested_subject,
+        receipt_version: entry.version,
+        checks,
+    })
 }
 
 /// Read an after result only when the terminal marker and failed task were
@@ -946,6 +962,7 @@ pub(crate) fn woken_terminal_after_checks(
         || receipt.version != 2
         || receipt.claim != claim
         || receipt.result != "callback returned"
+        || receipt.nested_subject.as_ref() != task.task.nested_cancel_subject()
     {
         return Err("terminal woken receipt changed".into());
     }
@@ -1200,6 +1217,20 @@ pub(crate) struct ConversationCancelReceipt {
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_subject: Option<pi_rs_core::NestedToolSubject>,
+}
+
+fn valid_cancel_subject(subject: Option<&pi_rs_core::NestedToolSubject>, nested: bool) -> bool {
+    match subject {
+        None => true,
+        Some(Ok(subject)) => {
+            nested
+                && serde_json::to_string(subject)
+                    .is_ok_and(|json| json.encode_utf16().count() <= 1024)
+        }
+        Some(Err(reason)) => nested && reason.len() <= 4096,
+    }
 }
 
 /// Check the immutable claim before treating the receipt as evidence. The
@@ -5830,6 +5861,7 @@ impl AdmissionHandle<'_> {
             claim: claim.clone(),
             result: "callback returned".into(),
             after_result: None,
+            nested_subject: None,
         };
         self.store_conversation_cancel_receipt_inner(
             handler,
@@ -5907,6 +5939,12 @@ impl AdmissionHandle<'_> {
         memo: Option<(&str, Option<Value>)>,
         nested: bool,
     ) -> Result<Option<Value>, HookFenceError> {
+        if !valid_cancel_subject(receipt.nested_subject.as_ref(), nested)
+            || receipt.nested_subject.is_some()
+                && (receipt.result != "callback returned" || receipt.after_result.is_none())
+        {
+            return Err("invalid cancellation subject metadata".into());
+        }
         if identity_lease.as_deref() != Some(expected_identity) {
             return Err("conversation identity lease mismatch".into());
         }
@@ -6250,6 +6288,7 @@ impl AdmissionHandle<'_> {
             result: "callback returned".into(),
             after_result: None,
             snapshot_version: None,
+            nested_subject: None,
         };
         self.store_woken_conversation_cancel_receipt_inner(
             handler,
@@ -6274,6 +6313,13 @@ impl AdmissionHandle<'_> {
         snapshot: Option<&durable_store::Check>,
         memo: Option<(&str, Option<Value>)>,
     ) -> Result<Option<Value>, HookFenceError> {
+        if !valid_cancel_subject(
+            receipt.nested_subject.as_ref(),
+            matches!(self.running.task.owner(), TaskOwner::Task(_)),
+        ) || receipt.nested_subject.is_some() && receipt.after_result.is_none()
+        {
+            return Err("invalid interrupted subject metadata".into());
+        }
         if identity_lease.as_deref() != Some(expected_identity) {
             return Err("conversation identity lease mismatch".into());
         }
@@ -11590,8 +11636,16 @@ impl Scheduler {
                                 ));
                             }
                             checks.extend(descendant_checks);
+                            if !valid_cancel_subject(
+                                receipt.nested_subject.as_ref(),
+                                nested_conversation.is_some(),
+                            ) {
+                                return Err(Error::Ownership);
+                            }
                             let mut next = running.clone();
                             next.task.cancel().map_err(Error::Transition)?;
+                            next.task
+                                .set_nested_cancel_subject(receipt.nested_subject.clone());
                             let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
                             batch.checks.extend(checks);
                             batch.checks.push(claim_check);
@@ -11883,7 +11937,8 @@ impl Scheduler {
                                             true,
                                         ),
                                     ) {
-                                        (Some(harness), Ok((_, version, mut checks))) => {
+                                        (Some(harness), Ok(mut after)) => {
+                                            let checks = &mut after.checks;
                                             if let Ok((bound_conversation, binding)) = harness
                                                 .checkpointable_nested_cancel_conversation_checks(
                                                     &running.task,
@@ -11921,7 +11976,7 @@ impl Scheduler {
                                                     checks.extend(binding);
                                                     checks.extend(descendants);
                                                     _nested_identity_leases = leases;
-                                                    Some((version, checks))
+                                                    Some(after)
                                                 } else {
                                                     None
                                                 }
@@ -11936,6 +11991,9 @@ impl Scheduler {
                                 };
                                 let mut next = running.clone();
                                 next.task.fail(reason).map_err(Error::Transition)?;
+                                if let Some(after) = &after {
+                                    next.task.set_nested_cancel_subject(after.subject.clone());
+                                }
                                 let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
                                 batch.checks.extend(ancestry_checks);
                                 batch.checks.push(durable_store::Check {
@@ -11954,7 +12012,12 @@ impl Scheduler {
                                         expected: durable_store::Expected::Missing,
                                     });
                                 }
-                                if let Some((receipt_version, checks)) = after {
+                                if let Some(WokenAfterCandidate {
+                                    receipt_version,
+                                    checks,
+                                    ..
+                                }) = after
+                                {
                                     let key = woken_conversation_terminal_key(running.task.id());
                                     let marker = WokenConversationCancelTerminalMarker {
                                         version: 1,
@@ -12030,7 +12093,8 @@ impl Scheduler {
                                         boundary,
                                     ),
                                 ) {
-                                    (Some(harness), Ok((_, version, mut checks))) => {
+                                    (Some(harness), Ok(mut after)) => {
+                                        let checks = &mut after.checks;
                                         if let Ok(binding) = harness
                                             .checkpointable_cancel_conversation_checks(
                                                 &running.task,
@@ -12067,7 +12131,7 @@ impl Scheduler {
                                                 checks.extend(binding);
                                                 checks.extend(descendants);
                                                 _nested_identity_leases = leases;
-                                                Some((version, checks))
+                                                Some(after)
                                             } else {
                                                 None
                                             }
@@ -12087,7 +12151,12 @@ impl Scheduler {
                                 key: woken_key,
                                 expected: durable_store::Expected::Version(entry.version),
                             });
-                            if let Some((receipt_version, checks)) = after {
+                            if let Some(WokenAfterCandidate {
+                                receipt_version,
+                                checks,
+                                ..
+                            }) = after
+                            {
                                 let key = woken_conversation_terminal_key(running.task.id());
                                 let marker = WokenConversationCancelTerminalMarker {
                                     version: 1,
@@ -15235,7 +15304,8 @@ impl Scheduler {
                                     nested_ancestry.is_some(),
                                 ),
                             ) {
-                                (Some(harness), Ok((_, version, mut checks))) => {
+                                (Some(harness), Ok(mut after)) => {
+                                    let checks = &mut after.checks;
                                     let binding = if nested_ancestry.is_some() {
                                         harness
                                             .checkpointable_nested_cancel_conversation_checks(
@@ -15288,7 +15358,7 @@ impl Scheduler {
                                             checks.extend(binding);
                                             checks.extend(descendants);
                                             _nested_identity_leases = leases;
-                                            Some((version, checks))
+                                            Some(after)
                                         } else {
                                             None
                                         }
@@ -15304,6 +15374,9 @@ impl Scheduler {
                         let mut next = item.clone();
                         next.task.fail("interrupted woken conversation cancel claim; reconciliation required".into())
                             .map_err(Error::Transition)?;
+                        if let Some(after) = &after {
+                            next.task.set_nested_cancel_subject(after.subject.clone());
+                        }
                         let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
                         batch
                             .checks
@@ -15406,7 +15479,12 @@ impl Scheduler {
                                 expected: durable_store::Expected::Missing,
                             },
                         ]);
-                        if let Some((receipt_version, checks)) = after {
+                        if let Some(WokenAfterCandidate {
+                            receipt_version,
+                            checks,
+                            ..
+                        }) = after
+                        {
                             let key = woken_conversation_terminal_key(item.task.id());
                             let marker = WokenConversationCancelTerminalMarker {
                                 version: 1,
@@ -20593,16 +20671,11 @@ pub(crate) fn owned_child_cleanup_identity_leases(
     Ok(leases)
 }
 
-/// The terminal marker must have been committed with the cancelled root and
-/// the caller must retain its registration and identity through publication.
-pub(crate) fn authenticated_parked_terminal_descendants(
+/// Bind the terminal task to the exact successful parked cancellation receipt.
+pub(crate) fn parked_terminal_receipt_checks(
     store: &durable_store::Store,
     parent: &task_store::StoredTask,
-    tasks: &[task_store::StoredTask],
-    boundary: u64,
-    registry: &Registry,
-    harness: &crate::runtime::Harness,
-) -> Result<DescendantReconciliation, Error> {
+) -> Result<(ConversationCancelReceipt, Vec<durable_store::Check>), Error> {
     let task = parent.task.id();
     let key = conversation_cancel_terminal_key(task);
     let entry = store
@@ -20650,17 +20723,12 @@ pub(crate) fn authenticated_parked_terminal_descendants(
     let receipt: ConversationCancelReceipt =
         serde_json::from_slice(&receipt_entry.value).map_err(|e| Error::Handler(e.to_string()))?;
     validate_conversation_cancel_receipt(&receipt, &claim).map_err(Error::Handler)?;
-    if receipt.version != 2 || receipt.after_result.is_none() {
+    if receipt.result != "callback returned"
+        || receipt.nested_subject.as_ref() != parent.task.nested_cancel_subject()
+    {
         return Err(Error::Ownership);
     }
-    let (uncertain, mut checks, leases) = authenticated_unsafe_descendant_reconciliation_inner(
-        store, task, tasks, boundary, registry, harness, None, true,
-    )?;
-    checks.extend(
-        crate::async_task_tool::unsafe_park_proof::cancel_checks(store, &parent.task, boundary)
-            .map_err(Error::Handler)?,
-    );
-    checks.extend([
+    let checks = vec![
         claim_check,
         durable_store::Check {
             key,
@@ -20670,7 +20738,39 @@ pub(crate) fn authenticated_parked_terminal_descendants(
             key: receipt_key,
             expected: durable_store::Expected::Version(receipt_entry.version),
         },
-    ]);
+    ];
+    Ok((receipt, checks))
+}
+
+/// The terminal marker must have been committed with the cancelled root and
+/// the caller must retain its registration and identity through publication.
+pub(crate) fn authenticated_parked_terminal_descendants(
+    store: &durable_store::Store,
+    parent: &task_store::StoredTask,
+    tasks: &[task_store::StoredTask],
+    boundary: u64,
+    registry: &Registry,
+    harness: &crate::runtime::Harness,
+) -> Result<DescendantReconciliation, Error> {
+    let (receipt, receipt_checks) = parked_terminal_receipt_checks(store, parent)?;
+    if receipt.version != 2 || receipt.after_result.is_none() {
+        return Err(Error::Ownership);
+    }
+    let (uncertain, mut checks, leases) = authenticated_unsafe_descendant_reconciliation_inner(
+        store,
+        parent.task.id(),
+        tasks,
+        boundary,
+        registry,
+        harness,
+        None,
+        true,
+    )?;
+    checks.extend(
+        crate::async_task_tool::unsafe_park_proof::cancel_checks(store, &parent.task, boundary)
+            .map_err(Error::Handler)?,
+    );
+    checks.extend(receipt_checks);
     Ok((uncertain, checks, leases))
 }
 
@@ -21070,6 +21170,7 @@ mod tests {
             claim: claim.clone(),
             result: "callback returned".into(),
             after_result: None,
+            nested_subject: None,
         };
         let ancestry = vec![id, parent];
         let evidence = NestedCancelTerminalEvidence {
@@ -36712,6 +36813,7 @@ mod conversation_cancel_claim_schema_tests {
             claim: claim.clone(),
             result: "test".into(),
             after_result: None,
+            nested_subject: None,
         };
         assert!(validate_conversation_cancel_receipt(&receipt, &claim).is_ok());
         for index in 0..5 {

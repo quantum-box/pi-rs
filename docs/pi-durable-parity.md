@@ -519,8 +519,15 @@ have no subject by default. The conversation host also attempts to publish
 the warning to the extension report stream under the nested task ID. The
 report uses the live attempt's ownership and invocation checks and the stream
 deduplicates it on replay. The warning remains available in the child result
-when reporting fails. Subjects on terminal abort or interruption are a
-follow-up.
+when reporting fails.
+
+When a conversation-owned nested tool has a verified selected after result
+for cancellation of a parked call or interruption after wake, the receipt
+retains the subject from the parked execution arguments. A parent can read
+the subject only after the terminal commit and its existing evidence checks,
+including after reopening. The interrupted tool's outcome remains uncertain.
+Paths without a verified selected result and extension report delivery of
+cancellation-time subject warnings remain follow-ups.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.

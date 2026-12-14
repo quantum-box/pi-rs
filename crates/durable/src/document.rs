@@ -2625,6 +2625,29 @@ impl DetachedTaskDocuments {
 }
 
 impl<'a> TaskDocuments<'a> {
+    pub(crate) fn read_nested_park_cancel_subject(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Result<Option<pi_rs_core::NestedToolSubject>, String> {
+        let task = self.get_owned_child(id)?;
+        if !matches!(task.state(), crate::task::TaskState::Cancelled) {
+            return Ok(None);
+        }
+        let child = self.child_reads[&id].as_ref().ok_or("missing child read")?;
+        let boundary = self
+            .store
+            .put_version()
+            .map_err(|error| error.to_string())?;
+        let (receipt, mut checks) =
+            crate::task_scheduler::parked_terminal_receipt_checks(self.store, child)
+                .map_err(|error| error.to_string())?;
+        checks.extend(crate::async_task_tool::unsafe_park_proof::cancel_checks(
+            self.store, &task, boundary,
+        )?);
+        self.signals.batch.checks.extend(checks);
+        Ok(receipt.nested_subject)
+    }
+
     /// Keep the child identity and exact terminal evidence through the parent commit.
     pub(crate) fn read_nested_woken_after(
         &mut self,
