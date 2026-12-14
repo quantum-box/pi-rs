@@ -1446,7 +1446,8 @@ struct RemoteWriteTool {
 }
 
 struct MutationGuard {
-    _turn: MutationTurn,
+    turn: MutationTurn,
+    deferred_spellings: bool,
     local: Option<(std::fs::File, PathBuf)>,
     targets: std::vec::IntoIter<Result<PathBuf>>,
 }
@@ -1474,15 +1475,31 @@ impl MutationGuard {
         let (keys, targets) = tokio::task::spawn_blocking(move || {
             let mut keys = Vec::with_capacity(paths.len());
             let mut targets = Vec::with_capacity(paths.len());
-            for path in paths {
+            let mut primary = None;
+            let has_alternates = paths.len() > 1;
+            for (index, path) in paths.into_iter().enumerate() {
                 // A failed alternate is relevant only if lookup gets to it.
                 let target = canonical_local_target(&path);
                 let (place, known) = match &target {
                     Ok((resolved, exists)) => (resolved, *exists),
                     Err(_) => (&path, false),
                 };
+                if index == 0 && has_alternates && known {
+                    primary = local_file_identity(place);
+                }
                 keys.push((MutationKey::local(place), MutationMode::Exclusive));
-                keys.extend(MutationKey::spellings(None, place, known));
+                keys.extend(
+                    MutationKey::spellings(None, place, known).map(|(key, mode)| {
+                        if index > 0
+                            && !known
+                            && let Some(identity) = primary
+                        {
+                            (key, MutationMode::UnusedAlternate(identity))
+                        } else {
+                            (key, mode)
+                        }
+                    }),
+                );
                 targets.push(target.map(|(target, _)| target));
             }
             (keys, targets)
@@ -1491,9 +1508,13 @@ impl MutationGuard {
         .map_err(|error| Error::Config(error.to_string()))?;
         let turn = MutationTurn::register_with_modes(keys);
         drop(registration);
-        turn.wait(cancellation).await?;
+        // Two existing, distinct first candidates can be checked in parallel
+        // when the only overlap is a folded key for their unresolved alternates.
+        turn.wait_for(cancellation, true).await?;
+        let deferred_spellings = !turn.is_ready(false);
         Ok(Self {
-            _turn: turn,
+            turn,
+            deferred_spellings,
             local: None,
             targets: targets.into_iter(),
         })
@@ -1558,6 +1579,20 @@ fn canonical_local_target(path: &Path) -> Result<(PathBuf, bool)> {
             }
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+fn local_file_identity(_path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = _path.metadata().ok()?;
+        let inode = metadata.ino();
+        (inode != 0).then_some((metadata.dev(), inode))
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -1655,7 +1690,8 @@ impl RemoteMutationRegistration {
         drop(self);
         turn.wait(cancellation).await?;
         Ok(MutationGuard {
-            _turn: turn,
+            turn,
+            deferred_spellings: false,
             local: None,
             targets: Vec::new().into_iter(),
         })
@@ -1985,6 +2021,10 @@ async fn lock_remote_edit_path<'a>(
             Err(error) if remote_path_missing(&error) => {
                 missing.get_or_insert(error);
                 guard.local = None;
+                if guard.deferred_spellings {
+                    guard.turn.wait(cancellation).await?;
+                    guard.deferred_spellings = false;
+                }
             }
             Err(error) => return Err(remote_edit_access_error(&candidate.spelling, error)),
         }
@@ -3717,15 +3757,36 @@ impl CodingTool {
         let tool = self.clone();
         let target = tool.local_mutation_path(&args)?;
         let paths = tool.local_mutation_paths(string(&args, "path")?, &target);
-        let turn = MutationGuard::reserve_local(paths, &cancellation).await?;
+        let guard = MutationGuard::reserve_local(paths, &cancellation).await?;
+        let (guard, exact) = if guard.deferred_spellings {
+            let path = target.clone();
+            // The probe owns its reservation until it returns, including on cancellation.
+            let probe_token = cancellation.clone();
+            let (guard, exact) = tokio::task::spawn_blocking(move || {
+                check_mutation_cancelled(&probe_token)?;
+                let exact = path.symlink_metadata().is_ok();
+                check_mutation_cancelled(&probe_token)?;
+                Ok::<_, Error>((guard, exact))
+            })
+            .await
+            .map_err(|error| Error::Config(error.to_string()))??;
+            if !exact {
+                guard.turn.wait(&cancellation).await?;
+            }
+            (guard, exact)
+        } else {
+            (guard, false)
+        };
         tokio::task::spawn_blocking(move || {
             // Keep our place until the filesystem work ends, even if the caller goes away.
-            let _turn = turn;
+            let _guard = guard;
             match tool.kind {
                 Kind::Write => tool
                     .write_cancellable(&args, &target, &cancellation)
                     .map(Outcome::Succeeded),
-                Kind::Edit => tool.edit_cancellable(args, &cancellation),
+                Kind::Edit => {
+                    tool.edit_cancellable(args, &cancellation, exact.then_some(target.as_path()))
+                }
                 _ => unreachable!("only local mutations use the mutation queue"),
             }
         })
@@ -3756,19 +3817,23 @@ impl CodingTool {
     }
 
     fn local_mutation_paths(&self, requested: &str, target: &Path) -> Vec<PathBuf> {
-        let mut places = std::collections::HashSet::from([target.to_owned()]);
+        let mut places = vec![target.to_owned()];
         if matches!(self.kind, Kind::Edit) {
             // Include every place before the lookup, which may see files created by an earlier write.
             for spelling in pi_rs_file_url::tool_spellings(requested)
                 .into_iter()
                 .skip(1)
             {
+                // Resolve errors in lookup order, only if we need this spelling.
                 if let Ok(input) = crate::coding_paths::normalize(&spelling) {
-                    places.insert(crate::coding_paths::resolve(&self.root, &input));
+                    let path = crate::coding_paths::resolve(&self.root, &input);
+                    if !places.contains(&path) {
+                        places.push(path);
+                    }
                 }
             }
         }
-        places.into_iter().collect()
+        places
     }
 
     #[cfg(test)]
@@ -3838,7 +3903,7 @@ impl CodingTool {
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
         self.local_mutation_path(args)?;
-        self.edit_cancellable(args.clone(), &pi_rs::CancellationToken::new())
+        self.edit_cancellable(args.clone(), &pi_rs::CancellationToken::new(), None)
     }
 
     fn edit_access_error(&self, error: Error, display_path: &str) -> Error {
@@ -3862,16 +3927,20 @@ impl CodingTool {
         &self,
         mut args: Value,
         cancellation: &pi_rs::CancellationToken,
+        exact: Option<&Path>,
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let requested = string(&args, "path")?;
-        let (display_path, selected_path) = crate::coding_paths::lookup(
-            &self.root,
-            requested,
-            Some(cancellation),
-            crate::coding_paths::Probe::File,
-        )
-        .map_err(|error| self.edit_access_error(error, requested))?;
+        let (display_path, selected_path) = match exact {
+            Some(path) => (requested.to_owned(), path.to_owned()),
+            None => crate::coding_paths::lookup(
+                &self.root,
+                requested,
+                Some(cancellation),
+                crate::coding_paths::Probe::File,
+            )
+            .map_err(|error| self.edit_access_error(error, requested))?,
+        };
         check_mutation_cancelled(cancellation)?;
         let path = self
             .canonical_path(&selected_path)
@@ -4859,45 +4928,62 @@ impl MutationKey {
         } else {
             MutationMode::Exclusive
         };
-        // Some volumes normalize before folding case. Other backends fold the
-        // original spelling directly. In particular U+0345 changes under both.
-        [false, true].into_iter().map(move |normalize| {
-            let key: PathBuf = path
-                .iter()
-                .map(|part| {
-                    let Some(text) = part.to_str() else {
-                        // A non-UTF-8 ancestor must not disable folding in the filename.
-                        return part.to_ascii_uppercase();
-                    };
-                    if text.is_ascii() {
-                        return part.to_ascii_uppercase();
-                    }
-                    let decomposed;
-                    let text = if normalize {
-                        decomposed = text.nfd().collect::<String>();
-                        &decomposed
-                    } else {
-                        text
-                    };
-                    let folded = unicase::UniCase::unicode(text).to_folded_case();
-                    std::ffi::OsString::from(
-                        folded
-                            .chars()
-                            .flat_map(char::to_uppercase)
-                            .nfc()
-                            .collect::<String>(),
-                    )
-                })
-                .collect();
-            (Self::Spelling(backend, key), mode)
-        })
+        let key = path
+            .iter()
+            .map(|part| {
+                let Some(text) = part.to_str() else {
+                    // A non-UTF-8 ancestor must not disable folding in the filename.
+                    return part.to_ascii_uppercase();
+                };
+                if text.is_ascii() {
+                    return part.to_ascii_uppercase();
+                }
+                let folded = unicase::UniCase::unicode(text).to_folded_case();
+                // Folding turns U+0345 into Greek iota, a starter that blocks
+                // canonical reordering. After decomposition, map capital iota
+                // back to U+0345 and reorder so both orders share a component key.
+                std::ffi::OsString::from(
+                    folded
+                        .chars()
+                        .flat_map(char::to_uppercase)
+                        .nfd()
+                        .map(|ch| if ch == '\u{0399}' { '\u{0345}' } else { ch })
+                        .nfd()
+                        .collect::<String>(),
+                )
+            })
+            .collect();
+        std::iter::once((Self::Spelling(backend, key), mode))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MutationMode {
     Shared,
+    UnusedAlternate((u64, u64)),
     Exclusive,
+}
+
+impl MutationMode {
+    fn merge(self, other: Self) -> Self {
+        // A key for an existing candidate cannot be bypassed as an alternate.
+        match (self, other) {
+            (Self::Shared, Self::UnusedAlternate(_)) | (Self::UnusedAlternate(_), Self::Shared) => {
+                Self::Exclusive
+            }
+            _ => self.max(other),
+        }
+    }
+
+    fn can_pass(self, earlier: Self, checking_first: bool) -> bool {
+        match (self, earlier) {
+            (Self::Shared, Self::Shared) => true,
+            (Self::UnusedAlternate(left), Self::UnusedAlternate(right)) => {
+                checking_first && left != right
+            }
+            _ => false,
+        }
+    }
 }
 
 struct MutationQueueEntry {
@@ -4926,7 +5012,7 @@ impl MutationTurn {
         for (key, mode) in keys {
             modes
                 .entry(key)
-                .and_modify(|current: &mut MutationMode| *current = (*current).max(mode))
+                .and_modify(|current: &mut MutationMode| *current = current.merge(mode))
                 .or_insert(mode);
         }
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -4946,21 +5032,28 @@ impl MutationTurn {
         }
     }
 
+    fn is_ready(&self, checking_first: bool) -> bool {
+        let queues = MUTATION_QUEUES.lock().expect("mutation queues");
+        self.keys.iter().all(|(key, mode)| {
+            queues[key]
+                .iter()
+                .take_while(|entry| !Arc::ptr_eq(&entry.notify, &self.notify))
+                .all(|entry| mode.can_pass(entry.mode, checking_first))
+        })
+    }
+
     async fn wait(&self, cancellation: &pi_rs::CancellationToken) -> Result<()> {
+        self.wait_for(cancellation, false).await
+    }
+
+    async fn wait_for(
+        &self,
+        cancellation: &pi_rs::CancellationToken,
+        checking_first: bool,
+    ) -> Result<()> {
         loop {
             check_mutation_cancelled(cancellation)?;
-            let ready = {
-                let queues = MUTATION_QUEUES.lock().expect("mutation queues");
-                self.keys.iter().all(|(key, mode)| {
-                    queues[key]
-                        .iter()
-                        .take_while(|entry| !Arc::ptr_eq(&entry.notify, &self.notify))
-                        .all(|entry| {
-                            *mode == MutationMode::Shared && entry.mode == MutationMode::Shared
-                        })
-                })
-            };
-            if ready {
+            if self.is_ready(checking_first) {
                 return Ok(());
             }
             tokio::select! {
@@ -4985,14 +5078,19 @@ impl Drop for MutationTurn {
             }
             if let Some(first) = queue.front() {
                 first.notify.notify_one();
-                if first.mode == MutationMode::Shared {
-                    for entry in queue
-                        .iter()
-                        .skip(1)
-                        .take_while(|entry| entry.mode == MutationMode::Shared)
-                    {
-                        entry.notify.notify_one();
-                    }
+                // Shared reservations and tentative alternate probes may
+                // proceed past other entries of the same kind.
+                for entry in queue.iter().skip(1).take_while(|entry| {
+                    matches!(
+                        (first.mode, entry.mode),
+                        (MutationMode::Shared, MutationMode::Shared)
+                            | (
+                                MutationMode::UnusedAlternate(_),
+                                MutationMode::UnusedAlternate(_)
+                            )
+                    )
+                }) {
+                    entry.notify.notify_one();
                 }
             } else {
                 queues.remove(key);
@@ -8251,6 +8349,65 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn local_edits_to_distinct_exact_names_do_not_wait_on_unused_case_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let editor = CodingTool {
+            root: temp.path().canonicalize().unwrap(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit,
+        };
+        let (upper, lower) = ("Report's.md", "report's.md");
+        std::fs::write(editor.root.join(upper), "upper").unwrap();
+        match std::fs::metadata(editor.root.join(lower)) {
+            Ok(_) => return, // This volume does not distinguish the two names.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("could not check the volume's case sensitivity: {error}"),
+        }
+        std::fs::write(editor.root.join(lower), "before").unwrap();
+
+        let token = pi_rs::CancellationToken::new();
+        let paths = editor.local_mutation_paths(upper, &editor.root.join(upper));
+        let earlier_edit = MutationGuard::reserve_local(paths, &token).await.unwrap();
+        let injected = create_edit_tool_with_options(
+            &editor.root,
+            Arc::new(LocalEditOperations),
+            EditToolOptions {
+                allow_non_atomic_fallback: true,
+            },
+        )
+        .unwrap();
+        let builtin: Arc<dyn Tool> = Arc::new(editor.clone());
+
+        for (tool, old, new) in [(builtin, "before", "after"), (injected, "after", "again")] {
+            let context = ToolContext {
+                operation_id: uuid::Uuid::new_v4(),
+                cancellation: token.clone(),
+            };
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                tool.invoke(
+                    json!({"path":lower,"edits":[{"oldText":old,"newText":new}]}),
+                    context,
+                ),
+            )
+            .await
+            .expect("an unused folded alternate must not block an exact edit");
+            assert!(!outcome.is_error(), "{outcome:?}");
+            assert_eq!(
+                std::fs::read_to_string(editor.root.join(lower)).unwrap(),
+                new
+            );
+        }
+        drop(earlier_edit);
+        assert_eq!(
+            std::fs::read_to_string(editor.root.join(upper)).unwrap(),
+            "upper"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn local_edit_waits_for_pending_write_through_case_alias() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -8560,6 +8717,35 @@ mod tests {
         assert!(futures_util::poll!(Box::pin(third.wait(&token))).is_pending());
         drop(first);
         third.wait(&token).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_mutation_queue_only_bypasses_alternates_for_distinct_exact_files() {
+        let root = tempfile::tempdir().unwrap();
+        let token = pi_rs::CancellationToken::new();
+        let key = MutationKey::Spelling(None, root.path().join("REPORT’S.MD"));
+        let alternate = |inode| {
+            MutationTurn::register_with_modes([(
+                key.clone(),
+                MutationMode::UnusedAlternate((1, inode)),
+            )])
+        };
+        let first = alternate(1);
+        let distinct = alternate(2);
+        let alias_of_first = alternate(1);
+        let write = MutationTurn::register([key.clone()]);
+
+        first.wait(&token).await.unwrap();
+        assert!(futures_util::poll!(Box::pin(distinct.wait_for(&token, true))).is_ready());
+        assert!(futures_util::poll!(Box::pin(distinct.wait(&token))).is_pending());
+        assert!(futures_util::poll!(Box::pin(alias_of_first.wait_for(&token, true))).is_pending());
+        assert!(futures_util::poll!(Box::pin(write.wait_for(&token, true))).is_pending());
+        drop(first);
+        distinct.wait(&token).await.unwrap();
+        drop(distinct);
+        alias_of_first.wait(&token).await.unwrap();
+        drop(alias_of_first);
+        write.wait(&token).await.unwrap();
     }
 
     #[tokio::test]

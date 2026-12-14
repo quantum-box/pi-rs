@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use unicode_normalization::UnicodeNormalization;
 
 struct Store {
     value: Mutex<String>,
@@ -415,18 +416,15 @@ struct SpellingBackend {
     identity_denied: Option<PathBuf>,
     edit_identity_requires_existing_file: bool,
     write_identity_requires_existing_file: bool,
-    filename_case: Option<fn(&str) -> String>,
+    path_key: Option<fn(&Path) -> PathBuf>,
     write_gate: Option<(PathBuf, WriteGate)>,
     lookup_gate: Option<(PathBuf, LookupGate)>,
 }
 
 impl SpellingBackend {
     fn file_key(&self, path: &Path) -> PathBuf {
-        if let Some(filename_case) = self.filename_case {
-            path.with_file_name(filename_case(path.file_name().unwrap().to_str().unwrap()))
-        } else {
-            path.to_owned()
-        }
+        self.path_key
+            .map_or_else(|| path.to_owned(), |key| key(path))
     }
 }
 
@@ -793,27 +791,33 @@ async fn remote_edit_waits_for_a_preceding_write_to_a_case_alias() {
     check_write_then_edit_case_alias(
         "meeting\u{3000}notes.md",
         "Meeting\u{3000}notes.md",
-        str::to_lowercase,
+        |path| map_filename(path, str::to_lowercase),
     )
     .await;
 }
 
 #[tokio::test]
 async fn remote_edit_waits_for_a_preceding_write_to_an_uppercase_alias() {
-    check_write_then_edit_case_alias("Σ\u{3000}notes.md", "ς\u{3000}notes.md", str::to_uppercase)
-        .await;
+    check_write_then_edit_case_alias("Σ\u{3000}notes.md", "ς\u{3000}notes.md", |path| {
+        map_filename(path, str::to_uppercase)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn remote_edit_waits_for_a_preceding_write_to_a_lowercase_alias() {
-    check_write_then_edit_case_alias("ẞ\u{3000}notes.md", "ß\u{3000}notes.md", str::to_lowercase)
-        .await;
+    check_write_then_edit_case_alias("ẞ\u{3000}notes.md", "ß\u{3000}notes.md", |path| {
+        map_filename(path, str::to_lowercase)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn remote_edit_waits_for_a_preceding_write_to_a_mixed_unicode_case_alias() {
-    check_write_then_edit_case_alias("Σß\u{3000}notes.md", "ςẞ\u{3000}notes.md", fold_filename)
-        .await;
+    check_write_then_edit_case_alias("Σß\u{3000}notes.md", "ςẞ\u{3000}notes.md", |path| {
+        map_filename(path, fold_case)
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -822,7 +826,22 @@ async fn remote_edit_waits_for_a_case_alias_when_folding_before_normalization_ma
     check_write_then_edit_case_alias(
         "α\u{0345}\u{0301}\u{3000}notes.md",
         "αι\u{0301}\u{3000}notes.md",
-        fold_filename,
+        |path| map_filename(path, fold_case),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn remote_edit_waits_for_a_write_when_components_fold_in_different_orders() {
+    check_write_then_edit_case_alias(
+        "α\u{0345}\u{0301}/α\u{0345}\u{0301}\u{3000}notes.md",
+        "αι\u{0301}/α\u{0301}\u{0345}\u{3000}notes.md",
+        |path| {
+            // The parent folds directly, while the filename decomposes first.
+            let parent = map_filename(path.parent().unwrap(), fold_case);
+            let filename = path.file_name().unwrap().to_str().unwrap();
+            parent.join(fold_case(&filename.nfd().collect::<String>()))
+        },
     )
     .await;
 }
@@ -838,42 +857,46 @@ async fn remote_edit_waits_for_a_unicode_case_alias_under_a_non_utf8_parent() {
         &parent,
         "Σß\u{3000}notes.md",
         "ςẞ\u{3000}notes.md",
-        fold_filename,
+        |path| map_filename(path, fold_case),
     )
     .await;
 }
 
-fn fold_filename(name: &str) -> String {
+fn map_filename(path: &Path, map: fn(&str) -> String) -> PathBuf {
+    path.with_file_name(map(path.file_name().unwrap().to_str().unwrap()))
+}
+
+fn fold_case(name: &str) -> String {
     unicase::UniCase::unicode(name).to_folded_case()
 }
 
 async fn check_write_then_edit_case_alias(
     written: &'static str,
     alias: &'static str,
-    filename_case: fn(&str) -> String,
+    path_key: fn(&Path) -> PathBuf,
 ) {
     let root = tempfile::tempdir().unwrap();
-    check_write_then_edit_case_alias_at(root.path(), written, alias, filename_case).await;
+    check_write_then_edit_case_alias_at(root.path(), written, alias, path_key).await;
 }
 
 async fn check_write_then_edit_case_alias_at(
     root: &Path,
     written: &'static str,
     alias: &'static str,
-    filename_case: fn(&str) -> String,
+    path_key: fn(&Path) -> PathBuf,
 ) {
-    let path = root.join(filename_case(written));
-    assert_eq!(path, root.join(filename_case(alias)));
-    let fallback = root.join(filename_case(&alias.replace('\u{3000}', " ")));
-    let disjoint = root.join(filename_case("other.md"));
+    let path = path_key(&root.join(written));
+    assert_eq!(path, path_key(&root.join(alias)));
+    let fallback = path_key(&root.join(alias.replace('\u{3000}', " ")));
+    let disjoint = path_key(&root.join("other.md"));
     let ctx = || context(CancellationToken::new());
 
-    for write_identity_requires_existing_file in [false, true] {
+    for write_identity_requires_existing_file in [true, false] {
         let backend = Arc::new(SpellingBackend {
             files: Mutex::new(BTreeMap::from([(fallback.clone(), "before".into())])),
             edit_identity_requires_existing_file: true,
             write_identity_requires_existing_file,
-            filename_case: Some(filename_case),
+            path_key: Some(path_key),
             write_gate: Some((path.clone(), WriteGate::default())),
             ..Default::default()
         });
@@ -904,6 +927,7 @@ async fn check_write_then_edit_case_alias_at(
                 .await;
             assert!(matches!(other, Outcome::Succeeded(_)));
             assert!(backend.accesses.lock().unwrap().is_empty());
+            assert!(!backend.files.lock().unwrap().contains_key(&path));
             gate.release.notify_one();
 
             assert!(matches!(write_task.await.unwrap(), Outcome::Succeeded(_)));

@@ -5119,6 +5119,10 @@ or a dangling local symlink stops the search. The tool reports the selected
 name or the original spelling if none exists. `write` uses the supplied name.
 Built-in local `edit` checks cancellation before and after each candidate probe
 and holds its mutation queue until the in-flight probe returns.
+Local edits reserve all candidates before lookup. On Unix, edits to distinct
+existing names can check their exact candidates in parallel when only the
+folded keys for unresolved alternates overlap. Trying an alternate waits for
+the full reservation.
 
 Remote edits reserve candidate names before choosing a target. While a
 backend cannot yet supply a resource identity, case variants on that backend
