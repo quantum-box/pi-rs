@@ -69,6 +69,10 @@ A command that returns only user inputs can opt into running during an active
 Workbench turn with `command_accepts_active_input`. For an executable
 extension, list the command names in the descriptor's `active_input_commands`.
 Every active submission must set `deliver_as` to `Steer` or `FollowUp`.
+The command uses that delivery for each input. RPC clients invoke the
+command with `prompt` and may omit `streamingBehavior`. The input hook sees
+`InputSource::Extension`, and the session owner checks that the command
+still belongs to the originating run before writing the queue.
 Native tools can call `ToolHost::send_user_message` during a run. Executable
 tools receive the optional `has_user_messages` duplex capability and send
 a `send_user_message` frame with a `message` object. Its wire fields are

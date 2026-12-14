@@ -757,9 +757,40 @@ remain prompt errors. Native in-process extensions report command callback error
 as strings and do not distinguish a transport error unless they override the
 classified callback.
 RPC validates images before command dispatch. An idle command that triggers a
-model turn reports `handled` before that turn completes, as in Pi. Commands
-submitted while a turn is active cannot yet execute immediately. A normal model turn returns
-`started` before completion. Wait for `agent_settled` to know the run is idle.
+model turn reports `handled` before that turn completes, as in Pi. During an
+active model run, including one resumed from the input queue after an abort,
+RPC `prompt` dispatches a registered extension command before input hooks and
+queue handling, with or without `streamingBehavior`. The response follows the
+callback and acceptance of its effects. Direct `steer` and `follow_up` reject
+registered commands. Commands that opt into active user input can submit literal
+user messages with explicit `Steer` or `FollowUp` delivery. The command's delivery
+choice governs each message, including when the RPC request supplies
+`streamingBehavior`. The input hooks receive the extension source before the
+session owner checks admission once for the command and records its prepared
+queue entries in order. Once the run is recorded, opted-in
+input commands can submit input while the start hooks are pending. Other
+commands become eligible after those hooks finish. A terminal run record
+closes command admission before the idle `agent_end` hook starts.
+Other commands can steer with an explicit custom message (`TriggerMessage`)
+or add context after tool results (`Message`). When a run would otherwise
+finish successfully, steering accepted by the final
+input drain can continue that run. Native binds each command to the model run
+active at submission, including when one RPC operation drives multiple runs.
+It rechecks the run and compaction state after migration, before invoking the
+command callback, and rejects unapplied effects when the originating run
+has ended or was cancelled, or when the command overlaps session compaction.
+Aborting the run cancels an executable command's process and causes its RPC
+prompt to fail even if the command returned no effects. Synchronous Rust
+callbacks may finish after abort, and their results are discarded.
+Once the session owner starts applying accepted effects, it finishes that
+batch and returns its actual result. An abort arriving during that write
+does not report a completed command as cancelled.
+State writes require settled tools and an unchanged extension state.
+Commands submitted during other busy operations retain the native admission
+rules. While manual compaction is pending, ordinary RPC prompts are rejected
+before input hooks, including prompts with `streamingBehavior`. A normal model
+turn returns `started` before completion. Wait for `agent_settled` to know the
+run is idle.
 RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
 wait and clears it when the run settles. Manual compaction reports
 `isCompacting: true` and `isStreaming: false`.
@@ -817,6 +848,11 @@ Set `includeNative: true` to include the native model projection in `nativeMessa
 can queue input before the next prompt without starting the model. The same
 queue accepts prompts with `streamingBehavior` during a turn, expands prompt
 templates and skills, and emits `queue_update` as inputs are saved or consumed.
+A concurrent prompt accepted as `queued` during an RPC input hook can start a
+turn automatically if the hook handles the original prompt without starting
+the model, including when the concurrent hook finishes after the worker returns
+to idle. Clearing the inputs that scheduled a continuation cancels that
+continuation.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode
@@ -873,12 +909,19 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+An image prompt acknowledged as started remains in the conversation if
+extension migration fails, including when cancellation arrives during migration.
+
+When resuming multiple queued image prompts, RPC emits each message's start
+and end in queue order after `agent_start`, with one `turn_start` for the group.
+
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
 waiting responses follow `agent_settled` in arrival order when the prompt
-started. A preflight failure can finish without an `agent_settled` event. An `abort` received
-during the `agent_settled` lifecycle hook responds immediately, before that
-event and before responses already waiting for settlement, matching Pi.
+started or an automatic resume committed a queued input. A preflight failure
+can finish without an `agent_settled` event. An `abort` received during the
+`agent_settled` lifecycle hook responds immediately, before that event and
+before responses already waiting for settlement, matching Pi.
 Once the worker becomes idle, an `abort` waits if its operation's settlement
 event has not yet reached the controller. The event and earlier waiting
 responses precede it. An `abort` after the event responds immediately. The controller reads
@@ -892,6 +935,22 @@ responses are matched to the operation that produced them. Abort requests and
 cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
+An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
+commands up to five seconds to reply. It interrupts an outstanding MCP catalog
+refresh during prompt preparation so queued inputs can reach the journal owner
+during that grace period. A pending input hook can still acknowledge a handled
+prompt. Shutdown cancels preparation before RPC acknowledges a prompt as
+started or emits `agent_start`. RPC delivers the initial text or image message
+after that start, and a delivered message remains in the session if the run is
+later cancelled. Cancellation during extension state migration also retains a
+started image prompt. A trigger queued by a finishing run stays pending during
+the shutdown grace period. On shutdown or stdin EOF the worker cancels
+unfinished command callbacks and drains replies for commands already handed to
+the journal owner. Both exit paths forward committed usage entries from
+shutdown hooks, including when stdin closes with no input replies outstanding
+or shutdown cancels a pending session switch.
+RPC forwards buffered replies and reports missing replies as errors before
+acknowledging shutdown. The normal worker shutdown deadline still applies.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
@@ -6762,13 +6821,17 @@ A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
-session owner records the queue entries. The same delivery modes are
-available to model-invoked tools through `ToolHost::send_user_message` on
+session owner records the queue entries or the input hooks handle the messages.
+For both RPC and interactive Workbench commands, the owner validates the
+originating run and compaction revision before recording each queue entry.
+The same delivery modes are available to model-invoked tools through `ToolHost::send_user_message` on
 the native agent. The executable protocol advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
 
-Extension input is literal. Pi also provides opt-in prompt-template,
+Extension input is literal. Pi lets any active command call `sendUserMessage`
+with explicit delivery. Rust requires the command to opt in and limits it to
+user input effects during a run. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
 [Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)

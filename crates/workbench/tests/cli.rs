@@ -5152,20 +5152,19 @@ else:
 #[cfg(unix)]
 #[test]
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
+    check_selection_usage_delivery(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_stdin_eof_forwards_selection_and_shutdown_usage() {
+    check_selection_usage_delivery(true);
+}
+
+#[cfg(unix)]
+fn write_selection_usage_extension(directory: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
-    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
-    gate.set_nonblocking(true).unwrap();
-    std::fs::write(
-        directory.path().join("models.json"),
-        json!({"providers":{"ollama":{"models":[
-            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true},
-            {"id":"gamma", "reasoning":false}
-        ]}}})
-        .to_string(),
-    )
-    .unwrap();
-    let extension = directory.path().join("selection.py");
+    let extension = directory.join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
 import json, os, socket, sys
 duplex = '--pi-rs-extension-v1' not in sys.argv
@@ -5193,6 +5192,24 @@ else:
 print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
 "##).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[cfg(unix)]
+fn check_selection_usage_delivery(stdin_eof: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    gate.set_nonblocking(true).unwrap();
+    std::fs::write(
+        directory.path().join("models.json"),
+        json!({"providers":{"ollama":{"models":[
+            {"id":"alpha", "reasoning":true}, {"id":"beta", "reasoning":true},
+            {"id":"gamma", "reasoning":false}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let extension = write_selection_usage_extension(directory.path());
     let path = directory.path().join("session.jsonl");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
@@ -5225,14 +5242,20 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
     let output = child.stdout.take().unwrap();
     let (sender, receive) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let mut delivery = Vec::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
-            if sender
-                .send(serde_json::from_str::<Value>(&line).unwrap())
-                .is_err()
-            {
+            let event = serde_json::from_str::<Value>(&line).unwrap();
+            if event["type"] == "entry_appended" && event["entry"]["type"] == "usage" {
+                delivery.push(event["entry"]["note"].as_str().unwrap().to_owned());
+            } else if event["type"] == "response" && event["command"] == "shutdown" {
+                assert_eq!(event["success"], true, "{event}");
+                delivery.push("shutdown acknowledged".to_owned());
+            }
+            if sender.send(event).is_err() {
                 break;
             }
         }
+        delivery
     });
     let mut thinking_hook: Option<TcpStream> = None;
     for request in [
@@ -5297,10 +5320,12 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             });
         }
     }
-    writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    if !stdin_eof {
+        writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    }
     drop(input);
     let result = child.wait_with_output().unwrap();
-    reader.join().unwrap();
+    let delivery = reader.join().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -5348,6 +5373,11 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             "session_shutdown",
         ]
     );
+    let mut expected = notes;
+    if !stdin_eof {
+        expected.push("shutdown acknowledged");
+    }
+    assert_eq!(delivery, expected, "forward every committed usage in order");
 }
 
 #[cfg(unix)]
@@ -7824,7 +7854,15 @@ fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
             );
             let _ = socket.write_all(body);
         });
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        let watch_usage = cfg!(unix) && control == "shutdown";
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        #[cfg(unix)]
+        if watch_usage {
+            command
+                .arg("--extension")
+                .arg(write_selection_usage_extension(root.path()));
+        }
+        let mut child = command
             .env("PI_RS_HOME", &home)
             .arg("--workspace")
             .arg(&launch)
@@ -7867,14 +7905,26 @@ fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
         .unwrap();
         writeln!(input, "{}", json!({"id":"control","type":control})).unwrap();
         let mut replies = Vec::new();
+        let mut shutdown_entries = 0;
         while replies.len() < 3 {
             let event = receive
                 .recv_timeout(Duration::from_secs(3))
                 .expect("control blocked by discovery");
+            if event["type"] == "entry_appended"
+                && event["entry"]["type"] == "usage"
+                && event["entry"]["note"] == "session_shutdown"
+            {
+                shutdown_entries += 1;
+            }
             if event.get("id").is_some() {
                 replies.push(event);
             }
         }
+        assert_eq!(
+            shutdown_entries,
+            usize::from(watch_usage),
+            "forward usage before acknowledging a shutdown that cancels a switch"
+        );
         assert_eq!(replies[0]["id"], "switch");
         assert_eq!(replies[0]["data"]["cancelled"], true);
         assert_eq!(replies[1]["id"], "prompt");

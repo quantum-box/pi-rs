@@ -1744,6 +1744,19 @@ pub trait Extension: Send + Sync {
             .map_err(CommandCallbackFailure::Callback)
     }
 
+    /// Invoke an active RPC command with its run's cancellation signal.
+    /// The default synchronous callback can finish after cancellation.
+    #[doc(hidden)]
+    fn command_effects_classified_with_cancellation(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        _cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
+        self.command_effects_classified(name, arguments, previous)
+    }
+
     /// Opt in to publishing tools from the session-start callback host.
     fn supports_tool_registration_on_start(&self) -> bool {
         false
@@ -2286,6 +2299,15 @@ pub trait Extension: Send + Sync {
         _previous: Option<&ExtensionState>,
     ) -> ExtensionResult<Option<ExtensionState>> {
         Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn migrate_with_cancellation(
+        &self,
+        previous: Option<&ExtensionState>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<ExtensionState>> {
+        self.migrate(previous)
     }
 
     fn context(
@@ -3921,17 +3943,17 @@ impl Registry {
         }
     }
 
-    pub(crate) fn resolve_extension_command<'a>(
+    #[doc(hidden)]
+    pub fn resolve_extension_command<'a>(
         &self,
         input: &'a str,
     ) -> Option<(RegisteredCommand, &'a str)> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let name = name.strip_prefix('/')?;
+        let (name, arguments) = crate::split_extension_command(input)?;
         let command = self
             .registered_commands()
             .into_iter()
             .find(|command| command.invocation_name == name)?;
-        Some((command, arguments.trim_start()))
+        Some((command, arguments))
     }
 
     /// Whether the host needs to process active user input commands off its input reader.
@@ -3954,20 +3976,51 @@ impl Registry {
         let Some((command, arguments)) = self.resolve_extension_command(input) else {
             return Ok(None);
         };
-        let Some(extension) = self.extensions.iter().find(|extension| {
-            extension.id() == command.extension_id
-                && extension.command_accepts_active_input(&command.name)
-        }) else {
+        self.dispatch_active_input_command(&command, arguments, states, false, None)
+            .map_err(crate::CommandDispatchError::into_error)
+    }
+
+    fn active_input_extension(&self, command: &RegisteredCommand) -> Option<&dyn Extension> {
+        self.extensions
+            .iter()
+            .find(|extension| {
+                extension.id() == command.extension_id
+                    && extension.command_accepts_active_input(&command.name)
+            })
+            .map(AsRef::as_ref)
+    }
+
+    #[doc(hidden)]
+    pub fn command_accepts_active_input(&self, command: &RegisteredCommand) -> bool {
+        self.active_input_extension(command).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_active_input_command(
+        &self,
+        command: &RegisteredCommand,
+        arguments: &str,
+        states: &ExtensionStates,
+        rpc: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<Option<Vec<InputEvent>>, crate::CommandDispatchError> {
+        let Some(extension) = self.active_input_extension(command) else {
             return Ok(None);
         };
-        let effects = hook(
-            extension.as_ref(),
-            extension.command_effects(&command.name, arguments, states.get(&command.extension_id)),
+        let effects = crate::agent::command_effects_for_host(
+            extension,
+            &command.name,
+            arguments,
+            states.get(&command.extension_id),
+            rpc,
+            None,
+            cancellation,
         )?;
         if effects.state.is_some() {
             return Err(Error::Config(
                 "active input commands cannot update extension state".into(),
-            ));
+            )
+            .into());
         }
         effects
             .actions
@@ -3980,6 +4033,7 @@ impl Registry {
             })
             .collect::<crate::Result<_>>()
             .map(Some)
+            .map_err(Into::into)
     }
 
     /// Resolve command collisions in extension registration order, as Pi does.

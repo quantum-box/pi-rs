@@ -13,6 +13,7 @@ use crate::{
     Event, Notification, Observer, Record, Result, RunState, Session,
 };
 
+pub(crate) const INITIAL_IMAGES_FORMAT: &str = "pi-rs:initial-images-v1";
 pub(crate) const COMPACTION_FORMAT: &str = "pi-rs:prestart-compaction-v1";
 const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
 type PromptSectionEdits = Vec<(String, Option<String>)>;
@@ -183,16 +184,31 @@ pub(crate) fn pending_run(session: &Session) -> Option<Uuid> {
     (user_run && !advanced).then_some(run_id)
 }
 
+pub(crate) fn initial_images(branch: &[&Record], run_id: Uuid) -> Result<Vec<crate::ImageContent>> {
+    let entry = branch.iter().find_map(|record| match &record.event {
+        Event::SourceEntry { format, entry }
+            if record.run_id == Some(run_id) && format == INITIAL_IMAGES_FORMAT =>
+        {
+            Some(entry)
+        }
+        _ => None,
+    });
+    Ok(entry
+        .map(|entry| serde_json::from_value(entry.clone()))
+        .transpose()?
+        .unwrap_or_default())
+}
+
 fn starting_input(
     session: &Session,
     branch: &[&Record],
     run_id: Uuid,
-    effective_input: Option<&str>,
+    effective_input: Option<(&str, &[crate::ImageContent])>,
 ) -> Option<AgentStartTrigger> {
-    if let Some(prompt) = effective_input {
+    if let Some((prompt, images)) = effective_input {
         return Some(AgentStartTrigger::User {
             prompt: prompt.into(),
-            images: Vec::new(),
+            images: images.to_vec(),
         });
     }
     branch
@@ -244,7 +260,7 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     agent: &Agent<'_>,
     session: &mut Session,
     run_id: Uuid,
-    effective_input: Option<&str>,
+    effective_input: Option<(&str, &[crate::ImageContent])>,
     inputs: &mut mpsc::Receiver<T>,
     cancel: &CancellationToken,
     observer: &mut Observer<'_>,

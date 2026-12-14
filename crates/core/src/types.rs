@@ -92,14 +92,20 @@ pub enum AgentInput {
         callback: Option<crate::CancellationToken>,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
-    /// Start a queued continuation if the active run has just settled.
+    /// Queue extension input through the owner of the run that admitted its command.
     #[doc(hidden)]
-    EnqueueAndContinue {
+    EnqueueExtensionInput {
+        admission: crate::ActiveExtensionCommandAdmission,
         message: QueuedMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     EnqueueCustom {
         message: crate::QueuedCustomMessage,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    #[doc(hidden)]
+    ApplyExtensionCommand {
+        command: crate::ActiveExtensionCommand,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     ClearQueue {
