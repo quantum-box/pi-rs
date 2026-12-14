@@ -175,6 +175,7 @@ enum CheckpointableFence<'a> {
     Undispatched,
     Hook,
     Progress(&'a crate::async_task_tool::DurableToolProgress),
+    SubjectReport { tool: &'a str, reason: &'a str },
     ScriptJournal(&'a [durable_store::TaskDocumentAcquisition]),
 }
 
@@ -8171,6 +8172,31 @@ impl AdmissionHandle<'_> {
         Err("checkpointable progress conflicted with concurrent changes".into())
     }
 
+    pub(crate) fn report_checkpointable_subject(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        tool: &str,
+        reason: &str,
+    ) {
+        if !self.is_conversation_checkpointable() {
+            return;
+        }
+        for _ in 0..8 {
+            match self.replay_safe_durable_fence(
+                false,
+                self.running.task.replay_safe(),
+                Some(cancellation),
+                CheckpointableFence::SubjectReport { tool, reason },
+                (&[], &[]),
+            ) {
+                Err(HookFenceError::Conflict | HookFenceError::WriteLockBusy) => continue,
+                // The task result retains its warning even if the report
+                // stream is unavailable or the attempt loses its fence.
+                _ => return,
+            }
+        }
+    }
+
     pub(crate) fn read_checkpointable_progress(
         &self,
         attempt: Uuid,
@@ -8337,7 +8363,9 @@ impl AdmissionHandle<'_> {
         extra: (&[durable_store::Check], &[durable_store::Mutation]),
     ) -> Result<Vec<u8>, HookFenceError> {
         let write_intent = matches!(phase, CheckpointableFence::CreateIntent);
-        let hook_phase = matches!(phase, CheckpointableFence::Hook);
+        let after_subject_report = matches!(phase, CheckpointableFence::SubjectReport { .. })
+            && self.running.task.checkpoint().phase == "replay-safe-async-after";
+        let hook_phase = matches!(phase, CheckpointableFence::Hook) || after_subject_report;
         let reported = if let CheckpointableFence::Progress(reported) = phase {
             Some(reported)
         } else {
@@ -8349,7 +8377,9 @@ impl AdmissionHandle<'_> {
         } else {
             &[]
         };
-        let dispatched = progress || matches!(phase, CheckpointableFence::ScriptJournal(_));
+        let dispatched = progress
+            || matches!(phase, CheckpointableFence::ScriptJournal(_))
+            || matches!(phase, CheckpointableFence::SubjectReport { .. }) && !after_subject_report;
         let attempt = self.running.task.attempt_id().ok_or("missing attempt")?;
         if (!self.standalone && (test_namespace || self.validator.is_none()))
             || self.abort
@@ -8455,6 +8485,7 @@ impl AdmissionHandle<'_> {
         }
         let tasks = TaskStore::new(owner.store());
         let mut history = None;
+        let mut report = None;
         let mut ancestor = current.task.clone();
         let mut descendant = None;
         let mut seen = std::collections::HashSet::new();
@@ -8537,6 +8568,22 @@ impl AdmissionHandle<'_> {
                                 .map_err(|error| error.to_string())?,
                             );
                         }
+                        if let CheckpointableFence::SubjectReport { tool, reason } = phase {
+                            report = crate::report::prepare_batch(
+                                owner.store(),
+                                &crate::runtime::ExtensionReportBatch {
+                                    conversation_id: *id,
+                                    operation_id: current.task.id(),
+                                    phase: "subject_dropped".into(),
+                                    reports: vec![crate::extension::Report {
+                                        extension: tool.into(),
+                                        operation: "subject".into(),
+                                        error: reason.into(),
+                                    }],
+                                },
+                            )
+                            .map_err(|error| error.to_string())?;
+                        }
                         break;
                     }
                     let conversation = format!("runtime/conversation/{id}").into_bytes();
@@ -8589,6 +8636,10 @@ impl AdmissionHandle<'_> {
         if let Some(history) = history {
             checks.extend(history.checks);
             mutations.extend(history.mutations);
+        }
+        if let Some(report) = report {
+            checks.extend(report.checks);
+            mutations.extend(report.mutations);
         }
         #[cfg(test)]
         if !dispatched {
