@@ -710,6 +710,9 @@ pub struct ScriptToolCatalog {
     pub output_schemas: BTreeMap<String, Arc<Value>>,
     /// Exact registered aliases whose shortened names omit the namespace prefix.
     pub detached_names: BTreeSet<String>,
+    /// Registered names mapped to their original declarations when renamed at registration.
+    /// Used to detect unresolved flat-name collisions.
+    pub pre_registration_names: BTreeMap<String, String>,
 }
 
 /// Mediates nested tool calls through the same journal and policies as model calls.
@@ -975,6 +978,11 @@ pub trait Tool: Send + Sync {
     }
     /// The namespace assigned to this tool at registration, if any.
     fn script_tool_namespace(&self) -> Option<String> {
+        None
+    }
+    /// The namespace-local declaration before a registered name was assigned.
+    #[doc(hidden)]
+    fn script_pre_registration_name(&self) -> Option<&str> {
         None
     }
     /// Optional owner-supplied presentation for this tool.

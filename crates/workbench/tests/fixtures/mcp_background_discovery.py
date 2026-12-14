@@ -444,7 +444,11 @@ def check(cli, scenario, exposure="codemode", overrides=None):
             args = command(cli, root, endpoint) + ["--no-session"]
             if scenario == "search" and exposure != "deferred":
                 args.extend(["--tools", "tool_search"])
-            if scenario in ("dispatch-deadline", "ordered-search"):
+            if scenario == "dispatch-deadline":
+                # Only the first model reply waits for stdio initialization
+                # (up to six seconds). Time tool dispatch separately below.
+                args.extend(["--model-timeout-secs", "8"])
+            elif scenario == "ordered-search":
                 args.extend(["--model-timeout-secs", "2"])
             if scenario == "ordered-search":
                 args.extend(["--mode", "json"])
@@ -468,6 +472,10 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     # Initialization itself times out at ten seconds.
                     shutdown_deadline = float((root / "gated").read_text()) + 5
                     assert first_reply.wait(2), requests
+                elif scenario == "dispatch-deadline":
+                    assert first_reply.wait(7), requests
+                    assert second_request.wait(2), "local tool dispatch waited for MCP"
+                    assert not (root / "release").exists()
                 elif scenario in ("invalid-search", "blank-search"):
                     assert first_reply.wait(7), requests
                     assert second_request.wait(5), "invalid search waited for the pending MCP catalog"

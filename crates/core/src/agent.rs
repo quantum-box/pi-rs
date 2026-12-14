@@ -9158,6 +9158,11 @@ impl PendingToolScope {
                 catalog.detached_names.insert(tool.spec.name.clone());
             }
             catalog.tools.push(tool.spec.clone());
+            if let Some(name) = tool.tool.script_pre_registration_name() {
+                catalog
+                    .pre_registration_names
+                    .insert(tool.spec.name.clone(), name.to_owned());
+            }
             if let Some(schema) = tool.tool.script_output_schema() {
                 catalog
                     .output_schemas

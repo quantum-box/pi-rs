@@ -1109,6 +1109,7 @@ impl McpExtension {
                 connection: connection.clone(),
                 remote_name: definition.name.to_string(),
                 spec,
+                pre_registration_name: None,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
                 ))),
@@ -1170,6 +1171,7 @@ impl McpExtension {
                         description: description.into(),
                         parameters,
                     },
+                    pre_registration_name: None,
                     script_output_schema: None,
                     model_declarable: true,
                     resource: true,
@@ -1210,6 +1212,7 @@ impl McpExtension {
                         description: description.into(),
                         parameters,
                     },
+                    pre_registration_name: None,
                     script_output_schema: None,
                     model_declarable: true,
                     resource: true,
@@ -1349,6 +1352,7 @@ struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
     spec: ToolSpec,
+    pre_registration_name: Option<String>,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
     resource: bool,
@@ -2395,6 +2399,10 @@ impl Tool for McpTool {
         Some(self.connection.tool_namespace())
     }
 
+    fn script_pre_registration_name(&self) -> Option<&str> {
+        self.pre_registration_name.as_deref()
+    }
+
     fn is_model_declarable(&self) -> bool {
         self.model_declarable
     }
@@ -2665,7 +2673,8 @@ impl McpToolNameOwners {
                 if extension.deferred.remove(&tool.spec.name) {
                     deferred.push(name.clone());
                 }
-                tool.spec.name = name;
+                let declared_name = std::mem::replace(&mut tool.spec.name, name);
+                tool.pre_registration_name.get_or_insert(declared_name);
             }
             extension.deferred.extend(deferred);
         }
@@ -3281,6 +3290,7 @@ for line in sys.stdin:
                 description: "fixture".into(),
                 parameters: json!({"type":"object"}),
             },
+            pre_registration_name: None,
             script_output_schema: None,
             model_declarable: true,
             resource: false,
@@ -3920,6 +3930,7 @@ for line in sys.stdin:
                 description: "fixture".into(),
                 parameters: json!({"type":"object"}),
             },
+            pre_registration_name: None,
             script_output_schema: None,
             model_declarable: true,
             resource: false,
@@ -4311,6 +4322,10 @@ for line in sys.stdin:
             );
             assert_ne!(fallback, &shared);
             assert_eq!(renamed.tools[0].remote_name, remote);
+            assert_eq!(
+                renamed.tools[0].script_pre_registration_name(),
+                Some(shared.as_str())
+            );
             registry.register(renamed.clone()).unwrap();
             owners.remember(&renamed);
             assert_eq!(
@@ -4320,6 +4335,10 @@ for line in sys.stdin:
 
             let refreshed = owners.resolve(Arc::new(second.refresh().await.unwrap()));
             assert_eq!(&refreshed.tools[0].spec.name, fallback);
+            assert_eq!(
+                refreshed.tools[0].script_pre_registration_name(),
+                Some(shared.as_str())
+            );
             assert!(registry.replace(refreshed.clone()).unwrap());
 
             let deferred = owners.resolve(Arc::new(refreshed.with_exposure("deferred".into())));
@@ -4394,6 +4413,10 @@ for line in sys.stdin:
         ));
         owners.remember(&docs);
         assert_eq!(docs.tools[0].spec.name, alias);
+        assert_eq!(
+            docs.tools[0].script_pre_registration_name(),
+            Some("mcp__docs__api__lookup")
+        );
         let mut added = None;
         for present in [true, false, true] {
             docs = owners.resolve(Arc::new(docs.refresh().await.unwrap()));

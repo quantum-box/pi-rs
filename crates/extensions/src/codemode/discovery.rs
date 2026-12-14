@@ -115,14 +115,24 @@ impl Discovery {
             _ = cancellation.cancelled() => return Err("cancelled while resolving a tool".into()),
             catalogs = join_all(waits) => catalogs,
         };
-        let mut found = None;
+        let mut registered_owner = None;
+        let mut declarations = 0;
         for (&owner, catalog) in owners.iter().zip(catalogs) {
-            if catalog?.tools.iter().any(|tool| tool.name == name) && found.replace(owner).is_some()
-            {
+            let catalog = catalog?;
+            let exact = catalog.tools.iter().any(|tool| tool.name == name);
+            declarations += usize::from(catalog.tools.iter().any(|tool| {
+                catalog
+                    .pre_registration_names
+                    .get(&tool.name)
+                    .unwrap_or(&tool.name)
+                    == name
+            }));
+            if declarations > 1 || (exact && registered_owner.replace(owner).is_some()) {
                 return Err(format!("ambiguous tool {name}"));
             }
         }
-        found.ok_or_else(|| format!("ambiguous namespace for {name}: use an exact flat tool name"))
+        registered_owner
+            .ok_or_else(|| format!("ambiguous namespace for {name}: use an exact flat tool name"))
     }
 
     pub(super) async fn call_pending(
@@ -513,6 +523,7 @@ mod tests {
     struct Late {
         servers: Vec<PendingToolNamespace>,
         ready_tool: Option<(&'static str, &'static str)>,
+        renamed_tool: Option<(&'static str, &'static str)>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
     }
@@ -541,14 +552,21 @@ mod tests {
                     })
                     .collect(),
                 ready_tool,
+                renamed_tool: None,
                 waits: Mutex::default(),
                 calls: Mutex::default(),
             })
         }
 
-        fn member(ns: &PendingToolNamespace) -> &'static str {
+        fn member(&self, ns: &PendingToolNamespace) -> &'static str {
+            if let Some((owner, member)) = self.renamed_tool
+                && ns.name == owner
+            {
+                return member;
+            }
             match ns.name.as_str() {
                 "mcp__ready" => "v2",
+                "mcp__docs" if self.renamed_tool.is_some() => "v2__update",
                 "mcp__docs" => "v2__up_date",
                 "mcp__docs__v2" => "update",
                 "mcp__guides" => "v2__items__up_date",
@@ -559,12 +577,12 @@ mod tests {
             }
         }
 
-        fn catalog(ns: &PendingToolNamespace) -> ScriptToolCatalog {
+        fn catalog(&self, ns: &PendingToolNamespace) -> ScriptToolCatalog {
             let detached = ns.name.strip_prefix("mcp__") == Some(LONG_SERVER);
             let name = if detached {
                 SHORTENED_TOOL.to_owned()
             } else {
-                format!("{}__{}", ns.name, Self::member(ns))
+                format!("{}__{}", ns.name, self.member(ns))
             };
             let mut catalog = ScriptToolCatalog {
                 tools: vec![spec(&name), spec(&name), spec("mcp__elsewhere__wrong")],
@@ -576,6 +594,10 @@ mod tests {
             };
             if detached {
                 catalog.detached_names.insert(name);
+            } else if self.renamed_tool.is_some_and(|(owner, _)| ns.name == owner) {
+                catalog
+                    .pre_registration_names
+                    .insert(name, "mcp__docs__v2__update".into());
             }
             catalog
         }
@@ -631,7 +653,7 @@ mod tests {
             if ns.name == "mcp__failed" {
                 return Err("server unavailable".into());
             }
-            Ok(Some(Self::catalog(ns)))
+            Ok(Some(self.catalog(ns)))
         }
         async fn wait_for_tool_namespace(
             &self,
@@ -649,7 +671,7 @@ mod tests {
             if ns.name == "mcp__stalled" {
                 return std::future::pending().await;
             }
-            Ok(Self::catalog(ns))
+            Ok(self.catalog(ns))
         }
         async fn call_pending_tool(
             &self,
@@ -668,7 +690,7 @@ mod tests {
             let valid = if ns.name.strip_prefix("mcp__") == Some(LONG_SERVER) {
                 member == SHORTENED_TOOL
             } else {
-                comparable(member) == comparable(Self::member(ns))
+                comparable(member) == comparable(self.member(ns))
             };
             if !valid {
                 return Outcome::Skipped("member unavailable".into());
@@ -786,6 +808,67 @@ mod tests {
             *host.calls.lock().unwrap(),
             [("mcp__docs__v2".into(), "update".into(), json!({}))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_flat_pending_collision_survives_registration_renaming_in_either_order() {
+        for renamed in [
+            ("mcp__docs", "v2__update_01234567"),
+            ("mcp__docs__v2", "update_01234567"),
+        ] {
+            let mut host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
+            Arc::get_mut(&mut host).unwrap().renamed_tool = Some(renamed);
+            host.run(
+                r#"
+                for (const call of [
+                    () => tools.mcp__docs__v2__update(),
+                    () => tools.mcp__docs__v2.update(),
+                ]) {
+                    let error;
+                    try { await call(); } catch (caught) { error = caught; }
+                    if (!error?.message.includes("ambiguous tool mcp__docs__v2__update")) {
+                        throw Error("expected an ambiguous tool, got " + error);
+                    }
+                }
+                "#,
+            )
+            .await;
+            assert!(host.calls.lock().unwrap().is_empty());
+
+            host.run(
+                r#"
+                for (const namespace of ["docs", "docs__v2"]) {
+                    const declared = (await describeNamespace(namespace)).tools[0].name;
+                    if (await tools[declared]() !== "arrived") throw Error(declared);
+                }
+                "#,
+            )
+            .await;
+            let docs = if renamed.0 == "mcp__docs" {
+                renamed.1
+            } else {
+                "v2__update"
+            };
+            let v2 = if renamed.0 == "mcp__docs__v2" {
+                renamed.1
+            } else {
+                "update"
+            };
+            assert_eq!(
+                *host.calls.lock().unwrap(),
+                [
+                    ("mcp__docs".into(), docs.into(), json!({})),
+                    ("mcp__docs__v2".into(), v2.into(), json!({})),
+                ]
+            );
+            assert!(
+                host.waits
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|name| name != "mcp__stalled")
+            );
+        }
     }
 
     #[tokio::test]
