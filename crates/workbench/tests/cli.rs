@@ -5171,7 +5171,10 @@ duplex = '--pi-rs-extension-v1' not in sys.argv
 frame = json.loads(sys.stdin.readline()) if duplex else None
 request = frame['request'] if duplex else json.load(sys.stdin)
 if request['type'] == 'describe':
-    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True, 'lifecycle_host_calls':True}
+    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True, 'lifecycle_host_calls':True, 'session_transition_hook':True}
+elif request['type'] == 'before_session_transition':
+    target = request['event'].get('target_session_file') or ''
+    result = os.path.basename(target) == 'blocked-switch.jsonl'
 elif request['type'] == 'lifecycle':
     if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
         with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
@@ -5182,6 +5185,8 @@ elif request['type'] == 'lifecycle':
         usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
                  'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
         record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
+        if note == 'session_shutdown' and request['event']['reason'] == 'resume':
+            record['note'] = 'session_shutdown:resume'
         print(json.dumps({'type':'append_usage','record':record}),flush=True)
         assert json.loads(sys.stdin.readline()) == {'Ok':None}
         with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
@@ -7805,6 +7810,124 @@ fn rpc_workspace_switch_defers_thinking_levels_and_orders_session_commands() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn rpc_switch_session_forwards_outgoing_shutdown_usage_before_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jsonl");
+    let blocked = root.path().join("blocked-switch.jsonl");
+    let target = root.path().join("target.jsonl");
+    for path in [&blocked, &target] {
+        Session::open(path)
+            .unwrap()
+            .set_working_directory(root.path())
+            .unwrap();
+    }
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"ollama":{"models":[{"id":"alpha","reasoning":true}]}}}).to_string(),
+    )
+    .unwrap();
+    let extension = write_selection_usage_extension(root.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .arg("--session")
+        .arg(&source)
+        .args([
+            "--mode",
+            "rpc",
+            "--offline",
+            "--no-mcp",
+            "--no-trust",
+            "--provider",
+            "ollama",
+            "--model",
+            "alpha",
+            "--thinking",
+            "off",
+            "--extension",
+        ])
+        .arg(extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        json!({"id":"blocked","type":"switch_session","sessionPath":blocked}),
+        json!({"id":"switch","type":"switch_session","sessionPath":target}),
+        json!({"id":"entries","type":"get_entries"}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reply = |id: &str| {
+        events
+            .iter()
+            .enumerate()
+            .find(|(_, event)| event["type"] == "response" && event["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply to {id}: {events:?}"))
+    };
+    let (blocked_index, blocked_reply) = reply("blocked");
+    let (switch_index, switch_reply) = reply("switch");
+    assert_eq!(blocked_reply["success"], true, "{blocked_reply}");
+    assert_eq!(blocked_reply["data"]["cancelled"], true, "{blocked_reply}");
+    assert_eq!(switch_reply["success"], true, "{switch_reply}");
+    assert_eq!(switch_reply["data"]["cancelled"], false, "{switch_reply}");
+
+    let source_session = Session::open_existing(&source).unwrap();
+    let source_entries = pi_rs::pi_session::entries::project_entries(&source_session)
+        .unwrap()
+        .0;
+    let source_usage: Vec<_> = source_entries
+        .iter()
+        .filter(|entry| entry["type"] == "usage")
+        .collect();
+    assert_eq!(source_usage.len(), 1, "{source_usage:?}");
+    assert_eq!(source_usage[0]["note"], "session_shutdown:resume");
+
+    let resume_usage: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "entry_appended"
+                && event["entry"]["type"] == "usage"
+                && event["entry"]["note"] == "session_shutdown:resume"
+        })
+        .collect();
+    assert_eq!(resume_usage.len(), 1, "{events:?}");
+    let (usage_index, usage_event) = resume_usage[0];
+    assert!(
+        blocked_index < usage_index && usage_index < switch_index,
+        "{events:?}"
+    );
+    assert_eq!(&usage_event["entry"], source_usage[0]);
+
+    let (_, target_reply) = reply("entries");
+    assert_eq!(target_reply["success"], true, "{target_reply}");
+    assert!(
+        target_reply["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["type"] != "usage"),
+        "{target_reply}"
+    );
+}
+
 #[test]
 fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
     for control in ["abort", "shutdown"] {
@@ -9924,6 +10047,155 @@ async fn rpc_get_entries_cursor_errors_match_while_idle_and_streaming() {
     fixture.join().unwrap();
     for (phase, actual, expected) in responses {
         assert_eq!(actual, expected, "{phase}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_shutdown_replies_to_clears_accepted_during_session_start() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for release_startup in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let extension = root.path().join("startup.py");
+        let journal = root.path().join("session.jsonl");
+        let waiting = root.path().join("startup.waiting");
+        let release = root.path().join("startup.release");
+        pi_rs::AgentInput::from(pi_rs::QueuedInput {
+            id: uuid::Uuid::new_v4(),
+            kind: pi_rs::InputKind::FollowUp,
+            content: "queued before startup".into(),
+        })
+        .apply(&mut Session::open(&journal).unwrap(), &mut |_| {})
+        .unwrap();
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+result = None
+if request['type'] == 'describe':
+    result = {'id':'clear-startup-fixture', 'dependencies':[], 'commands':[], 'tools':[],
+              'lifecycle_hook':True, 'session_lifecycle_hook':True}
+elif request.get('event', {}).get('type') == 'session_start':
+    gate = pathlib.Path(os.environ['PI_TEST_CLEAR_STARTUP_GATE'])
+    # Outlast the five-second input grace when the test leaves the gate closed.
+    deadline = time.monotonic() + 12
+    gate.with_suffix('.waiting').touch()
+    while not gate.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+print(json.dumps({'version':1,'response':{'Ok':result}}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("PI_TEST_CLEAR_STARTUP_GATE", &release)
+            .arg("--session")
+            .arg(&journal)
+            .args([
+                "--mode",
+                "rpc",
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--extension",
+            ])
+            .arg(&extension)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut group = CliFixtureGroup::new(&child);
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        input
+            .write_all(b"{\"type\":\"clear_queue\",\"id\":\"shared\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !waiting.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session_start did not reach the gate");
+        input
+            .write_all(
+                concat!(
+                    "{\"type\":\"clear_queue\"}\n",
+                    "{\"type\":\"clear_queue\",\"id\":\"shared\"}\n",
+                    "{\"type\":\"shutdown\",\"id\":\"stop\"}\n",
+                    "{\"type\":\"get_state\",\"id\":\"after-shutdown\"}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let replies = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut replies = Vec::new();
+            // Keep stdin open so only the explicit shutdown can end the RPC loop.
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if event["type"] != "response" {
+                    continue;
+                }
+                if event["id"] == "after-shutdown" {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert_eq!(event["error"], "worker is shutting down");
+                    if release_startup {
+                        std::fs::write(&release, "").unwrap();
+                    }
+                } else {
+                    replies.push(event);
+                }
+            }
+            assert!(child.wait().await.unwrap().success());
+            replies
+        })
+        .await
+        .expect("RPC did not exit after shutdown");
+        group.disarm();
+
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        for (reply, id) in replies[..3]
+            .iter()
+            .zip([Some("shared"), None, Some("shared")])
+        {
+            assert_eq!(reply["command"], "clear_queue", "{replies:?}");
+            assert_eq!(reply.get("id"), id.map(Value::from).as_ref(), "{reply}");
+            assert_eq!(reply["success"], release_startup, "{reply}");
+            if !release_startup {
+                assert!(
+                    reply["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                    "{reply}"
+                );
+            }
+        }
+        assert_eq!(
+            replies[3],
+            json!({"type":"response","command":"shutdown","id":"stop","success":true})
+        );
+        if release_startup {
+            assert_eq!(
+                replies[0]["data"]["followUp"],
+                json!(["queued before startup"])
+            );
+            assert_eq!(replies[1]["data"]["followUp"], json!([]));
+            assert_eq!(replies[2]["data"]["followUp"], json!([]));
+        }
+        assert_eq!(
+            Session::snapshot(&journal).unwrap().queued_inputs().len(),
+            usize::from(!release_startup)
+        );
     }
 }
 

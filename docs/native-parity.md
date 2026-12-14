@@ -917,8 +917,11 @@ message's start and end in queue order after `agent_start`, with one
 `turn_start` for the group. Both kinds of messages appear in `agent_end`.
 If cancellation precedes the start of a resumed run, RPC delivers the
 messages already committed to the session before `agent_settled`.
-Steering accepted during the final input drain continues the current run.
-Follow-up input remains queued for the next run.
+Steering accepted during the final input drain continues the current run
+while a model request remains available. Reaching the request limit leaves
+that input queued. Follow-up input remains queued for the next run.
+Cancelling a resume after its first message commits still lets the next
+queued input resume. An aborted preflight with no new message is not retried.
 
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
@@ -955,7 +958,10 @@ the journal owner. Both exit paths forward committed usage entries from
 shutdown hooks, including when stdin closes with no input replies outstanding
 or shutdown cancels a pending session switch.
 RPC forwards buffered replies and reports missing replies as errors before
-acknowledging shutdown. The normal worker shutdown deadline still applies.
+acknowledging shutdown. This includes accepted `clear_queue` requests, even
+with duplicate or omitted request IDs. The normal worker shutdown deadline
+still applies. When replacing a session, RPC forwards usage recorded by
+the outgoing shutdown hook before the successful transition reply.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation

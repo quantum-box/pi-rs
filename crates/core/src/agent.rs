@@ -1868,8 +1868,8 @@ impl<'agent> Agent<'agent> {
                 return Err(error);
             }
             // The final turn can finish its last queue poll before a command
-            // returns. Give newly accepted steering still in the queue a turn
-            // in this activity.
+            // returns. Continue for newly accepted steering only when this
+            // run still has a model request available.
             if result.is_ok()
                 && settled
                 && !cancel.is_cancelled()
@@ -1891,11 +1891,24 @@ impl<'agent> Agent<'agent> {
                             && input.delivery == crate::CustomMessageDelivery::Steer
                     }))
             {
-                force_request = true;
-                start_new_activity = false;
-                in_process_continuation = true;
-                settled_previous_pass = true;
-                continue;
+                let requests_used = session
+                    .branch()
+                    .iter()
+                    .filter(|record| {
+                        record.run_id == Some(run_id)
+                            && matches!(record.event, Event::ModelRequested { .. })
+                    })
+                    .count();
+                if requests_used >= self.limits.model_requests {
+                    // Leave the accepted messages queued for a future run.
+                    result = Err(Error::Budget);
+                } else {
+                    force_request = true;
+                    start_new_activity = false;
+                    in_process_continuation = true;
+                    settled_previous_pass = true;
+                    continue;
+                }
             }
             let mut ended = false;
             if boundary
@@ -15512,6 +15525,16 @@ mod tree_tests {
 
     #[tokio::test]
     async fn rpc_late_extension_trigger_is_delivered_in_the_same_run() {
+        assert_rpc_late_extension_trigger(2).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_preserves_steering_at_the_request_limit() {
+        assert_rpc_late_extension_trigger(1).await;
+        assert_rpc_final_input_drain_for_user_steering(1).await;
+    }
+
+    async fn assert_rpc_late_extension_trigger(model_requests: usize) {
         let model = LateCommandModel::default();
         let mut registry = Registry::default();
         registry
@@ -15524,7 +15547,7 @@ mod tree_tests {
             system_prompt: "",
             limits: Limits {
                 context_window: None,
-                model_requests: 2,
+                model_requests,
                 ..Limits::default()
             },
         };
@@ -15592,9 +15615,23 @@ mod tree_tests {
         })
         .await
         .unwrap();
-        assert_eq!(result.unwrap(), "answer");
         acknowledgement.unwrap();
         let requests = model.requests.lock().unwrap();
+        if model_requests == 1 {
+            assert!(matches!(result, Err(Error::Budget)));
+            assert_eq!(requests.len(), 1);
+            let queued = session.queued_custom_messages();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].1.delivery, crate::CustomMessageDelivery::Steer);
+            assert_eq!(queued[0].1.message.custom_type, "late-command");
+            assert_eq!(
+                queued[0].1.message.content,
+                crate::ContextContent::Text("late steering sentinel".into())
+            );
+            return;
+        }
+
+        assert_eq!(result.unwrap(), "answer");
         assert_eq!(requests.len(), 2);
         assert!(
             serde_json::to_string(&requests[1].messages)
@@ -15618,6 +15655,10 @@ mod tree_tests {
 
     #[tokio::test]
     async fn rpc_final_input_drain_continues_the_run_for_user_steering() {
+        assert_rpc_final_input_drain_for_user_steering(2).await;
+    }
+
+    async fn assert_rpc_final_input_drain_for_user_steering(model_requests: usize) {
         for (kind, images) in [
             (InputKind::Steer, Vec::new()),
             (
@@ -15638,7 +15679,7 @@ mod tree_tests {
                 system_prompt: "",
                 limits: Limits {
                     context_window: None,
-                    model_requests: 2,
+                    model_requests,
                     ..Limits::default()
                 },
             };
@@ -15692,15 +15733,21 @@ mod tree_tests {
             .await
             .unwrap();
             acknowledgement.unwrap();
-            assert_eq!(result.unwrap(), "answer");
-
             let requests = model.requests.lock().unwrap();
             if kind == InputKind::FollowUp {
+                assert_eq!(result.unwrap(), "answer");
+                assert_eq!(requests.len(), 1);
+                assert_eq!(session.queued_inputs(), [message]);
+                continue;
+            }
+            if model_requests == 1 {
+                assert!(matches!(result, Err(Error::Budget)));
                 assert_eq!(requests.len(), 1);
                 assert_eq!(session.queued_inputs(), [message]);
                 continue;
             }
 
+            assert_eq!(result.unwrap(), "answer");
             assert_eq!(requests.len(), 2, "steering must continue the active run");
             assert!(requests[1].messages.iter().any(|entry| match entry {
                 Message::User { content } => {

@@ -1090,7 +1090,18 @@ impl Worker {
         let mut pending_events = active.take_events_for_replacement();
         let extension_sources = std::mem::take(&mut active.extension_sources);
         let fallback = Self::settings_for(slot, args).cloned();
-        drop(slot.take());
+        let mut retiring = slot.take().expect("active worker");
+        if replacing_session && args.mode == Some(super::OutputMode::Rpc) {
+            // Publish usage while clients are still on the outgoing session.
+            let is_usage = |event: &Value| {
+                event["type"] == "entry_appended" && event["entry"]["type"] == "usage"
+            };
+            let shutdown_events = retiring.finish().filter(is_usage);
+            for event in pending_events.extract_if(.., |event| is_usage(event)).chain(shutdown_events) {
+                super::rpc::emit(event)?;
+            }
+        }
+        drop(retiring);
         let mut next = Self::start_with_transition(
             args,
             &["serve"],
@@ -1312,21 +1323,30 @@ impl Worker {
         }
         let _ = self.child.wait();
     }
-}
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+    fn finish(&mut self) -> impl Iterator<Item = Value> + '_ {
         self.stop();
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-        for event in self.events.try_iter().chain(self.pending_events.drain(..)) {
-            if event["type"] == "selection_shutdown_warning"
-                && let Some(message) = event["message"].as_str()
-            {
-                eprintln!("Extension selection notifications: {message}");
-            }
-        }
+        self.events
+            .try_iter()
+            .chain(self.pending_events.drain(..))
+            .filter(|event| {
+                if event["type"] == "selection_shutdown_warning"
+                    && let Some(message) = event["message"].as_str()
+                {
+                    eprintln!("Extension selection notifications: {message}");
+                    return false;
+                }
+                true
+            })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.finish().for_each(drop);
     }
 }
 

@@ -2661,7 +2661,10 @@ async fn run_worker(
         if started && rpc_agent {
             resume_inputs.clear();
         }
-        if started
+        // A message hook can be cancelled after committing the next input,
+        // before the model starts. Resume only if that attempt made progress.
+        let resumed_input_committed = queued_prompt && !agent_preflight;
+        if (started || resumed_input_committed)
             && resume_queued
             && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
             && let Ok(session) = args.open_session()

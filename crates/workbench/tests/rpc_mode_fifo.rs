@@ -2758,10 +2758,12 @@ elif request["type"] == "before_compaction":
     result = [request["summary"], request["keep_turns"], {"allow": True, "reason": None}]
 elif request["type"] == "message_lifecycle":
     event = request["event"]
-    if event["type"] == "message_start" and event["message"] == {"role":"user","content":"queued follow-up"}:
-        (root / "delivery-entered").touch()
+    message = event.get("message", {})
+    text = message.get("content")
+    if event["type"] == "message_start" and message.get("role") == "user" and text in ("first queued", "second queued"):
+        (root / ("entered-" + text)).touch()
         deadline = time.monotonic() + 20
-        while not (root / "release-delivery").exists():
+        while not (root / ("release-" + text)).exists():
             if time.monotonic() >= deadline:
                 raise RuntimeError("message_start hook was not released")
             time.sleep(0.01)
@@ -2773,48 +2775,55 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
     let (mut rpc, _, release_summary, server) =
         rpc_at_manual_compaction(root, false, Some(&extension));
-    rpc.send(json!({"type":"follow_up","id":"queued","message":"queued follow-up"}));
-    assert_eq!(rpc.response("queued")["data"]["disposition"], "queued");
+    // The default one-at-a-time mode commits one message per resume.
+    let messages = ["first queued", "second queued"];
+    for text in messages {
+        rpc.send(json!({"type":"follow_up","id":text,"message":text}));
+        assert_eq!(rpc.response(text)["data"]["disposition"], "queued");
+    }
     release_summary.send(()).unwrap();
     let compact = rpc.response("compact");
     assert_eq!(compact["data"]["summary"], "manual summary", "{compact}");
-    wait_for_callback_file(
-        root,
-        "message_start",
-        "delivery-entered",
-        Duration::from_secs(20),
-    );
+    // Neither cancellation should strand the remaining queue or start a model request.
+    for text in messages {
+        wait_for_callback_file(
+            root,
+            "message_start",
+            &format!("entered-{text}"),
+            Duration::from_secs(20),
+        );
 
-    // The worker control reader processes both commands in order.
-    rpc.send(json!({"type":"abort","id":"abort"}));
-    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
-    let mut settled = false;
-    let mut user_events = Vec::new();
-    loop {
-        let event = rpc.next();
-        assert_ne!(event["type"], "agent_start", "{event}");
-        assert_ne!(event["type"], "turn_start", "{event}");
-        assert_ne!(event["type"], "agent_end", "{event}");
-        if event["message"]["role"] == "user" {
-            assert_eq!(event["message"]["content"][0]["text"], "queued follow-up");
-            user_events.push(event["type"].as_str().unwrap().to_owned());
-        }
-        if event["type"] == "agent_settled" {
-            assert_eq!(event["aborted"], true, "{event}");
-            assert_eq!(user_events, ["message_start", "message_end"]);
-            settled = true;
-        }
-        match event["id"].as_str() {
-            Some("barrier") => {
-                assert_eq!(event["success"], true, "{event}");
-                std::fs::write(root.join("release-delivery"), "").unwrap();
+        // The worker control reader processes both commands in order.
+        rpc.send(json!({"type":"abort","id":"abort"}));
+        rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+        let mut settled = false;
+        let mut user_events = Vec::new();
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "agent_start", "{event}");
+            assert_ne!(event["type"], "turn_start", "{event}");
+            assert_ne!(event["type"], "agent_end", "{event}");
+            if event["message"]["role"] == "user" {
+                assert_eq!(event["message"]["content"][0]["text"], text);
+                user_events.push(event["type"].as_str().unwrap().to_owned());
             }
-            Some("abort") => {
-                assert!(settled, "{event}");
-                assert_abort_response(&event, json!("abort"));
-                break;
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], true, "{event}");
+                assert_eq!(user_events, ["message_start", "message_end"]);
+                settled = true;
             }
-            _ => {}
+            match event["id"].as_str() {
+                Some("barrier") => {
+                    assert_eq!(event["success"], true, "{event}");
+                    std::fs::write(root.join(format!("release-{text}")), "").unwrap();
+                }
+                Some("abort") => {
+                    assert!(settled, "{event}");
+                    assert_abort_response(&event, json!("abort"));
+                    break;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2823,10 +2832,18 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     assert!(rpc.child.wait().unwrap().success());
 
     let session = pi_rs::Session::open(root.join("session.jsonl")).unwrap();
-    assert!(session.records().iter().any(|record| {
-        matches!(&record.event, pi_rs::Event::User { content, input_id: Some(_) }
-            if content == "queued follow-up")
-    }));
+    let deliveries: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            pi_rs::Event::User {
+                content,
+                input_id: Some(_),
+            } if messages.contains(&content.as_str()) => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deliveries, messages);
     assert!(session.queued_inputs().is_empty());
 
     let model = server.join().unwrap();

@@ -607,6 +607,18 @@ pub(super) fn run(
             }
             continue;
         }
+        if request["type"] == "clear_queue" {
+            let pending = PendingInput::new(request);
+            match Worker::control(
+                &mut worker,
+                &args,
+                json!({"type":"clear_queue","id":pending.worker_id}),
+            ) {
+                Ok(()) => pending_inputs.push(pending),
+                Err(error) => response(&pending.request, Err(error))?,
+            }
+            continue;
+        }
         if request["type"] == "set_session_name" && busy(&worker) {
             let pending = PendingInput::new(request);
             let result = session_name(&pending.request).and_then(|name| {
@@ -655,30 +667,24 @@ pub(super) fn run(
         }
         if matches!(
             request["type"].as_str(),
-            Some("clear_queue" | "set_steering_mode" | "set_follow_up_mode")
+            Some("set_steering_mode" | "set_follow_up_mode")
         ) {
             let result = (|| {
                 let command = request["type"].as_str().expect("queue command");
-                let control = if command == "clear_queue" {
-                    json!({"type":"clear_queue","id":request.get("id")})
+                let mode: pi_rs::QueueMode = serde_json::from_value(request["mode"].clone())?;
+                let kind = if command == "set_steering_mode" {
+                    pi_rs::InputKind::Steer
                 } else {
-                    let mode: pi_rs::QueueMode = serde_json::from_value(request["mode"].clone())?;
-                    let kind = if command == "set_steering_mode" {
-                        pi_rs::InputKind::Steer
-                    } else {
-                        pi_rs::InputKind::FollowUp
-                    };
-                    let token = uuid::Uuid::new_v4().to_string();
-                    let control = json!({"type":"set_queue_mode","kind":kind,"mode":mode,"id":{"_rpc_mode_token":token}});
-                    Worker::control(&mut worker, &args, control)?;
-                    pending_modes.push(PendingMode {
-                        token,
-                        request: request.clone(),
-                        applied: false,
-                    });
-                    return Ok::<_, Error>(());
+                    pi_rs::InputKind::FollowUp
                 };
+                let token = uuid::Uuid::new_v4().to_string();
+                let control = json!({"type":"set_queue_mode","kind":kind,"mode":mode,"id":{"_rpc_mode_token":token}});
                 Worker::control(&mut worker, &args, control)?;
+                pending_modes.push(PendingMode {
+                    token,
+                    request: request.clone(),
+                    applied: false,
+                });
                 Ok::<_, Error>(())
             })();
             if let Err(error) = result {
@@ -3232,7 +3238,7 @@ fn emit_command_catalog(event: Value) -> Result<()> {
     Ok(())
 }
 
-fn emit(value: Value) -> Result<()> {
+pub(super) fn emit(value: Value) -> Result<()> {
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;
     output.flush()?;
