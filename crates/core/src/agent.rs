@@ -2700,7 +2700,9 @@ impl<'agent> Agent<'agent> {
         let scheduled_retry =
             pending_scheduled_retry(session).filter(|retry| retry.run_id == run_id);
         queue_inputs(session, followups, observer)?;
-        if pending.is_none() && !recovering_compaction {
+        // A restored response retry polls steering at the request boundary,
+        // where the uninterrupted retry polls it too.
+        if pending.is_none() && !recovering_compaction && scheduled_retry.is_none() {
             let accepted = self
                 .deliver_inputs(session, false, cancel, observer)
                 .await?;
@@ -2764,15 +2766,18 @@ impl<'agent> Agent<'agent> {
                     DriveReply::Advanced(answer)
                 });
             }
-        } else if !recovering_compaction && !session.branch().iter().any(|record| {
-            matches!(
-                record.event,
-                Event::User { .. }
-                    | Event::UserWithImages { .. }
-                    | Event::CustomMessage { .. }
-                    | Event::CustomMessageDelivered { .. }
-            ) && current_entries.contains(&record.id)
-        }) {
+        } else if !recovering_compaction
+            && scheduled_retry.is_none()
+            && !session.branch().iter().any(|record| {
+                matches!(
+                    record.event,
+                    Event::User { .. }
+                        | Event::UserWithImages { .. }
+                        | Event::CustomMessage { .. }
+                        | Event::CustomMessageDelivered { .. }
+                ) && current_entries.contains(&record.id)
+            })
+        {
             self.deliver_inputs(session, true, cancel, observer).await?;
         }
 
@@ -10924,32 +10929,105 @@ fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSe
     }
 
     // Older markers can identify summaries through the request callback.
-    // Stop at the most recent callback or run.
-    let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
-        record.run_id == Some(run_id)
-            && matches!(
-                record.event,
-                Event::RequestCallbackStarted { .. } | Event::Run { .. } | Event::Checkout { .. }
-            )
-    }) else {
-        return HashSet::new();
-    };
-    if !matches!(&callback.event, Event::RequestCallbackStarted { purpose, .. }
-        if purpose == request_purpose_name(RequestPurpose::Summary))
+    if let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
+        matches!(
+            record.event,
+            Event::RequestCallbackStarted { .. } | Event::Run { .. } | Event::Checkout { .. }
+        )
+    }) && callback.run_id == Some(run_id)
+        && matches!(&callback.event, Event::RequestCallbackStarted { purpose, .. }
+            if purpose == request_purpose_name(RequestPurpose::Summary))
     {
-        return HashSet::new();
+        return before_abort[index + 1..]
+            .iter()
+            .filter(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(
+                        record.event,
+                        Event::ModelRequested { .. } | Event::ModelFinished { .. }
+                    )
+            })
+            .map(|record| record.id)
+            .collect();
     }
-    before_abort[index + 1..]
-        .iter()
-        .filter(|record| {
-            record.run_id == Some(run_id)
-                && matches!(
-                    record.event,
-                    Event::ModelRequested { .. } | Event::ModelFinished { .. }
-                )
+
+    if matches!(&checkpoint.event, Event::SourceEntry { entry, .. }
+        if entry.get("route").is_some_and(serde_json::Value::is_null))
+        && let Some(records) = legacy_physical_threshold_summary(before_abort, run_id)
+    {
+        return records.into_iter().collect();
+    }
+    HashSet::new()
+}
+
+fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option<[u64; 2]> {
+    // The old physical checkpoint has no request identity. Require a single
+    // request after a validated retry marker, with the completion adjacent to
+    // its request except for queue records. A turn-partial marker breaks the
+    // pair. Without partial text, a retryable failure could also be an old
+    // response failure that scheduled a retry without writing a marker.
+    let mut records =
+        branch
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(index, record)| match record.event {
+                Event::InputQueued { .. }
+                | Event::InputQueuedWithImages { .. }
+                | Event::InputQueueCleared { .. }
+                | Event::QueueModeSelected { .. }
+                | Event::SessionInfo { .. } => false,
+                Event::User { .. } | Event::UserWithImages { .. } => {
+                    !is_delivered_retry_steering(branch, *index, run_id)
+                }
+                _ => true,
+            });
+    let (_, completion) = records.next()?;
+    let (_, request) = records.next()?;
+    let (marker_index, _) = records.next()?;
+    let Event::ModelFinished {
+        request_id,
+        usage: UsageReport::Unconfirmed,
+        failure: Some(failure @ (ModelFailure::Cancelled | ModelFailure::Retryable)),
+        reply: None,
+        ref partial,
+        ..
+    } = completion.event
+    else {
+        return None;
+    };
+    ((failure == ModelFailure::Cancelled || !partial.is_empty())
+        && completion.run_id == Some(run_id)
+        && request.run_id == Some(run_id)
+        && matches!(request.event, Event::ModelRequested {
+            request_id: Some(id), tools: 0, tool_decision: None, ..
+        } if id == request_id)
+        && scheduled_retry_request(branch, marker_index, run_id)
+            .is_some_and(|failed| failed != request_id))
+    .then_some([request.id, completion.id])
+}
+
+fn is_delivered_retry_steering(branch: &[&Record], index: usize, run_id: Uuid) -> bool {
+    let delivered = branch[index];
+    let (Event::User {
+        input_id: Some(id), ..
+    }
+    | Event::UserWithImages {
+        input_id: Some(id), ..
+    }) = delivered.event
+    else {
+        return false;
+    };
+    delivered.run_id == Some(run_id)
+        && id != run_id
+        && branch[..index].iter().rev().any(|record| {
+            let queued = match &record.event {
+                Event::InputQueued { input } => input,
+                Event::InputQueuedWithImages { input } => &input.input,
+                _ => return false,
+            };
+            queued.id == id && queued.kind == InputKind::Steer
         })
-        .map(|record| record.id)
-        .collect()
 }
 
 fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
@@ -10967,29 +11045,29 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
     };
     let run_id = latest_run.run_id?;
     let summary_records = aborted_threshold_summary_records(&branch, run_id);
-    let (index, marker) =
-        branch
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, record)| match &record.event {
-                Event::Run {
-                    state: RunState::Running,
-                    ..
-                } if record.run_id == Some(run_id) => false,
-                Event::ModelRequested { .. } | Event::ModelFinished { .. } => {
-                    !summary_records.contains(&record.id)
-                }
-                Event::Run { .. }
-                | Event::Assistant { .. }
-                | Event::User { .. }
-                | Event::UserWithImages { .. }
-                | Event::Compacted { .. }
-                | Event::ContextEdited { .. }
-                | Event::Checkout { .. } => true,
-                Event::SourceEntry { format, .. } => format == crate::journal::RETRY_SCHEDULED,
-                _ => false,
-            })?;
+    let (index, marker) = branch
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, record)| match &record.event {
+            Event::Run {
+                state: RunState::Running,
+                ..
+            } if record.run_id == Some(run_id) => false,
+            Event::ModelRequested { .. } | Event::ModelFinished { .. } => {
+                !summary_records.contains(&record.id)
+            }
+            Event::User { .. } | Event::UserWithImages { .. } => {
+                !is_delivered_retry_steering(&branch, *index, run_id)
+            }
+            Event::Run { .. }
+            | Event::Assistant { .. }
+            | Event::Compacted { .. }
+            | Event::ContextEdited { .. }
+            | Event::Checkout { .. } => true,
+            Event::SourceEntry { format, .. } => format == crate::journal::RETRY_SCHEDULED,
+            _ => false,
+        })?;
     let request_id = scheduled_retry_request(&branch, index, run_id)?;
     // A checkout can expose a retry that was dispatched or whose run ended
     // on another branch of this journal.
@@ -11016,26 +11094,58 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
         .as_u64()
         .and_then(|attempt| u32::try_from(attempt).ok())
         .filter(|attempt| *attempt > 0)
-        .unwrap_or_else(|| {
-            // Older journals stored only the request ID. Count distinct
-            // scheduled failures since the previous turn reply.
-            let earlier = branch[..index]
-                .iter()
-                .enumerate()
-                .rev()
-                .take_while(|(_, record)| match record.event {
-                    Event::Run { state, .. } => {
-                        record.run_id == Some(run_id) && state == RunState::Running
-                    }
-                    Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => false,
-                    _ => true,
-                })
+        .or_else(|| {
+            // The saved preflight plan follows pre-start compaction and
+            // precedes the response loop, which has its own retry count.
+            let mut preceding =
+                branch[..index]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, record)| match record.event {
+                        Event::Run { state, .. } => {
+                            record.run_id == Some(run_id) && state == RunState::Running
+                        }
+                        Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => {
+                            false
+                        }
+                        Event::SourceEntry { ref format, .. } => {
+                            record.run_id != Some(run_id)
+                                || format != crate::before_agent_start::PLAN_FORMAT
+                        }
+                        _ => true,
+                    });
+            let earlier: HashSet<_> = preceding
+                .clone()
                 .filter_map(|(index, _)| scheduled_retry_request(&branch, index, run_id))
                 .filter(|id| *id != request_id)
-                .collect::<HashSet<_>>()
-                .len();
-            u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1)
-        });
+                .collect();
+            // The old writer could schedule a response retry without a marker
+            // when the provider failed before emitting text. Without a marker or
+            // a known summary, this completion leaves the retry count ambiguous.
+            if preceding.any(|(_, record)| {
+                record.run_id == Some(run_id)
+                    && !summary_records.contains(&record.id)
+                    && matches!(&record.event, Event::ModelFinished {
+                        request_id: id,
+                        failure: Some(ModelFailure::Retryable),
+                        usage: UsageReport::Unconfirmed,
+                        reply: None,
+                        metadata,
+                        partial,
+                    } if partial.is_empty()
+                        && metadata.finish_reason.as_deref() != Some("pi-rs:context-overflow")
+                        && *id != request_id
+                        && !earlier.contains(id))
+            }) {
+                return None;
+            }
+            Some(
+                u32::try_from(earlier.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1),
+            )
+        })?;
     Some(ScheduledRetry {
         run_id,
         request_id,
@@ -12547,6 +12657,165 @@ mod tree_tests {
         assert!(
             matches!(messages.as_slice(), [(_, Message::User { content })] if content == "question")
         );
+    }
+
+    #[test]
+    fn legacy_retry_requires_countable_prior_response_failures() {
+        let request = |session: &mut Session| {
+            let request_id = Uuid::new_v4();
+            session
+                .append(Event::ModelRequested {
+                    model: "fixture".into(),
+                    messages: 1,
+                    tools: 0,
+                    max_output_tokens: 64,
+                    request_id: Some(request_id),
+                    context_head: Some(session.head()),
+                    context_sha256: None,
+                    context_transformed: None,
+                    context_configuration_sha256: None,
+                    tool_decision: None,
+                })
+                .unwrap();
+            request_id
+        };
+        let fail_request = |session: &mut Session, partial: &str, summary: bool| {
+            let request_id = request(session);
+            if !summary && !partial.is_empty() {
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::journal::turn_partial_marker(ModelFailure::Retryable).into(),
+                        entry: serde_json::json!({"requestId": request_id}),
+                    })
+                    .unwrap();
+            }
+            session
+                .append(Event::ModelFinished {
+                    request_id,
+                    metadata: ModelMetadata::default(),
+                    usage: UsageReport::Unconfirmed,
+                    failure: Some(ModelFailure::Retryable),
+                    partial: partial.into(),
+                    reply: None,
+                })
+                .unwrap();
+            request_id
+        };
+        let schedule = |session: &mut Session, request_id: Uuid, attempt: Option<u32>| {
+            let mut entry = serde_json::json!({"requestId": request_id});
+            if let Some(attempt) = attempt {
+                entry["attempt"] = attempt.into();
+            }
+            session
+                .append(Event::SourceEntry {
+                    format: crate::journal::RETRY_SCHEDULED.into(),
+                    entry,
+                })
+                .unwrap();
+        };
+
+        for (prestart, legacy, prior_response, expected) in [
+            (false, true, Some(""), None),
+            (false, true, Some("first partial response"), Some(2)),
+            (false, false, Some(""), Some(2)),
+            (true, true, None, Some(1)),
+            (true, true, Some(""), None),
+        ] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let retain_from = prestart.then(|| {
+                seed_compaction_history(&mut session);
+                let first_kept = session.head() + 1;
+                seed_compaction_history(&mut session);
+                first_kept
+            });
+            let run_id = Uuid::new_v4();
+            session.set_run_id(Some(run_id));
+            session
+                .append(Event::Run {
+                    state: RunState::Running,
+                    initial: Some("question".into()),
+                })
+                .unwrap();
+            if let Some(retain_from) = retain_from {
+                // The old writer finished both summary attempts before
+                // saving the plan and accepting the initial text input.
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::before_agent_start::COMPACTION_FORMAT.into(),
+                        entry: serde_json::Value::Null,
+                    })
+                    .unwrap();
+                fail_request(&mut session, "", true);
+                let request_id = request(&mut session);
+                session
+                    .append(Event::ModelFinished {
+                        request_id,
+                        metadata: ModelMetadata::default(),
+                        usage: UsageReport::Estimated { output_tokens: 64 },
+                        failure: None,
+                        partial: "summary".into(),
+                        reply: None,
+                    })
+                    .unwrap();
+                session
+                    .append(Event::Compacted {
+                        summary: "summary".into(),
+                        system_prompt: None,
+                        retain_from: Some(retain_from),
+                        tokens_before: Some(32),
+                        states: ExtensionStates::new(),
+                        usage: None,
+                        usage_metadata: None,
+                    })
+                    .unwrap();
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::before_agent_start::PLAN_FORMAT.into(),
+                        entry: serde_json::to_value(crate::before_agent_start::Plan::default())
+                            .unwrap(),
+                    })
+                    .unwrap();
+            }
+            session
+                .append(Event::User {
+                    content: "question".into(),
+                    input_id: Some(run_id),
+                })
+                .unwrap();
+
+            if let Some(partial) = prior_response {
+                let first = fail_request(&mut session, partial, false);
+                if !legacy || !partial.is_empty() {
+                    schedule(&mut session, first, (!legacy).then_some(1));
+                }
+            }
+            let last = fail_request(&mut session, "partial response", false);
+            schedule(&mut session, last, (!legacy).then_some(2));
+            if !prestart {
+                let summary = fail_request(&mut session, "partial summary", true);
+                let mut entry = serde_json::json!({"route": null});
+                if !legacy {
+                    entry["summaryRequestIds"] = serde_json::json!([summary]);
+                }
+                session
+                    .append(Event::SourceEntry {
+                        format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
+                        entry,
+                    })
+                    .unwrap();
+            }
+
+            let journal = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(
+                pending_scheduled_retry(&journal).map(|retry| (
+                    retry.run_id,
+                    retry.request_id,
+                    retry.attempt
+                )),
+                expected.map(|attempt| (run_id, last, attempt)),
+                "prestart={prestart}, legacy={legacy}, prior response={prior_response:?}"
+            );
+        }
     }
 
     #[tokio::test]

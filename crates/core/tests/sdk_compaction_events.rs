@@ -15,6 +15,7 @@ struct Fixture {
     summary_failure: Option<&'static str>,
     retryable_overflow: Option<std::ops::Range<usize>>,
     transient_failure_at: Option<usize>,
+    stream_partial_before_failure: bool,
     summary_settlement: Option<Arc<SummarySettlement>>,
     wait_for_summary: Option<Arc<tokio::sync::Notify>>,
     high_usage_from: Option<usize>,
@@ -22,6 +23,7 @@ struct Fixture {
     turn_attempts: AtomicUsize,
     summary_attempts: AtomicUsize,
     settlements: Mutex<Vec<uuid::Uuid>>,
+    turn_messages: Mutex<Vec<Vec<pi_rs_core::Message>>>,
 }
 
 #[derive(Default)]
@@ -48,9 +50,17 @@ impl Model for Fixture {
             if attempt == 0
                 && let Some(message) = self.summary_failure
             {
-                return Err(Error::RetryableModel(message.into()));
+                let error = Error::RetryableModel(message.into());
+                if self.stream_partial_before_failure {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelEvent::Text("partial summary".into())),
+                        Err(error),
+                    ])));
+                }
+                return Err(error);
             }
         } else {
+            self.turn_messages.lock().unwrap().push(request.messages);
             let attempt = self.turn_attempts.fetch_add(1, Ordering::SeqCst);
             if let Some((index, gate)) = &self.wait_for_turn
                 && attempt == *index
@@ -58,7 +68,14 @@ impl Model for Fixture {
                 gate.notified().await;
             }
             if self.transient_failure_at == Some(attempt) {
-                return Err(Error::RetryableModel("temporary response outage".into()));
+                let error = Error::RetryableModel("temporary response outage".into());
+                if self.stream_partial_before_failure {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelEvent::Text("partial response".into())),
+                        Err(error),
+                    ])));
+                }
+                return Err(error);
             }
             if self.high_usage_from.is_some_and(|first| attempt >= first) {
                 input_tokens = 16_385;
@@ -416,6 +433,7 @@ async fn aborting_threshold_compaction_restores_the_response_retry_attempt() {
             context_window: Some(16_384),
             ..Limits::default()
         },
+        false,
     )
     .await;
 }
@@ -430,6 +448,7 @@ const RESPONSE_RETRY: RetrySettings = RetrySettings {
 async fn abort_threshold_compaction_during_response_retry(
     model: Arc<Fixture>,
     limits: Limits,
+    steer_during_retry: bool,
 ) -> Vec<Record> {
     use pi_rs_core::{Message, Notification, RetryEvent};
 
@@ -448,6 +467,12 @@ async fn abort_threshold_compaction_during_response_retry(
     session.prompt("first history").await.unwrap();
     session.prompt("second history").await.unwrap();
 
+    let retry_started = tokio::sync::Notify::new();
+    let resumed_input = if steer_during_retry {
+        "steering"
+    } else {
+        "retry after compaction"
+    };
     let mut summary_aborted = false;
     let mut observed_resend = false;
     let mut observe = |event: Notification<'_>| match event {
@@ -459,6 +484,7 @@ async fn abort_threshold_compaction_during_response_retry(
                     keep_recent_tokens: Some(0),
                 })
                 .unwrap();
+            retry_started.notify_one();
         }
         Notification::SummaryRequest => {
             assert_eq!(control.retry_attempt().unwrap(), 0);
@@ -468,7 +494,7 @@ async fn abort_threshold_compaction_during_response_retry(
         Notification::Request(request)
             if summary_aborted
                 && matches!(request.messages.last(),
-                    Some(Message::User { content }) if content == "retry after compaction") =>
+                    Some(Message::User { content }) if content == resumed_input) =>
         {
             assert_eq!(control.retry_attempt().unwrap(), 1);
             observed_resend = true;
@@ -476,14 +502,21 @@ async fn abort_threshold_compaction_during_response_retry(
         _ => {}
     };
 
-    let answer = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt_with_observer("retry after compaction", &mut observe),
-    )
+    let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            session.prompt_with_observer("retry after compaction", &mut observe),
+            async {
+                if steer_during_retry {
+                    retry_started.notified().await;
+                    assert!(control.is_retrying().unwrap());
+                    control.steer("steering").await.unwrap();
+                }
+            }
+        )
+    })
     .await
-    .unwrap()
     .unwrap();
-    assert_eq!(answer, "response");
+    assert_eq!(answer.unwrap(), "response");
     assert!(summary_aborted);
     assert!(observed_resend);
     assert_eq!(control.retry_attempt().unwrap(), 0);
@@ -524,7 +557,8 @@ async fn resume_restores_physical_retry_budget_after_aborted_threshold_compactio
         ..Fixture::default()
     });
     let records =
-        abort_threshold_compaction_during_response_retry(model.clone(), limits.clone()).await;
+        abort_threshold_compaction_during_response_retry(model.clone(), limits.clone(), false)
+            .await;
     let cutoff = threshold_abort_index(&records);
     let run_id = records[cutoff].run_id.unwrap();
     let summary_id = records[..cutoff]
@@ -593,61 +627,359 @@ async fn resume_restores_physical_retry_budget_after_aborted_threshold_compactio
     }));
 }
 
-#[tokio::test]
-async fn reopen_restores_physical_retry_attempt_after_aborted_threshold_compaction() {
-    use pi_rs_core::{Notification, RetryEvent};
+#[tokio::test(start_paused = true)]
+async fn resume_restores_physical_retry_attempt_after_aborted_threshold_compaction() {
+    use pi_rs_core::RetryEvent;
 
-    let limits = physical_retry_limits(192);
-    let records = abort_threshold_compaction_during_response_retry(
-        Arc::new(Fixture {
-            transient_failure_at: Some(2),
-            ..Fixture::default()
-        }),
-        limits.clone(),
-    )
-    .await;
-    let cutoff = threshold_abort_index(&records);
-    let run_id = records[cutoff].run_id.unwrap();
+    let limits = physical_retry_limits(64);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("interrupted.jsonl");
-    Session::from_records(records[..=cutoff].to_vec())
-        .unwrap()
-        .export_jsonl(&path)
-        .unwrap();
+    for (steer, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut records = abort_threshold_compaction_during_response_retry(
+            Arc::new(Fixture {
+                transient_failure_at: Some(2),
+                stream_partial_before_failure: legacy,
+                ..Fixture::default()
+            }),
+            limits.clone(),
+            steer,
+        )
+        .await;
+        let cutoff = threshold_abort_index(&records);
+        records.truncate(cutoff + 1);
+        let run_id = records[cutoff].run_id.unwrap();
+        let retry = records
+            .iter()
+            .position(|record| {
+                matches!(&record.event, Event::SourceEntry { format, .. }
+                    if format == "pi-rs:retry-scheduled")
+            })
+            .unwrap();
+        if steer {
+            assert!(records[retry + 1..cutoff].iter().any(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(&record.event, Event::User { content, .. } if content == "steering")
+            }));
+        }
+        if legacy {
+            assert!(
+                matches!(&records[retry - 1].event, Event::ModelFinished { partial, .. }
+                if partial == "partial response")
+            );
+            assert!(
+                !records
+                    .iter()
+                    .any(|record| matches!(record.event, Event::RequestCallbackStarted { .. }))
+            );
+            for (index, key) in [(retry, "attempt"), (cutoff, "summaryRequestIds")] {
+                let Event::SourceEntry { entry, .. } = &mut records[index].event else {
+                    unreachable!();
+                };
+                assert!(entry.as_object_mut().unwrap().remove(key).is_some());
+            }
+        }
+
+        let path = dir
+            .path()
+            .join(format!("interrupted-{steer}-{legacy}.jsonl"));
+        Session::from_records(records)
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        let model = Arc::new(Fixture {
+            transient_failure_at: Some(0),
+            ..Fixture::default()
+        });
+        let mut reopened = SessionBuilder::new(model.clone(), "fixture")
+            .limits(limits.clone())
+            .open(&path)
+            .unwrap();
+        reopened
+            .controls()
+            .set_retry_settings(RESPONSE_RETRY)
+            .unwrap();
+        let mut events = reopened.subscribe();
+
+        // The request cap leaves room for another retry. Only restoring
+        // attempt 1 exhausts the response retry policy on this failure.
+        assert!(matches!(
+            reopened.resume().await,
+            Err(Error::RetryableModel(message)) if message == "temporary response outage"
+        ));
+        let attempts: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                SessionEvent::Retry(RetryEvent::Start { attempt, .. }) => Some(attempt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts, [1]);
+        assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 0);
+        let journal = reopened.journal().unwrap();
+        let requests: Vec<_> = journal.records()[cutoff + 1..]
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::ModelRequested {
+                    max_output_tokens, ..
+                } => Some((record.run_id, max_output_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests, [(Some(run_id), 32)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_after_summary_backoff_preserves_steering_and_response_retry() {
+    use pi_rs_core::{InputKind, Message, Notification, QueueMode, RetryEvent};
+
+    let limits = physical_retry_limits(64);
+    let retry_settings = RetrySettings {
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
     let model = Arc::new(Fixture {
-        transient_failure_at: Some(0),
+        transient_failure_at: Some(2),
+        summary_failure: Some("temporary summary outage"),
+        stream_partial_before_failure: true,
         ..Fixture::default()
     });
-    let mut reopened = SessionBuilder::new(model.clone(), "fixture")
-        .limits(limits)
-        .open(&path)
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .limits(limits.clone())
+        .in_memory()
         .unwrap();
-    let controls = reopened.controls();
-    controls.set_retry_settings(RESPONSE_RETRY).unwrap();
-
-    // The limits allow another request. The recorded attempt number must
-    // exhaust the retry policy when the resumed provider call also fails.
-    let mut attempts = Vec::new();
-    let result = reopened
-        .run(None, run_id, &mut |event| {
-            if let Notification::Retry(RetryEvent::Start { attempt, .. }) = event {
-                assert_eq!(controls.retry_attempt().unwrap(), attempt);
-                attempts.push(attempt);
-            }
+    session
+        .set_queue_mode(InputKind::Steer, QueueMode::OneAtATime)
+        .unwrap();
+    let control = session.controls();
+    control.set_auto_compaction_enabled(true).unwrap();
+    control.set_retry_settings(retry_settings).unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(0),
+            keep_recent_tokens: None,
         })
-        .await;
-    assert!(matches!(
-        result,
-        Err(Error::RetryableModel(message)) if message == "temporary response outage"
-    ));
-    assert_eq!(attempts, [1]);
-    assert_eq!(controls.retry_attempt().unwrap(), 0);
-    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 0);
+        .unwrap();
+    session.prompt("first history").await.unwrap();
+    session.prompt("second history").await.unwrap();
+
+    let retry_started = tokio::sync::Notify::new();
+    let mut compaction = session.subscribe_compaction();
+    let mut observe = |event: Notification<'_>| {
+        if matches!(
+            event,
+            Notification::Retry(RetryEvent::Start { attempt: 1, .. })
+        ) {
+            control
+                .set_compaction_tokens(CompactionTokens {
+                    reserve_tokens: Some(16_384),
+                    keep_recent_tokens: Some(0),
+                })
+                .unwrap();
+            retry_started.notify_one();
+        }
+    };
+    let (answer, steering_ids) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            session.prompt_with_observer("retry after compaction", &mut observe),
+            async {
+                retry_started.notified().await;
+                assert!(control.is_retrying().unwrap());
+                let first = control.steer("steer response").await.unwrap();
+                assert!(matches!(
+                    &*compaction.recv().await.unwrap(),
+                    CompactionEvent::Started {
+                        reason: CompactionTrigger::Threshold
+                    }
+                ));
+                assert!(matches!(
+                    &*compaction.recv().await.unwrap(),
+                    CompactionEvent::RetryScheduled {
+                        reason: CompactionTrigger::Threshold,
+                        attempt: 1,
+                        ..
+                    }
+                ));
+                let second = control.steer("steer summary first").await.unwrap();
+                let third = control.steer("steer summary second").await.unwrap();
+                control.abort_compaction();
+                [first, second, third]
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+    assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 1);
+
+    let turn_steering = |model: &Fixture, start: usize| {
+        model.turn_messages.lock().unwrap()[start..]
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::User { content } if content.starts_with("steer ") => {
+                            Some(content.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let uninterrupted = turn_steering(&model, 3);
+    assert_eq!(
+        uninterrupted,
+        [
+            vec!["steer response", "steer summary first"],
+            vec![
+                "steer response",
+                "steer summary first",
+                "steer summary second"
+            ],
+        ]
+    );
+    let records = session.journal().unwrap().records().to_vec();
+    let abort = threshold_abort_index(&records);
+    let run_id = records[abort].run_id;
+    // The controls accept both inputs before cancelling. The agent journals
+    // them on the next poll, before it delivers the first item in the batch.
+    let cutoff = records
+        .iter()
+        .position(|record| {
+            matches!(
+                record.event, Event::User { input_id: Some(id), .. } if id == steering_ids[1]
+            )
+        })
+        .unwrap()
+        - 1;
+    assert!(cutoff >= abort);
+    assert_eq!(
+        Session::from_records(records[..=cutoff].to_vec())
+            .unwrap()
+            .queued_inputs()
+            .len(),
+        2,
+    );
+    let delivered_steering = |records: &[Record]| {
+        records
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::User {
+                    input_id: Some(id), ..
+                } if steering_ids.contains(&id) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(delivered_steering(&records), steering_ids);
+    assert_eq!(delivered_steering(&records[..=cutoff]), steering_ids[..1]);
+
+    let retry = records[..cutoff]
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:retry-scheduled")
+        })
+        .unwrap();
+    assert!(
+        matches!(&records[retry - 2].event, Event::SourceEntry { format, .. }
+        if format == "pi-rs:failed-turn-partial")
+    );
+    assert!(
+        matches!(&records[retry - 1].event, Event::ModelFinished { partial, .. }
+        if partial == "partial response")
+    );
+    let summary = records[..cutoff]
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::ModelFinished {
+                failure: Some(ModelFailure::Retryable), partial, ..
+            } if partial == "partial summary")
+        })
+        .unwrap();
+    assert!(
+        !records[..=cutoff]
+            .iter()
+            .any(|record| matches!(record.event, Event::RequestCallbackStarted { .. }))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    for format in ["current", "legacy", "legacy-empty-partial"] {
+        let mut snapshot = records[..=cutoff].to_vec();
+        if format != "current" {
+            for (index, key) in [(retry, "attempt"), (abort, "summaryRequestIds")] {
+                let Event::SourceEntry { entry, .. } = &mut snapshot[index].event else {
+                    unreachable!();
+                };
+                assert!(entry.as_object_mut().unwrap().remove(key).is_some());
+            }
+        }
+        if format == "legacy-empty-partial" {
+            // With another retry permitted, the old writer could leave this
+            // shape after a response failed before streaming text and the
+            // summary was aborted before dispatch.
+            let Event::ModelFinished { partial, .. } = &mut snapshot[summary].event else {
+                unreachable!();
+            };
+            partial.clear();
+        }
+
+        let path = dir.path().join(format!("{format}.jsonl"));
+        Session::from_records(snapshot)
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        let model = Arc::new(Fixture::default());
+        let mut reopened = SessionBuilder::new(model.clone(), "fixture")
+            .limits(limits.clone())
+            .open(&path)
+            .unwrap();
+        reopened
+            .controls()
+            .set_retry_settings(retry_settings)
+            .unwrap();
+        let mut events = reopened.subscribe();
+        assert_eq!(reopened.resume().await.unwrap(), "response");
+
+        let journal = reopened.journal().unwrap();
+        let requests: Vec<_> = journal.records()[cutoff + 1..]
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::ModelRequested {
+                    max_output_tokens, ..
+                } => Some((record.run_id, max_output_tokens)),
+                _ => None,
+            })
+            .collect();
+        let attempts: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                SessionEvent::Retry(RetryEvent::Start { attempt, .. }) => Some(attempt),
+                _ => None,
+            })
+            .collect();
+        if format == "legacy-empty-partial" {
+            assert!(attempts.is_empty());
+            assert!(matches!(requests.first(), Some((fresh_run, 64)) if *fresh_run != run_id));
+            continue;
+        }
+
+        assert_eq!(attempts, [1], "{format}");
+        assert_eq!(requests, [(run_id, 32), (run_id, 30)], "{format}");
+        assert_eq!(turn_steering(&model, 0), uninterrupted, "{format}");
+        assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 0, "{format}");
+        assert_eq!(
+            delivered_steering(journal.records()),
+            steering_ids,
+            "{format}"
+        );
+        assert!(journal.queued_inputs().is_empty(), "{format}");
+    }
 }
 
 #[tokio::test]
-async fn resume_does_not_reuse_a_dispatched_physical_retry() {
+async fn resume_does_not_reuse_a_superseded_physical_retry() {
     let limits = physical_retry_limits(64);
     let records = abort_threshold_compaction_during_response_retry(
         Arc::new(Fixture {
@@ -655,6 +987,7 @@ async fn resume_does_not_reuse_a_dispatched_physical_retry() {
             ..Fixture::default()
         }),
         limits.clone(),
+        false,
     )
     .await;
     let cutoff = threshold_abort_index(&records);
@@ -666,20 +999,74 @@ async fn resume_does_not_reuse_a_dispatched_physical_retry() {
         + cutoff
         + 1;
     assert_eq!(records[dispatched].run_id, Some(run_id));
+    // Stop before the response or terminal run state was recorded so
+    // the dispatch itself must block restoration, even on a sibling branch.
+    let dispatched_snapshot = Session::from_records(records[..=dispatched].to_vec()).unwrap();
+    let mut checked_out = Session::from_records(records[..=dispatched].to_vec()).unwrap();
+    checked_out.checkout(records[cutoff].id).unwrap();
+    assert!(
+        checked_out
+            .branch()
+            .iter()
+            .all(|record| record.id != records[dispatched].id)
+    );
+
+    let with_new_record = |event, run_id| {
+        let mut snapshot = records[..=cutoff].to_vec();
+        snapshot.push(Record {
+            id: records[cutoff].id + 1,
+            parent: Some(records[cutoff].id),
+            event,
+            run_id,
+            ..records[cutoff].clone()
+        });
+        Session::from_records(snapshot).unwrap()
+    };
+    let ordinary_input = with_new_record(
+        Event::User {
+            content: "new input".into(),
+            input_id: None,
+        },
+        Some(run_id),
+    );
+    let different_run = with_new_record(
+        Event::Run {
+            state: RunState::Running,
+            initial: None,
+        },
+        Some(uuid::Uuid::new_v4()),
+    );
+
+    // Give the legacy skip an extra dispatch without a summary identity.
+    // Its presence must block recovery even though it precedes the skip.
+    let mut ambiguous = records[..cutoff].to_vec();
+    let mut checkpoint = records[cutoff].clone();
+    let Event::SourceEntry { entry, .. } = &mut checkpoint.event else {
+        unreachable!();
+    };
+    entry.as_object_mut().unwrap().remove("summaryRequestIds");
+    let mut extra_dispatch = records[dispatched].clone();
+    extra_dispatch.id = checkpoint.id;
+    extra_dispatch.parent = checkpoint.parent;
+    let Event::ModelRequested { context_head, .. } = &mut extra_dispatch.event else {
+        unreachable!();
+    };
+    *context_head = extra_dispatch.parent;
+    checkpoint.id += 1;
+    checkpoint.parent = Some(extra_dispatch.id);
+    ambiguous.extend([extra_dispatch, checkpoint]);
+
     let dir = tempfile::tempdir().unwrap();
-    for (filename, checkout) in [("dispatched.jsonl", false), ("checked-out.jsonl", true)] {
-        // Stop before the response or terminal run state was recorded so
-        // the dispatch itself must block restoration of the old retry.
-        let mut snapshot = Session::from_records(records[..=dispatched].to_vec()).unwrap();
-        if checkout {
-            snapshot.checkout(records[cutoff].id).unwrap();
-            assert!(
-                snapshot
-                    .branch()
-                    .iter()
-                    .all(|record| record.id != records[dispatched].id)
-            );
-        }
+    for (filename, snapshot) in [
+        ("dispatched.jsonl", dispatched_snapshot),
+        ("checked-out.jsonl", checked_out),
+        ("ordinary-input.jsonl", ordinary_input),
+        ("different-run.jsonl", different_run),
+        (
+            "legacy-extra-dispatch.jsonl",
+            Session::from_records(ambiguous).unwrap(),
+        ),
+    ] {
         let before_resume = snapshot.records().len();
         let path = dir.path().join(filename);
         snapshot.export_jsonl(&path).unwrap();

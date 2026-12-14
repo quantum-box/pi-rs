@@ -878,17 +878,27 @@ async fn reopen_restores_output_budget_only_for_validated_scheduled_attempts() {
     assert_eq!(*h.seen.lock().unwrap(), ["plan", "fast", "fast"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reopen_keeps_retry_output_budget_after_aborted_threshold_compaction() {
     for legacy_checkpoint in [false, true] {
-        assert_reopened_retry_after_aborted_threshold_compaction(64, false, 32, legacy_checkpoint)
+        for steer in [false, true] {
+            assert_reopened_retry_after_aborted_threshold_compaction(
+                64,
+                false,
+                32,
+                legacy_checkpoint,
+                steer,
+            )
             .await;
+        }
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reopen_keeps_retry_attempt_after_aborted_threshold_compaction() {
-    assert_reopened_retry_after_aborted_threshold_compaction(192, true, 64, false).await;
+    for steer in [false, true] {
+        assert_reopened_retry_after_aborted_threshold_compaction(192, true, 64, false, steer).await;
+    }
 }
 
 async fn assert_reopened_retry_after_aborted_threshold_compaction(
@@ -896,8 +906,11 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
     fail_after_reopen: bool,
     expected_allowance: u32,
     legacy_checkpoint: bool,
+    steer: bool,
 ) {
-    use pi_rs_core::{CompactionTokens, Limits, Notification, RetryEvent, UsageReport};
+    use pi_rs_core::{
+        CompactionTokens, ImageContent, Limits, Notification, RetryEvent, SessionEvent, UsageReport,
+    };
 
     let h = Harness::new();
     let dir = tempfile::tempdir().unwrap();
@@ -911,7 +924,7 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
         }),
         ..Default::default()
     };
-    let retry = RetrySettings {
+    let retry_settings = RetrySettings {
         enabled: true,
         max_retries: 1,
         base_delay_ms: 1,
@@ -924,7 +937,7 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
         .unwrap();
     Harness::select(&mut session).await;
     let controls = session.controls();
-    controls.set_retry_settings(retry).unwrap();
+    controls.set_retry_settings(retry_settings).unwrap();
     h.plan
         .responses
         .lock()
@@ -941,17 +954,37 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
         .unwrap()
         .push_back(Response::Say("uninterrupted"));
     session.prompt("old context ".repeat(100)).await.unwrap();
-    assert_eq!(
-        session
-            .prompt_with_observer("fallback after failure", &mut |event| {
-                if matches!(event, Notification::Text("summary started")) {
-                    controls.abort_compaction();
+    let retry_started = tokio::sync::Notify::new();
+    let mut observe = |event: Notification<'_>| match event {
+        Notification::Retry(RetryEvent::Start { attempt: 1, .. }) => retry_started.notify_one(),
+        Notification::Text("summary started") => controls.abort_compaction(),
+        _ => {}
+    };
+    let (result, steering_id) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            session.prompt_with_observer("fallback after failure", &mut observe),
+            async {
+                retry_started.notified().await;
+                assert!(controls.is_retrying().unwrap());
+                if !steer {
+                    return None;
                 }
-            })
-            .await
-            .unwrap(),
-        "uninterrupted"
-    );
+                Some(controls
+                    .steer_with_images(
+                        "steering",
+                        vec![ImageContent {
+                            mime_type: "image/png".into(),
+                            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+                        }],
+                    )
+                    .await
+                    .unwrap())
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), "uninterrupted");
 
     // Reopen immediately after the optional skip was committed, before
     // the fallback response was dispatched.
@@ -964,6 +997,20 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
         })
         .unwrap();
     let run_id = records[cutoff].run_id.unwrap();
+    let retry = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == "pi-rs:retry-scheduled")
+        })
+        .unwrap();
+    if let Some(steering_id) = steering_id {
+        assert!(records[retry + 1..cutoff].iter().any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(record.event, Event::UserWithImages { input_id: Some(id), .. }
+                    if id == steering_id)
+        }));
+    }
     let summary_id = h.summary.summary_settlements.lock().unwrap()[0];
     assert!(records[..cutoff].iter().any(|record| {
         record.run_id == Some(run_id)
@@ -990,7 +1037,15 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
         .limits(limits)
         .open(&path)
         .unwrap();
-    reopened.controls().set_retry_settings(retry).unwrap();
+    reopened
+        .controls()
+        .set_retry_settings(retry_settings)
+        .unwrap();
+    h.plan
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Response::Say("unexpected fresh run"));
     if fail_after_reopen {
         // The request and output caps would permit another retry. Only
         // restoring attempt 1 prevents it when the fallback fails.
@@ -1006,14 +1061,14 @@ async fn assert_reopened_retry_after_aborted_threshold_compaction(
             .unwrap()
             .push_back(Response::Say("resumed"));
     }
-    let mut attempts = Vec::new();
-    let result = reopened
-        .run(None, run_id, &mut |event| {
-            if let Notification::Retry(RetryEvent::Start { attempt, .. }) = event {
-                attempts.push(attempt);
-            }
+    let mut events = reopened.subscribe();
+    let result = reopened.resume().await;
+    let attempts: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            SessionEvent::Retry(RetryEvent::Start { attempt, .. }) => Some(attempt),
+            _ => None,
         })
-        .await;
+        .collect();
     if fail_after_reopen {
         assert!(matches!(result, Err(Error::RetryableModel(message)) if message == "overloaded"));
     } else {

@@ -2553,8 +2553,20 @@ On resume, the SDK counts validated scheduled failures toward the model-request
 limit. For those failures, unconfirmed usage leaves the same output budget as
 an uninterrupted retry. After a recorded optional threshold compaction skip,
 SDK resume preserves the pending response retry number for both physical and
-virtual models. The summary requests still count toward the run's request and
-output limits.
+virtual models, including when steering queued during backoff was delivered
+in the same run before the resend. Resume polls steering at the retry request
+boundary, preserving one-at-a-time delivery. Summary requests still count
+toward the run's request and output limits. An older physical-model skip
+without request IDs or a callback can recover a single tool-free summary
+between a validated response retry marker and the skip. This covers a
+cancelled completion or a retryable completion with partial text and no
+turn-partial marker. With an empty retryable completion, additional
+dispatches, or a new run start in that interval, resume leaves the retry
+unrestored. For a retry marker without an attempt number, the saved
+before-agent-start plan bounds the search for earlier retries and excludes
+pre-start summary attempts. A retryable completion with no text within the
+response turn can make the count ambiguous unless the journal identifies it
+as a summary or records a validated retry marker.
 A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and
