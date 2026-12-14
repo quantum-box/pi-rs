@@ -432,7 +432,12 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 ("read", {"path": "independent.txt"}),
             ],
         }.get(scenario, [])
-        gated = scenario in ("shutdown", "ordered-search", "invalid-search", "blank-search")
+        # Local calls may finish before the stdio child receives initialize.
+        # Send the tool calls while discovery is actually blocked, without
+        # waiting for the server to publish its tools.
+        gated = scenario in (
+            "shutdown", "ordered-search", "invalid-search", "blank-search", "dispatch-deadline",
+        )
         gates = [root / "gated"] if gated else []
         with model_fixture(root, calls, stdio_gates=gates) as model:
             endpoint, requests, first_request, first_reply, second_request = model
