@@ -1052,8 +1052,9 @@ impl McpExtension {
             if !tool_enabled(&config, &definition.name) {
                 continue;
             }
+            let name = &names[definition.name.as_ref()];
             let spec = ToolSpec {
-                name: names[definition.name.as_ref()].clone(),
+                name: name.published.clone(),
                 description: definition
                     .description
                     .as_deref()
@@ -1075,6 +1076,7 @@ impl McpExtension {
             tools.push(Arc::new(McpTool {
                 connection: connection.clone(),
                 remote_name: definition.name.to_string(),
+                logical_name: name.logical.clone(),
                 spec,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
@@ -1119,7 +1121,7 @@ impl McpExtension {
                 if !tool_enabled(&config, policy) {
                     continue;
                 }
-                let exposed =
+                let McpToolName { logical, published } =
                     mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
                 if is_deferred(&config, policy) {
                     has_deferred |= tool_exposure(&config, policy) == "deferred";
@@ -1127,13 +1129,14 @@ impl McpExtension {
                         tool_exposure(&config, policy),
                         "codemode" | "codemode-deferred"
                     );
-                    deferred.insert(exposed.clone());
+                    deferred.insert(published.clone());
                 }
                 tools.push(Arc::new(McpTool {
                     connection: connection.clone(),
                     remote_name: name.into(),
+                    logical_name: logical,
                     spec: ToolSpec {
-                        name: exposed,
+                        name: published,
                         description: description.into(),
                         parameters,
                     },
@@ -1159,7 +1162,7 @@ impl McpExtension {
                 if !tool_enabled(&config, name) {
                     continue;
                 }
-                let exposed =
+                let McpToolName { logical, published } =
                     mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
                 if is_deferred(&config, name) {
                     has_deferred |= tool_exposure(&config, name) == "deferred";
@@ -1167,13 +1170,14 @@ impl McpExtension {
                         tool_exposure(&config, name),
                         "codemode" | "codemode-deferred"
                     );
-                    deferred.insert(exposed.clone());
+                    deferred.insert(published.clone());
                 }
                 tools.push(Arc::new(McpTool {
                     connection: connection.clone(),
                     remote_name: name.into(),
+                    logical_name: logical,
                     spec: ToolSpec {
-                        name: exposed,
+                        name: published,
                         description: description.into(),
                         parameters,
                     },
@@ -1287,6 +1291,15 @@ impl McpExtension {
         })
     }
 
+    /// Published aliases paired with their unshortened, disambiguated names.
+    #[doc(hidden)]
+    pub fn tool_selection_aliases(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.tools
+            .iter()
+            .filter(|tool| tool.spec.name != tool.logical_name)
+            .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
+    }
+
     /// Whether the server advertised the resources capability at discovery.
     pub fn offers_resources(&self) -> bool {
         self.catalog.has_resources
@@ -1373,6 +1386,7 @@ impl Extension for McpExtension {
 struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
+    logical_name: String,
     spec: ToolSpec,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
@@ -2632,11 +2646,16 @@ impl McpToolNames {
     }
 }
 
+struct McpToolName {
+    logical: String,
+    published: String,
+}
+
 fn mcp_tool_names<'a>(
     server: &str,
     prefix: &str,
     definitions: &'a [rmcp::model::Tool],
-) -> BTreeMap<&'a str, String> {
+) -> BTreeMap<&'a str, McpToolName> {
     let mut counts = BTreeMap::<String, usize>::new();
     for definition in definitions {
         *counts.entry(normalize(&definition.name)).or_default() += 1;
@@ -2652,7 +2671,13 @@ fn mcp_tool_names<'a>(
                 name.push('_');
                 name.push_str(&hash[..MCP_TOOL_HASH_LENGTH]);
             }
-            (raw, name)
+            (
+                raw,
+                McpToolName {
+                    published: name.clone(),
+                    logical: name,
+                },
+            )
         })
         .collect();
     // Give literal short names priority over generated aliases, independently
@@ -2662,17 +2687,18 @@ fn mcp_tool_names<'a>(
     };
     let mut used: BTreeSet<_> = names
         .iter()
-        .filter(|(raw, name)| literal(raw, name))
-        .map(|(_, name)| name.clone())
+        .filter(|(raw, name)| literal(raw, &name.published))
+        .map(|(_, name)| name.published.clone())
         .collect();
     // Reserve every usable legacy alias before any long name is shortened.
     // Otherwise a new tool could acquire a name that existing scripts call.
     let mut needs_alias = Vec::new();
     for (&raw, name) in &mut names {
-        if !literal(raw, name)
-            && (name.len() > MAX_MCP_TOOL_NAME_LENGTH || !used.insert(name.clone()))
+        let published = &mut name.published;
+        if !literal(raw, published)
+            && (published.len() > MAX_MCP_TOOL_NAME_LENGTH || !used.insert(published.clone()))
         {
-            needs_alias.push((raw, name));
+            needs_alias.push((raw, published));
         }
     }
     // A short alias may already be taken by a literal spelling. Resolve
@@ -2691,19 +2717,25 @@ fn mcp_auxiliary_tool_name(
     tool: &str,
     suffix: &str,
     tools: &[Arc<McpTool>],
-) -> String {
+) -> McpToolName {
+    // Resolve the logical collision the same way as before names were shortened.
+    let mut logical = format!("{prefix}{tool}");
+    while tools.iter().any(|tool| tool.logical_name == logical) {
+        logical.push_str(suffix);
+    }
     let is_taken = |name: &str| tools.iter().any(|tool| tool.spec.name == name);
     let mut member = tool.to_owned();
-    loop {
+    let published = loop {
         let name = format!("{prefix}{member}");
         if name.len() > MAX_MCP_TOOL_NAME_LENGTH {
-            return shortened_mcp_tool_name(server, &member, is_taken);
+            break shortened_mcp_tool_name(server, &member, is_taken);
         }
         if !is_taken(&name) {
-            return name;
+            break name;
         }
         member.push_str(suffix);
-    }
+    };
+    McpToolName { logical, published }
 }
 
 fn shortened_mcp_tool_name(server: &str, tool: &str, is_taken: impl Fn(&str) -> bool) -> String {
@@ -3298,6 +3330,7 @@ for line in sys.stdin:
                 page_outputs: std::sync::Mutex::new(VecDeque::new()),
             }),
             remote_name: "work".into(),
+            logical_name: "mcp__fixture__work".into(),
             spec: ToolSpec {
                 name: "work".into(),
                 description: "fixture".into(),
@@ -3937,6 +3970,7 @@ for line in sys.stdin:
         let tool = McpTool {
             connection,
             remote_name: "mutate".into(),
+            logical_name: "mcp__fixture__mutate".into(),
             spec: ToolSpec {
                 name: "mutate".into(),
                 description: "fixture".into(),
@@ -4285,6 +4319,17 @@ for line in sys.stdin:
             assert!(parse(invalid).is_err());
         }
     }
+    fn published_mcp_tool_names<'a>(
+        server: &str,
+        prefix: &str,
+        definitions: &'a [rmcp::model::Tool],
+    ) -> BTreeMap<&'a str, String> {
+        mcp_tool_names(server, prefix, definitions)
+            .into_iter()
+            .map(|(raw, name)| (raw, name.published))
+            .collect()
+    }
+
     #[test]
     fn long_mcp_names_keep_short_names_and_legacy_collision_suffixes() {
         let server = "docs-search";
@@ -4306,7 +4351,7 @@ for line in sys.stdin:
                 .unwrap()
         })
         .into();
-        let names = mcp_tool_names(server, prefix, &definitions);
+        let names = published_mcp_tool_names(server, prefix, &definitions);
         assert_eq!(names["read-file"], "mcp__docs_search__read_file_a00b4bbe");
         assert_eq!(names["read_file"], "mcp__docs_search__read_file_c9f8123b");
         assert_eq!(names[boundary.as_str()], format!("{prefix}{boundary}"));
@@ -4327,7 +4372,7 @@ for line in sys.stdin:
         );
         let mut reversed = definitions.clone();
         reversed.reverse();
-        assert_eq!(mcp_tool_names(server, prefix, &reversed), names);
+        assert_eq!(published_mcp_tool_names(server, prefix, &reversed), names);
     }
 
     #[test]
@@ -4339,8 +4384,8 @@ for line in sys.stdin:
         let definitions = [&long, &legacy, &other].map(|name| {
             serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
         });
-        let previous = mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
-        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        let previous = published_mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
+        let names = published_mcp_tool_names("docs", "mcp__docs__", &definitions);
         let alias = format!("mcp__docs__{other}_2b8d5986");
         assert_eq!(previous[legacy.as_str()], alias);
         assert_eq!(shortened_mcp_tool_name("docs", &long, |_| false), alias);
@@ -4359,11 +4404,11 @@ for line in sys.stdin:
         let definitions = [&long, &short, &other, &literal].map(|name| {
             serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
         });
-        let previous = mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
+        let previous = published_mcp_tool_names("docs", "mcp__docs__", &definitions[1..]);
         let alias = format!("mcp__docs__{other}_0fc288a0");
         assert_eq!(previous[short.as_str()], alias);
         assert_eq!(shortened_mcp_tool_name("docs", &long, |_| false), alias);
-        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        let names = published_mcp_tool_names("docs", "mcp__docs__", &definitions);
         for (raw, name) in previous {
             assert_eq!(names[raw], name);
         }
@@ -4385,7 +4430,7 @@ for line in sys.stdin:
                 })
                 .into();
         let assigned = |definitions: &[rmcp::model::Tool]| {
-            mcp_tool_names(server, prefix, definitions)
+            published_mcp_tool_names(server, prefix, definitions)
                 .into_iter()
                 .map(|(raw, name)| (raw.to_owned(), name))
                 .collect::<BTreeMap<_, _>>()
@@ -4413,7 +4458,7 @@ for line in sys.stdin:
                 .unwrap()
         });
 
-        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        let names = published_mcp_tool_names("docs", "mcp__docs__", &definitions);
         assert_eq!(
             names[at_limit.as_str()],
             format!("mcp__docs__{}a", "_".repeat(52))

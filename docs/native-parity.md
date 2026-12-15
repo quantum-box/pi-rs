@@ -2818,8 +2818,10 @@ The CLI, TUI and RPC use the native default read/shell/edit/write selection.
 `--tools`, `--exclude-tools`, `--no-tools`, `--no-builtin-tools`, and
 `defaultTools` control advertised and executable tools. Allowlist patterns,
 exact `+name`/`-name` changes, MCP namespace selection and exclusions are
-supported. Existing legacy `read_text`/`count_lines` integrations remain
-available, and `count_lines` retains its explicit command-policy flag.
+supported. `--tools` and `--exclude-tools` match both the published MCP name and the
+unshortened name, including server-wide patterns such as `mcp__<server>__*`.
+Existing legacy `read_text`/`count_lines` integrations remain available, and
+`count_lines` retains its explicit command-policy flag.
 
 MCP resource discovery now includes parameterized URI templates. Servers can
 also expose prompt discovery and prompt expansion through namespaced tools.

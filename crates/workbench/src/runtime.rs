@@ -2112,6 +2112,12 @@ fn tool_discovery(
     std::collections::BTreeSet<String>,
 )> {
     let mut selection = super::tool_selection::Selection::new(args)?;
+    for connection in mcp_connections {
+        let extension: Arc<dyn Extension> = connection.clone();
+        if registry.contains_extension_instance(&extension) {
+            selection.register_mcp_aliases(connection.tool_selection_aliases());
+        }
+    }
     let documents: Vec<_> = mcp_connections
         .iter()
         .flat_map(|connection| {
