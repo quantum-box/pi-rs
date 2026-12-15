@@ -3580,7 +3580,8 @@ pub struct SessionBranchSummaryPlan {
     common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
-    extensions: crate::extension::Resolved,
+    // A selection that stays at the current entry needs no extension decision.
+    extensions: Option<crate::extension::Resolved>,
 }
 
 struct SessionBranchTransition {
@@ -3604,10 +3605,13 @@ impl SessionBranchSummaryPlan {
         replace_instructions: bool,
         cancel: &CancellationToken,
     ) -> Result<pi_rs_core::TreeDecision, String> {
+        let Some(extensions) = &self.extensions else {
+            return Ok(pi_rs_core::TreeDecision::default());
+        };
         if cancel.is_cancelled() {
             return Err("Branch summary cancelled".into());
         }
-        self.extensions
+        extensions
             .before_branch_summary(
                 &crate::extension::BranchSummaryRequest {
                     conversation: self.conversation,
@@ -12325,7 +12329,13 @@ impl Harness {
             .map(|node| (node.entry.id(), node))
             .collect();
         let selected = nodes.get(&entry_id).ok_or(InvalidCursor)?;
-        let (mut current, _) = selected.navigation_target();
+        let (new_leaf, _) = selected.navigation_target();
+        let extensions = if tree.leaf_id == Some(entry_id) && new_leaf == tree.leaf_id {
+            None
+        } else {
+            Some(self.selected_extensions(&state)?)
+        };
+        let mut current = new_leaf;
         let mut retained_path = HashSet::new();
         while let Some(entry) = current {
             retained_path.insert(entry);
@@ -12349,7 +12359,7 @@ impl Harness {
             version,
             leaf: tree.leaf_id,
             common_ancestor: current,
-            extensions: self.selected_extensions(&state)?,
+            extensions,
             config: state.config,
             messages,
         })
@@ -12386,7 +12396,7 @@ impl Harness {
         generated: Option<pi_rs_core::TreeSummary>,
         decision: pi_rs_core::TreeDecision,
     ) -> Result<Option<SessionMessageEntry>, Error> {
-        if decision.cancel {
+        if plan.extensions.is_some() && decision.cancel {
             return Err(Error::WaitCancelled);
         }
         let gate = self.extension_selection_gate.clone();
@@ -12397,7 +12407,10 @@ impl Harness {
                 "Session changed during branch summarization".into(),
             ));
         }
-        if plan.extensions.registration_evidence()
+        let Some(extensions) = &plan.extensions else {
+            return Ok(None);
+        };
+        if extensions.registration_evidence()
             != self.selected_extensions(&state)?.registration_evidence()
         {
             return Err(Error::Invalid(

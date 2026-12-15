@@ -1502,7 +1502,9 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
     use crate::extension::{BranchSummaryRequest, Extension, Hook};
     use pi_rs_core::{TreeDecision, TreeSummary, Usage};
 
-    struct Summarizer;
+    struct Summarizer {
+        shared: Uuid,
+    }
     #[async_trait::async_trait]
     impl Hook for Summarizer {
         async fn before_branch_summary(
@@ -1518,9 +1520,12 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
             }
             assert_eq!(request.instructions, Some("keep the decision"));
             assert!(!request.replace_instructions);
-            assert_eq!(request.common_ancestor, Some(request.target));
-            assert_eq!(request.messages.len(), 1);
-            assert_eq!(request.old_leaf, Some(request.messages[0].history.id));
+            assert_eq!(request.common_ancestor, Some(self.shared));
+            let [target, abandoned] = request.messages else {
+                panic!("expected the reedited input and the rest of the abandoned branch");
+            };
+            assert_eq!(target.history.id, request.target);
+            assert_eq!(request.old_leaf, Some(abandoned.history.id));
             Ok(Some(TreeDecision {
                 summary: Some(TreeSummary {
                     summary: "Extension chose this summary".into(),
@@ -1538,24 +1543,13 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let install = |h: &Harness| {
-        h.install_extension(Extension {
-            name: "summary-extension".into(),
-            hooks: vec![Arc::new(Summarizer)],
-            ..Default::default()
-        })
-        .unwrap();
-    };
     let mut h = Harness::open_paused(&path, options()).unwrap();
-    install(&h);
     let id = h
         .create_conversation(Config {
             model: "test".into(),
             system_prompt: String::new(),
             max_output_tokens: 100,
         })
-        .unwrap();
-    h.select_extensions(id, vec!["summary-extension".into()])
         .unwrap();
     let (mut state, version) = h.load(id).unwrap();
     state.messages.extend(
@@ -1568,8 +1562,20 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
     let tree = h
         .session_tree(&h.session_entries_start(id).unwrap())
         .unwrap();
+    let shared = tree.entries[0].entry.id();
     let target = tree.entries[1].entry.id();
     let original = tree.leaf_id.unwrap();
+    let install = |h: &Harness| {
+        h.install_extension(Extension {
+            name: "summary-extension".into(),
+            hooks: vec![Arc::new(Summarizer { shared })],
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    install(&h);
+    h.select_extensions(id, vec!["summary-extension".into()])
+        .unwrap();
     let token = CancellationToken::new();
     let plan = h.plan_session_branch_summary(id, target).unwrap();
     let cancelled = CancellationToken::new();
@@ -1620,16 +1626,17 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
         panic!("expected the extension's label after the summary");
     };
     assert_eq!(head.parent_id, Some(label.target_id));
-    let summary = tree
+    let summary_node = tree
         .entries
         .iter()
-        .find_map(|node| match &node.entry {
-            SessionEntry::Message(entry) if entry.history.id == label.target_id => {
-                entry.branch_summary.as_deref()
-            }
-            _ => None,
-        })
+        .find(|node| node.entry.id() == label.target_id)
         .unwrap();
+    assert_eq!(summary_node.parent_id, Some(shared));
+    let SessionEntry::Message(entry) = &summary_node.entry else {
+        panic!("expected the label to point to the summary message");
+    };
+    let summary = entry.branch_summary.as_deref().unwrap();
+    assert_eq!(summary.from_id, original);
     assert!(summary.from_extension);
     assert_eq!(summary.summary, "Extension chose this summary");
     assert_eq!(
@@ -1637,6 +1644,15 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
         Some(serde_json::json!({"abandoned": original}))
     );
     assert_eq!(summary.usage.unwrap().output_tokens, 4);
+    assert_eq!(
+        h.conversation(id).unwrap().messages,
+        [
+            Message::User {
+                content: "shared".into(),
+            },
+            summary.message(),
+        ]
+    );
     let labels = h.session_labels(&history).unwrap();
     assert_eq!(labels.len(), 1);
     assert_eq!(labels[0].target_id, summary.id);
@@ -1898,8 +1914,30 @@ fn session_branch_summary_reopens_at_proven_interior_cut_and_fences_stale_plan()
     assert_eq!(h.conversation(id).unwrap().messages.len(), 2);
 }
 
-#[test]
-fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
+#[tokio::test]
+async fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
+    use crate::extension::{BranchSummaryRequest, Extension, Hook};
+    use pi_rs_core::{TreeDecision, TreeSummary};
+
+    struct Summarizer;
+    #[async_trait::async_trait]
+    impl Hook for Summarizer {
+        async fn before_branch_summary(
+            &self,
+            _request: &BranchSummaryRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            Ok(Some(TreeDecision {
+                summary: Some(TreeSummary {
+                    summary: "Pending work".into(),
+                    details: None,
+                    usage: None,
+                }),
+                ..Default::default()
+            }))
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
     let id = h
@@ -1909,6 +1947,15 @@ fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
             max_output_tokens: 10,
         })
         .unwrap();
+    h.install_extension(Extension {
+        name: "summary-extension".into(),
+        hooks: vec![Arc::new(Summarizer)],
+        ..Default::default()
+    })
+    .unwrap();
+    h.select_extensions(id, vec!["summary-extension".into()])
+        .unwrap();
+    let token = CancellationToken::new();
     let tree = |h: &Harness| {
         h.session_tree(&h.session_entries_start(id).unwrap())
             .unwrap()
@@ -1926,16 +1973,31 @@ fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
     let (mut state, version) = h.load(id).unwrap();
     state.messages.extend(retained.clone());
     h.save(&state, Expected::Version(version)).unwrap();
-    let assistant = tree(&h).leaf_id.unwrap();
+    let before = tree(&h);
+    let assistant = before.leaf_id.unwrap();
+    let position = h.session_entries_start(id).unwrap();
 
     let plan = h.plan_session_branch_summary(id, assistant).unwrap();
     assert!(plan.messages().is_empty());
+    let decision = plan.before_summary(None, false, &token).await.unwrap();
+    assert!(decision.summary.is_none());
+    let supplied = TreeDecision {
+        summary: Some(TreeSummary {
+            summary: "Unexpected summary".into(),
+            details: None,
+            usage: None,
+        }),
+        label: Some("Unexpected label".into()),
+        ..Default::default()
+    };
     assert!(
-        h.finish_session_branch_summary(plan, None)
+        h.finish_session_branch_summary_with_decision(plan, None, supplied)
             .unwrap()
             .is_none()
     );
-    assert_eq!(tree(&h).leaf_id, Some(assistant));
+    assert_eq!(h.session_entries_start(id).unwrap(), position);
+    assert_eq!(tree(&h), before);
+    assert_eq!(h.conversation(id).unwrap().messages, retained);
 
     let user = Message::User {
         content: "pending prompt".into(),
@@ -1954,8 +2016,10 @@ fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
             panic!("expected the user leaf to be the only abandoned message");
         };
         assert_eq!(abandoned.history.id, user_id);
+        let decision = plan.before_summary(None, false, &token).await.unwrap();
+        assert_eq!(decision.summary.as_ref().unwrap().summary, "Pending work");
         let draft = h
-            .finish_session_branch_summary(plan, Some("Pending work".into()))
+            .finish_session_branch_summary_with_decision(plan, None, decision)
             .unwrap();
         assert_eq!(
             draft.map(|draft| draft.message),
