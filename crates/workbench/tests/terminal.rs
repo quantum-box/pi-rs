@@ -3673,8 +3673,11 @@ fn durable_real_companion_tree_fork(with_image: bool) {
     output_until(&mut master, |text| {
         text.contains("ANSWER_2") && (!with_image || text.contains(KITTY_IMAGE))
     });
-    master.write_all(b"/tree\r").unwrap();
-    output_until(&mut master, |text| text.contains("Session tree"));
+    master.write_all(b"/fork\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Session tree (Enter to fork)")
+    });
+    let fork_session = std::cell::OnceCell::new();
     master.write_all(b"\x1b[A\r").unwrap();
     output_until(&mut master, |text| {
         assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
@@ -3685,6 +3688,13 @@ fn durable_real_companion_tree_fork(with_image: bool) {
             .rfind("Durable session ID")
             .expect("fork session boundary");
         let fork = &text[boundary..];
+        let child = fork
+            .strip_prefix("Durable session ID ")
+            .and_then(|rest| rest.get(..session.len()))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .expect("forked session ID");
+        assert_ne!(child.to_string(), session);
+        fork_session.set(child).unwrap();
         for value in ["COMMON_ANCESTOR", "ANSWER_1", "SECOND_PROMPT"] {
             assert_eq!(fork.matches(value).count(), 1, "{value}: {fork:?}");
         }
@@ -3700,6 +3710,40 @@ fn durable_real_companion_tree_fork(with_image: bool) {
                 fork.contains(KITTY_IMAGE),
                 "kitty payload missing from fork: {fork:?}"
             );
+        }
+        true
+    });
+
+    // Move back one more entry inside the child, without starting another session.
+    let child = fork_session.into_inner().unwrap();
+    master.write_all(b"/tree\r").unwrap();
+    output_until(&mut master, |text| text.contains("Session tree"));
+    master.write_all(b"\x1b[A\r").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
+        text.contains("No summary")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
+        if !text.contains("Moved to selected entry") || (with_image && !text.contains(KITTY_IMAGE))
+        {
+            return false;
+        }
+        let boundary = text
+            .rfind("Durable session ID")
+            .expect("checkout session boundary");
+        let checkout = &text[boundary..];
+        assert!(checkout.starts_with(&format!("Durable session ID {child}")));
+        for value in ["COMMON_ANCESTOR", "ANSWER_1"] {
+            assert_eq!(checkout.matches(value).count(), 1, "{value}: {checkout:?}");
+        }
+        assert!(checkout.find("COMMON_ANCESTOR") < checkout.find("ANSWER_1"));
+        assert!(!checkout.contains("SECOND_PROMPT"));
+        assert!(!checkout.contains("ANSWER_2"));
+        if with_image {
+            assert!(checkout.contains("1 attached image(s)"));
+            assert!(checkout.contains(KITTY_IMAGE));
         }
         true
     });
