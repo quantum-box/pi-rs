@@ -1289,6 +1289,17 @@ pub fn run(
     Box::pin(run_worker(args, ready))
 }
 
+fn worker_run_aborted(
+    result: &Result<()>,
+    rpc_preflight: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    // A hard compaction budget error takes precedence in the prompt reply.
+    // Keep the simultaneous abort for settlement so RPC can publish a saved input.
+    matches!(result, Err(Error::Cancelled))
+        || (rpc_preflight && cancel.is_cancelled() && matches!(result, Err(Error::Budget)))
+}
+
 async fn run_worker(
     mut args: Cli,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
@@ -2551,7 +2562,7 @@ async fn run_worker(
         {
             output(json!({"type":"error","message":error.to_string()}));
         }
-        let aborted = matches!(result, Err(Error::Cancelled));
+        let aborted = worker_run_aborted(&result, agent_preflight && !started, &cancel);
         let mut settled = json!({
             "type":"agent_settled",
             "success":result.is_ok(),
@@ -4377,6 +4388,19 @@ mod share_context_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn rpc_preflight_abort_keeps_the_budget_error_and_the_settlement_signal() {
+        let cancel = CancellationToken::new();
+        let result = Err(Error::Budget);
+        assert!(!worker_run_aborted(&result, true, &cancel));
+        cancel.cancel();
+        assert!(worker_run_aborted(&result, true, &cancel));
+        assert!(matches!(result, Err(Error::Budget)));
+        assert!(!worker_run_aborted(&result, false, &cancel));
+        assert!(!worker_run_aborted(&Ok(()), true, &cancel));
+        assert!(worker_run_aborted(&Err(Error::Cancelled), false, &cancel));
     }
 
     #[test]
