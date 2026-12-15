@@ -1914,6 +1914,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let listener = loopback_model(root);
+    let models_path = root.join("models.json");
+    let mut models: Value = serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
+    let model = &mut models["providers"]["fixture"]["models"][0];
+    model["reasoning"] = json!(false);
+    model["contextWindow"] = json!(32_768);
+    std::fs::write(models_path, models.to_string()).unwrap();
+
     let (send_request, requests) = mpsc::channel();
     let model_gate = hook.starts_with("late_prompt").then(|| root.to_path_buf());
     let gate_continuation = hook == "late_prompt_with_steer";
@@ -1976,17 +1983,40 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 #[cfg(unix)]
 #[test]
 fn mode_change_does_not_delay_clear_past_queue_resume() {
-    clear_after_mode_before_queue_resume(false);
+    clear_after_mode_before_queue_resume(&[]);
 }
 
 #[cfg(unix)]
 #[test]
 fn deferred_state_reads_queue_before_clear_without_delaying_clear() {
-    clear_after_mode_before_queue_resume(true);
+    clear_after_mode_before_queue_resume(&[json!({"type":"get_state"})]);
 }
 
 #[cfg(unix)]
-fn clear_after_mode_before_queue_resume(query_state: bool) {
+#[test]
+fn deferred_messages_do_not_delay_clear_past_queue_resume() {
+    clear_after_mode_before_queue_resume(&[json!({"type":"get_messages","includeNative":true})]);
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_reads_respond_in_order_without_delaying_clear() {
+    clear_after_mode_before_queue_resume(&[
+        json!({"type":"get_messages","includeNative":true}),
+        json!({"type":"get_commands"}),
+        json!({"type":"get_available_thinking_levels"}),
+        json!({"type":"get_entries","since":42}),
+        json!({"type":"get_entries","includeNative":true}),
+        json!({"type":"get_tree"}),
+        json!({"type":"get_fork_messages"}),
+        json!({"type":"get_last_assistant_text"}),
+        json!({"type":"get_session_stats"}),
+        json!({"type":"get_state"}),
+    ]);
+}
+
+#[cfg(unix)]
+fn clear_after_mode_before_queue_resume(reads: &[Value]) {
     use pi_rs::{Event, Session};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2005,15 +2035,17 @@ fn clear_after_mode_before_queue_resume(query_state: bool) {
     }));
     wait_for_callback_file(root, "input", "follow-up-started", Duration::from_secs(20));
     rpc.send(json!({"type":"set_follow_up_mode","id":"mode","mode":"all"}));
-    if query_state {
-        rpc.send(json!({"type":"get_state","id":"state"}));
+    for request in reads {
+        let mut request = request.clone();
+        request["id"] = json!("read");
+        rpc.send(request);
     }
     rpc.send(json!({"type":"clear_queue","id":"clear"}));
     rpc.send(json!({"type":"abort_retry","id":"barrier"}));
     loop {
         let event = rpc.next();
         assert!(
-            !matches!(event["id"].as_str(), Some("mode" | "state" | "clear")),
+            !matches!(event["id"].as_str(), Some("mode" | "read" | "clear")),
             "{event}"
         );
         if event["id"] == "barrier" {
@@ -2061,8 +2093,9 @@ fn clear_after_mode_before_queue_resume(query_state: bool) {
     }
     drop(paused);
 
-    let (mut mode, mut late, mut state, mut clear) = (false, false, !query_state, false);
-    while !(mode && late && state && clear) {
+    let (mut mode, mut late, mut clear) = (false, false, false);
+    let mut remaining_reads = reads.iter();
+    while !(mode && late && clear) {
         let event = rpc.next();
         assert_ne!(event["type"], "agent_start", "{event}");
         match event["id"].as_str() {
@@ -2074,16 +2107,57 @@ fn clear_after_mode_before_queue_resume(query_state: bool) {
                 assert_eq!(event["data"]["disposition"], "queued", "{event}");
                 late = true;
             }
-            Some("state") => {
-                assert!(!state && !clear, "{event}");
+            Some("read") => {
+                assert!(!clear, "{event}");
+                let request = remaining_reads.next().expect("unexpected read response");
+                assert_eq!(event["command"], request["type"], "{event}");
+                if request["type"] == "get_entries" && request.get("since").is_some() {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert_eq!(event["error"], "Entry not found: 42", "{event}");
+                    continue;
+                }
                 assert_eq!(event["success"], true, "{event}");
-                assert_eq!(event["data"]["followUpMode"], "all", "{event}");
-                assert_eq!(event["data"]["pendingMessageCount"], 1, "{event}");
-                assert_eq!(event["data"]["isStreaming"], false, "{event}");
-                state = true;
+                let data = &event["data"];
+                match request["type"].as_str().unwrap() {
+                    "get_messages" => {
+                        let roles: Vec<_> = data["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|message| message["role"].as_str())
+                            .filter(|role| matches!(*role, "user" | "assistant"))
+                            .collect();
+                        assert_eq!(roles, ["user", "assistant"], "{event}");
+                        assert!(data["nativeMessages"].is_array(), "{event}");
+                    }
+                    "get_commands" => assert!(
+                        data["commands"].as_array().unwrap().iter().any(|command| {
+                            command["name"] == "ordinary" && command["source"] == "extension"
+                        }),
+                        "{event}"
+                    ),
+                    "get_available_thinking_levels" => {
+                        assert_eq!(data["levels"], json!(["off"]), "{event}");
+                    }
+                    "get_entries" => assert!(data["nativeEntries"].is_array(), "{event}"),
+                    "get_tree" => assert!(!data["tree"].as_array().unwrap().is_empty(), "{event}"),
+                    "get_fork_messages" => {
+                        assert_eq!(data["messages"][0]["text"], "first", "{event}");
+                    }
+                    "get_last_assistant_text" => assert_eq!(data["text"], "answer", "{event}"),
+                    "get_session_stats" => {
+                        assert_eq!(data["contextUsage"]["contextWindow"], 32_768, "{event}");
+                    }
+                    "get_state" => {
+                        assert_eq!(data["followUpMode"], "all", "{event}");
+                        assert_eq!(data["pendingMessageCount"], 1, "{event}");
+                        assert_eq!(data["isStreaming"], false, "{event}");
+                    }
+                    command => panic!("unexpected command {command}: {event}"),
+                }
             }
             Some("clear") => {
-                assert!(state && !clear, "{event}");
+                assert!(remaining_reads.as_slice().is_empty() && !clear, "{event}");
                 assert_eq!(event["data"]["followUp"], json!(["follow-up"]), "{event}");
                 clear = true;
             }

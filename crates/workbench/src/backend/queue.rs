@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     ActiveModelRun, ControlState, Request, RpcPromptPreflight, RpcQueuedPrompt, RpcSelectionHooks,
-    SessionSnapshot, control_response, output,
+    SessionSnapshot, control_response, output, respond_to_read,
 };
 use crate::process::{RpcModelRun, RpcPhase};
 
@@ -68,6 +68,7 @@ pub(super) struct Processor {
     pub snapshot: Arc<Mutex<SessionSnapshot>>,
     pub resources: Arc<Mutex<crate::resources::Resources>>,
     pub resources_ready: tokio::sync::watch::Receiver<bool>,
+    pub command_catalog: Arc<Mutex<Value>>,
     pub command_slots: Arc<tokio::sync::Semaphore>,
     pub(super) rpc_commands: Arc<RpcCommands>,
     pub(super) mode_coordinator: ModeCoordinator,
@@ -171,27 +172,29 @@ pub(super) struct ModeCoordinator(Mutex<Option<mode_coordinator::Coordinator>>);
 #[derive(serde::Deserialize, Default)]
 pub(super) struct ClearQueue {
     id: Option<Value>,
-    read_before: Option<PreClearState>,
+    read_before: Option<PreClearReads>,
     #[serde(skip)]
     pub phase: Option<Arc<RpcPhase>>,
 }
 
-#[derive(serde::Deserialize)]
-struct PreClearState {
+#[derive(Clone, serde::Deserialize)]
+struct PreClearReads {
     requests: Vec<Value>,
     path: std::path::PathBuf,
+    context_window: Option<u32>,
     state: Value,
+    thinking_levels: Option<Vec<String>>,
 }
 
 impl ClearQueue {
-    fn respond(self, states: Option<Vec<Result<Value>>>, result: Result<Vec<QueuedMessage>>) {
-        if let Some(read) = self.read_before {
-            let mut states = states.into_iter().flatten();
-            for request in read.requests {
-                let state = states.next().unwrap_or_else(|| {
-                    Err(Error::Config("state read did not reach the journal owner".into()))
+    fn respond(self, reads: Option<Vec<Result<Value>>>, result: Result<Vec<QueuedMessage>>) {
+        if let Some(before) = self.read_before {
+            let mut reads = reads.into_iter().flatten();
+            for request in before.requests {
+                let result = reads.next().unwrap_or_else(|| {
+                    Err(Error::Config("session read did not reach the journal owner".into()))
                 });
-                control_response("get_state", request.get("id").cloned(), state);
+                respond_to_read(&request, result);
             }
         }
         control_response("clear_queue", self.id, result.map(clear_payload));
@@ -839,26 +842,39 @@ impl Processor {
 
     fn clear(&self, clear: ClearQueue) {
         let (reply, receiver) = oneshot::channel();
-        let (input, states) = if let Some(read) = &clear.read_before {
+        let (input, reads) = if let Some(before) = clear.read_before.clone() {
             let (send, receive) = oneshot::channel();
-            let requests = read.requests.clone();
-            let path = read.path.clone();
-            let mut state = read.state.clone();
             let phase = clear.phase.clone();
+            let catalog = self.command_catalog.clone();
             let read = Box::new(move |session: &Session| {
+                let mut state = before.state;
                 if let Some(phase) = phase {
                     let busy = phase.snapshot().1 != 0;
                     let compacting = busy && state["isCompacting"] == true;
                     state["isCompacting"] = json!(compacting);
                     state["isStreaming"] = json!(busy && !compacting);
                 }
-                let states = requests
+                let reads = before
+                    .requests
                     .iter()
-                    .map(|request| {
-                        crate::rpc::snapshot_response(request, session, &path, None, state.clone())
+                    .map(|request| match request["type"].as_str() {
+                        Some("get_commands") => Ok(catalog.lock().expect("command catalog").clone()),
+                        Some("get_available_thinking_levels") => {
+                            let levels = before.thinking_levels.as_ref().ok_or_else(|| {
+                                Error::Config("thinking levels require discovery".into())
+                            })?;
+                            Ok(json!({"levels":levels}))
+                        }
+                        _ => crate::rpc::snapshot_response(
+                            request,
+                            session,
+                            &before.path,
+                            before.context_window,
+                            state.clone(),
+                        ),
                     })
                     .collect();
-                let _ = send.send(states);
+                let _ = send.send(reads);
             });
             (AgentInput::ClearQueueWithRead { read, reply }, Some(receive))
         } else {
@@ -878,11 +894,11 @@ impl Processor {
                 .await
                 .map_err(|_| channel_closed())
                 .and_then(|result| result);
-            let states = match states {
-                Some(states) => states.await.ok(),
+            let reads = match reads {
+                Some(reads) => reads.await.ok(),
                 None => None,
             };
-            clear.respond(states, result);
+            clear.respond(reads, result);
         });
     }
 
@@ -1208,6 +1224,7 @@ mod tests {
             ))),
             resources: Arc::default(),
             resources_ready: tokio::sync::watch::channel(true).1,
+            command_catalog: Arc::default(),
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             rpc_commands: Arc::default(),
             mode_coordinator: ModeCoordinator::default(),
@@ -1283,6 +1300,7 @@ mod tests {
             snapshot: Arc::new(Mutex::new(SessionSnapshot::from_session(&session, false))),
             resources: Arc::new(Mutex::new(resources)),
             resources_ready,
+            command_catalog: Arc::default(),
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             rpc_commands: Arc::default(),
             mode_coordinator: ModeCoordinator::default(),
@@ -1353,6 +1371,7 @@ mod tests {
                 snapshot: Arc::new(Mutex::new(SessionSnapshot::from_session(&session, false))),
                 resources: Default::default(),
                 resources_ready,
+                command_catalog: Arc::default(),
                 command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
                 rpc_commands: Arc::default(),
                 mode_coordinator: ModeCoordinator::default(),

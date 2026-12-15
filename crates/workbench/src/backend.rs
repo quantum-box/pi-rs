@@ -3787,6 +3787,7 @@ fn read_requests(
         snapshot: snapshot.clone(),
         resources,
         resources_ready: resources_ready.clone(),
+        command_catalog: command_catalog.clone(),
         command_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         rpc_commands,
         mode_coordinator: Default::default(),
@@ -4096,12 +4097,7 @@ fn read_requests(
                             )
                         },
                     );
-                    let command = request["type"].as_str().unwrap_or_default();
-                    if command == "get_entries" && matches!(&result, Err(Error::Config(_))) {
-                        output(super::rpc::response_value(&request, result.map(Some)));
-                    } else {
-                        control_response(command, request.get("id").cloned(), result);
-                    }
+                    respond_to_read(&request, result);
                 }
                 Request::GetShareContext { id, session } => {
                     let mut ready = share_ready.clone();
@@ -4708,6 +4704,15 @@ impl RpcSelectionHooks {
             let _ = task.await;
         }
         output(json!({"type":"selection_shutdown_warning","message":message}));
+    }
+}
+
+fn respond_to_read(request: &serde_json::Value, result: Result<serde_json::Value>) {
+    let command = request["type"].as_str().unwrap_or_default();
+    if command == "get_entries" && matches!(&result, Err(Error::Config(_))) {
+        output(super::rpc::response_value(request, result.map(Some)));
+    } else {
+        control_response(command, request.get("id").cloned(), result);
     }
 }
 

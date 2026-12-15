@@ -487,17 +487,27 @@ pub(super) fn run(
             && pending_start.is_none()
             && pending_thinking.is_none()
             && !clear_with_reads_pending;
-        let state_prefix = if can_dispatch_deferred && mode_application_pending {
+        let read_prefix = if can_dispatch_deferred && mode_application_pending {
+            let mut thinking_levels_are_local = None;
             deferred
                 .iter()
-                .take_while(|request| request["type"] == "get_state")
+                .take_while(|request| match request["type"].as_str() {
+                    Some("get_commands") => true,
+                    Some("get_available_thinking_levels") => {
+                        *thinking_levels_are_local.get_or_insert_with(|| {
+                            super::thinking::available_without_discovery(&mut args.clone()).is_some()
+                        })
+                    }
+                    Some(name) => snapshot_command(name),
+                    None => false,
+                })
                 .count()
         } else {
             0
         };
-        let deferred_clear = state_prefix > 0
+        let deferred_clear = read_prefix > 0
             && deferred
-                .get(state_prefix)
+                .get(read_prefix)
                 .is_some_and(|request| request["type"] == "clear_queue");
         let from_deferred = can_dispatch_deferred
             && (deferred_clear
@@ -506,7 +516,7 @@ pub(super) fn run(
                         && (pending_modes.is_empty() || !mode_waits_for_settings(request, &worker))
                 }));
         let request = if from_deferred {
-            let index = if deferred_clear { state_prefix } else { 0 };
+            let index = if deferred_clear { read_prefix } else { 0 };
             deferred.remove(index).expect("deferred request")
         } else {
             let line = match receiver.recv_timeout(Duration::from_millis(20)) {
@@ -627,11 +637,11 @@ pub(super) fn run(
             )?;
             continue;
         }
-        // Hand the read-only prefix and its clear to the journal owner
-        // together. An intervening mutation still keeps its FIFO position.
+        // Reserve the clear with its preceding synchronous reads so the
+        // journal owner cannot resume queued input between them.
         let clear_after_reads = request["type"] == "clear_queue"
-            && state_prefix > 0
-            && (deferred_clear || state_prefix == deferred.len());
+            && read_prefix > 0
+            && (deferred_clear || read_prefix == deferred.len());
         if transition.is_none()
             && active_command.is_none()
             && (startup_blocked
@@ -793,7 +803,7 @@ pub(super) fn run(
             let reads: Vec<_> = if clear_after_reads {
                 deferred
                     .iter()
-                    .take(state_prefix)
+                    .take(read_prefix)
                     .cloned()
                     .map(PendingInput::new)
                     .collect()
@@ -804,27 +814,41 @@ pub(super) fn run(
                 let requests: Vec<_> = reads
                     .iter()
                     .map(|read| {
-                        json!({
-                            "type":"get_state",
-                            "id":read.worker_id,
-                            "includeNative":read.request["includeNative"],
-                        })
+                        let mut request = read.request.clone();
+                        request["id"] = read.worker_id.clone();
+                        request
                     })
                     .collect();
+                let thinking_levels = requests
+                    .iter()
+                    .any(|request| request["type"] == "get_available_thinking_levels")
+                    .then(|| super::thinking::available_without_discovery(&mut args))
+                    .flatten();
                 control["read_before"] = json!({
                     "requests":requests,
                     "path":args.session,
+                    "context_window":args.effective_context_window(),
                     "state":state_flags(&args, &worker)?,
+                    "thinking_levels":thinking_levels,
                 });
                 pending.clears_after_read = true;
             }
-            match Worker::control(&mut worker, &args, control) {
+            let result = Worker::control(&mut worker, &args, control);
+            drop(deferred.drain(..reads.len()));
+            match result {
                 Ok(()) => {
-                    drop(deferred.drain(..reads.len()));
                     pending_inputs.extend(reads);
                     pending_inputs.push(pending);
                 }
-                Err(error) => response(&pending.request, Err(error))?,
+                Err(error) => {
+                    for read in reads {
+                        response(
+                            &read.request,
+                            Err(Error::Config(format!("could not send session read: {error}"))),
+                        )?;
+                    }
+                    response(&pending.request, Err(error))?;
+                }
             }
             continue;
         }
