@@ -595,6 +595,15 @@ pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(Pa
     if (kind == Kind::Skill && literal.exists()) || (kind == Kind::Extension && literal.is_dir()) {
         return Ok((literal, false));
     }
+    // CLI skills resolve parent segments before native expansion. A glob
+    // that survives this step still has to match, even if an earlier
+    // component looked like a pattern or a symlink.
+    if kind == Kind::Skill {
+        let normalized = normalize_resource_path(&path);
+        if path_has_pattern(&workspace, &normalized) {
+            return Ok((normalized, true));
+        }
+    }
     let trimmed = text.trim_end_matches(super::resources::is_prompt_space);
     let input = InputPaths {
         literal_spelling: absolute(&workspace, trimmed),
@@ -1241,6 +1250,9 @@ mod glob_tests {
             "no-match-*/../.",
             "missing/../literal[1]/../no-match-*/../demo/SKILL.md",
             "demo*/SKILL.md",
+            "missing[1]/../demo*/SKILL.md",
+            "missing/../absent[12]/../demo*/SKILL.md",
+            "literal[1]/../no-match-*/../demo*/SKILL.md",
             "literal[1]/../demo*/SKILL.md",
             "missing/../literal[1]/../demo*/SKILL.md",
             "literal[1]/missing/../../demo*/SKILL.md",
@@ -1261,8 +1273,8 @@ mod glob_tests {
         for input in [
             "missing/../absent[1]/../unavailable/SKILL.md",
             "no-match-*/../unavailable/SKILL.md",
-            "absent[1]/../demo*/SKILL.md",
-            "literal[1]/../no-match-*/../demo*/SKILL.md",
+            "absent[1]/../no-skill-*/SKILL.md",
+            "literal[1]/../no-match-*/../no-skill-*/SKILL.md",
         ] {
             let error = resolve(
                 &args,
@@ -1274,6 +1286,38 @@ mod glob_tests {
             .unwrap_err();
             assert!(error.to_string().contains("matched no files"), "{input}: {error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_skill_glob_resolves_literal_parent_before_following_symlink() {
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(workspace.join("other/target")).unwrap();
+        symlink("other/target", workspace.join("link[1]")).unwrap();
+
+        let skill = workspace.join("demo/SKILL.md");
+        let other_skill = workspace.join("other/demo/SKILL.md");
+        for path in [&skill, &other_skill] {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "---\nname: demo\ndescription: Fixture\n---\n").unwrap();
+        }
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+        let mut warnings = Vec::new();
+        let paths = resolve(
+            &args,
+            Kind::Skill,
+            &[],
+            &[ExplicitPath::Cli("link[1]/../demo*/SKILL.md".into())],
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(paths, [skill]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

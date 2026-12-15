@@ -10056,10 +10056,11 @@ Missing explicit skill paths also warn and leave other resources available.
 Unmatched explicit glob patterns remain errors as a native extension.
 An explicit CLI skill path that exists after lexical resolution takes precedence
 over glob expansion, even if a canceled component with glob metacharacters
-is missing. When literal lookup misses, a canceled pattern component that
-does not resolve to a directory keeps its parent segments in the native glob
-pattern. Glob expansion treats the working-directory prefix and existing
-leading directories as literal and expands the remaining pattern.
+is missing. When the resolved CLI skill path still contains a pattern,
+pi-rs expands it after resolving parent segments, before following symlinks.
+If all patterns disappear and the resolved path is missing, the original
+unmatched glob still produces a diagnostic. Glob expansion treats the
+working-directory prefix and existing leading directories as literal.
 
 ### Google Generative AI constrained tools
 

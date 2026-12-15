@@ -1713,7 +1713,9 @@ fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separator
         assert!(!output.status.success(), "{pattern}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("no-match-*/../valid.md") && stderr.contains("matched no files"),
+            stderr
+                .replace("\\\\", "/")
+                .contains("no-match-*/../valid.md\" matched no files"),
             "{pattern}: {stderr}"
         );
     }
