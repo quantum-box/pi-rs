@@ -1291,12 +1291,13 @@ impl McpExtension {
         })
     }
 
-    /// Published aliases paired with their unshortened, disambiguated names.
+    /// Only overlength names have a unique unshortened selection key.
+    /// A shorter logical name can belong to another server or an extension.
     #[doc(hidden)]
     pub fn tool_selection_aliases(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         self.tools
             .iter()
-            .filter(|tool| tool.spec.name != tool.logical_name)
+            .filter(|tool| tool.logical_name.len() > MAX_MCP_TOOL_NAME_LENGTH)
             .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
     }
 
