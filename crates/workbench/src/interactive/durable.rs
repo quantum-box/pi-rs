@@ -4987,6 +4987,91 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn fork_checks_the_origin_of_the_yanked_draft() {
+        let keys = Keys::default();
+        let press = |view: &mut View, character, modifiers| {
+            let key = KeyEvent::new(KeyCode::Char(character), modifiers);
+            let empty = view.editor.text.is_empty() && view.draft_images.is_empty();
+            assert!(view.draft_editor_action(keys.action(key, empty).unwrap(), key));
+        };
+
+        for cycle_to_ordinary in [false, true] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let session = Uuid::new_v4();
+            let mut view = View::default();
+            let mut c = Conversation {
+                session_id: Some(session.to_string()),
+                withdrawal_recovery_capability: true,
+                ..Default::default()
+            };
+            view.editor.replace("ordinary draft".into());
+            press(&mut view, 'u', KeyModifiers::CONTROL);
+
+            view.editor.replace("/recover-withdrawn".into());
+            let mut request = Value::Null;
+            assert!(
+                c.start_withdrawal_recovery(&mut view, |value| {
+                    request = value;
+                    Ok(())
+                })
+                .unwrap()
+            );
+            c.receive_withdrawal_recovery(
+                &mut view,
+                &json!({
+                    "id": request["id"], "success": true,
+                    "data": {
+                        "conversationId": session,
+                        "operationId": Uuid::new_v4(),
+                        "withdrawalId": Uuid::new_v4(),
+                        "inputs": [{
+                            "submissionId": Uuid::new_v4(), "followUp": true,
+                            "content": [{"type": "text", "text": "withdrawn draft"}]
+                        }]
+                    }
+                }),
+            );
+            assert_eq!(view.editor.text, "withdrawn draft");
+            assert!(view.draft_images.is_empty());
+
+            press(&mut view, 'u', KeyModifiers::CONTROL);
+            assert!(view.editor.text.is_empty());
+            press(&mut view, 'y', KeyModifiers::CONTROL);
+            assert_eq!(view.editor.text, "withdrawn draft");
+
+            if cycle_to_ordinary {
+                press(&mut view, 'y', KeyModifiers::ALT);
+                assert_eq!(view.editor.text, "ordinary draft");
+                view.draft_images.push(pi_rs::ImageContent {
+                    mime_type: "image/png".into(),
+                    data: "YWJj".into(),
+                });
+            }
+
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"fork_at_entry","success":true,
+                    "data":{"sessionId":Uuid::new_v4(),"messages":[]}}),
+            );
+            let expected = if cycle_to_ordinary {
+                "ordinary draft"
+            } else {
+                ""
+            };
+            assert_eq!(view.editor.text, expected);
+            assert_eq!(
+                view.draft_images.first().map(|image| image.data.as_str()),
+                cycle_to_ordinary.then_some("YWJj"),
+            );
+            view.editor.action("tui.editor.undo");
+            assert_eq!(view.editor.text, expected);
+            press(&mut view, 'y', KeyModifiers::CONTROL);
+            assert_eq!(view.editor.text, expected);
+        }
+    }
+
+    #[test]
     fn successful_fork_invalidates_pending_withdrawal_recovery() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View {

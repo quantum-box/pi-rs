@@ -234,6 +234,19 @@ struct Snapshot {
     collapsed: Vec<CollapsedPaste>,
     paste_count: usize,
 }
+
+#[derive(Clone)]
+struct Kill {
+    text: String,
+    session_bound: bool,
+}
+
+struct Yank {
+    range: Range<usize>,
+    // The draft's origin before the first insertion, independent of ring rotation.
+    draft_session_bound: bool,
+}
+
 /// A byte range that follows edits until an edit overlaps it or replaces the draft.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TrackedRange(u64);
@@ -259,9 +272,9 @@ pub struct Editor {
     collapsed: Vec<CollapsedPaste>,
     paste_count: usize,
     typing_word: bool,
-    kills: Vec<String>,
+    kills: Vec<Kill>,
     last_kill: bool,
-    yank: Option<(Range<usize>, usize)>,
+    yank: Option<Yank>,
     preferred_column: Option<usize>,
     scroll_offset: usize,
     jump_forward: Option<bool>,
@@ -695,13 +708,21 @@ impl Editor {
         if let Some(backward) = kill {
             let removed = &self.text[range.clone()];
             if accumulate && !self.kills.is_empty() {
+                let entry = &mut self.kills[0];
                 if backward {
-                    self.kills[0].insert_str(0, removed);
+                    entry.text.insert_str(0, removed);
                 } else {
-                    self.kills[0].push_str(removed);
+                    entry.text.push_str(removed);
                 }
+                entry.session_bound |= self.session_bound;
             } else {
-                self.kills.insert(0, removed.into());
+                self.kills.insert(
+                    0,
+                    Kill {
+                        text: removed.into(),
+                        session_bound: self.session_bound,
+                    },
+                );
                 self.kills.truncate(30);
             }
             self.last_kill = true;
@@ -943,24 +964,31 @@ impl Editor {
                 );
             }
             "tui.editor.yank" => {
-                if let Some(text) = self.kills.first().cloned() {
+                if let Some(entry) = self.kills.first().cloned() {
                     let start = self.cursor;
+                    let draft_session_bound = self.session_bound;
                     match mode {
-                        InputMode::Text => self.insert(&text),
-                        InputMode::TranscriptSearch => self.insert_search(&text),
-                        InputMode::SettingsSearch => self.insert_settings_search(&text),
+                        InputMode::Text => self.insert(&entry.text),
+                        InputMode::TranscriptSearch => self.insert_search(&entry.text),
+                        InputMode::SettingsSearch => self.insert_settings_search(&entry.text),
                     }
-                    self.yank = Some((start..self.cursor, 0));
+                    self.session_bound |= entry.session_bound && self.cursor > start;
+                    self.yank = Some(Yank {
+                        range: start..self.cursor,
+                        draft_session_bound,
+                    });
                 }
             }
             "tui.editor.yankPop" => {
-                if let Some((range, _)) = self.yank.take().filter(|_| self.kills.len() > 1) {
+                if let Some(mut yank) = self.yank.take().filter(|_| self.kills.len() > 1) {
                     self.remember();
                     self.kills.rotate_left(1);
-                    let replacement = self.kills[0].clone();
-                    self.edit(range.clone(), &replacement);
-                    self.cursor = range.start + replacement.len();
-                    self.yank = Some((range.start..self.cursor, 0));
+                    let entry = self.kills[0].clone();
+                    self.edit(yank.range.clone(), &entry.text);
+                    self.cursor = yank.range.start + entry.text.len();
+                    self.session_bound = yank.draft_session_bound || entry.session_bound;
+                    yank.range.end = self.cursor;
+                    self.yank = Some(yank);
                 }
             }
             "tui.editor.undo" => {
@@ -1414,15 +1442,15 @@ mod tests {
             editor.action("tui.editor.deleteToLineStart");
         }
         assert_eq!(editor.kills.len(), 30);
-        assert_eq!(editor.kills.first().unwrap(), "entry34");
-        assert_eq!(editor.kills.last().unwrap(), "entry5");
+        assert_eq!(editor.kills.first().unwrap().text, "entry34");
+        assert_eq!(editor.kills.last().unwrap().text, "entry5");
 
         editor.replace("joined tail".into());
         editor.action("tui.editor.deleteWordBackward");
         editor.action("tui.editor.deleteWordBackward");
         assert_eq!(editor.kills.len(), 30);
-        assert_eq!(editor.kills.first().unwrap(), "joined tail");
-        assert_eq!(editor.kills.last().unwrap(), "entry6");
+        assert_eq!(editor.kills.first().unwrap().text, "joined tail");
+        assert_eq!(editor.kills.last().unwrap().text, "entry6");
         editor.action("tui.editor.yank");
         assert_eq!(editor.text, "joined tail");
     }
@@ -1487,6 +1515,47 @@ mod tests {
         // Pi rotates the ring itself, so a later yank uses the rotated entry.
         editor.action("tui.editor.yank");
         assert_eq!(editor.text, "alpha beta gamma");
+    }
+
+    #[test]
+    fn yank_pop_and_undo_preserve_the_origin_of_the_current_text() {
+        let mut editor = Editor::default();
+        editor.replace("ordinary".into());
+        editor.action("tui.editor.deleteToLineStart");
+        editor.replace("withdrawn text".into());
+        editor.session_bound = true;
+        editor.action("tui.editor.deleteWordBackward");
+        editor.action("tui.editor.deleteWordBackward");
+        assert!(editor.text.is_empty());
+        assert!(!editor.session_bound);
+
+        editor.insert("prefix ");
+        editor.action("tui.editor.yank");
+        assert_eq!(editor.text, "prefix withdrawn text");
+        assert!(editor.session_bound);
+        editor.action("tui.editor.yankPop");
+        assert_eq!(editor.text, "prefix ordinary");
+        assert!(!editor.session_bound);
+        editor.action("tui.editor.yankPop");
+        assert_eq!(editor.text, "prefix withdrawn text");
+        assert!(editor.session_bound);
+
+        editor.action("tui.editor.undo");
+        assert_eq!(editor.text, "prefix ordinary");
+        assert!(!editor.session_bound);
+        editor.action("tui.editor.undo");
+        assert_eq!(editor.text, "prefix withdrawn text");
+        assert!(editor.session_bound);
+        editor.action("tui.editor.undo");
+        assert_eq!(editor.text, "prefix ");
+        assert!(!editor.session_bound);
+
+        editor.replace("withdrawn prefix ".into());
+        editor.session_bound = true;
+        editor.action("tui.editor.yank");
+        editor.action("tui.editor.yankPop");
+        assert_eq!(editor.text, "withdrawn prefix ordinary");
+        assert!(editor.session_bound);
     }
 
     #[test]
