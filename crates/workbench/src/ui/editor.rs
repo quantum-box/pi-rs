@@ -336,13 +336,50 @@ impl Editor {
         !self.session_bound.is_empty()
     }
 
-    /// Prepend restored text and its separator as one undo step. Only the
-    /// initial withdrawn bytes in the prefix belong to the source session.
-    pub(crate) fn prepend_draft(&mut self, prefix: &str, withdrawn_len: usize) {
-        self.replace_range(0..0, prefix);
-        if withdrawn_len != 0 {
-            self.session_bound.push(0..withdrawn_len);
+    pub(crate) fn session_bound_ranges(&self) -> &[Range<usize>] {
+        &self.session_bound
+    }
+
+    pub(crate) fn mark_session_bound(&mut self, offset: usize, ranges: &[Range<usize>]) {
+        self.session_bound.extend(
+            ranges
+                .iter()
+                .map(|range| offset + range.start..offset + range.end),
+        );
+    }
+
+    pub(crate) fn clear_undo_history(&mut self) {
+        self.undo.clear();
+    }
+
+    pub(crate) fn forget_sent_withdrawal(&mut self) {
+        self.clear_undo_history();
+        self.kills.retain(|entry| entry.session_bound.is_empty());
+    }
+
+    /// Remove source-session bytes while keeping the other text and paste markers.
+    pub(crate) fn discard_session_bound_text(&mut self) -> bool {
+        let mut ranges = std::mem::take(&mut self.session_bound);
+        let had_bound_text = !ranges.is_empty()
+            || self
+                .undo
+                .iter()
+                .any(|snapshot| !snapshot.session_bound.is_empty())
+            || self
+                .kills
+                .iter()
+                .any(|entry| !entry.session_bound.is_empty());
+        ranges.sort_unstable_by_key(|range| range.start);
+        for range in ranges.into_iter().rev() {
+            self.cursor -= self.cursor.min(range.end).saturating_sub(range.start);
+            self.edit(range, "");
         }
+        had_bound_text
+    }
+
+    pub(crate) fn prepend_draft(&mut self, prefix: &str, session_bound: &[Range<usize>]) {
+        self.replace_range(0..0, prefix);
+        self.mark_session_bound(0, session_bound);
         self.cursor = self.text.len();
     }
 
@@ -1582,7 +1619,10 @@ mod tests {
         let mut editor = Editor::default();
         editor.replace("ordinary".into());
         editor.action("tui.editor.deleteToLineStart");
-        editor.prepend_draft("withdrawn text", "withdrawn text".len());
+        editor.prepend_draft(
+            "withdrawn text",
+            std::slice::from_ref(&(0.."withdrawn text".len())),
+        );
         editor.action("tui.editor.deleteWordBackward");
         editor.action("tui.editor.deleteWordBackward");
         assert!(editor.text.is_empty());
@@ -1610,7 +1650,7 @@ mod tests {
         assert!(!editor.has_session_bound_text());
 
         editor.replace("prefix ".into());
-        editor.prepend_draft("withdrawn ", "withdrawn ".len());
+        editor.prepend_draft("withdrawn ", std::slice::from_ref(&(0.."withdrawn ".len())));
         editor.action("tui.editor.yank");
         editor.action("tui.editor.yankPop");
         assert_eq!(editor.text, "withdrawn prefix ordinary");
@@ -1620,7 +1660,7 @@ mod tests {
     #[test]
     fn mixed_kills_keep_only_the_withdrawn_bytes_bound_after_yank() {
         let mut editor = Editor::default();
-        editor.prepend_draft("猫犬", "猫犬".len());
+        editor.prepend_draft("猫犬", std::slice::from_ref(&(0.."猫犬".len())));
         editor.replace_range("猫".len().."猫".len(), "ordinary");
         editor.action("tui.editor.cursorLineEnd");
         editor.action("tui.editor.deleteToLineStart");
