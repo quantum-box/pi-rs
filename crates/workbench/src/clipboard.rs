@@ -1,7 +1,76 @@
-//! Clipboard reads happen only after an explicit paste action.
+//! Clipboard access for explicit copy and paste actions.
+use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::io::{IsTerminal, Write};
+use std::time::Duration;
+
 use base64::Engine;
 use pi_rs::{Error, ImageContent, Result};
 use pi_rs_workbench::image_profile::{self, ImageResizeProfile};
+
+const OSC52_LIMIT: usize = 100_000;
+const BROWSER_COPY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserUrlCopy {
+    Copied,
+    TerminalRequested,
+    Failed,
+}
+
+pub(super) fn remote_terminal() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|value| value == "1")
+}
+
+pub(super) fn start_radius_url_copy(url: String) -> tokio::sync::oneshot::Receiver<bool> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let native = async {
+            #[cfg(target_os = "linux")]
+            if crate::platform::is_wsl() {
+                return super::clipboard_wsl::copy_radius_url_native(&url).await;
+            }
+            super::sessions::copy_text_native_async(&url).await.is_ok()
+        };
+        deliver_radius_native_copy(sender, native).await;
+    });
+    receiver
+}
+
+async fn deliver_radius_native_copy(
+    mut sender: tokio::sync::oneshot::Sender<bool>,
+    native: impl Future<Output = bool>,
+) {
+    let copied = tokio::select! {
+        biased;
+        _ = sender.closed() => return,
+        result = tokio::time::timeout(BROWSER_COPY_TIMEOUT, native) => result.unwrap_or(false),
+    };
+    let _ = sender.send(copied);
+}
+
+pub(super) fn osc52_sequence(text: &str) -> Option<String> {
+    if text.len() > OSC52_LIMIT / 4 * 3 {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    Some(format!("\x1b]52;c;{encoded}\x07"))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn emit_osc52(text: &str) -> bool {
+    let stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return false;
+    }
+    osc52_sequence(text).is_some_and(|sequence| {
+        let mut stdout = stdout.lock();
+        stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok()
+    })
+}
 
 #[derive(Debug)]
 pub enum Content {
@@ -164,6 +233,47 @@ fn prepare_pixels(
 mod tests {
     use super::*;
     use std::borrow::Cow;
+
+    #[tokio::test(start_paused = true)]
+    async fn radius_native_copy_times_out_after_five_seconds() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (native, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            deliver_radius_native_copy(sender, async move {
+                let _native = native;
+                std::future::pending::<bool>().await
+            }),
+        )
+        .await
+        .expect("the native copy must time out before the outer deadline");
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(!receiver.await.unwrap());
+        assert!(cancelled.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn radius_native_copy_is_dropped_when_the_dialog_closes() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (native, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let start = tokio::time::Instant::now();
+        tokio::join!(
+            deliver_radius_native_copy(sender, async move {
+                let _native = native;
+                started.send(()).unwrap();
+                std::future::pending::<bool>().await
+            }),
+            async move {
+                waiting.await.unwrap();
+                drop(receiver);
+            },
+        );
+        assert!(start.elapsed().is_zero());
+        assert!(cancelled.await.is_err());
+    }
+
     #[test]
     fn clipboard_file_paths_are_bounded_and_shell_quoted() {
         let paths = vec!["/tmp/one file".into(), "/tmp/two'file".into()];
