@@ -2917,7 +2917,8 @@ supported. `--tools` and `--exclude-tools` match both the published MCP name and
 unshortened name for tools over 64 characters, including server-wide patterns
 such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
 specified. For shorter names that collide across servers or extensions, only
-the published spelling selects the tool.
+the published spelling selects the tool. If two overlength names coincide,
+select by published name. An exclusion of the shared key excludes both tools.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3270,7 +3271,7 @@ When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
 image policy. Saved resource reads and tools with embedded image resources
 retain their images after a server is removed or a public name changes owner.
-This also applies to collision aliases. For a 64-byte name the client records
+For any collision alias or a 64-byte name, the client records
 `piRsResourceReader` on a successful read because shortening may remove the
 entire member name. A server cannot choose this field. An older result whose
 name no longer identifies a reader and whose assignment is unavailable stays
