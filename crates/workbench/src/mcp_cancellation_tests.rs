@@ -251,6 +251,7 @@ async fn test_directions(http: bool) {
                 Protocol::Implicit,
                 &AtomicU16::new(0),
                 None,
+                &mut None,
             )
             .await
             .unwrap()

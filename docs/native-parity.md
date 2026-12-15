@@ -6691,10 +6691,11 @@ The terminal also offers sign-in through `/mcp`. Accepted credentials use
 the existing private store, and the tool catalog is available to the current
 turn after authorization. Declining continues without the server. If the
 first prompt is interrupted while the HTTP initialized notification awaits
-a response, the handshake can finish within its startup deadline so the
-session can close. `/mcp` Reconnect waits for that cleanup and for cleanup
-after tool discovery or configuration validation fails. Print mode and
-`pi mcp list` keep their noninteractive behavior.
+a response, the handshake can finish within its existing startup deadline.
+A session created before a failed or timed-out handshake also gets a bounded
+close attempt. `/mcp` Reconnect waits for cleanup after interruption or
+failure in the handshake, tool discovery, or configuration validation.
+Print mode and `pi mcp list` keep their noninteractive behavior.
 
 Loopback checks covered rejection without a browser launch, initial consent
 through both terminal and RPC, tool execution during the same turn, and

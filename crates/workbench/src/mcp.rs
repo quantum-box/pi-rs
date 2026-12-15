@@ -33,8 +33,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mcp_lifecycle::{
-    DiscoveryTransport, InitializeObservation, InitializeTransport, Protocol, Rejection,
-    STARTUP_LIMIT, ServerRequestCancellation,
+    DiscoveryTransport, HttpStartupClient, HttpStartupClose, InitializeObservation,
+    InitializeTransport, Protocol, Rejection, STARTUP_LIMIT, ServerRequestCancellation,
+    TRANSPORT_CLOSE_LIMIT,
 };
 use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
@@ -555,7 +556,7 @@ impl Connection {
             .service
             .lock()
             .await
-            .close_with_timeout(Duration::from_secs(5))
+            .close_with_timeout(TRANSPORT_CLOSE_LIMIT)
             .await;
     }
 }
@@ -606,6 +607,7 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
 #[doc(hidden)]
 pub struct McpStartupConnection {
     cancel: pi_rs::CancellationToken,
+    initializing_http: AtomicBool,
     awaiting_initialized: Arc<AtomicBool>,
     connection: Mutex<Option<Arc<Connection>>>,
 }
@@ -614,13 +616,19 @@ impl McpStartupConnection {
     pub fn new(cancel: pi_rs::CancellationToken) -> Self {
         Self {
             cancel,
-            awaiting_initialized: Arc::new(AtomicBool::new(false)),
+            initializing_http: AtomicBool::new(false),
+            awaiting_initialized: Arc::default(),
             connection: Mutex::new(None),
         }
     }
 
     pub fn awaiting_initialized(&self) -> bool {
         self.awaiting_initialized.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn initializing_http(&self) -> bool {
+        self.initializing_http.load(Ordering::Relaxed)
     }
 
     pub async fn close(&self) {
@@ -916,8 +924,12 @@ impl McpExtension {
                 .map_err(|error| Error::Config(error.to_string()))?;
             let awaiting_initialized = startup
                 .as_ref()
-                .map(|startup| &startup.awaiting_initialized);
+                .map(|startup| startup.awaiting_initialized.clone())
+                .unwrap_or_default();
+            let mut close_startup = None;
             let initialize = async {
+                let awaiting_initialized = &awaiting_initialized;
+                let close_startup = &mut close_startup;
                 let transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .custom_headers(headers);
                 if use_oauth {
@@ -948,7 +960,8 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
-                        awaiting_initialized,
+                        Some(awaiting_initialized),
+                        close_startup,
                     )
                     .await
                 } else if let Some(resolver) = provider_token.clone() {
@@ -963,7 +976,8 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
-                        awaiting_initialized,
+                        Some(awaiting_initialized),
+                        close_startup,
                     )
                     .await
                 } else {
@@ -973,7 +987,8 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
-                        awaiting_initialized,
+                        Some(awaiting_initialized),
+                        close_startup,
                     )
                     .await
                 }
@@ -1002,8 +1017,39 @@ impl McpExtension {
                     }
                 })
             };
-            tokio::time::timeout(timeout.min(STARTUP_LIMIT), initialize)
-                .await
+            if let Some(startup) = &startup {
+                startup.initializing_http.store(true, Ordering::Relaxed);
+            }
+            let result = {
+                let initialize = tokio::time::timeout(timeout.min(STARTUP_LIMIT), initialize);
+                let cancel = async {
+                    match &startup {
+                        Some(startup) => startup.cancel.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let mut initialize = std::pin::pin!(initialize);
+                tokio::select! {
+                    biased;
+                    _ = cancel => {
+                        if awaiting_initialized.load(Ordering::Relaxed) {
+                            // Keep the existing deadline for an in-flight notification.
+                            Some(initialize.await)
+                        } else {
+                            None
+                        }
+                    }
+                    result = &mut initialize => Some(result),
+                }
+            };
+            if let Some(close) = close_startup {
+                close.await;
+            }
+            if let Some(startup) = &startup {
+                startup.initializing_http.store(false, Ordering::Relaxed);
+            }
+            result
+                .ok_or(Error::Cancelled)?
                 .map_err(|_| Error::Config(format!("MCP {name} initialization timed out")))??
         } else {
             return Err(Error::Config(format!("MCP {name} needs command or url")));
@@ -1799,29 +1845,27 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
     }
 }
 
-async fn start_http_service<C: StreamableHttpClient + Clone>(
+async fn start_http_service<C: StreamableHttpClient + Sync>(
     native: NativeClient,
     client: C,
     config: StreamableHttpClientTransportConfig,
     protocol: Protocol,
     status: &AtomicU16,
     awaiting_initialized: Option<&Arc<AtomicBool>>,
+    close_startup: &mut Option<HttpStartupClose>,
 ) -> std::result::Result<McpService, ClientInitializeError> {
-    let transport = || {
-        let transport = crate::mcp_log::LoggingTransport::new(
-            StreamableHttpClientTransport::with_client(client.clone(), config.clone()),
-            native.server_name.clone(),
-        );
-        native.progress_transport(ResourceCompatibility(transport))
-    };
+    let transport = || http_transport(&native, client.clone(), config.clone());
     for delay in [Some(250), Some(1000), None] {
         status.store(0, Ordering::Relaxed);
         let result = if protocol == Protocol::Stateless {
             discover_once(native.clone(), transport(), false).await
         } else {
             let observation = Arc::new(Mutex::new(InitializeObservation::default()));
+            let (tracked, close) =
+                HttpStartupClient::track(client.clone(), config.clone(), observation.clone());
+            *close_startup = Some(close);
             let first = InitializeTransport::new(
-                transport(),
+                http_transport(&native, tracked.clone(), config.clone()),
                 Arc::new(Mutex::default()),
                 observation.clone(),
             )
@@ -1831,8 +1875,14 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
                 .serve_with_lifecycle(first, protocol.lifecycle())
                 .await
             {
-                Ok(service) => Ok(service),
+                Ok(service) => {
+                    tracked.hand_off();
+                    *close_startup = None;
+                    Ok(service)
+                }
                 Err(error) => {
+                    close_startup.as_mut().expect("HTTP startup cleanup").await;
+                    *close_startup = None;
                     let status = status.load(Ordering::Relaxed);
                     let rejection = Rejection::classify(
                         &error,
@@ -1859,6 +1909,18 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
         }
     }
     unreachable!("last initialization attempt has no retry")
+}
+
+fn http_transport<C: StreamableHttpClient>(
+    native: &NativeClient,
+    client: C,
+    config: StreamableHttpClientTransportConfig,
+) -> impl Transport<RoleClient, Error = StreamableHttpError<C::Error>> + use<C> {
+    let transport = crate::mcp_log::LoggingTransport::new(
+        StreamableHttpClientTransport::with_client(client, config),
+        native.server_name.clone(),
+    );
+    native.progress_transport(ResourceCompatibility(transport))
 }
 
 fn call_error(error: ServiceError) -> CallError {

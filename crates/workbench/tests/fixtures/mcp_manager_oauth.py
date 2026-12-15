@@ -40,6 +40,7 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     fail_next_listing = False
     hold_initialized = False
     hold_listing = False
+    session_version = None
     session_started = threading.Event()
     initialized = threading.Event()
     release_initialized = threading.Event()
@@ -83,6 +84,8 @@ class OAuth(http.server.BaseHTTPRequestHandler):
         assert self.path == "/mcp"
         assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
         assert self.headers.get("Authorization") == "Bearer fixture-access"
+        assert self.headers.get("X-Fixture-Route") == "configured"
+        assert self.headers.get("Mcp-Protocol-Version") == self.session_version
         self.deleting.set()
         assert self.release_delete.wait(4), "session cleanup response was never released"
         self.deleted.set()
@@ -120,6 +123,7 @@ class OAuth(http.server.BaseHTTPRequestHandler):
                     self.initialize_before_delete.set()
                     self.reply(409, {"error": "previous session still active"})
                     return
+                type(self).session_version = req["params"]["protocolVersion"]
                 self.session_started.set()
                 headers = {"Mcp-Session-Id": "fixture-sign-in"}
             result = {
@@ -194,12 +198,15 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         executable.chmod(0o755)
     base = f"http://127.0.0.1:{oauth.server_port}"
     config = home/"mcp.json"
-    config.write_text(json.dumps({"mcpServers": {"fixture": {
+    fixture = {
         "url": base + "/mcp",
         "oauth": {"clientId": "fixture-client"},
         "headers": {"X-Fixture-Route": "configured"},
         "exposure": "direct",
-    }}}))
+    }
+    if sys.argv[2:] == ["interrupt-initialized-timeout"]:
+        fixture["timeout"] = 2
+    config.write_text(json.dumps({"mcpServers": {"fixture": fixture}}))
     saved = config.read_bytes()
     (home/"settings.json").write_text(json.dumps({"radiusIntroShown": True}))
     master, slave = pty.openpty()
@@ -267,7 +274,8 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         return {tool for tool in Chat.offered[-1] if tool.startswith("mcp__")}
     def interrupt_first_prompt(stage):
         OAuth.fail_next_listing = stage == "interrupt-first-prompt"
-        OAuth.hold_initialized = stage == "interrupt-initialized"
+        initialized_timeout = stage == "interrupt-initialized-timeout"
+        OAuth.hold_initialized = stage == "interrupt-initialized" or initialized_timeout
         OAuth.hold_listing = stage == "interrupt-rejected-connection"
         send(b"First prompt\r")
         expect("Sign in to MCP fixture", "Open the browser to connect")
@@ -292,7 +300,10 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         manager("Reconnect")
         send(b"r")
         expect("Status · connecting", timeout=2)
-        if OAuth.hold_initialized:
+        if initialized_timeout:
+            # Leave the 202 response blocked through cleanup and reconnect.
+            assert OAuth.deleting.wait(5), "timed-out notification did not start cleanup"
+        elif OAuth.hold_initialized:
             assert not OAuth.initialize_before_delete.wait(.3), "initialize raced the notification"
             OAuth.release_initialized.set()
             assert OAuth.deleting.wait(2), "initialized session did not start cleanup"
@@ -301,6 +312,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
 
         OAuth.release_delete.set()
         expect("Reconnected", "Status · connected", "Tools · 1")
+        OAuth.release_initialized.set()
         assert not OAuth.initialize_before_delete.is_set()
         assert OAuth.token_requests == 1
         close_manager()
