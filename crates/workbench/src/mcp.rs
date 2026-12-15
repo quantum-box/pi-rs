@@ -893,9 +893,14 @@ impl McpExtension {
             // Keep the actual status so only HTTP 400 can select discovery.
             let status = Arc::new(AtomicU16::new(0));
             let observer = Arc::clone(&status);
+            let endpoint = reqwest_mcp::Url::parse(url)
+                .map_err(|_| Error::Config("invalid MCP resource URL".into()))?;
             let client = reqwest_mcp::Client::builder()
                 .observe_post_status(move |status| {
                     observer.store(status.as_u16(), Ordering::Relaxed)
+                })
+                .observe_initialize_session(endpoint, |id| {
+                    crate::mcp_lifecycle::observe_initialize_session(id);
                 })
                 .redirect(reqwest_mcp::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10));
@@ -4907,6 +4912,10 @@ for line in sys.stdin:
         assert_eq!(resolve_value("!printf fixture").await.unwrap(), "fixture");
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_http_startup_tests.rs"]
+mod http_startup_tests;
 
 #[cfg(test)]
 #[path = "mcp_cancellation_tests.rs"]

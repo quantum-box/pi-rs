@@ -47,6 +47,8 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     listing = threading.Event()
     release_listing = threading.Event()
     initialize_before_delete = threading.Event()
+    delete_requests = 0
+    delete_requests_lock = threading.Lock()
     deleting = threading.Event()
     release_delete = threading.Event()
     deleted = threading.Event()
@@ -83,6 +85,8 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self):
         assert self.path == "/mcp"
         assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+        with self.delete_requests_lock:
+            type(self).delete_requests += 1
         assert self.headers.get("Authorization") == "Bearer fixture-access"
         assert self.headers.get("X-Fixture-Route") == "configured"
         assert self.headers.get("Mcp-Protocol-Version") == self.session_version
@@ -320,6 +324,11 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         assert OAuth.token_requests == 1
         close_manager()
         assert prompt("Prompt after reconnect") == {"mcp__fixture__managed"}, Chat.offered
+        if OAuth.hold_initialized:
+            with OAuth.delete_requests_lock:
+                assert OAuth.delete_requests == 1, (
+                    f"expected one DELETE for fixture-sign-in, got {OAuth.delete_requests}"
+                )
 
     def manager_sign_in_and_sign_out():
         manager()
