@@ -152,6 +152,11 @@ fn mcp_startup_auth_notice_is_safe_and_emitted_once_after_discovery() {
 }
 
 #[test]
+fn mcp_reconnect_waits_for_cancelled_first_prompt_oauth_probe() {
+    run_fixture("cancelled-oauth-probe");
+}
+
+#[test]
 fn mcp_tool_search_runs_between_preceding_and_following_tools() {
     run_fixture("ordered-search");
 }

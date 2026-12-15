@@ -907,12 +907,25 @@ impl Runtime {
             // earlier handshake discovered one, including after sign-out.
             let mut probe = config.clone();
             probe.oauth = None;
-            match mcp_config::connect(args, name, &probe, cancel).await {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
+                ready = self.catalog.wait_for_close(name) => ready?,
+            }
+            match McpSignInConnection::start(&self.catalog, args, name, &probe, cancel)
+                .finish()
+                .await
+            {
                 Err(pi_rs::Error::Cancelled) => return Err(pi_rs::Error::Cancelled),
                 Err(pi_rs::Error::AuthorizationRequired { challenge, .. }) => {
                     pending.challenge = challenge;
                 }
-                Ok(connection) => connection.close().await,
+                Ok(connection) => {
+                    self.catalog
+                        .spawn_close_task(name.to_owned(), async move { connection.close().await })
+                        .cancelled()
+                        .await;
+                }
                 Err(_) => {}
             }
         }
