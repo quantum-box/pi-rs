@@ -2218,6 +2218,8 @@ impl Executor {
         task: &Task,
         docs: &mut crate::document::TaskDocuments<'_>,
         arguments: &serde_json::Value,
+        admission: &AdmissionHandle<'_>,
+        cancel: &pi_rs_core::CancellationToken,
     ) {
         if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
             return;
@@ -2237,6 +2239,9 @@ impl Executor {
                 Err("tool subject callback panicked".into())
             }
         };
+        if let Err(reason) = &subject {
+            admission.report_checkpointable_subject(cancel, &self.identity.spec.name, reason);
+        }
         docs.stage_nested_tool_subject(subject);
     }
 
@@ -2404,7 +2409,7 @@ impl Executor {
             return Err("rich result exceeds size limit".into());
         }
         if host_error.is_none() {
-            self.stage_nested_subject(task, docs, &args);
+            self.stage_nested_subject(task, docs, &args, admission, cancel);
         }
         Ok(Step::Succeed(value))
     }
@@ -2531,7 +2536,7 @@ impl Executor {
             return Err("hook result too large".into());
         }
         if stored.host_error.is_none() {
-            self.stage_nested_subject(task, docs, &stored.arguments);
+            self.stage_nested_subject(task, docs, &stored.arguments, admission, cancel);
         }
         Ok(Step::Succeed(value))
     }
@@ -4311,7 +4316,7 @@ impl Handler for Executor {
         };
         let docs = host.docs.into_inner().map_err(|e| e.to_string())?;
         if matches!(step, Step::Succeed(_)) && args.is_object() {
-            self.stage_nested_subject(task, docs, &args);
+            self.stage_nested_subject(task, docs, &args, admission, cancellation);
         }
         if self.hook.is_none() {
             docs.stage_checkpointable_result_diagnostics(successful_diagnostics)?;

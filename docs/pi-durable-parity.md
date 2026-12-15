@@ -549,8 +549,12 @@ JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](
 An oversized subject or callback error produces a `subject_dropped` warning
 in the call details. When subject metadata is present, call rows that exceed
 the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
-have no subject by default. Reporting through the separate extension report
-stream and subjects on terminal abort or interruption are follow-ups.
+have no subject by default. The conversation host also attempts to publish
+the warning to the extension report stream under the nested task ID. The
+report uses the live attempt's ownership and invocation checks and the stream
+deduplicates it on replay. The warning remains available in the child result
+when reporting fails. Subjects on terminal abort or interruption are a
+follow-up.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.

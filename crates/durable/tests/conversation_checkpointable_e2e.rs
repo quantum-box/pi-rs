@@ -39,6 +39,16 @@ impl Tool for LiveChildrenTool {
         }
     }
 
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if self.name == "leaf" && arguments["value"] == "left" {
+            return Err("leaf subject unavailable".into());
+        }
+        Ok(None)
+    }
+
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         panic!("ordinary invoke")
     }
@@ -751,6 +761,46 @@ async fn exercise_immediately_admitted_siblings(
             |message| matches!(message, Message::Tool { content, .. } if content == "left+right")
         ));
     }
+    let reports: Vec<_> = scheduler
+        .extension_reports()
+        .unwrap()
+        .into_iter()
+        .filter(|batch| batch.phase == "subject_dropped")
+        .collect();
+    if abort {
+        assert!(reports.is_empty());
+    } else {
+        let [batch] = reports.as_slice() else {
+            panic!("expected a single nested subject report: {reports:?}");
+        };
+        assert_eq!(batch.conversation_id, conversation);
+        assert!(tasks.iter().any(|entry| {
+            entry.task.id() == batch.operation_id
+                && entry.task.input()["value"] == "left"
+                && entry.task.owner() == &pi_rs_durable::task::TaskOwner::Task(root.task.id())
+        }));
+        let [report] = batch.reports.as_slice() else {
+            panic!("expected one subject diagnostic: {batch:?}");
+        };
+        assert_eq!(report.extension, "leaf");
+        assert_eq!(report.operation, "subject");
+        assert_eq!(report.error, "leaf subject unavailable");
+        let marker = format!(
+            "runtime/extension-report-index/{conversation}/{}/subject_dropped",
+            batch.operation_id
+        );
+        assert!(store.get(marker.as_bytes()).unwrap().is_some());
+        let indexed: Vec<_> = scheduler
+            .subscribe_extension_reports()
+            .unwrap()
+            .read(0, 16)
+            .unwrap()
+            .into_iter()
+            .filter(|delivery| delivery.batch.phase == "subject_dropped")
+            .map(|delivery| delivery.batch)
+            .collect();
+        assert_eq!(indexed, reports);
+    }
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
 }
@@ -873,6 +923,21 @@ async fn exercise_live_children_recovery(
         .unwrap()
         .parse()
         .unwrap();
+    let reports_before_restart: Vec<pi_rs_durable::runtime::ExtensionReportBatch> =
+        durable_store::Store::open(dir.path().join("db"))
+            .unwrap()
+            .list(b"runtime/extension-report/")
+            .unwrap()
+            .iter()
+            .map(|(_, entry)| serde_json::from_slice(&entry.value).unwrap())
+            .filter(|batch: &pi_rs_durable::runtime::ExtensionReportBatch| {
+                batch.phase == "subject_dropped"
+            })
+            .collect();
+    assert_eq!(
+        reports_before_restart.len(),
+        usize::from(!unsafe_children && !unsafe_parent)
+    );
     let prior_ids = if unsafe_parent {
         use pi_rs_durable::task::TaskOwner;
         let store = durable_store::Store::open(dir.path().join("db")).unwrap();
@@ -981,6 +1046,16 @@ async fn exercise_live_children_recovery(
             matches!(message, Message::Tool { content, .. } if content == "left+right")
         }));
     }
+    let reports_after_restart: Vec<_> = scheduler
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 16)
+        .unwrap()
+        .into_iter()
+        .map(|delivery| delivery.batch)
+        .filter(|batch| batch.phase == "subject_dropped")
+        .collect();
+    assert_eq!(reports_after_restart, reports_before_restart);
     for key in ["left", "right"] {
         assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
     }

@@ -69,34 +69,13 @@ pub(crate) fn index_with_fence(
         } else {
             batch.clone()
         };
-        let value = serde_json::to_value(&indexed)?;
-        let mut append = Observer::new(store, STREAM).prepare_append(&value)?;
-        append.checks.push(Check {
-            key: mark.clone(),
-            expected: Expected::Missing,
-        });
-        append.mutations.push(Mutation::Put {
-            key: mark.clone(),
-            value: vec![],
-        });
-        if legacy {
-            let Some(entry) = existing else {
-                return Err(Error::Invalid("report disappeared during indexing".into()));
-            };
-            append.checks.push(Check {
-                key: key.clone(),
-                expected: Expected::Version(entry.version),
-            });
-        } else {
-            append.checks.push(Check {
-                key: key.clone(),
-                expected: Expected::Missing,
-            });
-            append.mutations.push(Mutation::Put {
-                key: key.clone(),
-                value: serde_json::to_vec(batch)?,
-            });
-        }
+        let append = prepare_index(
+            store,
+            &key,
+            &mark,
+            &indexed,
+            existing.as_ref().map(|entry| entry.version),
+        )?;
         let result = match fence {
             Some(binding) => binding.commit(store, &append.checks, &append.mutations),
             None => store
@@ -127,6 +106,60 @@ pub(crate) fn index_with_fence(
             Err(crate::nested_fence::Error::Stale) => return Err(Error::Interrupted),
             Err(e) => return Err(Error::Invalid(e.to_string())),
         }
+    }
+}
+
+fn prepare_index(
+    store: &Store,
+    key: &[u8],
+    mark: &[u8],
+    batch: &ExtensionReportBatch,
+    existing_version: Option<u64>,
+) -> Result<crate::observer::Append, Error> {
+    let value = serde_json::to_value(batch)?;
+    let mut append = Observer::new(store, STREAM).prepare_append(&value)?;
+    append.checks.push(Check {
+        key: mark.to_vec(),
+        expected: Expected::Missing,
+    });
+    append.mutations.push(Mutation::Put {
+        key: mark.to_vec(),
+        value: vec![],
+    });
+    append.checks.push(Check {
+        key: key.to_vec(),
+        expected: existing_version.map_or(Expected::Missing, Expected::Version),
+    });
+    if existing_version.is_none() {
+        append.mutations.push(Mutation::Put {
+            key: key.to_vec(),
+            value: serde_json::to_vec(batch)?,
+        });
+    }
+    Ok(append)
+}
+
+/// Prepare the batch for an existing checked transaction, deduplicated by
+/// conversation, operation and phase.
+pub(crate) fn prepare_batch(
+    store: &Store,
+    batch: &ExtensionReportBatch,
+) -> Result<Option<crate::observer::Append>, Error> {
+    let key = format!(
+        "runtime/extension-report/{}/{}/{}",
+        batch.conversation_id, batch.operation_id, batch.phase
+    )
+    .into_bytes();
+    let mark = marker(&key);
+    if store.get(&mark)?.is_some() {
+        return Ok(None);
+    }
+    let existing = store.get(&key)?;
+    if let Some(entry) = existing {
+        let committed = serde_json::from_slice(&entry.value)?;
+        prepare_index(store, &key, &mark, &committed, Some(entry.version)).map(Some)
+    } else {
+        prepare_index(store, &key, &mark, batch, None).map(Some)
     }
 }
 
