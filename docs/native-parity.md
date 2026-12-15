@@ -3677,10 +3677,13 @@ scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
 the picker. If model discovery fails, the picker uses the running scope and
 any cached catalog. An OpenRouter search with cached matches opens while
-discovery runs. Refresh preserves the current query, caret, visible scope and
-selected model when it is still visible. In `/scoped-models`, catalog updates
-also preserve the search, caret, highlighted model when it remains visible,
-and session-only toggles. In a short terminal the search field,
+discovery runs. A provider-qualified OpenRouter search without cached matches
+waits for a pending account catalog refresh before falling back to a custom
+ID. Refresh preserves the current query, caret, visible scope and selected
+model when it is still visible. In `/scoped-models`, catalog updates preserve
+the search, caret, highlighted model when it remains visible, and session-only
+toggles for models still available. Ctrl+P uses the refreshed session scope.
+In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
 thinking levels.

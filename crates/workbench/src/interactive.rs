@@ -1958,11 +1958,8 @@ impl View {
         }
         match result {
             OpenRouterRefreshResult::Ready(Some(update)) => {
-                if self.publish_openrouter(args, update) {
-                    self.refresh_catalog_picker(args);
-                    if picker_active {
-                        self.show_status(args.tui_mode, "Model catalogs refreshed.".into());
-                    }
+                if self.publish_openrouter(args, update) && picker_active {
+                    self.show_status(args.tui_mode, "Model catalogs refreshed.".into());
                 }
             }
             OpenRouterRefreshResult::Ready(None) => return false,
@@ -1994,14 +1991,7 @@ impl View {
     fn publish_openrouter(&mut self, args: &mut Cli, update: openrouter_catalog::Update) -> bool {
         match update.publish(args) {
             Ok(true) => {
-                if !self.available_models.is_empty() {
-                    let ids = openrouter_model_ids(args);
-                    replace_openrouter_models(&mut self.available_models, &ids);
-                }
-                self.footer_data.catalog_provider_count = None;
-                if let Some(discovery) = &mut self.model_list {
-                    discovery.rebase_openrouter = true;
-                }
+                self.adopt_openrouter_catalog(args);
                 true
             }
             Ok(false) => false,
@@ -2012,6 +2002,41 @@ impl View {
                 false
             }
         }
+    }
+
+    fn adopt_openrouter_catalog(&mut self, args: &mut Cli) {
+        if !self.available_models.is_empty() {
+            let ids = openrouter_model_ids(args);
+            replace_openrouter_models(&mut self.available_models, &ids);
+        }
+        self.footer_data.catalog_provider_count = None;
+        if let Some(discovery) = &mut self.model_list {
+            discovery.rebase_openrouter = true;
+        }
+        self.refresh_catalog_picker(args, Some("openrouter"));
+    }
+
+    fn poll_model_discovery(
+        &self,
+        args: &Cli,
+        discovery: &ModelDiscovery,
+    ) -> std::result::Result<Result<DiscoveredModelNames>, std::sync::mpsc::TryRecvError> {
+        // Keep a qualified search without cached matches alive until the
+        // account refresh can resolve it before the custom-ID fallback.
+        if self.openrouter_refresh.is_some()
+            && self.picker.is_none()
+            && let ModelListIntent::Select { query } = &discovery.intent
+            && super::model_selection::qualified_model(query, &args.model_profiles)
+                .is_some_and(|(provider, _)| provider.id() == "openrouter")
+        {
+            return Err(std::sync::mpsc::TryRecvError::Empty);
+        }
+        let mut result = discovery.receiver.try_recv()?;
+        if discovery.rebase_openrouter && let Ok(models) = &mut result {
+            replace_openrouter_models(&mut models.models, &openrouter_model_ids(args));
+            models.provider_count = Some(model_provider_count(&models.models));
+        }
+        Ok(result)
     }
 
     fn cached_model_picker_rows(&self, args: &Cli) -> Vec<String> {
@@ -2054,7 +2079,7 @@ impl View {
             matches!(intent, ModelListIntent::Select { .. }).then(|| intent.clone());
     }
 
-    fn refresh_catalog_picker(&mut self, args: &Cli) {
+    fn refresh_catalog_picker(&mut self, args: &mut Cli, updated_provider: Option<&str>) {
         let Some(picker) = &self.picker else {
             return;
         };
@@ -2070,6 +2095,13 @@ impl View {
             let presentation = model_picker_presentation(args, &models);
             if let Some(picker) = &mut self.picker {
                 picker.refresh_scoped_models(models, enabled, presentation);
+                let (_, enabled) = picker.model_scope().expect("model scope picker");
+                let enabled: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
+                // A provider refresh can arrive before discovery of other providers.
+                args.model_scope.retain(|choice| {
+                    updated_provider.is_some_and(|provider| provider != choice.provider.id())
+                        || enabled.contains(choice.qualified().as_str())
+                });
             }
         }
     }
@@ -2081,7 +2113,7 @@ impl View {
         models: Vec<String>,
     ) -> Result<()> {
         self.available_models = models;
-        self.refresh_catalog_picker(args);
+        self.refresh_catalog_picker(args, None);
         // Discovery can resolve an untouched command to an exact model.
         if let Some(ModelListIntent::Select { query }) = &self.idle_model_picker
             && !query.is_empty()
@@ -8231,18 +8263,13 @@ pub(super) async fn run(
             && let Some(discovery) = &view.model_list
         {
             let intent = discovery.intent.clone();
-            let rebase_openrouter = discovery.rebase_openrouter;
-            match discovery.receiver.try_recv() {
+            match view.poll_model_discovery(&args, discovery) {
                 Ok(Ok(DiscoveredModelNames {
-                    mut models,
-                    mut provider_count,
+                    models,
+                    provider_count,
                     llama_chat,
                 })) => {
                     view.model_list = None;
-                    if rebase_openrouter {
-                        replace_openrouter_models(&mut models, &openrouter_model_ids(&args));
-                        provider_count = Some(model_provider_count(&models));
-                    }
                     if let Some(catalog) = llama_chat {
                         args.llama_chat_catalog = Some(catalog);
                     }
@@ -19524,6 +19551,98 @@ exit {exit}
     }
 
     #[test]
+    fn uncached_openrouter_search_waits_for_the_account_catalog() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "openrouter",
+            "--api-key",
+            "fixture",
+            "--model",
+            "openai/gpt-5.6-sol",
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        args.workspace = home.path().to_owned();
+        args.session = home.path().join("session.jsonl");
+        let profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"models": [{"id": "fixture/custom"}]}}
+        }))
+        .unwrap();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
+            .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        let query = "openrouter/openai/gpt-6.2";
+        let (discovery, receiver) = std::sync::mpsc::channel();
+        let (refresh, refresh_receiver) = std::sync::mpsc::channel();
+        let (cancel, _cancelled) = tokio::sync::oneshot::channel();
+        let mut view = View {
+            available_models: vec!["openrouter/openai/gpt-5.6-sol".into()],
+            model_list: Some(ModelDiscovery {
+                receiver,
+                intent: ModelListIntent::Select { query: query.into() },
+                rebase_openrouter: false,
+            }),
+            openrouter_refresh: Some(OpenRouterRefresh {
+                source: OpenRouterRefreshSource::Picker,
+                receiver: refresh_receiver,
+                _cancel: cancel,
+            }),
+            ..Default::default()
+        };
+        view.open_cached_model_picker(&args, &ModelListIntent::Select { query: query.into() });
+        assert!(view.picker.is_none());
+        assert_eq!(
+            exact_model_query(&args, "openrouter/fixture/custom", &view.available_models).unwrap(),
+            Some((args.provider.clone(), "fixture/custom".into()))
+        );
+
+        discovery
+            .send(Ok(DiscoveredModelNames {
+                models: view.available_models.clone(),
+                provider_count: Some(1),
+                llama_chat: None,
+            }))
+            .unwrap();
+        assert!(matches!(
+            view.poll_model_discovery(&args, view.model_list.as_ref().unwrap()),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(args.model, "openai/gpt-5.6-sol");
+
+        // Apply a fixture snapshot at the same boundary as successful publication.
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        refresh.send(OpenRouterRefreshResult::Ready(None)).unwrap();
+        view.poll_openrouter_refresh(&mut args);
+        let discovered = view
+            .poll_model_discovery(&args, view.model_list.as_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        view.model_list = None;
+        assert_eq!(
+            discovered.models,
+            ["openrouter/fixture/custom", "openrouter/openai/gpt-6.2-sol"]
+        );
+        finish_model_selector(&mut args, &mut view, None, discovered.models, query.into()).unwrap();
+
+        let mut picker = view.picker.take().expect("refreshed fuzzy match");
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let Input::Select(Selection::Model(model)) = picker.input(enter, &keys) else {
+            panic!("expected a selectable OpenRouter model");
+        };
+        select_model_row(&mut args, &mut view, None, &model, false).unwrap();
+        assert_eq!(args.model, "openai/gpt-6.2-sol");
+    }
+
+    #[test]
     fn openrouter_picker_refresh_preserves_the_edited_search_selection_and_scope() {
         use super::*;
         use clap::Parser;
@@ -19576,7 +19695,7 @@ exit {exit}
             &mut view.available_models,
             &["fixture/chat-b".into(), "fixture/chat-c".into()],
         );
-        view.refresh_catalog_picker(&args);
+        view.refresh_catalog_picker(&mut args, None);
 
         let picker = view.picker.as_mut().unwrap();
         assert_eq!(picker.input_cursor(80, 10), Some(cursor));
@@ -19648,7 +19767,7 @@ exit {exit}
             &mut view.available_models,
             &["fixture/chat-b".into(), "fixture/chat-c".into()],
         );
-        view.refresh_catalog_picker(&args);
+        view.refresh_catalog_picker(&mut args, None);
 
         let mut picker = view.picker.take().unwrap();
         assert_eq!(picker.input_cursor(80, 10), Some(cursor));
@@ -19656,6 +19775,8 @@ exit {exit}
         let (catalog, enabled) = picker.model_scope().unwrap();
         assert_eq!(catalog, [selected, added, relay]);
         assert_eq!(enabled, [relay]);
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].qualified(), relay);
         let lines = picker.render(&Theme::system(), 80, 10, &keys);
         let heading: String = lines[0]
             .spans
@@ -19699,8 +19820,83 @@ exit {exit}
                 }))
                 .is_err()
         );
-        view.refresh_catalog_picker(&args);
+        view.refresh_catalog_picker(&mut args, None);
         assert!(view.picker.is_none());
+        assert!(!settings.exists());
+    }
+
+    #[test]
+    fn ctrl_p_uses_the_refreshed_scope_after_dismissing_the_picker() {
+        use super::*;
+        use clap::Parser;
+
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings.json");
+        let current = "openai/gpt-5.6-sol";
+        let removed = "openai/gpt-6.2-sol";
+        let outside = "openai/gpt-5.5";
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "openrouter",
+            "--api-key",
+            "fixture",
+            "--model",
+            current,
+        ]);
+        args.workspace = home.path().to_owned();
+        args.session = home.path().join("session.jsonl");
+        args.settings =
+            crate::config::Settings::load_from_paths(home.path(), false, &settings).unwrap();
+        let profiles = super::super::model_profiles::Profiles::default();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(current): {}, (removed): {}, (outside): {}})))
+            .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.model_scope = [current, removed]
+            .into_iter()
+            .map(|model| super::super::model_selection::ScopedChoice {
+                provider: args.provider.clone(),
+                model: model.into(),
+                thinking: Some("low".into()),
+            })
+            .collect();
+        let mut view = View {
+            available_models: [current, removed, outside]
+                .map(|model| format!("openrouter/{model}"))
+                .to_vec(),
+            ..Default::default()
+        };
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        assert_eq!(
+            view.picker.as_ref().unwrap().model_scope().unwrap().1.len(),
+            2
+        );
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(current): {}, (outside): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        let mut picker = view.picker.take().unwrap();
+        let (catalog, enabled) = picker.model_scope().unwrap();
+        assert!(!catalog.contains(&format!("openrouter/{removed}")));
+        assert_eq!(enabled, [format!("openrouter/{current}")]);
+        let keys = Keys::default();
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(picker.input(escape, &keys), Input::Cancel));
+        view.cancel_model_discovery();
+
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(keys.matches("app.model.cycleForward", ctrl_p));
+        cycle_model(&mut args, &mut view, &mut None, false).unwrap();
+        assert_eq!(args.model, current);
+        assert!(args.selection_events.is_empty());
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(
+            args.model_scope[0].pattern(),
+            format!("openrouter/{current}:low")
+        );
         assert!(!settings.exists());
     }
 
