@@ -13,10 +13,40 @@ use uuid::Uuid;
 
 pub(crate) const PREFIX: &[u8] = b"durable/task/";
 pub(crate) const CALLBACK_START_PREFIX: &[u8] = b"durable/task-callback-start/";
+const CHILD_COMPLETION_PREFIX: &[u8] = b"durable/child-completion/";
 const SIGNAL_PREFIX: &[u8] = b"durable/signal/";
 const SIGNAL_REVISION_PREFIX: &[u8] = b"durable/signal-revision/";
 const SUBMISSION_SETTLED_NAME: &str = "pi.submission-settled";
 const SUBMISSION_SETTLED_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+enum ChildCompletion {
+    ThisCommit,
+    // Existing terminal records can only preserve the commit of the version
+    // currently visible when they are first rewritten by this implementation.
+    Legacy(Option<u64>),
+}
+
+fn child_completion_key(id: Uuid) -> Vec<u8> {
+    let mut key = CHILD_COMPLETION_PREFIX.to_vec();
+    key.extend_from_slice(id.as_bytes());
+    key
+}
+
+fn child_completion_sequence(
+    snapshot: &durable_store::ReadSnapshot<'_>,
+    id: Uuid,
+    legacy_sequence: Option<u64>,
+) -> Result<u64, Error> {
+    let completed_at = match snapshot.get_with_commit(&child_completion_key(id))? {
+        Some((record, record_commit)) => match serde_json::from_slice(&record.value)? {
+            ChildCompletion::ThisCommit => record_commit,
+            ChildCompletion::Legacy(commit) => commit,
+        },
+        None => legacy_sequence,
+    };
+    completed_at.ok_or(Error::MissingChildCompletionCommit)
+}
 
 fn is_submission_settled(token: &SignalToken) -> bool {
     token.name() == SUBMISSION_SETTLED_NAME && token.version() == SUBMISSION_SETTLED_VERSION
@@ -463,7 +493,7 @@ impl<'a> TaskStore<'a> {
                     return Err(Error::InvalidChild);
                 }
                 if child.task.is_terminal() {
-                    ended.push((sequence.ok_or(Error::MissingChildCompletionCommit)?, id));
+                    ended.push((child_completion_sequence(snapshot, id, sequence)?, id));
                 } else {
                     // A ready child may depend on this parent releasing its
                     // worker. All ordinary slots can be held by other parents.
@@ -532,16 +562,19 @@ impl<'a> TaskStore<'a> {
             checks.extend(self.check_create_ownership(task, &created)?);
         }
         for save in tasks {
-            let (task, expected) = match save {
-                Save::Create(task) => (*task, Expected::Missing),
+            let (task, expected, previous) = match save {
+                Save::Create(task) => (*task, Expected::Missing, None),
                 Save::Update(stored) => {
-                    if let Some(current) = self.load(stored.task.id())?
-                        && current.version == stored.version
-                        && current.task.owner() != stored.task.owner()
+                    let current = self
+                        .load(stored.task.id())?
+                        .filter(|current| current.version == stored.version);
+                    if current
+                        .as_ref()
+                        .is_some_and(|current| current.task.owner() != stored.task.owner())
                     {
                         return Err(Error::OwnerChanged);
                     }
-                    (&stored.task, Expected::Version(stored.version))
+                    (&stored.task, Expected::Version(stored.version), current)
                 }
             };
             let wait_keys: &[SignalKey] = match task.state() {
@@ -573,6 +606,25 @@ impl<'a> TaskStore<'a> {
                 key: key.clone(),
                 expected,
             });
+            if task.is_terminal() && matches!(task.owner(), TaskOwner::Task(_)) {
+                let completion_key = child_completion_key(task.id());
+                if self.store.get(&completion_key)?.is_none() {
+                    let completion = match previous.filter(|item| item.task.is_terminal()) {
+                        Some(item) => ChildCompletion::Legacy(
+                            self.store.commit_for_version(&key, item.version)?,
+                        ),
+                        None => ChildCompletion::ThisCommit,
+                    };
+                    checks.push(Check {
+                        key: completion_key.clone(),
+                        expected: Expected::Missing,
+                    });
+                    mutations.push(Mutation::Put {
+                        key: completion_key,
+                        value: serde_json::to_vec(&completion)?,
+                    });
+                }
+            }
             mutations.push(Mutation::Put {
                 key,
                 value: serde_json::to_vec(task)?,
@@ -2511,13 +2563,40 @@ mod tests {
         };
         let second = terminal(ids[1]);
         tasks.save(&[Save::Update(&second)]).unwrap();
+        // Simulate a terminal task written before completion markers existed.
+        let legacy = terminal(ids[3]);
+        let legacy_key = key(ids[3]);
+        store
+            .commit(
+                &[Check {
+                    key: legacy_key.clone(),
+                    expected: Expected::Version(legacy.version),
+                }],
+                &[Mutation::Put {
+                    key: legacy_key,
+                    value: serde_json::to_vec(&legacy.task).unwrap(),
+                }],
+            )
+            .unwrap();
         let first = terminal(ids[0]);
         let third = terminal(ids[2]);
         // Store writes in reverse order within one transaction.
         tasks
             .save(&[Save::Update(&third), Save::Update(&first)])
             .unwrap();
-        let expected = [ids[1], ids[0], ids[2]];
+        let expected = [ids[1], ids[3], ids[0], ids[2]];
+        assert_eq!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap(),
+            expected
+        );
+        // Rewriting either terminal task must not turn its new put into its
+        // completion time. The legacy task uses its pre-rewrite version.
+        for id in [ids[1], ids[3], ids[0]] {
+            let stored = tasks.load(id).unwrap().unwrap();
+            tasks.save(&[Save::Update(&stored)]).unwrap();
+        }
         assert_eq!(
             tasks
                 .settled_children_in_commit_order(&parent, &ids)
