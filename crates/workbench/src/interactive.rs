@@ -2097,9 +2097,12 @@ impl View {
                 picker.refresh_scoped_models(models, enabled, presentation);
                 let (_, enabled) = picker.model_scope().expect("model scope picker");
                 let enabled: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
-                // A provider refresh can arrive before discovery of other providers.
+                // Keep the configured OpenRouter scope across account snapshots.
+                // Cycling filters it against the latest catalog.
+                let has_openrouter_catalog = args.model_profiles.has_openrouter_catalog();
                 args.model_scope.retain(|choice| {
-                    updated_provider.is_some_and(|provider| provider != choice.provider.id())
+                    (has_openrouter_catalog && choice.provider.id() == "openrouter")
+                        || updated_provider.is_some_and(|provider| provider != choice.provider.id())
                         || enabled.contains(choice.qualified().as_str())
                 });
             }
@@ -7896,6 +7899,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
 pub(super) async fn run(
     mut args: Cli,
     follow_up_prompts: Vec<String>,
+    openrouter_refreshed: bool,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
 ) -> Result<()> {
@@ -8005,7 +8009,9 @@ pub(super) async fn run(
     }
     let mut worker: Option<Worker> = None;
     let mut auth_reload: Option<AuthReload> = None;
-    view.start_openrouter_refresh(&args, OpenRouterRefreshSource::Background);
+    if !openrouter_refreshed {
+        view.start_openrouter_refresh(&args, OpenRouterRefreshSource::Background);
+    }
     let mut startup_extensions: Option<Vec<PathBuf>> = None;
     let mut initial: VecDeque<_> = args
         .initial_prompt
@@ -11015,6 +11021,7 @@ fn exact_model_query(
         local = args
             .model_scope
             .iter()
+            .filter(|choice| choice.in_openrouter_catalog(args))
             .map(super::model_selection::ScopedChoice::qualified)
             .collect::<Vec<_>>();
         &local
@@ -11110,6 +11117,7 @@ fn model_selector_picker(
     let scoped_models: Vec<_> = args
         .model_scope
         .iter()
+        .filter(|choice| choice.in_openrouter_catalog(args))
         .map(super::model_selection::ScopedChoice::qualified)
         .collect();
     let mut presentation = model_picker_presentation(args, &models);
@@ -11283,7 +11291,7 @@ fn cycle_model(
         discovered = view
             .available_models
             .iter()
-            .filter_map(|model| qualified_model(model, &current.model_profiles))
+            .filter_map(|model| qualified_model(model, &args.model_profiles))
             .map(|(provider, model)| ScopedChoice {
                 provider,
                 model: model.to_owned(),
@@ -11294,7 +11302,8 @@ fn cycle_model(
     } else {
         args.model_scope.as_slice()
     };
-    let Some(choice) = next_model(current, choices, reverse) else {
+    let Some(choice) = next_model(args, (&current.provider, &current.model), choices, reverse)
+    else {
         let text = if args.model_scope.is_empty() {
             "Only one model available"
         } else {
@@ -19826,78 +19835,99 @@ exit {exit}
     }
 
     #[test]
-    fn ctrl_p_uses_the_refreshed_scope_after_dismissing_the_picker() {
+    fn ctrl_p_filters_the_refreshed_openrouter_scope_with_or_without_a_picker() {
         use super::*;
         use clap::Parser;
 
-        let home = tempfile::tempdir().unwrap();
-        let settings = home.path().join("settings.json");
-        let current = "openai/gpt-5.6-sol";
-        let removed = "openai/gpt-6.2-sol";
+        let first = "openai/gpt-5.6-sol";
+        let second = "openai/gpt-6.2-sol";
         let outside = "openai/gpt-5.5";
-        let mut args = Cli::parse_from([
-            "pi",
-            "--offline",
-            "--provider",
-            "openrouter",
-            "--api-key",
-            "fixture",
-            "--model",
-            current,
-        ]);
-        args.workspace = home.path().to_owned();
-        args.session = home.path().join("session.jsonl");
-        args.settings =
-            crate::config::Settings::load_from_paths(home.path(), false, &settings).unwrap();
-        let profiles = super::super::model_profiles::Profiles::default();
-        args.model_profiles = profiles
-            .with_openrouter_catalog(Some(&json!({(current): {}, (removed): {}, (outside): {}})))
-            .unwrap();
-        args.provider = args.model_profiles.provider("openrouter").unwrap();
-        args.model_scope = [current, removed]
-            .into_iter()
-            .map(|model| super::super::model_selection::ScopedChoice {
-                provider: args.provider.clone(),
-                model: model.into(),
-                thinking: Some("low".into()),
-            })
-            .collect();
-        let mut view = View {
-            available_models: [current, removed, outside]
-                .map(|model| format!("openrouter/{model}"))
-                .to_vec(),
-            ..Default::default()
-        };
-        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
-        assert_eq!(
-            view.picker.as_ref().unwrap().model_scope().unwrap().1.len(),
-            2
-        );
+        for open_picker in [false, true] {
+            for (remaining, expected) in [
+                (vec![first, outside], first),
+                (vec![second, outside], second),
+                (vec![outside], first),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let settings = home.path().join("settings.json");
+                let mut args = Cli::parse_from([
+                    "pi",
+                    "--offline",
+                    "--provider",
+                    "openrouter",
+                    "--api-key",
+                    "fixture",
+                    "--model",
+                    first,
+                ]);
+                args.workspace = home.path().to_owned();
+                args.session = home.path().join("session.jsonl");
+                args.settings =
+                    crate::config::Settings::load_from_paths(home.path(), false, &settings)
+                        .unwrap();
+                let profiles = super::super::model_profiles::Profiles::default();
+                args.model_profiles = profiles
+                    .with_openrouter_catalog(Some(
+                        &json!({(first): {}, (second): {}, (outside): {}}),
+                    ))
+                    .unwrap();
+                args.provider = args.model_profiles.provider("openrouter").unwrap();
+                args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+                args.model_scope = [first, second]
+                    .into_iter()
+                    .map(|model| super::super::model_selection::ScopedChoice {
+                        provider: args.provider.clone(),
+                        model: model.into(),
+                        thinking: Some("low".into()),
+                    })
+                    .collect();
+                let mut view = View {
+                    available_models: [first, second, outside]
+                        .map(|model| format!("openrouter/{model}"))
+                        .to_vec(),
+                    ..Default::default()
+                };
+                if open_picker {
+                    view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+                }
 
-        args.model_profiles = profiles
-            .with_openrouter_catalog(Some(&json!({(current): {}, (outside): {}})))
-            .unwrap();
-        view.adopt_openrouter_catalog(&mut args);
-        let mut picker = view.picker.take().unwrap();
-        let (catalog, enabled) = picker.model_scope().unwrap();
-        assert!(!catalog.contains(&format!("openrouter/{removed}")));
-        assert_eq!(enabled, [format!("openrouter/{current}")]);
-        let keys = Keys::default();
-        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        assert!(matches!(picker.input(escape, &keys), Input::Cancel));
-        view.cancel_model_discovery();
+                let catalog: serde_json::Map<_, _> = remaining
+                    .iter()
+                    .map(|&model| (model.to_owned(), json!({})))
+                    .collect();
+                args.model_profiles = profiles
+                    .with_openrouter_catalog(Some(&Value::Object(catalog)))
+                    .unwrap();
+                view.adopt_openrouter_catalog(&mut args);
+                if let Some(mut picker) = view.picker.take() {
+                    let (catalog, enabled) = picker.model_scope().unwrap();
+                    for model in [first, second, outside] {
+                        let qualified = format!("openrouter/{model}");
+                        assert_eq!(catalog.contains(&qualified), remaining.contains(&model));
+                        assert_eq!(
+                            enabled.contains(&qualified),
+                            model != outside && remaining.contains(&model)
+                        );
+                    }
+                    let keys = Keys::default();
+                    let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+                    assert!(matches!(picker.input(escape, &keys), Input::Cancel));
+                    view.cancel_model_discovery();
+                }
 
-        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-        assert!(keys.matches("app.model.cycleForward", ctrl_p));
-        cycle_model(&mut args, &mut view, &mut None, false).unwrap();
-        assert_eq!(args.model, current);
-        assert!(args.selection_events.is_empty());
-        assert_eq!(args.model_scope.len(), 1);
-        assert_eq!(
-            args.model_scope[0].pattern(),
-            format!("openrouter/{current}:low")
-        );
-        assert!(!settings.exists());
+                cycle_model(&mut args, &mut view, &mut None, false).unwrap();
+                assert_eq!(
+                    args.model, expected,
+                    "picker={open_picker}, catalog={remaining:?}"
+                );
+                assert_eq!(args.model_scope.len(), 2);
+                assert_eq!(
+                    args.model_scope[1].pattern(),
+                    format!("openrouter/{second}:low")
+                );
+                assert!(!settings.exists());
+            }
+        }
     }
 
     #[test]

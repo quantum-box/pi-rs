@@ -3682,7 +3682,9 @@ waits for a pending account catalog refresh before falling back to a custom
 ID. Refresh preserves the current query, caret, visible scope and selected
 model when it is still visible. In `/scoped-models`, catalog updates preserve
 the search, caret, highlighted model when it remains visible, and session-only
-toggles for models still available. Ctrl+P uses the refreshed session scope.
+toggles for models still available. Ctrl+P cycles through scoped models that
+are still available in the refreshed OpenRouter catalog, even if the scope
+picker was never opened.
 In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
@@ -8059,14 +8061,17 @@ operation catalogs.
 The built-in OpenRouter provider accepts its standard and documented
 [US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
 for chat completions and messages. A key explicitly bound to a single endpoint
-remains bound there. A refresh compares the OpenRouter login against the
-saved entry before publishing. Signing out of another provider leaves that
-comparison unchanged.
+remains bound there. An interactive refresh on that endpoint uses the same
+command-line key override as chat and keeps the result in the session. A shared
+cache refresh compares the OpenRouter login against the saved entry before
+publishing. Signing out of another provider leaves that comparison unchanged.
 
 The native workbench starts from its pinned model snapshot. It does not download
 a newer pi.dev catalog during refresh. The agent directory's
 `openrouter-models.json` holds only the endpoint digest, format version and
-recognized model IDs with normalized limits and prices. RPC, print mode,
+recognized model IDs with normalized limits and prices. If an empty account
+snapshot leaves the selected OpenRouter provider without a default candidate,
+interactive startup refreshes it before selecting a model. RPC, print mode,
 `--list-models` and offline startup reuse this snapshot. A changed key takes
 effect at the next refresh. A different endpoint does not reuse the snapshot.
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Other

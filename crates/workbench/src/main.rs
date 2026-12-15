@@ -132,6 +132,8 @@ struct Cli {
     #[arg(skip)]
     model_profiles: model_profiles::Profiles,
     #[arg(skip)]
+    openrouter_session_catalog: bool,
+    #[arg(skip)]
     model_keys: model_auth::Keys,
     #[arg(skip)]
     copilot_listing_snapshot: model_auth::CopilotListingSnapshot,
@@ -1104,8 +1106,16 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
-        let profiles = if openrouter_catalog::overridden(self, &profiles) {
+        let overridden = openrouter_catalog::overridden(self, &profiles);
+        let keep_session_catalog = self.openrouter_session_catalog
+            && !overridden
+            && profiles.warning().is_none()
+            && openrouter_catalog::endpoint(&profiles)
+                == openrouter_catalog::endpoint(&self.model_profiles);
+        let profiles = if overridden {
             profiles
+        } else if keep_session_catalog {
+            profiles.with_openrouter_catalog(self.model_profiles.openrouter_snapshot())?
         } else {
             openrouter_catalog::cached(profiles)
         };
@@ -1179,6 +1189,7 @@ impl Cli {
         }
         self.provider = provider;
         self.model_profiles = profiles;
+        self.openrouter_session_catalog = keep_session_catalog;
         self.thinking_profile = None;
         Ok(())
     }
@@ -2891,6 +2902,12 @@ async fn execute(
         )
     );
     let needs_default_model = starts_model_session && args.model.is_empty();
+    let interactive_terminal = !args.print
+        && matches!(args.mode, None | Some(OutputMode::Text))
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let openrouter_refreshed =
+        openrouter_catalog::refresh_empty_startup_catalog(&mut args, interactive_terminal).await;
     let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
         && !args.connection_explicit
@@ -3290,10 +3307,6 @@ async fn execute(
     let mut follow_up_prompts = Vec::new();
     let mut skip_initial_prompt = false;
     if args.command.is_none() {
-        let interactive = !args.print
-            && matches!(args.mode, None | Some(OutputMode::Text))
-            && std::io::stdin().is_terminal()
-            && std::io::stdout().is_terminal();
         let mut arguments = std::mem::take(&mut args.prompt);
         let mut first_message = true;
         arguments.retain(|argument| {
@@ -3322,7 +3335,7 @@ async fn execute(
                 prompt.insert_str(0, input);
             }
         }
-        if interactive {
+        if interactive_terminal {
             if !prompt.is_empty()
                 || !args.initial_images.is_empty()
                 || !follow_up_prompts.is_empty()
@@ -3344,7 +3357,14 @@ async fn execute(
     );
     let mut command = args.command.take().unwrap_or(Command::Interactive);
     if matches!(command, Command::Interactive) {
-        return interactive::run(args, follow_up_prompts, ready, resume_token).await;
+        return interactive::run(
+            args,
+            follow_up_prompts,
+            openrouter_refreshed,
+            ready,
+            resume_token,
+        )
+        .await;
     }
     if !matches!(&command, Command::Share)
         && let Some(parent) = args
