@@ -16,7 +16,7 @@ use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
-    SessionBranchSummaryPlan, Status, Submission, SubmissionKind, ToolAttempt,
+    SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
