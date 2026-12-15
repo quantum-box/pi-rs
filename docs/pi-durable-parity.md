@@ -510,8 +510,18 @@ before the deadline lets the tool resolve its request again. The deadline also
 wakes the parked task. The scheduler preserves the wake reason through recovery
 and exposes it through `DurableTaskHost::registry_wake`. The wait releases the
 worker before the registry is replaced. A tool that parks again can carry the
-original deadline forward in its checkpoint. This scheduler primitive leaves upstream
-namespace resolution and Code Mode script replay as separate work.
+original deadline forward in its checkpoint.
+
+A host can authorize a replay-safe checkpointable parent for a catalog of registered
+namespace children with `Registry::set_child_namespace`. The Rust tool
+uses `DurableTaskHost::start_namespaced_child_now` for a qualified name.
+An exact name wins, then a unique case- and punctuation-insensitive match.
+If a catalog is pending, the first lookup returns a one-minute deadline.
+Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
+attempt. The keyed child transaction records both the request spelling and
+the resolved definition, so later catalog changes do not redirect the call.
+Native Code Mode still needs to route namespace declarations through this
+catalog and resume its script from a durable call journal.
 
 ### Parallel parked nested calls: compatibility boundary
 

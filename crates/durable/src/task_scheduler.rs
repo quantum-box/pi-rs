@@ -2020,13 +2020,60 @@ struct Registration {
     conversation_checkpointable: Option<ConversationCheckpointableRegistration>,
     restart_after: bool,
     checkpointable_hooks: bool,
+    child_namespaces: HashMap<String, ChildNamespace>,
 }
+
+#[derive(Clone)]
+struct ChildNamespace {
+    pending: bool,
+    tools: Vec<Arc<crate::task_tool::TaskTool>>,
+}
+
 /// Clones preserve definition identity for migration retry decisions.
 #[derive(Clone, Default)]
 pub struct Registry {
     entries: HashMap<String, Registration>,
 }
 impl Registry {
+    /// Set the catalog a registered replay-safe checkpointable parent may call in a
+    /// namespace. Every member must already be registered under its qualified
+    /// name. Publish the complete registry to change what parked tasks see.
+    pub fn set_child_namespace(
+        &mut self,
+        parent: &crate::task_tool::TaskTool,
+        namespace: &str,
+        pending: bool,
+        tools: Vec<Arc<crate::task_tool::TaskTool>>,
+    ) -> Result<(), Error> {
+        let parent_identity = parent.identity().ok_or(Error::Registration)?;
+        if namespace.is_empty()
+            || !parent_identity.replay_safe
+            || !self.matches_task_tool(&parent_identity, &parent.handler())
+            || !self.entries[&parent_identity.kind].cancellable_durable_async
+        {
+            return Err(Error::Registration);
+        }
+        let prefix = format!("{namespace}__");
+        let mut names = HashSet::new();
+        for tool in &tools {
+            let identity = tool.identity().ok_or(Error::Registration)?;
+            let name = identity.tool_name();
+            if name.strip_prefix(&prefix).is_none_or(str::is_empty)
+                || !names.insert(name.to_owned())
+                || tool.is_direct()
+                || !self.matches_task_tool(&identity, &tool.handler())
+            {
+                return Err(Error::Registration);
+            }
+        }
+        self.entries
+            .get_mut(&parent_identity.kind)
+            .expect("validated registration")
+            .child_namespaces
+            .insert(namespace.to_owned(), ChildNamespace { pending, tools });
+        Ok(())
+    }
+
     pub(crate) fn matches_task_tool(
         &self,
         identity: &crate::task_tool::Identity,
@@ -2187,6 +2234,7 @@ impl Registry {
                     conversation_checkpointable: None,
                     restart_after: false,
                     checkpointable_hooks: false,
+                    child_namespaces: HashMap::new(),
                 });
                 true
             }
@@ -2214,6 +2262,7 @@ impl Registry {
                     conversation_checkpointable: None,
                     restart_after: false,
                     checkpointable_hooks: false,
+                    child_namespaces: HashMap::new(),
                 });
                 true
             }
@@ -8593,6 +8642,134 @@ impl AdmissionHandle<'_> {
         self.admit_child(tool, ChildAdmission::Ordinary, key, input)
     }
 
+    pub(crate) fn resolve_namespaced_child(
+        &self,
+        request: &crate::async_task_tool::NamespacedChildRequest,
+    ) -> Result<NamespacedToolResolution, Error> {
+        const PENDING_WAIT_MILLIS: i64 = 60_000;
+        if self.abort
+            || self.lease.retired
+            || !self.running.task.is_task_tool()
+            || !self.running.task.replay_safe()
+        {
+            return Err(Error::Ownership);
+        }
+        let prefix = format!("{}__", request.namespace);
+        if !crate::keyed_child::valid_key(&request.key)
+            || request.name.strip_prefix(&prefix).is_none_or(str::is_empty)
+            || request.until_millis.is_some_and(|deadline| deadline < 0)
+        {
+            return Err(Error::Handler("invalid namespaced child request".into()));
+        }
+        let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;
+        let parent = definitions
+            .registry
+            .entries
+            .get(self.running.task.kind().ok_or(Error::Registration)?)
+            .filter(|entry| {
+                entry.cancellable_durable_async
+                    && entry.replay_safe
+                    && entry.version == self.running.task.definition_version()
+            })
+            .ok_or(Error::Registration)?;
+        let namespace = parent
+            .child_namespaces
+            .get(&request.namespace)
+            .ok_or(Error::Registration)?;
+
+        let binding = crate::keyed_child::bound_tool_identity(
+            self.lease.attachment.owner.store(),
+            self.running.task.id(),
+            &request.key,
+            &request.namespace,
+            &request.name,
+        )
+        .map_err(|error| Error::Handler(error.to_string()))?;
+        if let Some(binding) = binding {
+            return Ok(namespace
+                .tools
+                .iter()
+                .find(|tool| {
+                    tool.spec_ref().name == binding.tool_name()
+                        && tool.identity().as_ref() == Some(&binding)
+                })
+                .map_or_else(
+                    || {
+                        NamespacedToolResolution::Unavailable(format!(
+                            "Tool {} is no longer available in {}",
+                            binding.tool_name(),
+                            request.namespace
+                        ))
+                    },
+                    |tool| NamespacedToolResolution::Registered(tool.clone()),
+                ));
+        }
+        if let Some(tool) = namespace.resolve(&request.name) {
+            return Ok(NamespacedToolResolution::Registered(tool));
+        }
+
+        let unavailable = format!("Tool {} is not available", request.name);
+        if namespace.pending {
+            let now = crate::runtime::wall_time_millis();
+            let until_millis = request
+                .until_millis
+                .unwrap_or_else(|| now.saturating_add(PENDING_WAIT_MILLIS));
+            if now < until_millis {
+                return Ok(NamespacedToolResolution::Pending {
+                    observed: definitions.registry_epoch,
+                    until_millis,
+                });
+            }
+            return Ok(NamespacedToolResolution::Unavailable(format!(
+                "{unavailable}: {} is still connecting after a minute",
+                request.namespace
+            )));
+        }
+        let reason = if namespace.tools.is_empty() {
+            format!("{unavailable}: {} has no tools", request.namespace)
+        } else {
+            let names = namespace
+                .tools
+                .iter()
+                .take(10)
+                .map(|tool| tool.spec_ref().name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = if namespace.tools.len() > 10 {
+                ", ..."
+            } else {
+                ""
+            };
+            format!(
+                "{unavailable}: {} has no such tool. Its tools: {names}{more}",
+                request.namespace
+            )
+        };
+        Ok(NamespacedToolResolution::Unavailable(reason))
+    }
+
+    /// Recover the registration of an admitted child without resolving its
+    /// former name again. The parent must supply the committed keyed identity.
+    pub(crate) fn registered_checkpointable_child_handler(
+        &self,
+        identity: &crate::task_tool::Identity,
+    ) -> Result<Option<Arc<dyn Handler>>, Error> {
+        let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;
+        Ok(definitions
+            .registry
+            .entries
+            .get(&identity.kind)
+            .filter(|entry| {
+                entry.version == identity.definition_version
+                    && entry.replay_safe == identity.replay_safe
+                    && entry
+                        .conversation_checkpointable
+                        .as_ref()
+                        .is_some_and(|(registered, _, _)| registered == identity)
+            })
+            .map(|entry| entry.handler.clone()))
+    }
+
     pub(crate) fn admit_checkpointable_child(
         &self,
         tool: &crate::task_tool::TaskTool,
@@ -8600,6 +8777,21 @@ impl AdmissionHandle<'_> {
         input: Value,
     ) -> Result<Uuid, Error> {
         self.admit_child(tool, ChildAdmission::Checkpointable, key, input)
+    }
+
+    pub(crate) fn admit_namespaced_child(
+        &self,
+        tool: &crate::task_tool::TaskTool,
+        key: &str,
+        namespace: String,
+        name: String,
+        input: Value,
+    ) -> Result<Uuid, Error> {
+        let binding = crate::keyed_child::NamespacedBinding {
+            namespace,
+            requested: name,
+        };
+        self.admit_child(tool, ChildAdmission::Namespaced(&binding), key, input)
     }
 
     pub(crate) fn admit_sealed_child(
@@ -8638,11 +8830,11 @@ impl AdmissionHandle<'_> {
         .map_err(Error::Handler)?;
         let owner = &self.lease.attachment.owner;
         let _gate = owner.task_gate().lock().map_err(|_| Error::Poisoned)?;
-        let selection_gate = match mode {
-            ChildAdmission::Checkpointable => self
-                .validator
-                .map(|harness| harness.checkpointable_extension_gate()),
-            _ => None,
+        let selection_gate = if mode.is_checkpointable() {
+            self.validator
+                .map(|harness| harness.checkpointable_extension_gate())
+        } else {
+            None
         };
         let _selection = selection_gate
             .as_ref()
@@ -8697,9 +8889,24 @@ impl AdmissionHandle<'_> {
                     return Err(Error::Registration);
                 }
             }
-            ChildAdmission::Checkpointable => {
+            ChildAdmission::Checkpointable | ChildAdmission::Namespaced(_) => {
                 let registry = &definitions.registry;
                 let parent_kind = parent.task.kind().ok_or(Error::Registration)?;
+                if let ChildAdmission::Namespaced(binding) = mode
+                    && (!parent.task.replay_safe()
+                        || !registry
+                            .entries
+                            .get(parent_kind)
+                            .and_then(|entry| entry.child_namespaces.get(&binding.namespace))
+                            .is_some_and(|namespace| {
+                                namespace.tools.iter().any(|candidate| {
+                                    candidate.identity().as_ref() == Some(&tool_identity)
+                                        && Arc::ptr_eq(&candidate.handler(), &tool.handler())
+                                })
+                            }))
+                {
+                    return Err(Error::Registration);
+                }
                 if let Some(harness) = self.validator {
                     let checkpointable = registry
                         .matches_conversation_checkpointable(&tool_identity, &tool.handler());
@@ -8734,13 +8941,17 @@ impl AdmissionHandle<'_> {
         if pending_abort_root_for_running(&tasks, parent.task.id(), false)?.is_some() {
             return Err(Error::Ownership);
         }
-        let mut prepared = crate::keyed_child::prepare(
+        let mut prepared = crate::keyed_child::prepare_call(
             owner.store(),
             &parent,
             key,
             &identity,
             child.input(),
             &child,
+            match mode {
+                ChildAdmission::Namespaced(binding) => Some(binding.clone()),
+                _ => None,
+            },
         )
         .map_err(|e| Error::Handler(e.to_string()))?;
         let mut checks = crate::ownership_edge::owner_chain_admission_checks(
@@ -8749,7 +8960,7 @@ impl AdmissionHandle<'_> {
             child.id(),
         )
         .map_err(|_| Error::Ownership)?;
-        if matches!(mode, ChildAdmission::Checkpointable) {
+        if mode.is_checkpointable() {
             // These checks describe the same child admission, so compose them
             // before appending the graph mutation as one transaction component.
             for check in checks.drain(..).chain(checkpointable_checks) {
@@ -8798,7 +9009,7 @@ impl AdmissionHandle<'_> {
             mutations: vec![],
         })?;
         if let Err(error) = transaction.commit(owner.store()) {
-            if matches!(mode, ChildAdmission::Checkpointable)
+            if mode.is_checkpointable()
                 && matches!(
                     &error,
                     crate::document::Error::Store(
@@ -8814,7 +9025,7 @@ impl AdmissionHandle<'_> {
                 .store(true, std::sync::atomic::Ordering::Release);
             return Err(error.into());
         }
-        if matches!(mode, ChildAdmission::Checkpointable) && !parent.task.replay_safe() {
+        if mode.is_checkpointable() && !parent.task.replay_safe() {
             publication
                 .state
                 .immediate_children
@@ -8832,6 +9043,13 @@ enum ChildAdmission<'a> {
     Ordinary,
     Sealed(&'a crate::async_task_tool::ToolIdentity),
     Checkpointable,
+    Namespaced(&'a crate::keyed_child::NamespacedBinding),
+}
+
+impl ChildAdmission<'_> {
+    fn is_checkpointable(self) -> bool {
+        matches!(self, Self::Checkpointable | Self::Namespaced(_))
+    }
 }
 
 /// Memo writes are committed under the same attempt, lease, ancestor and
@@ -9782,6 +10000,34 @@ struct WakeDefinitions {
     registry_epoch: Uuid,
     failed_migrations: HashMap<Uuid, (Arc<()>, String)>,
     foreground_dispatch_parent: Option<Uuid>,
+}
+
+pub(crate) enum NamespacedToolResolution {
+    Registered(Arc<crate::task_tool::TaskTool>),
+    Pending { observed: Uuid, until_millis: i64 },
+    Unavailable(String),
+}
+
+fn comparable_tool_name(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+impl ChildNamespace {
+    fn resolve(&self, name: &str) -> Option<Arc<crate::task_tool::TaskTool>> {
+        if let Some(tool) = self.tools.iter().find(|tool| tool.spec_ref().name == name) {
+            return Some(tool.clone());
+        }
+        let wanted = comparable_tool_name(name);
+        let mut matching = self
+            .tools
+            .iter()
+            .filter(|tool| comparable_tool_name(&tool.spec_ref().name) == wanted);
+        let tool = matching.next()?;
+        matching.next().is_none().then(|| tool.clone())
+    }
 }
 
 fn foreground_dispatch_allowed(task: &Task, parent: Option<Uuid>) -> bool {
@@ -13781,9 +14027,13 @@ impl Scheduler {
         let _gate = owner.task_gate().lock().map_err(|_| Error::Poisoned)?;
         self.replace_registry_locked(registry)
     }
+    /// Start a registry update from the registrations already in this scheduler.
+    pub(crate) fn registry_snapshot(&self) -> Registry {
+        self.registry.clone()
+    }
     #[cfg(test)]
     pub(crate) fn registry_for_test(&self) -> Registry {
-        self.registry.clone()
+        self.registry_snapshot()
     }
     #[cfg(test)]
     pub(crate) fn recovery_is_deferred_for_test(&self, id: Uuid) -> bool {

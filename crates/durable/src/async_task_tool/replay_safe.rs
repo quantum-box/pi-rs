@@ -1236,6 +1236,49 @@ impl DurableTaskHost for Host<'_, '_> {
             .map_err(|error| error.to_string())
     }
 
+    async fn start_namespaced_child_now(
+        &self,
+        request: super::NamespacedChildRequest,
+    ) -> Result<super::NamespacedChild, String> {
+        use super::NamespacedChild;
+        use crate::task_scheduler::NamespacedToolResolution;
+
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        self.check_immediate_child_key(&docs, &request.key)?;
+        match self
+            .admission
+            .resolve_namespaced_child(&request)
+            .map_err(|error| error.to_string())?
+        {
+            NamespacedToolResolution::Registered(tool) => {
+                let name = tool.spec_ref().name.clone();
+                let id = self
+                    .admission
+                    .admit_namespaced_child(
+                        &tool,
+                        &request.key,
+                        request.namespace,
+                        request.name,
+                        request.input,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let call = self.record_immediate_child(id)?;
+                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
+                Ok(NamespacedChild::Started { name, call })
+            }
+            NamespacedToolResolution::Pending {
+                observed,
+                until_millis,
+            } => Ok(NamespacedChild::Pending {
+                observed,
+                until_millis,
+            }),
+            NamespacedToolResolution::Unavailable(reason) => {
+                Ok(NamespacedChild::Unavailable { reason })
+            }
+        }
+    }
+
     fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
         self.admission
             .registry_epoch()
@@ -1310,26 +1353,12 @@ impl DurableTaskHost for Host<'_, '_> {
     ) -> Result<AsyncTaskCall, String> {
         let child = self.children.get(tool).ok_or("child is not registered")?;
         let docs = self.docs.lock().map_err(|error| error.to_string())?;
-        if self.cancellation.is_cancelled()
-            || docs
-                .keyed_children
-                .iter()
-                .any(|(staged, _, _)| staged == key)
-        {
-            return Err("cannot immediately admit a cancelled or already staged child".into());
-        }
+        self.check_immediate_child_key(&docs, key)?;
         let id = self
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.immediate
-            .lock()
-            .map_err(|error| error.to_string())?
-            .insert(id);
-        Ok(AsyncTaskCall(crate::task_tool::NestedTaskCall::new(
-            self.task.id(),
-            id,
-        )))
+        self.record_immediate_child(id)
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
@@ -1390,18 +1419,28 @@ impl DurableTaskHost for Host<'_, '_> {
                 _ => return Err("invalid unsafe child terminal state".into()),
             }));
         }
-        Ok(match child.0.result(&self.task, &mut docs)? {
-            None => None,
-            Some(NestedTaskResult::Succeeded(value))
-                if immediate
+        let result = child.0.result(&self.task, &mut docs)?;
+        let generic = if matches!(result, Some(NestedTaskResult::Succeeded(_))) {
+            if let Some(key) = child.0.admission_key() {
+                !docs
+                    .code_mode_child_identity(key, child.task_id())?
+                    .is_checkpointable()
+            } else {
+                immediate
                     && task.kind().is_some_and(|kind| {
                         self.children.values().any(|child| {
                             child
                                 .identity()
                                 .is_some_and(|id| id.kind == kind && !id.is_checkpointable())
                         })
-                    }) =>
-            {
+                    })
+            }
+        } else {
+            false
+        };
+        Ok(match result {
+            None => None,
+            Some(NestedTaskResult::Succeeded(value)) if generic => {
                 Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
                     value
                         .as_str()
@@ -1477,15 +1516,26 @@ impl DurableTaskHost for Host<'_, '_> {
                     return Err("child belongs to another parent".into());
                 }
                 let task = docs.get_owned_child(child.task_id())?;
-                let adapter = self.children.values().find(|adapter| {
-                    adapter.identity().is_some_and(|identity| {
-                        task.kind() == Some(identity.kind.as_str())
-                            && task.definition_version() == identity.definition_version
-                    })
-                });
-                match adapter {
-                    Some(adapter) => docs.read_nested_woken_after(&task, adapter),
-                    None => Ok(None),
+                if let Some(key) = child.0.admission_key() {
+                    let identity = docs.code_mode_child_identity(key, child.task_id())?;
+                    let handler = self
+                        .admission
+                        .registered_checkpointable_child_handler(&identity)
+                        .map_err(|error| error.to_string())?;
+                    docs.read_nested_woken_after(&task, &identity, handler.as_deref())
+                } else {
+                    let registered = self.children.values().find_map(|adapter| {
+                        let identity = adapter.identity()?;
+                        (task.kind() == Some(identity.kind.as_str())
+                            && task.definition_version() == identity.definition_version)
+                            .then(|| (identity, adapter.handler()))
+                    });
+                    match registered {
+                        Some((identity, handler)) => {
+                            docs.read_nested_woken_after(&task, &identity, Some(handler.as_ref()))
+                        }
+                        None => Ok(None),
+                    }
                 }
             };
             match after {
@@ -1505,6 +1555,33 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 }
 impl Host<'_, '_> {
+    fn check_immediate_child_key(
+        &self,
+        documents: &crate::document::TaskDocuments<'_>,
+        key: &str,
+    ) -> Result<(), String> {
+        if self.cancellation.is_cancelled()
+            || documents
+                .keyed_children
+                .iter()
+                .any(|(staged, _, _)| staged == key)
+        {
+            return Err("cannot immediately admit a cancelled or already staged child".into());
+        }
+        Ok(())
+    }
+
+    fn record_immediate_child(&self, id: uuid::Uuid) -> Result<AsyncTaskCall, String> {
+        self.immediate
+            .lock()
+            .map_err(|error| error.to_string())?
+            .insert(id);
+        Ok(AsyncTaskCall(crate::task_tool::NestedTaskCall::new(
+            self.task.id(),
+            id,
+        )))
+    }
+
     fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
         if calls.is_empty() || calls.len() > 256 {
             return Err("invalid wait size".into());

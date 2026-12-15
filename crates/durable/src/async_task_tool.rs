@@ -963,6 +963,32 @@ pub struct ForegroundSubagentRequest {
     pub allowed_tools: Vec<String>,
 }
 
+/// One call to a tool under a namespace authorized for this Durable parent.
+pub struct NamespacedChildRequest {
+    pub namespace: String,
+    /// Qualified tool name, with the namespace and `__` prefix.
+    pub name: String,
+    pub key: String,
+    pub input: serde_json::Value,
+    /// Reuse the first pending deadline when retrying this request.
+    pub until_millis: Option<i64>,
+}
+
+pub enum NamespacedChild {
+    Started {
+        name: String,
+        call: AsyncTaskCall,
+    },
+    /// Persist the deadline in the parent checkpoint and return a registry wait.
+    Pending {
+        observed: uuid::Uuid,
+        until_millis: i64,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
 /// Task-owned nested admission and result access. Implementations must fence
 /// every operation against the current parent reservation and abort state.
 #[async_trait::async_trait]
@@ -984,6 +1010,15 @@ pub trait DurableTaskHost: Send + Sync {
         _timeout: std::time::Duration,
     ) -> Result<Option<crate::runtime::Status>, String> {
         Err("foreground subagent waits are unavailable".into())
+    }
+
+    /// Resolve and immediately admit a namespaced child through the keyed task
+    /// path. The registry must authorize the parent to call the namespace.
+    async fn start_namespaced_child_now(
+        &self,
+        _request: NamespacedChildRequest,
+    ) -> Result<NamespacedChild, String> {
+        Err("namespaced child admission is unavailable".into())
     }
 
     /// Registry publication to record with a `DurableWait::RegistryChange`.
@@ -1738,6 +1773,19 @@ impl StandaloneNoHooksHost {
             false,
             None,
         )
+    }
+
+    /// Copy the standalone host's registrations to prepare a namespace update.
+    pub fn registry_snapshot(&self) -> crate::task_scheduler::Registry {
+        self.scheduler.registry_snapshot()
+    }
+
+    /// Publish an updated registry before transferring the host to its driver.
+    pub fn replace_registry(
+        &mut self,
+        registry: crate::task_scheduler::Registry,
+    ) -> Result<(), crate::task_scheduler::Error> {
+        self.scheduler.replace_registry(registry)
     }
 
     /// Create a standalone root before transferring this host to its driver.
@@ -5423,6 +5471,289 @@ mod tests {
             crate::task_scheduler::Step::Succeed(json!(null))
         )));
         registry
+    }
+
+    struct NamespaceLeaf(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for NamespaceLeaf {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool uses the Durable entry point")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for NamespaceLeaf {
+        async fn execute_durable(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+            _: DurableToolResume,
+            _: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            Ok(DurableToolStep::Complete(Outcome::Succeeded(self.0.into())))
+        }
+    }
+
+    struct NamespaceParent;
+
+    #[async_trait::async_trait]
+    impl Tool for NamespaceParent {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "namespace_parent".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool uses the Durable entry point")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for NamespaceParent {
+        async fn execute_durable(
+            &self,
+            input: serde_json::Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            let checkpoint = resume.checkpoint.unwrap_or_default();
+            let until_millis = checkpoint["deadline"]
+                .as_i64()
+                .or(input["deadline"].as_i64());
+            let request = |name: &str| NamespacedChildRequest {
+                namespace: input["namespace"].as_str().unwrap_or("files").into(),
+                name: name.into(),
+                key: "lookup".into(),
+                input: json!({}),
+                until_millis,
+            };
+            let name = input["name"].as_str().unwrap();
+            match host.start_namespaced_child_now(request(name)).await {
+                Ok(NamespacedChild::Pending {
+                    observed,
+                    until_millis,
+                }) => Ok(DurableToolStep::Park {
+                    checkpoint: json!({"deadline":until_millis}),
+                    wait: DurableWait::RegistryChange {
+                        observed,
+                        until_millis,
+                    },
+                }),
+                Ok(NamespacedChild::Unavailable { reason }) | Err(reason) => {
+                    Ok(DurableToolStep::Complete(Outcome::Failed(reason)))
+                }
+                Ok(NamespacedChild::Started { name, call }) => {
+                    if let Some(child) = checkpoint["child"].as_str() {
+                        assert_eq!(child, call.task_id().to_string());
+                        assert_eq!(checkpoint["name"], name);
+                        if input["assert_alias_rejected"] == true {
+                            assert!(
+                                host.start_namespaced_child_now(request("files__Search-Files"))
+                                    .await
+                                    .is_err()
+                            );
+                        }
+                        let result = host
+                            .child_result(&call)
+                            .await?
+                            .ok_or("missing child result")?;
+                        assert_eq!(
+                            result,
+                            AsyncTaskResult::Outcome(Outcome::Succeeded(name.clone()))
+                        );
+                        return Ok(DurableToolStep::Complete(Outcome::Succeeded(name)));
+                    }
+                    Ok(DurableToolStep::Park {
+                        checkpoint: json!({"deadline":until_millis,"child":call.task_id(),"name":name}),
+                        wait: DurableWait::Any(vec![call]),
+                    })
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn namespaced_child_waits_for_publication_and_keeps_the_committed_tool() {
+        use crate::task::{TaskState, WaitFor};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = StandaloneNoHooksHost::open(
+            directory.path().join("tasks.sqlite"),
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let parent = host
+            .register_replay_safe_durable_tool(
+                Arc::new(NamespaceParent),
+                "namespace-parent-v1",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let register = |host: &mut StandaloneNoHooksHost, name| {
+            host.register_replay_safe_durable_tool(
+                Arc::new(NamespaceLeaf(name)),
+                "namespace-leaf-v1",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap()
+        };
+        let first = register(&mut host, "files__Search-Files");
+        let exact = register(&mut host, "files__search_files");
+        let private = register(&mut host, "other__private");
+        let mut registry = host.registry_snapshot();
+        assert!(
+            registry
+                .set_child_namespace(&parent, "files", true, vec![private])
+                .is_err()
+        );
+        registry
+            .set_child_namespace(&parent, "files", true, vec![])
+            .unwrap();
+        host.replace_registry(registry.clone()).unwrap();
+
+        let root = host
+            .start_replay_safe_root(
+                &parent,
+                json!({
+                    "name":"files__search_files",
+                    "assert_alias_rejected":true,
+                }),
+                4,
+            )
+            .unwrap();
+        let denied = host
+            .start_replay_safe_root(
+                &parent,
+                json!({
+                    "namespace":"other","name":"other__private",
+                }),
+                4,
+            )
+            .unwrap();
+        let expired = host
+            .start_replay_safe_root(
+                &parent,
+                json!({
+                    "name":"files__never_added","deadline":0,
+                }),
+                4,
+            )
+            .unwrap();
+        let mut scheduler = host.into_scheduler_for_test();
+        let now = crate::runtime::wall_time_millis();
+        let drain = |scheduler: &mut crate::task_scheduler::Scheduler| {
+            for _ in 0..20 {
+                if !scheduler.tick(now).unwrap() {
+                    return;
+                }
+            }
+            panic!("namespace fixture did not become idle");
+        };
+        drain(&mut scheduler);
+        let root_task = scheduler.get(root).unwrap().unwrap();
+        let TaskState::Waiting(WaitFor::RegistryChange {
+            observed,
+            until_millis,
+        }) = root_task.state()
+        else {
+            panic!("expected a registry wait: {:?}", root_task.state());
+        };
+        let deadline = *until_millis;
+        assert!(deadline > now);
+        assert!(matches!(scheduler.get(denied).unwrap().unwrap().state(),
+            TaskState::Succeeded(value) if value == &serde_json::to_value(Outcome::Failed(crate::task_scheduler::Error::Registration.to_string())).unwrap()));
+        assert!(matches!(scheduler.get(expired).unwrap().unwrap().state(),
+            TaskState::Succeeded(value) if value == &serde_json::to_value(Outcome::Failed("Tool files__never_added is not available: files is still connecting after a minute".into())).unwrap()));
+
+        scheduler.replace_registry(registry.clone()).unwrap();
+        drain(&mut scheduler);
+        let retried = scheduler.get(root).unwrap().unwrap();
+        assert!(matches!(retried.state(),
+            TaskState::Waiting(WaitFor::RegistryChange { observed: current, until_millis })
+                if current != observed && *until_millis == deadline));
+
+        let reopened_registry = scheduler.registry_snapshot();
+        drop(scheduler);
+        let mut scheduler = crate::task_scheduler::Scheduler::open(
+            directory.path().join("tasks.sqlite"),
+            reopened_registry,
+        )
+        .unwrap();
+        drain(&mut scheduler);
+        assert!(matches!(scheduler.get(root).unwrap().unwrap().state(),
+            TaskState::Waiting(WaitFor::RegistryChange { until_millis, .. })
+                if *until_millis == deadline));
+
+        registry
+            .set_child_namespace(&parent, "files", false, vec![first.clone()])
+            .unwrap();
+        scheduler.replace_registry(registry.clone()).unwrap();
+        assert!(scheduler.tick(now).unwrap());
+        let admitted = scheduler.get(root).unwrap().unwrap();
+        assert!(
+            matches!(admitted.state(), TaskState::Waiting(WaitFor::TasksAny(ids)) if ids.len() == 1)
+        );
+
+        // The later exact spelling would win a fresh lookup. This key already
+        // chose a different canonical name under an earlier publication.
+        registry
+            .set_child_namespace(&parent, "files", false, vec![first, exact])
+            .unwrap();
+        scheduler.replace_registry(registry).unwrap();
+        drain(&mut scheduler);
+        assert_eq!(
+            scheduler.get(root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("files__Search-Files".into())).unwrap()
+            )
+        );
+        let exact_root = scheduler
+            .submit_checkpointable_async_root(
+                &parent,
+                json!({"name":"files__search_files"}),
+                4,
+                true,
+            )
+            .unwrap();
+        let ambiguous_root = scheduler
+            .submit_checkpointable_async_root(
+                &parent,
+                json!({"name":"files__searchFiles"}),
+                4,
+                true,
+            )
+            .unwrap();
+        drain(&mut scheduler);
+        assert_eq!(
+            scheduler.get(exact_root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("files__search_files".into())).unwrap()
+            )
+        );
+        assert_eq!(
+            scheduler.get(ambiguous_root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(serde_json::to_value(Outcome::Failed(
+                "Tool files__searchFiles is not available: files has no such tool. Its tools: files__Search-Files, files__search_files".into()
+            )).unwrap())
+        );
     }
 
     struct RegistryWaitTool;
