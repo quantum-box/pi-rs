@@ -756,8 +756,12 @@ impl Runtime {
         }
         self.mcp_sign_in.retain(|pending| pending != name);
         self.mcp_auth_required.remove(name);
-        let attempt =
-            mcp_config::BackgroundDiscovery::reconnect(args.clone(), name.into(), config.clone());
+        let attempt = mcp_config::BackgroundDiscovery::reconnect(
+            args.clone(),
+            name.into(),
+            config.clone(),
+            catalog.wait_for_close(name),
+        );
         catalog
             .startups
             .lock()
@@ -1385,7 +1389,13 @@ pub(super) struct LiveMcpCatalog {
     startups: std::sync::Mutex<McpStartups>,
     allow_background: bool,
     refresh: tokio::sync::Mutex<()>,
-    closing: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    closing: std::sync::Mutex<Vec<McpCloseTask>>,
+}
+
+struct McpCloseTask {
+    name: String,
+    task: tokio::task::JoinHandle<()>,
+    finished: CancellationToken,
 }
 
 #[derive(Default)]
@@ -1705,14 +1715,12 @@ impl LiveMcpCatalog {
         startups.deferred_polls.remove(name);
         if let Some(mut attempt) = startups.pending.remove(name) {
             let task = attempt.abort();
-            let mut closing = self.closing.lock().expect("MCP shutdown tasks");
-            closing.retain(|task| !task.is_finished());
-            closing.push(tokio::spawn(async move {
+            self.spawn_close_task(name.into(), async move {
                 let _ = task.await;
                 if let Some(Ok(server)) = attempt.result() {
                     server.close().await;
                 }
-            }));
+            });
         }
     }
 
@@ -1946,9 +1954,49 @@ impl LiveMcpCatalog {
     // Cleanup keeps ownership after a model deadline or refresh cancellation.
     fn close_in_background(&self, server: Arc<pi_rs_workbench::mcp::McpExtension>) {
         if server.retire() {
-            let mut closing = self.closing.lock().expect("MCP shutdown tasks");
-            closing.retain(|task| !task.is_finished());
-            closing.push(tokio::spawn(async move { server.close().await }));
+            self.spawn_close_task(server.server_name.clone(), async move {
+                server.close().await;
+            });
+        }
+    }
+
+    fn spawn_close_task(&self, name: String, close: impl Future<Output = ()> + Send + 'static) {
+        let finished = CancellationToken::new();
+        let signal = finished.clone().drop_guard();
+        let mut closing = self.closing.lock().expect("MCP shutdown tasks");
+        closing.retain(|entry| !entry.task.is_finished());
+        closing.push(McpCloseTask {
+            name,
+            task: tokio::spawn(async move {
+                let _signal = signal;
+                close.await;
+            }),
+            finished,
+        });
+    }
+
+    fn wait_for_close(&self, name: &str) -> impl Future<Output = Result<()>> + Send + use<> {
+        // Keep cleanup owned by the catalog if the reconnect is disabled or superseded.
+        let pending = self
+            .closing
+            .lock()
+            .expect("MCP shutdown tasks")
+            .iter()
+            .filter(|entry| entry.name == name)
+            .map(|entry| entry.finished.clone().cancelled_owned())
+            .collect::<Vec<_>>();
+        async move {
+            // The close can wait for an in-flight request to release the service lock
+            // before the transport's own shutdown deadline starts.
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                futures_util::future::join_all(pending),
+            )
+            .await
+            .map_err(|_| {
+                pi_rs::Error::Config("Previous MCP connection did not close in time.".into())
+            })?;
+            Ok(())
         }
     }
 
@@ -1966,7 +2014,7 @@ impl LiveMcpCatalog {
             self.close_in_background(server);
         }
         let closing = std::mem::take(&mut *self.closing.lock().expect("MCP shutdown tasks"));
-        futures_util::future::join_all(closing).await;
+        futures_util::future::join_all(closing.into_iter().map(|entry| entry.task)).await;
     }
 
     fn current_servers(&self, registry: &Registry) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {

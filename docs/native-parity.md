@@ -1888,10 +1888,11 @@ Model prompts and the open MCP manager reflect connecting and failed attempts.
 The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
-Enable and Reconnect start connections in the background. Users can inspect
-or manage other servers while the connection opens. The manager shows the
-connection progress and the latest failure. Exposure changes saved in the
-manager apply to the pending connection. The catalog checks the current
+Enable and Reconnect start connections in the background. A replacement
+connection waits for cleanup of the same server's previous session. Users
+can inspect or manage other servers during the wait and connection. The
+manager shows the connection progress and the latest failure. Exposure
+changes saved in the manager apply to the pending connection. The catalog checks the current
 configuration before adopting the connection. Disabling a pending server
 cancels its connection attempt and removes it from the model's catalog.
 

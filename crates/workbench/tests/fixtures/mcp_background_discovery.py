@@ -1195,7 +1195,9 @@ def check_startup_auth_notice(cli):
 
 
 def check_stalled_catalog_recheck(cli, scenario):
-    sign_out = scenario != "stalled-recheck-call"
+    reconnect = scenario == "stalled-recheck-reconnect"
+    sign_out = scenario.startswith("stalled-recheck-sign-out")
+    stateful = sign_out or reconnect
     logout_failure = scenario == "stalled-recheck-sign-out-failure"
     expiring = scenario == "stalled-recheck-sign-out-expiring"
     concurrent_login = scenario == "stalled-recheck-sign-out-concurrent-login"
@@ -1204,6 +1206,7 @@ def check_stalled_catalog_recheck(cli, scenario):
     deleting = threading.Event()
     release_delete = threading.Event()
     deleted = threading.Event()
+    premature_initialize = threading.Event()
     refreshing = threading.Event()
     release_refresh = threading.Event()
     initialize_count = 0
@@ -1211,6 +1214,7 @@ def check_stalled_catalog_recheck(cli, scenario):
     tool = "mcp__fixture__hello"
     greeting = "published MCP tool result"
     session_id = "fixture-session"
+    replacement_session = "fixture-replacement"
     access_token = "fixture-token"
 
     def publish_credentials(envelope):
@@ -1244,14 +1248,19 @@ def check_stalled_catalog_recheck(cli, scenario):
 
         def do_DELETE(self):
             assert self.path == "/mcp", self.path
-            assert self.headers.get("Mcp-Session-Id") == session_id
-            if self.headers.get("Authorization") != f"Bearer {access_token}":
+            session = self.headers.get("Mcp-Session-Id")
+            if reconnect and session == replacement_session:
+                self.reply(204)
+                return
+            assert session == session_id
+            if sign_out and self.headers.get("Authorization") != f"Bearer {access_token}":
                 self.reply(401)
                 return
             assert closed.wait(2), "the stalled recheck was still open during session cleanup"
             deleting.set()
             assert release_delete.wait(3), "session cleanup response was never released"
-            assert credentials.is_file(), "credentials were removed before session cleanup finished"
+            if sign_out:
+                assert credentials.is_file(), "credentials were removed before session cleanup finished"
             if logout_failure:
                 # Make acquiring the local credential lock fail without changing the grant.
                 lock = credentials.with_suffix(".lock")
@@ -1271,12 +1280,20 @@ def check_stalled_catalog_recheck(cli, scenario):
                 assert self.headers.get("Authorization") == f"Bearer {access_token}"
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = request["method"]
-            if sign_out and method != "initialize":
-                assert self.headers.get("Mcp-Session-Id") == session_id
+            if stateful and method != "initialize":
+                expected = replacement_session if reconnect and deleted.is_set() else session_id
+                assert self.headers.get("Mcp-Session-Id") == expected
             session = None
             if method == "initialize":
                 initialize_count += 1
-                session = session_id if sign_out else None
+                if reconnect and initialize_count > 1:
+                    if not deleted.is_set():
+                        premature_initialize.set()
+                        self.reply(409)
+                        return
+                    session = replacement_session
+                elif stateful:
+                    session = session_id
                 result = {
                     "protocolVersion": request["params"]["protocolVersion"],
                     "capabilities": {"tools": {}},
@@ -1316,7 +1333,16 @@ def check_stalled_catalog_recheck(cli, scenario):
         base = f"http://127.0.0.1:{mcp.server_port}"
         url = base + "/mcp"
         server = {"url": url, "oauth": sign_out, "timeout": 60, "exposure": "direct"}
-        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": server}}))
+        servers = {"fixture": server}
+        if reconnect:
+            ready_root = root / "ready"
+            ready_root.mkdir()
+            servers["ready"] = {
+                "command": sys.executable,
+                "args": [__file__, "--stdio", str(ready_root), "ready"],
+                "exposure": "direct",
+            }
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
         (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
         if sign_out:
             # A fixed local grant exercises sign-out without running an OAuth flow.
@@ -1340,7 +1366,7 @@ def check_stalled_catalog_recheck(cli, scenario):
 
         thread = threading.Thread(target=mcp.serve_forever, daemon=True)
         thread.start()
-        calls = () if sign_out else [(tool, {})]
+        calls = () if stateful else [(tool, {})]
         # Keep ambient model and MCP credentials out of the worker.
         env = {key: value for key, value in os.environ.items()
                if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
@@ -1422,6 +1448,56 @@ def check_stalled_catalog_recheck(cli, scenario):
                             worker.send(type="prompt", content="Answer after sign-out")
                             assert worker.expect("agent_settled")["success"]
                             assert len(requests) == 2 and tool not in offered(requests[1][1]), requests
+                        elif reconnect:
+                            worker.send(type="mcp_status", inspect=True)
+                            worker.reply(worker.dialog("MCP servers"), "fixture")
+                            title = "MCP server · fixture"
+                            detail = worker.dialog(title)
+                            assert "Status · connected" in json.dumps(detail, ensure_ascii=False), detail
+                            worker.reply(detail, "reconnect")
+                            try:
+                                assert deleting.wait(3), "reconnect did not send a DELETE"
+                                detail = worker.dialog(title)
+                                assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+
+                                worker.reply(detail, "back")
+                                listing = worker.dialog("MCP servers")
+                                assert any("ready · connected · 1 tool" in item
+                                           for item in listing["options"]), listing
+                                worker.reply(listing, "ready")
+                                ready = worker.dialog("MCP server · ready")
+                                assert "Status · connected" in json.dumps(ready, ensure_ascii=False), ready
+                                worker.reply(ready, "back")
+                                worker.reply(worker.dialog("MCP servers"), "fixture")
+                                detail = worker.dialog(title)
+
+                                # Disable cancels the pending reconnect. Enable must still
+                                # wait for the DELETE the first reconnect started.
+                                worker.reply(detail, "toggle")
+                                detail = worker.dialog(title)
+                                assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                                worker.reply(detail, "toggle")
+                                detail = worker.dialog(title)
+                                assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                                assert not premature_initialize.wait(0.25), (
+                                    "initialize arrived before the previous session was deleted"
+                                )
+                                assert not deleted.is_set(), "the fixture released DELETE too early"
+                            finally:
+                                release_delete.set()
+                            detail = worker.dialog(title, previous=detail)
+                            screen = json.dumps(detail, ensure_ascii=False)
+                            assert "Status · connected" in screen and "Tools · 1" in screen, detail
+                            assert deleted.is_set() and not premature_initialize.is_set()
+                            assert initialize_count == 2, initialize_count
+
+                            worker.reply(detail, "back")
+                            worker.reply(worker.dialog("MCP servers"), None)
+                            assert worker.expect("agent_settled")["success"]
+                            worker.send(type="prompt", content="Answer after reconnect")
+                            assert worker.expect("agent_settled")["success"]
+                            assert len(requests) == 2, requests
+                            assert {tool, "mcp__ready__hello"} <= offered(requests[1][1]), requests
                         else:
                             assert called.is_set(), "the published tool was never sent to the server"
                             assert len(requests) == 2, requests
@@ -1440,6 +1516,7 @@ def check_stalled_catalog_recheck(cli, scenario):
                             process.wait()
                         worker.reader.join()
         finally:
+            release_delete.set()
             release_refresh.set()
             mcp.shutdown()
             thread.join()
@@ -1472,6 +1549,7 @@ if __name__ == "__main__":
             check(cli, scenario, "deferred")
         elif scenario in (
             "stalled-recheck-call",
+            "stalled-recheck-reconnect",
             "stalled-recheck-sign-out",
             "stalled-recheck-sign-out-failure",
             "stalled-recheck-sign-out-expiring",

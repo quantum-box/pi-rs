@@ -127,6 +127,11 @@ fn mcp_published_tool_call_completes_during_a_stalled_catalog_recheck() {
 }
 
 #[test]
+fn mcp_reconnect_waits_for_the_previous_http_session_to_close() {
+    run_fixture("stalled-recheck-reconnect");
+}
+
+#[test]
 fn mcp_sign_out_closes_the_session_before_removing_credentials() {
     run_fixture("stalled-recheck-sign-out");
 }
