@@ -270,23 +270,88 @@ pub struct AutocompleteSource<P> {
     pub from_original_draft: bool,
 }
 
-/// Host metadata for suggestion values and native fallbacks.
+/// Host metadata for suggestion rows and native fallbacks.
 #[doc(hidden)]
 pub struct AutocompleteProvenance<P> {
     pub sources: Vec<AutocompleteSource<P>>,
-    pub forced_slash_values: BTreeSet<String>,
+    pub forced_slash_rows: BTreeSet<usize>,
 }
 
-fn restores_leading_slash(reply: &AutocompleteReply, item: &UiAutocompleteItem) -> bool {
+struct SuggestionLookup {
+    items: Vec<UiAutocompleteItem>,
+    forced_slash_rows: BTreeSet<usize>,
+    slash_commands: bool,
+}
+
+fn forced_slash_rows(
+    call: &AutocompleteCall,
+    reply: &AutocompleteReply,
+    lookups: &[SuggestionLookup],
+) -> BTreeSet<usize> {
     let AutocompleteReply::Suggestions { items, .. } = reply else {
-        return false;
+        return BTreeSet::new();
     };
-    !items.iter().any(|row| row.value == item.value)
-        && items.iter().any(|row| {
-            row.value.strip_prefix('/') == Some(item.value.as_str())
-                && row.label == item.label
-                && row.description == item.description
+    let force = matches!(call, AutocompleteCall::GetSuggestions { force: true, .. });
+    if !force
+        && lookups
+            .iter()
+            .all(|lookup| lookup.forced_slash_rows.is_empty())
+    {
+        return BTreeSet::new();
+    }
+
+    let mut origins = vec![None; items.len()];
+    let mut relabeled_paths = BTreeSet::new();
+    for lookup in lookups.iter().rev() {
+        // Match once per lookup. A later lookup takes precedence where it
+        // supplies a matching row. For identical duplicates, paths match from
+        // the start and ordinary rows from the end of the returned menu.
+        let mut claimed = vec![false; items.len()];
+        for (index, source) in lookup.items.iter().enumerate() {
+            let forced = lookup.forced_slash_rows.contains(&index);
+            let restores_slash = lookup.slash_commands
+                && !source.value.starts_with('/')
+                && !items.iter().any(|item| item.value == source.value);
+            let matches = |&(index, item): &(usize, &UiAutocompleteItem)| {
+                !claimed[index]
+                    && (item == source
+                        || (restores_slash
+                            && item.value.strip_prefix('/') == Some(source.value.as_str())
+                            && item.label == source.label
+                            && item.description == source.description))
+            };
+            let mut candidates = items.iter().enumerate();
+            let matched = if forced {
+                candidates.find(matches)
+            } else {
+                candidates.rfind(matches)
+            };
+            if let Some((index, _)) = matched {
+                claimed[index] = true;
+                if *origins[index].get_or_insert(forced) == forced {
+                    continue;
+                }
+            }
+            if forced {
+                relabeled_paths.insert(source.value.as_str());
+            }
+        }
+    }
+    // A relabeling can hide a path's metadata. Keep unmatched rows with
+    // that value editable once the exact and slash-restored rows are claimed.
+    items
+        .iter()
+        .zip(origins)
+        .enumerate()
+        .filter_map(|(index, (item, origin))| {
+            origin
+                .unwrap_or_else(|| {
+                    item.value.starts_with('/')
+                        && (force || relabeled_paths.contains(item.value.as_str()))
+                })
+                .then_some(index)
         })
+        .collect()
 }
 
 struct Chain<'a, F> {
@@ -340,22 +405,16 @@ where
                 };
                 let mut provenance = AutocompleteProvenance {
                     sources: Vec::new(),
-                    forced_slash_values: BTreeSet::new(),
+                    forced_slash_rows: BTreeSet::new(),
                 };
+                let mut lookups = Vec::new();
                 loop {
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => (call.clone(), None),
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
                         reply => {
-                            provenance.forced_slash_values = match &reply {
-                                AutocompleteReply::Suggestions { items, .. } => items
-                                    .iter()
-                                    .filter_map(|item| {
-                                        provenance.forced_slash_values.take(&item.value)
-                                    })
-                                    .collect(),
-                                _ => BTreeSet::new(),
-                            };
+                            provenance.forced_slash_rows =
+                                forced_slash_rows(call, &reply, &lookups);
                             return Some((
                                 AutocompleteResolution {
                                     reply,
@@ -371,7 +430,7 @@ where
                             None,
                             AutocompleteProvenance {
                                 sources: Vec::new(),
-                                forced_slash_values: BTreeSet::new(),
+                                forced_slash_rows: BTreeSet::new(),
                             },
                         ),
                     };
@@ -396,36 +455,21 @@ where
                     };
                     match self.invoke(provider, &continuation).await {
                         Some(next) => {
-                            // A wrapper can save rows across lookups and change their labels
-                            // or prefix. A later reply supersedes only values it returns.
                             if let Some(AutocompleteResolution {
                                 reply: AutocompleteReply::Suggestions { items, prefix },
                                 ..
-                            }) = &downstream
+                            }) = downstream
                             {
-                                for item in items {
-                                    // A bare command and a saved absolute path can coexist.
-                                    // Only treat a row as normalized if the wrapper replaced
-                                    // the bare row with the same item prefixed by a slash.
-                                    if !provenance.forced_slash_values.is_empty()
-                                        && prefix.starts_with('/')
-                                        && !item.value.starts_with('/')
+                                lookups.push(SuggestionLookup {
+                                    items,
+                                    forced_slash_rows: source.forced_slash_rows,
+                                    slash_commands: prefix.starts_with('/')
                                         && matches!(
-                                            &forwarded,
+                                            forwarded,
                                             AutocompleteCall::GetSuggestions { force: false, .. }
-                                        )
-                                        && restores_leading_slash(&next, item)
-                                    {
-                                        provenance
-                                            .forced_slash_values
-                                            .remove(&format!("/{}", item.value));
-                                    }
-                                    provenance.forced_slash_values.remove(&item.value);
-                                }
+                                        ),
+                                });
                             }
-                            provenance
-                                .forced_slash_values
-                                .append(&mut source.forced_slash_values);
                             provenance.sources.append(&mut source.sources);
                             reply = next;
                         }
@@ -474,17 +518,7 @@ where
                     .await
                     .filter(|(reply, _)| final_reply(reply, call))
                     .map(|(reply, metadata)| {
-                        let forced_slash_values = match (&reply, call) {
-                            (
-                                AutocompleteReply::Suggestions { items, .. },
-                                AutocompleteCall::GetSuggestions { force: true, .. },
-                            ) => items
-                                .iter()
-                                .filter(|item| item.value.starts_with('/'))
-                                .map(|item| item.value.clone())
-                                .collect(),
-                            _ => BTreeSet::new(),
-                        };
+                        let forced_slash_rows = forced_slash_rows(call, &reply, &[]);
                         (
                             AutocompleteResolution {
                                 reply,
@@ -495,7 +529,7 @@ where
                                     metadata,
                                     from_original_draft: matches_original,
                                 }],
-                                forced_slash_values,
+                                forced_slash_rows,
                             },
                         )
                     })
@@ -613,7 +647,7 @@ impl Registry {
 
     /// Preserve host metadata from fallbacks the wrapper can return or decorate.
     /// Record which fallbacks match the original draft and caret and which
-    /// returned slash values came from forced lookups.
+    /// returned slash rows came from forced lookups.
     #[doc(hidden)]
     pub async fn autocomplete_resolution_with_provenance<F, Fut, P>(
         &self,

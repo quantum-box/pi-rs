@@ -8400,12 +8400,18 @@ def autocomplete(request):
 }
 
 fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
-    for (mode, same_command, select_command) in
+    for (mode, variant, selected_row, select_command) in
         ["regular", "fullscreen"].into_iter().flat_map(|mode| {
             [
-                (mode, false, false),
-                (mode, true, false),
-                (mode, true, true),
+                (mode, "path-only", 0, false),
+                (mode, "bare", 0, false),
+                (mode, "bare", 1, true),
+                (mode, "distinct", 0, false),
+                (mode, "distinct", 1, true),
+                (mode, "identical", 0, false),
+                (mode, "identical", 1, true),
+                (mode, "command-first", 0, true),
+                (mode, "command-first", 1, false),
             ]
         })
     {
@@ -8422,7 +8428,9 @@ if event['type'] == 'session_start':
     assert ui('setAutocompleteCallback', key='save-path', extension='theme-extension', triggers=['/']) is True
     notify('Retained path ready')
 "#,
-            r#"
+            &format!(
+                "variant = {variant:?}\n{}",
+                r#"
 def autocomplete(request):
     call = request['call']
     if call['method'] == 'getSuggestions' and call['draft']['text'] in ('/qu', '/qui'):
@@ -8445,10 +8453,17 @@ def autocomplete(request):
             command = call['result']['items'][0]
             assert command['value'] == 'quit'
             saved = call['state']
-            # Identical metadata forces the distinction to use the two values.
-            assert saved['items'][0]['label'] == command['label'] == 'Catalog quit path'
-            assert saved['items'][0].get('description') == command.get('description')
-            saved['items'].append(command)
+            path = saved['items'][0]
+            assert path['label'] == command['label'] == 'Catalog quit path'
+            if variant != 'bare':
+                command['value'] = '/' + command['value']
+                assert path['value'] == command['value'] == '/quit'
+            if variant in ('distinct', 'command-first'):
+                path['label'] = 'Retained quit path'
+            if variant == 'command-first':
+                saved['items'].insert(0, command)
+            else:
+                saved['items'].append(command)
             return saved
         assert call['result'] == {'type':'suggestions', 'prefix':'/he', 'items':[
             {'value':'help', 'label':'Catalog help command'},
@@ -8458,31 +8473,35 @@ def autocomplete(request):
         return saved
     return None
 "#,
+            ),
         );
         wait_for_fixture_frame(&mut master, root.path(), mode, "Retained path ready");
-        let draft: &[u8] = if same_command {
-            b"\x1b[200~/qu\x1b[201~i"
-        } else {
+        let draft: &[u8] = if variant == "path-only" {
             b"\x1b[200~/q\x1b[201~u"
+        } else {
+            b"\x1b[200~/qu\x1b[201~i"
         };
         master.write_all(draft).unwrap();
-        let label = if same_command {
+        let label = if matches!(variant, "bare" | "identical") {
             "Catalog quit path"
         } else {
             "Retained quit path"
         };
         wait_for_fixture_frame(&mut master, root.path(), mode, label);
+        if selected_row == 1 {
+            master.write_all(b"\x1b[B").unwrap();
+        }
         if select_command {
-            master.write_all(b"\x1b[B\r").unwrap();
+            master.write_all(b"\r").unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if let Some(status) = process.0.try_wait().unwrap() {
-                    assert!(status.success(), "{mode} quit failed: {status}");
+                    assert!(status.success(), "{mode} {variant} quit failed: {status}");
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{mode} did not execute the second row"
+                    "{mode} {variant} did not execute row {selected_row}"
                 );
                 let _ = master.read(&mut [0; 8192]);
                 std::thread::sleep(Duration::from_millis(5));

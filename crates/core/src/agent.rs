@@ -12204,7 +12204,7 @@ fn notify_queue(session: &Session, observer: &mut Observer<'_>) {
 
 const PREPARE_QUEUED_IMAGES: &str = "prepareImagesOnDelivery";
 
-fn queue_message(
+pub(crate) fn queue_message(
     session: &mut Session,
     input: QueuedMessage,
     prepare_images: bool,

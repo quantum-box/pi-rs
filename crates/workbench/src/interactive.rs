@@ -9473,9 +9473,13 @@ pub(super) async fn run(
                                 continue;
                             }
                             let submits_command = match &selection {
-                                Selection::Completion { text, at_file: false, .. } => {
+                                Selection::Completion {
+                                    at_file: false,
+                                    submits_command,
+                                    ..
+                                } => {
                                     if picker.is_extension_completion() {
-                                        view.dynamic_autocomplete.submits_command(text)
+                                        *submits_command && view.can_submit_dynamic_completion()
                                     } else {
                                         autocomplete::native_slash_name(&view.editor)
                                     }
@@ -12594,6 +12598,7 @@ fn select(
             label,
             text,
             description,
+            ..
         } => {
             let item = pi_rs::UiAutocompleteItem {
                 value: text,
