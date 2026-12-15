@@ -136,6 +136,7 @@ enum RecoveryStep {
 
 struct Recovery {
     step: RecoveryStep,
+    check_capability: bool,
     request: Option<Uuid>,
     deadline: Option<Instant>,
     selected: Option<Uuid>,
@@ -399,6 +400,15 @@ impl Conversation {
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
+        // The startup snapshot has no request ID. Recovery probes only
+        // negotiate a capability, even if their replies arrive after timeout.
+        if event["type"] == "response"
+            && event["command"] == "get_state"
+            && !event["id"].is_null()
+        {
+            self.receive_recovery(view, &event);
+            return;
+        }
         if view.durable_queue.observe(&event) {
             return;
         }
@@ -552,9 +562,7 @@ impl Conversation {
                         self.deferred_compaction_capability = deferred["version"] == 1
                             && deferred["terminalStatus"] == true
                             && deferred["statusQuery"] == true;
-                        self.detached_recovery_capability = deferred["version"] == 1
-                            && deferred["detachedRecovery"] == true
-                            && deferred["statusQuery"] == true;
+                        self.detached_recovery_capability = supports_detached_recovery(deferred);
                         self.deferred_compaction_operation = None;
                         if self.deferred_compaction_capability {
                             self.deferred_compaction_operation = deferred["operationId"]
@@ -997,10 +1005,6 @@ impl Conversation {
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return false;
         }
-        if !self.detached_recovery_capability {
-            view.append("This companion does not support detached input recovery.");
-            return true;
-        }
         if self.recovered_operations.len() >= 1024 {
             view.append("Detached recovery limit reached for this session.");
             return true;
@@ -1051,6 +1055,7 @@ impl Conversation {
         };
         self.recovery = Some(Recovery {
             step,
+            check_capability: !self.detached_recovery_capability,
             request: None,
             deadline: None,
             selected,
@@ -1074,19 +1079,24 @@ impl Conversation {
             return Ok(());
         }
         let id = Uuid::new_v4();
-        let request = match &recovery.step {
-            RecoveryStep::List { cursor, .. } => {
-                json!({"type":"durable_list_detached_compaction_batches", "id":id, "limit":64, "cursor":cursor})
-            }
-            RecoveryStep::Status { operation, .. } => {
-                json!({"type":"durable_get_deferred_compaction_status", "id":id, "operationId":operation})
-            }
-            RecoveryStep::Input {
-                operation,
-                ids,
-                index,
-            } => {
-                json!({"type":"durable_get_detached_compaction_input", "id":id, "operationId":operation, "submissionId":ids[*index]})
+        let request = if recovery.check_capability {
+            // A legacy run can settle and select its adapter after startup.
+            json!({"type":"get_state", "id":id})
+        } else {
+            match &recovery.step {
+                RecoveryStep::List { cursor, .. } => {
+                    json!({"type":"durable_list_detached_compaction_batches", "id":id, "limit":64, "cursor":cursor})
+                }
+                RecoveryStep::Status { operation, .. } => {
+                    json!({"type":"durable_get_deferred_compaction_status", "id":id, "operationId":operation})
+                }
+                RecoveryStep::Input {
+                    operation,
+                    ids,
+                    index,
+                } => {
+                    json!({"type":"durable_get_detached_compaction_input", "id":id, "operationId":operation, "submissionId":ids[*index]})
+                }
             }
         };
         send(request)?;
@@ -1119,10 +1129,14 @@ impl Conversation {
             self.recovery = Some(recovery);
             return;
         }
-        let expected = match &recovery.step {
-            RecoveryStep::List { .. } => "durable_list_detached_compaction_batches",
-            RecoveryStep::Status { .. } => "durable_get_deferred_compaction_status",
-            RecoveryStep::Input { .. } => "durable_get_detached_compaction_input",
+        let expected = if recovery.check_capability {
+            "get_state"
+        } else {
+            match &recovery.step {
+                RecoveryStep::List { .. } => "durable_list_detached_compaction_batches",
+                RecoveryStep::Status { .. } => "durable_get_deferred_compaction_status",
+                RecoveryStep::Input { .. } => "durable_get_detached_compaction_input",
+            }
         };
         if response["command"] != expected || response["success"] != true {
             view.append("Detached input recovery failed. The current draft was preserved.");
@@ -1131,6 +1145,17 @@ impl Conversation {
         recovery.request = None;
         recovery.deadline = None;
         let data = &response["data"];
+        if recovery.check_capability {
+            self.detached_recovery_capability =
+                supports_detached_recovery(&data["durableDeferredCompactionInputs"]);
+            if self.detached_recovery_capability {
+                recovery.check_capability = false;
+                self.recovery = Some(recovery);
+            } else {
+                view.append("Detached input recovery is currently unavailable.");
+            }
+            return;
+        }
         match &mut recovery.step {
             RecoveryStep::List { cursor, pages } => {
                 let Some(ops) = data["operationIds"].as_array().filter(|v| v.len() <= 64) else {
@@ -1208,9 +1233,38 @@ impl Conversation {
                         return;
                     }
                     let operation = *operation;
-                    let mut draft = view.draft_message(&recovery.texts.join("\n\n"));
-                    draft.images = recovery.images;
-                    restore_draft(view, draft);
+                    let mut text = recovery.texts.join(DRAFT_SEPARATOR);
+                    let has_restored_text = !text.is_empty();
+                    if has_restored_text && !view.editor.text.is_empty() {
+                        text.push_str(DRAFT_SEPARATOR);
+                    }
+                    text.push_str(&view.editor.text);
+                    let images = recovery.images.iter().chain(&view.draft_images);
+                    // The placeholder UUID occupies the same bytes as a new request ID.
+                    if !self
+                        .encode_draft_request(&text, images, Uuid::nil(), false)
+                        .is_ok_and(|encoded| encoded.len() < MAX_RPC_REQUEST_BYTES)
+                    {
+                        view.append(
+                            "The recovered draft would exceed the 4 MiB RPC limit. The current draft was preserved.",
+                        );
+                        if recovery.fetched.len() > 1 {
+                            view.append(&format!(
+                                "Use /recover-deferred {operation} <submissionId> to restore one input at a time."
+                            ));
+                        } else {
+                            view.append(
+                                "Shorten the current draft or remove an attachment before retrying.",
+                            );
+                        }
+                        return;
+                    }
+                    if has_restored_text {
+                        view.editor.take();
+                        view.editor.replace(text);
+                    }
+                    recovery.images.append(&mut view.draft_images);
+                    view.draft_images = recovery.images;
                     self.recovered_submissions.extend(recovery.fetched);
                     if recovery
                         .inventory
@@ -1452,24 +1506,8 @@ impl Conversation {
                 return Ok(());
             }
         }
-        let busy = self.busy();
         let id = Uuid::new_v4();
-        let images: Vec<_> = view
-            .draft_images
-            .iter()
-            .map(|image| json!({"type":"image", "mimeType":image.mime_type, "data":image.data}))
-            .collect();
-        let mut request = json!({"type": if compaction { "follow_up" } else { "prompt" },
-            "id":id, "message":text, "images":images});
-        if let Some(operation) = deferred {
-            request["type"] = json!("durable_defer_compaction_input");
-            request["operationId"] = json!(operation);
-            request["submissionId"] = json!(id);
-        }
-        if busy && (!compaction || deferred.is_some()) {
-            request["streamingBehavior"] = json!(if follow_up { "followUp" } else { "steer" });
-        }
-        let encoded = serde_json::to_vec(&request)?;
+        let encoded = self.encode_draft_request(text, view.draft_images.iter(), id, follow_up)?;
         if encoded.len() >= MAX_RPC_REQUEST_BYTES {
             view.append("Durable request exceeds 4 MiB. Shorten the draft or remove an image.");
             return Ok(());
@@ -1508,6 +1546,37 @@ impl Conversation {
         }
         Ok(())
     }
+
+    fn encode_draft_request<'a>(
+        &self,
+        text: &str,
+        images: impl Iterator<Item = &'a pi_rs::ImageContent>,
+        id: Uuid,
+        follow_up: bool,
+    ) -> serde_json::Result<Vec<u8>> {
+        let compaction = self.compaction_busy();
+        let deferred = self.deferred_compaction_operation;
+        let images: Vec<_> = images
+            .map(|image| json!({"type":"image", "mimeType":image.mime_type, "data":image.data}))
+            .collect();
+        let mut request = json!({"type": if compaction { "follow_up" } else { "prompt" },
+            "id":id, "message":text, "images":images});
+        if let Some(operation) = deferred {
+            request["type"] = json!("durable_defer_compaction_input");
+            request["operationId"] = json!(operation);
+            request["submissionId"] = json!(id);
+        }
+        if self.busy() && (!compaction || deferred.is_some()) {
+            request["streamingBehavior"] = json!(if follow_up { "followUp" } else { "steer" });
+        }
+        serde_json::to_vec(&request)
+    }
+}
+
+fn supports_detached_recovery(capability: &Value) -> bool {
+    capability["version"] == 1
+        && capability["detachedRecovery"] == true
+        && capability["statusQuery"] == true
 }
 
 fn deferred_submission_ids(data: &Value) -> Option<HashSet<Uuid>> {
@@ -2128,6 +2197,89 @@ mod tests {
             .replace(format!("/recover-deferred {operation}"));
         assert!(c.start_recovery(&mut view));
         assert!(c.recovery.is_none());
+    }
+
+    #[test]
+    fn oversized_detached_batch_leaves_each_submission_available_for_retry() {
+        // Cover a large plain-text batch and a smaller batch whose quotes
+        // only exceed the limit after JSON escaping.
+        for content in ["x".repeat(900 * 1024), "\"".repeat(450 * 1024)] {
+            let operation = Uuid::new_v4();
+            let submissions: [Uuid; 5] = std::array::from_fn(|_| Uuid::new_v4());
+            let mut c = Conversation {
+                detached_recovery_capability: true,
+                ..Default::default()
+            };
+            let mut view = View::default();
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut reply = |c: &mut Conversation, view: &mut View, command: &str, data: Value| {
+                let mut request = Value::Null;
+                c.poll_recovery(|value| {
+                    request = value;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(request["type"], command);
+                c.event(
+                    view,
+                    &mut args,
+                    json!({"type":"response","id":request["id"],"command":command,"success":true,"data":data}),
+                );
+                request
+            };
+            let status = json!({
+                "operationId":operation,"disposition":"detached","submissionIds":submissions
+            });
+            let payload = |submission| json!({
+                "operationId":operation,"submissionId":submission,
+                "payload":{"type":"text","content":content}
+            });
+
+            view.editor.replace(format!("/recover-deferred {operation}"));
+            assert!(c.start_recovery(&mut view));
+            view.editor.replace("newer draft".into());
+            view.draft_images.push(pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: "aW1hZ2U=".into(),
+            });
+            let read_status = "durable_get_deferred_compaction_status";
+            let read_input = "durable_get_detached_compaction_input";
+            reply(&mut c, &mut view, read_status, status.clone());
+            for submission in submissions {
+                let request = reply(&mut c, &mut view, read_input, payload(submission));
+                assert_eq!(request["submissionId"], json!(submission));
+            }
+            reply(&mut c, &mut view, read_status, status.clone());
+            assert_eq!(view.editor.text, "newer draft");
+            assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
+            assert!(c.recovery.is_none());
+            assert!(c.recovered_operations.is_empty());
+            assert!(c.recovered_submissions.is_empty());
+
+            let selected = submissions[2];
+            view.editor
+                .replace(format!("/recover-deferred {operation} {selected}"));
+            assert!(c.start_recovery(&mut view));
+            view.editor.replace("newer draft".into());
+            reply(&mut c, &mut view, read_status, status.clone());
+            let request = reply(&mut c, &mut view, read_input, payload(selected));
+            assert_eq!(request["submissionId"], json!(selected));
+            reply(&mut c, &mut view, read_status, status);
+            assert_eq!(c.recovered_submissions, HashSet::from([selected]));
+            assert!(!c.recovered_operations.contains(&operation));
+
+            let mut sent = false;
+            c.submit(&mut view, false, |encoded| {
+                assert!(encoded.len() < MAX_RPC_REQUEST_BYTES);
+                let request: Value = serde_json::from_slice(encoded).unwrap();
+                assert_eq!(request["message"], format!("{content}\n\nnewer draft"));
+                assert_eq!(request["images"][0]["data"], "aW1hZ2U=");
+                sent = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(sent);
+        }
     }
 
     #[test]
