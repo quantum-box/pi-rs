@@ -602,13 +602,36 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
     });
 }
 
-/// An initialized HTTP connection whose first tool catalog is still being discovered.
+/// Holds an HTTP connection until discovery succeeds or startup cleanup finishes.
 #[doc(hidden)]
-pub struct McpStartupConnection(Arc<Connection>);
+pub struct McpStartupConnection {
+    cancel: pi_rs::CancellationToken,
+    awaiting_initialized: Arc<AtomicBool>,
+    connection: Mutex<Option<Arc<Connection>>>,
+}
 
 impl McpStartupConnection {
-    pub async fn close(self) {
-        self.0.close_transport().await;
+    pub fn new(cancel: pi_rs::CancellationToken) -> Self {
+        Self {
+            cancel,
+            awaiting_initialized: Arc::new(AtomicBool::new(false)),
+            connection: Mutex::new(None),
+        }
+    }
+
+    pub fn awaiting_initialized(&self) -> bool {
+        self.awaiting_initialized.load(Ordering::Relaxed)
+    }
+
+    pub async fn close(&self) {
+        let connection = self
+            .connection
+            .lock()
+            .expect("MCP startup connection")
+            .take();
+        if let Some(connection) = connection {
+            connection.close_transport().await;
+        }
     }
 }
 
@@ -724,7 +747,7 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
         owned_stdio: Option<&Children>,
-        initialized: Option<tokio::sync::oneshot::Sender<McpStartupConnection>>,
+        startup: Option<Arc<McpStartupConnection>>,
     ) -> Result<Self> {
         if name.is_empty()
             || !name
@@ -891,6 +914,9 @@ impl McpExtension {
             let client = client
                 .build()
                 .map_err(|error| Error::Config(error.to_string()))?;
+            let awaiting_initialized = startup
+                .as_ref()
+                .map(|startup| &startup.awaiting_initialized);
             let initialize = async {
                 let transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .custom_headers(headers);
@@ -916,7 +942,15 @@ impl McpExtension {
                         dispatch_closed: client.dispatch_state.clone(),
                         ..NativeClient::for_server(name, workspace).await
                     };
-                    start_http_service(native, client, transport_config, protocol, &status).await
+                    start_http_service(
+                        native,
+                        client,
+                        transport_config,
+                        protocol,
+                        &status,
+                        awaiting_initialized,
+                    )
+                    .await
                 } else if let Some(resolver) = provider_token.clone() {
                     let client = ProviderClient {
                         client,
@@ -929,6 +963,7 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
+                        awaiting_initialized,
                     )
                     .await
                 } else {
@@ -938,6 +973,7 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
+                        awaiting_initialized,
                     )
                     .await
                 }
@@ -972,7 +1008,6 @@ impl McpExtension {
         } else {
             return Err(Error::Config(format!("MCP {name} needs command or url")));
         };
-        listen_for_tool_changes(&service, config.command.is_some()).await;
         let connection = Arc::new(Connection {
             identity: RwLock::new(ConnectionIdentity {
                 digest: format!("{:x}", identity.finalize()),
@@ -989,10 +1024,14 @@ impl McpExtension {
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
         if config.command.is_none()
-            && let Some(initialized) = initialized
+            && let Some(startup) = startup
         {
-            let _ = initialized.send(McpStartupConnection(connection.clone()));
+            *startup.connection.lock().expect("MCP startup connection") = Some(connection.clone());
+            if startup.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
         }
+        listen_for_tool_changes(&*connection.service.lock().await, config.command.is_some()).await;
         Self::discover(connection, config.exposure.clone()).await
     }
 
@@ -1766,6 +1805,7 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
     config: StreamableHttpClientTransportConfig,
     protocol: Protocol,
     status: &AtomicU16,
+    awaiting_initialized: Option<&Arc<AtomicBool>>,
 ) -> std::result::Result<McpService, ClientInitializeError> {
     let transport = || {
         let transport = crate::mcp_log::LoggingTransport::new(
@@ -1784,7 +1824,8 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
                 transport(),
                 Arc::new(Mutex::default()),
                 observation.clone(),
-            );
+            )
+            .track_initialized(awaiting_initialized.cloned());
             match native
                 .clone()
                 .serve_with_lifecycle(first, protocol.lifecycle())

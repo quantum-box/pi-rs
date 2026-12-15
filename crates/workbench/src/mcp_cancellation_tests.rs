@@ -250,6 +250,7 @@ async fn test_directions(http: bool) {
                     .custom_headers(headers),
                 Protocol::Implicit,
                 &AtomicU16::new(0),
+                None,
             )
             .await
             .unwrap()

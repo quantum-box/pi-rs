@@ -855,7 +855,10 @@ impl Runtime {
             Ok(())
         })();
         if apply.is_err() {
-            replacement.close().await;
+            catalog
+                .spawn_close_task(name.to_owned(), async move { replacement.close().await })
+                .cancelled()
+                .await;
         } else {
             self.mcp_sign_in.retain(|pending| pending != name);
             self.mcp_auth_required.remove(name);
@@ -2039,7 +2042,11 @@ impl LiveMcpCatalog {
         }
     }
 
-    fn spawn_close_task(&self, name: String, close: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_close_task(
+        &self,
+        name: String,
+        close: impl Future<Output = ()> + Send + 'static,
+    ) -> CancellationToken {
         let finished = CancellationToken::new();
         let signal = finished.clone().drop_guard();
         let mut closing = self.closing.lock().expect("MCP shutdown tasks");
@@ -2050,8 +2057,9 @@ impl LiveMcpCatalog {
                 let _signal = signal;
                 close.await;
             }),
-            finished,
+            finished: finished.clone(),
         });
+        finished
     }
 
     fn wait_for_close(&self, name: &str) -> impl Future<Output = Result<()>> + Send + use<> {
