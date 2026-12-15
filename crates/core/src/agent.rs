@@ -2531,6 +2531,7 @@ impl<'agent> Agent<'agent> {
             self.resolve_prior_turn_end(session, run_id, cancel, observer)
                 .await
         };
+        let cancelled_during_turn_recovery = matches!(prior_result, Err(Error::Cancelled));
         session.set_run_id(Some(run_id));
         if prior_result.is_ok() && recovered.is_none() {
             prior_result = crate::before_agent_start::prepare(
@@ -2695,11 +2696,21 @@ impl<'agent> Agent<'agent> {
                 }
             };
             if matches!(result, Err(Error::Cancelled)) && !in_process_continuation {
-                // AgentStart can be cancelled before drive publishes the prepared input.
                 let preserve_prompt = async {
                     let source = crate::before_agent_start::plan(session, run_id)?
                         .and_then(|(_, plan)| plan.image_prompt_record)
                         .map(ImagePromptSource::Prepared);
+                    // Prior turn recovery can stop before preflight prepares the admitted image.
+                    let source = if source.is_none() && cancelled_during_turn_recovery {
+                        crate::before_agent_start::original_image_prompt(
+                            session,
+                            &session.branch(),
+                            run_id,
+                        )?
+                        .map(ImagePromptSource::Interrupted)
+                    } else {
+                        source
+                    };
                     self.commit_starting_image_prompt(session, run_id, source, observer)
                         .await
                 };

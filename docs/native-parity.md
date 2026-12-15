@@ -7104,13 +7104,13 @@ Workbench uses the selected model's resize profile when available and Pi's
 defaults otherwise.
 The saved hook results and prepared input are reused on resume. A later switch
 during `agent_start` can change the model used for the first request while the
-request and transcript keep the prepared images. When automatic pre-start
-compaction or `before_agent_start` cancels the run, Workbench prepares the
-admitted images for the selected model and records the result. Cancelling during
-image preparation takes effect after the prepared input is saved and before
-the first turn request. Cancelling during `agent_start` records the prepared
-extension input or retains the direct RPC attachment accepted at the start
-gate. For these cancelled image prompts, RPC emits
+request and transcript keep the prepared images. When a run is cancelled during
+replay of a prior `turn_end`, automatic pre-start compaction, or
+`before_agent_start`, Workbench prepares the admitted images for the selected
+model and records the result. Cancelling during image preparation takes effect
+after the prepared input is saved and before the first turn request. Cancelling
+during `agent_start` records the prepared extension input or retains the direct
+RPC attachment accepted at the start gate. For these cancelled image prompts, RPC emits
 `agent_start` and `turn_start` before the user message notifications, then sends
 `agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
 each image that fails preparation and appends the reason to the user text.

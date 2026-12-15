@@ -108,6 +108,28 @@ fn recorded_original_image_prompt<'a>(
     })
 }
 
+pub(crate) fn original_image_prompt(
+    session: &Session,
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Result<Option<ImagePrompt>> {
+    let Some((_, entry)) = recorded_original_image_prompt(session, branch, run_id) else {
+        return Ok(None);
+    };
+    let Event::UserWithImages {
+        content, images, ..
+    } = Event::deserialize(entry)?
+    else {
+        return Err(Error::Session(
+            "invalid original preflight image prompt".into(),
+        ));
+    };
+    Ok(Some(ImagePrompt {
+        text: content,
+        images,
+    }))
+}
+
 fn recorded_plan<'a>(branch: &[&'a Record], run_id: Uuid) -> Option<(u64, &'a Value)> {
     branch.iter().rev().find_map(|record| match &record.event {
         Event::SourceEntry { format, entry }
@@ -453,29 +475,14 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
         }
         false
     };
-    let image_prompt =
-        if let Some((_, entry)) = recorded_original_image_prompt(session, &branch, run_id) {
-            let Event::UserWithImages {
-                content, images, ..
-            } = Event::deserialize(entry)?
-            else {
-                return Err(Error::Session(
-                    "invalid original preflight image prompt".into(),
-                ));
-            };
-            Some(ImagePrompt {
-                text: content,
-                images,
-            })
-        } else if let Some(id) = compaction_start {
-            // Older journals kept the original input in the compaction marker.
-            match &session.records()[(id - 1) as usize].event {
-                Event::SourceEntry { entry, .. } => serde_json::from_value(entry.clone())?,
-                _ => None,
-            }
-        } else {
-            None
-        };
+    let mut image_prompt = original_image_prompt(session, &branch, run_id)?;
+    if image_prompt.is_none()
+        && let Some(id) = compaction_start
+        && let Event::SourceEntry { entry, .. } = &session.records()[(id - 1) as usize].event
+    {
+        // Older journals kept the original input in the compaction marker.
+        image_prompt = serde_json::from_value(entry.clone())?;
+    }
     if resume_image_preparation {
         let prompt = image_prompt
             .ok_or_else(|| Error::Session("missing original preflight image prompt".into()))?;
@@ -3680,6 +3687,254 @@ mod tests {
                     if content == "new question" && images.as_slice() == std::slice::from_ref(&prepared)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn aborting_prior_turn_end_recovery_keeps_the_accepted_image_input() {
+        struct AbortRecoveredTurnEnd {
+            previous: Uuid,
+            cancel: CancellationToken,
+            control: crate::LiveModelControl,
+            selection: Arc<crate::LiveModelSelection>,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for AbortRecoveredTurnEnd {
+            fn id(&self) -> &str {
+                "abort-recovered-turn-end"
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle(
+                &self,
+                event: &crate::LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                if let crate::LifecycleEvent::TurnEnd { run_id, .. } = event
+                    && *run_id == self.previous
+                    && !self.cancel.is_cancelled()
+                {
+                    self.control.select(self.selection.clone());
+                    self.cancel.cancel();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let previous = Uuid::new_v4();
+        let assistant_record = {
+            let mut journal = Session::open(&path).unwrap();
+            journal.set_run_id(Some(previous));
+            journal
+                .append(Event::Run {
+                    state: RunState::Running,
+                    initial: Some("old question".into()),
+                })
+                .unwrap();
+            journal
+                .append(Event::User {
+                    content: "old question".into(),
+                    input_id: Some(previous),
+                })
+                .unwrap();
+            journal
+                .append(Event::Assistant {
+                    content: "old answer".into(),
+                    invocations: vec![],
+                    request_id: None,
+                    usage: None,
+                })
+                .unwrap()
+                .id
+        };
+        let mut journal = Session::open(&path).unwrap();
+        let run_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let control = crate::LiveModelControl::default();
+        journal.set_live_model_control(control.clone());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let model = Arc::new(Capture(requests.clone()));
+        let recovery_hook = Arc::new(AbortRecoveredTurnEnd {
+            previous,
+            cancel: cancel.clone(),
+            control,
+            selection: Arc::new(crate::LiveModelSelection {
+                adapter: model.clone(),
+                provider: None,
+                request_provider: "fixture".into(),
+                model: "selected-fixture".into(),
+                thinking: None,
+                limits: crate::Limits::default(),
+            }),
+        });
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = Registry::default();
+        registry.register(recovery_hook.clone()).unwrap();
+        registry
+            .register(Arc::new(Hook {
+                id: "image-preflight",
+                observations: observations.clone(),
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(InputUsage(Some("new question"))))
+            .unwrap();
+        let agent = Agent {
+            registry: &registry,
+            model: model.as_ref(),
+            model_name: "fixture",
+            system_prompt: "host prompt",
+            limits: crate::Limits::default(),
+        };
+        let mut notifications = Vec::new();
+        let mut observe = |event: Notification<'_>| match event {
+            Notification::RunStarted { run_id: id } if id == run_id => notifications.push("start"),
+            Notification::Committed(record) => match &record.event {
+                Event::UsageRecorded { .. } => notifications.push("usage"),
+                Event::ModelSelected { model, .. } if model == "selected-fixture" => {
+                    notifications.push("model selected");
+                }
+                Event::UserWithImages { input_id, .. } => {
+                    assert_eq!(*input_id, Some(run_id));
+                    notifications.push("user");
+                }
+                Event::TurnEndCallbacksCompleted { .. } | Event::ModelRequested { .. } => {
+                    panic!("cancelled preflight advanced the turn");
+                }
+                Event::Run {
+                    state: RunState::Cancelled,
+                    ..
+                } => notifications.push("cancelled"),
+                _ => {}
+            },
+            Notification::RunEnded {
+                run_id: id,
+                succeeded: false,
+                ..
+            } if id == run_id => notifications.push("end"),
+            _ => {}
+        };
+        let input = agent
+            .prepare_extension_user_input_in_session(
+                &mut journal,
+                crate::InputEvent {
+                    text: "original question".into(),
+                    images: vec![crate::ImageContent {
+                        data: "AA==".into(),
+                        mime_type: "image/png".into(),
+                    }],
+                    source: crate::InputSource::Extension,
+                    streaming_behavior: None,
+                },
+                &cancel,
+                &mut observe,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+        let result = crate::with_user_image_preparer(
+            |text, mut images, delivery| async move {
+                let crate::UserImagePreparation::Initial(Some(selection)) = delivery else {
+                    panic!("expected initial preparation for the selected model");
+                };
+                assert_eq!(selection.model, "selected-fixture");
+                assert_eq!(text, "new question");
+                assert_eq!(images[0].data, "AA==");
+                images[0].data = "AQ==".into();
+                Ok((text, images))
+            },
+            agent.run_correlated_with_start_and_images(
+                &mut journal,
+                run_id,
+                Some(input.text),
+                input.images,
+                &mut inputs,
+                &cancel,
+                &mut |_| panic!("cancelled preflight started a turn"),
+                &mut |event| {
+                    if let crate::AgentEvent::Notification(event) = event {
+                        observe(event);
+                    }
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(
+            notifications,
+            [
+                "usage",
+                "start",
+                "model selected",
+                "user",
+                "cancelled",
+                "end"
+            ]
+        );
+        assert!(observations.lock().unwrap().is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+        drop(journal);
+
+        let mut sdk = SessionBuilder::new(model, "selected-fixture")
+            .extension(recovery_hook)
+            .unwrap()
+            .extension(Arc::new(InputUsage(Some("new question"))))
+            .unwrap()
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            sdk.journal().unwrap().pending_before_agent_start_run(),
+            None
+        );
+        sdk.resume().await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let saved_images: Vec<_> = requests[0]
+            .iter()
+            .filter_map(|message| match message {
+                Message::UserWithImages { content, images } => {
+                    Some((content.as_str(), images.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        let prepared = crate::ImageContent {
+            data: "AQ==".into(),
+            mime_type: "image/png".into(),
+        };
+        assert_eq!(
+            saved_images,
+            [("new question", std::slice::from_ref(&prepared))]
+        );
+        let journal = sdk.journal().unwrap();
+        let ordered: Vec<_> = journal
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::UsageRecorded { record } => {
+                    assert_eq!(record.note.as_deref(), Some("original question"));
+                    Some("usage")
+                }
+                Event::UserWithImages { input_id, .. } => {
+                    assert_eq!(*input_id, Some(run_id));
+                    Some("user")
+                }
+                Event::TurnEndBoundaryApplied {
+                    assistant_record: id,
+                } if *id == assistant_record => Some("recovered turn"),
+                Event::ModelRequested { .. } => Some("request"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ordered, ["usage", "user", "recovered turn", "request"]);
     }
 
     #[tokio::test]
