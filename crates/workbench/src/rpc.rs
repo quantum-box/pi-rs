@@ -2826,6 +2826,7 @@ pub(super) struct ModelCacheScope {
     adapter: String,
     profiles_revision: String,
     auth_revision: String,
+    proxy_fingerprint: Option<String>,
     credential_hash: Option<String>,
     discovery_credential_hash: Option<String>,
 }
@@ -2929,6 +2930,7 @@ pub(super) fn model_cache_scope(
         adapter: adapter.api().to_owned(),
         profiles_revision: args.model_profiles.revision().to_owned(),
         auth_revision: args.model_keys.revision().to_owned(),
+        proxy_fingerprint: super::http_proxy::fingerprint(&args.settings),
         credential_hash,
         discovery_credential_hash,
     })
@@ -5642,8 +5644,20 @@ mod tests {
 
     #[test]
     fn ollama_restore_catalog_ignores_late_rpc_results() {
+        let root = tempfile::tempdir().unwrap();
         let provider = Provider::Ollama;
-        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let mut args = Cli::try_parse_from([
+            "pi",
+            "--offline",
+            "--no-extensions",
+            "--models",
+            "ollama/relay-*",
+        ])
+        .unwrap();
+        args.workspace = root.path().into();
+        args.session = root.path().join("current.jsonl");
+        args.session_dir = Some(root.path().into());
+        args.model = "relay-beta".into();
         let profiles = |key| {
             super::super::model_profiles::Profiles::parse(&json!({
                 "providers":{"ollama":{"baseUrl":"http://127.0.0.1:1/v1","apiKey":key}}
@@ -5670,11 +5684,21 @@ mod tests {
                 .is_some_and(|models| models.is_empty())
         };
 
+        args.remember_initial_selection();
+        listing(&args, &["relay-beta"]).list_response(&mut args);
+        args.refresh_workspace_selection().unwrap();
+        assert_eq!(args.model_scope[0].model, "relay-beta");
+
         let old = listing(&args, &["relay-beta"]);
         let new = listing(&args, &[]);
         new.list_response(&mut args);
         old.list_response(&mut args);
         assert!(is_empty_catalog(&args));
+        command(&json!({"type":"new_session"}), &mut args, &mut None).unwrap();
+        assert!(args.model_scope.is_empty());
+        assert!(!args.discovered_models.iter().any(|(id, model)| {
+            id == provider.id() && model == "relay-beta"
+        }));
 
         let old_credential = listing(&args, &["relay-beta"]);
         args.apply_model_profiles(profiles("second-fixture")).unwrap();
@@ -5710,25 +5734,40 @@ mod tests {
         let alpha = "relay-fixture-alpha";
         let beta = "relay-fixture-beta";
         let gamma = "relay-fixture-gamma";
-        for (reply, same_endpoint, same_profile, keep_scope) in [
-            (ConnectionRefused, true, true, true),
-            (CloseBeforeHeaders, true, true, true),
-            (CloseDuringBody, true, true, true),
-            (Http("503 Service Unavailable"), true, true, true),
-            (Http("503 Service Unavailable"), false, true, false),
-            (Http("503 Service Unavailable"), true, false, false),
-            (Http("401 Unauthorized"), true, true, false),
-            (Http("200 OK"), true, true, false),
+        for (reply, same_endpoint, same_profile, same_proxy, keep_scope) in [
+            (ConnectionRefused, true, true, true, true),
+            (CloseBeforeHeaders, true, true, true, true),
+            (CloseDuringBody, true, true, true, true),
+            (Http("503 Service Unavailable"), true, true, true, true),
+            (Http("503 Service Unavailable"), false, true, true, false),
+            (Http("503 Service Unavailable"), true, false, true, false),
+            (Http("503 Service Unavailable"), true, true, false, false),
+            (Http("401 Unauthorized"), true, true, true, false),
+            (Http("200 OK"), true, true, true, false),
         ] {
             let root = tempfile::tempdir().unwrap();
             let target = root.path().join("target");
             std::fs::create_dir(&target).unwrap();
             let target_session = root.path().join("target.jsonl");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-            let other_endpoint = format!("http://{}/other/v1", listener.local_addr().unwrap());
+            let address = listener.local_addr().unwrap();
+            let endpoint = format!("http://{address}/v1");
+            let other_endpoint = format!("http://{address}/other/v1");
             let (listener_closed, wait_for_close) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
+                let read_request = |socket: &std::net::TcpStream| {
+                    let mut reader = BufReader::new(socket);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    let mut header = String::new();
+                    loop {
+                        header.clear();
+                        if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    request
+                };
                 let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
                 let updated = json!({"data":[{"id":alpha},{"id":gamma}]}).to_string();
                 let path = if same_endpoint {
@@ -5749,17 +5788,15 @@ mod tests {
                     let mut socket = loop {
                         let (mut socket, _) = listener.accept().unwrap();
                         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                        let mut reader = BufReader::new(&socket);
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
+                        let mut line = read_request(&socket);
+                        if !same_proxy && line.starts_with("CONNECT ") {
+                            socket
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .unwrap();
+                            line = read_request(&socket);
+                        }
                         let native_probe = line.starts_with("GET /api/ps ");
                         assert!(native_probe || line.starts_with(&format!("GET {path} ")), "{line}");
-                        loop {
-                            line.clear();
-                            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                                break;
-                            }
-                        }
                         if native_probe {
                             socket
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -5797,6 +5834,9 @@ mod tests {
                 .unwrap()
             };
             args.workspace = root.path().to_owned();
+            args.session = root.path().join("current.jsonl");
+            args.session_dir = Some(root.path().into());
+            args.no_extensions = true;
             args.endpoint = format!("{endpoint}/chat/completions");
             args.model_profiles = profiles("first-fixture");
             args.model = alpha.into();
@@ -5810,6 +5850,10 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(scope(&args), [alpha, beta]);
+            let old = AvailableModels {
+                restore_catalogs: args.complete_catalogs.clone(),
+                ..Default::default()
+            };
             let listing = command(&json!({"type":"get_available_models"}), &mut args, &mut None)
                 .unwrap()
                 .unwrap();
@@ -5821,6 +5865,19 @@ mod tests {
                 .map(|row| row["id"].as_str().unwrap())
                 .collect();
             assert_eq!(listed, [alpha, gamma]);
+            if same_endpoint
+                && same_profile
+                && same_proxy
+                && matches!(reply, Http("503 Service Unavailable"))
+            {
+                command(&json!({"type":"new_session"}), &mut args, &mut None).unwrap();
+                assert_eq!(scope(&args), [alpha, gamma]);
+                let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["isScoped"], true);
+                assert_eq!(result["model"]["id"], gamma);
+            }
             if matches!(reply, ConnectionRefused) {
                 wait_for_close.recv_timeout(Duration::from_secs(3)).unwrap();
             }
@@ -5832,6 +5889,17 @@ mod tests {
             if !same_profile {
                 args.apply_model_profiles(profiles("second-fixture")).unwrap();
             }
+            if !same_proxy {
+                let settings = target.join("settings.json");
+                std::fs::write(
+                    &settings,
+                    json!({"httpProxy": format!("http://{address}")}).to_string(),
+                )
+                .unwrap();
+                args.settings =
+                    super::super::config::Settings::load_from_paths(&target, false, &settings)
+                        .unwrap();
+            }
 
             args.workspace = target;
             args.session = target_session;
@@ -5839,10 +5907,12 @@ mod tests {
             assert_eq!(
                 args.model_scope.len(),
                 if keep_scope { 2 } else { 0 },
-                "{reply:?}, same endpoint: {same_endpoint}, same profile: {same_profile}"
+                "{reply:?}, same endpoint: {same_endpoint}, same profile: {same_profile}, same proxy: {same_proxy}"
             );
+            old.list_response(&mut args);
             let advertised = args.advertised_models(&Provider::Ollama);
             if keep_scope {
+                assert_eq!(advertised.unwrap(), [alpha, gamma]);
                 assert_eq!(scope(&args), [alpha, gamma], "{reply:?}");
                 for id in [gamma, alpha] {
                     let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)

@@ -5896,9 +5896,11 @@ discovery request. Resolved IDs are passed literally to the hidden worker, so
 a tag or namespace is interpreted only once. When changing workspaces,
 a transient Ollama discovery failure, including a disconnect before headers
 or during the response body, can preserve scoped IDs from the latest successful
-list for the same endpoint and connection profile, including lists fetched
-through RPC. An authentication failure discards the prior list. A successful
-response replaces it, including an empty model list.
+list for the same endpoint, connection profile, and proxy setting. A new
+session in the same workspace rebuilds its scope from the latest successful
+list, including lists fetched through RPC. An authentication failure during
+workspace discovery discards the prior list. A successful response replaces
+it, including an empty model list. Older results cannot restore discarded IDs.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,
 thinking suffixes, and literal tagged IDs through a worker. Workspace tests

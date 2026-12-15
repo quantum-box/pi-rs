@@ -1274,7 +1274,7 @@ fn configuration(args: &Cli) -> Value {
         "coding_tools":args.coding_tools,"requests":args.max_requests,"output_tokens":args.max_output_tokens,
         "output_budget":args.output_budget,"context_window":args.context_window,
         "model_timeout":args.model_timeout_secs,"http_idle_timeout":args.settings.http_idle_timeout_ms(),"tool_timeout":args.tool_timeout_secs,
-        "proxy_fingerprint":args.settings.string("httpProxy").map(|proxy| format!("{:x}", Sha256::digest(proxy.as_bytes())))
+        "proxy_fingerprint":super::http_proxy::fingerprint(&args.settings)
     })
 }
 

@@ -4113,9 +4113,9 @@ mod tests {
         let provider = super::super::Provider::Ollama;
         args.remember_advertised_models(super::super::CompleteCatalog {
             endpoint: args.endpoint_for(&provider).to_owned(),
-            ollama_scope: None,
+            ollama_scope: Some(args.ollama_catalog_scope().unwrap()),
             provider,
-            models: Vec::new(),
+            models: Some(Vec::new()),
             generation: 0,
         });
         let unknown_dynamic = import_pi(vec![

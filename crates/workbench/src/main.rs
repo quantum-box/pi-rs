@@ -398,7 +398,8 @@ struct CompleteCatalog {
     provider: Provider,
     endpoint: String,
     ollama_scope: Option<rpc::ModelCacheScope>,
-    models: Vec<String>,
+    // None records a rejected discovery without treating it as an empty success.
+    models: Option<Vec<String>>,
     generation: u64,
 }
 
@@ -1518,6 +1519,10 @@ impl Cli {
     }
 
     fn advertised_models(&self, provider: &Provider) -> Option<&[String]> {
+        self.stored_catalog(provider)?.models.as_deref()
+    }
+
+    fn stored_catalog(&self, provider: &Provider) -> Option<&CompleteCatalog> {
         let endpoint = self.endpoint_for(provider);
         let ollama_scope = if *provider == Provider::Ollama {
             Some(self.ollama_catalog_scope()?)
@@ -1531,7 +1536,6 @@ impl Cli {
                     && catalog.endpoint == endpoint
                     && catalog.ollama_scope == ollama_scope
             })
-            .map(|catalog| catalog.models.as_slice())
     }
 
     fn complete_catalog(
@@ -1547,7 +1551,7 @@ impl Cli {
             } else {
                 None
             },
-            models: catalog.advertised_models.clone()?,
+            models: Some(catalog.advertised_models.clone()?),
             generation,
         })
     }
@@ -2119,9 +2123,15 @@ impl Cli {
                                         }
                                     }
                                 }
-                            } else {
-                                self.complete_catalogs
-                                    .retain(|catalog| catalog.provider != provider);
+                            } else if let Some(scope) = self.ollama_catalog_scope() {
+                                // A late RPC success must not undo this rejection.
+                                self.remember_advertised_models(CompleteCatalog {
+                                    endpoint: self.endpoint_for(&provider).to_owned(),
+                                    provider: provider.clone(),
+                                    ollama_scope: Some(scope),
+                                    models: None,
+                                    generation,
+                                });
                             }
                             if models.is_empty() {
                                 continue;

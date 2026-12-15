@@ -798,6 +798,18 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 .then(|| Catalog::static_models(args, provider, models));
             }
             if include_workspace_models
+                && provider == Provider::Ollama
+                && let Some(catalog) = args.stored_catalog(&provider)
+            {
+                for model in catalog.models.iter().flatten() {
+                    if !models.contains(model)
+                        && args.model_endpoint_for(&provider, Some(model))
+                            == args.endpoint_for(&provider)
+                    {
+                        models.push(model.clone());
+                    }
+                }
+            } else if include_workspace_models
                 && is_qwen_token_plan(&provider)
                 && let Some(advertised) = args.advertised_models(&provider)
             {
@@ -2060,7 +2072,7 @@ mod tests {
                 provider: args.provider.clone(),
                 endpoint: args.endpoint.clone(),
                 ollama_scope: None,
-                models: advertised.clone(),
+                models: Some(advertised.clone()),
                 generation: 0,
             });
             let models = args
@@ -2136,11 +2148,11 @@ mod tests {
                     provider: args.provider.clone(),
                     endpoint: endpoint.into(),
                     ollama_scope: None,
-                    models: if listed {
+                    models: Some(if listed {
                         vec![retired.into()]
                     } else {
                         Vec::new()
-                    },
+                    }),
                     generation: 0,
                 });
             }
