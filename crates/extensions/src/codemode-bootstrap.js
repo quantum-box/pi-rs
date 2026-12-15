@@ -71,7 +71,7 @@
         delete call.length;
         return new Proxy(Object.freeze(call), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || key in Object.prototype || key === "then" || key === "toJSON") {
+                if (typeof key !== "string" || key in object || key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
                 return getMember(key);
@@ -239,6 +239,11 @@
                 if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     const name = matches[0].name;
+                    // Published names use separate routes and are absent from the startup alias candidates.
+                    if (prefix === "" && [...publishedOwners.keys()].some(published =>
+                        published !== aliases.get(name) && comparable(published) === wanted)) {
+                        throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                    }
                     checkMemberPath(prefix, name, label + "." + key);
                     // Loose aliases do not inherit a ready tool's flat pending route.
                     return prefix === "" ? tools[name] : object[name];

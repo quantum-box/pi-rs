@@ -2056,6 +2056,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loose_flat_alias_rejects_a_published_tool_from_another_owner() {
+        let host = Late::with_ready_tool(&["Docs"], Some(("mcp__docs__lookup", "mcp__docs")));
+        let reject_aliases = r#"
+            for (const alias of ["McpDocsLookup", "McpDocs__Lookup"]) {
+                let error;
+                try { await tools[alias](); } catch (caught) { error = caught; }
+                if (!(error instanceof TypeError) || !error.message.includes("Ambiguous tool")) {
+                    throw Error("accepted an ambiguous flat alias " + alias);
+                }
+            }
+        "#;
+        host.run(
+            &[
+                r#"
+                if (ALL_TOOLS.some(tool => tool.name === "mcp__Docs__lookup") ||
+                    await tools.McpDocsLookup() !== "static") {
+                    throw Error("missing the only visible alias before publication");
+                }
+                if (!(await api("mcp__Docs")).includes("tools.mcp__Docs__lookup(")) {
+                    throw Error("missing publication");
+                }
+                "#,
+                reject_aliases,
+            ]
+            .join("\n"),
+        )
+        .await;
+        assert!(host.calls.lock().unwrap().is_empty());
+
+        host.run(
+            &[
+                r#"
+                for (const name of ["mcp__docs__lookup", "mcp__Docs__lookup"]) {
+                    if (!ALL_TOOLS.some(tool => tool.name === name)) throw Error("missing " + name);
+                }
+                "#,
+                reject_aliases,
+                r#"
+                if (await tools.mcp__docs__lookup() !== "static" ||
+                    await tools.MCP.docs.Lookup() !== "static" ||
+                    await tools.mcp__Docs__lookup({path: "flat"}) !== "arrived" ||
+                    await tools.MCP.Docs.Lookup({path: "dotted"}) !== "arrived") {
+                    throw Error("lost the exact server route");
+                }
+                "#,
+            ]
+            .join("\n"),
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                ("mcp__Docs".into(), "lookup".into(), json!({"path":"flat"})),
+                (
+                    "mcp__Docs".into(),
+                    "Lookup".into(),
+                    json!({"path":"dotted"})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_and_published_tool_functions_keep_inherited_methods() {
+        let mut host = Late::with_servers(&["slow_docs"]);
+        Arc::get_mut(&mut host).unwrap().extra_tool =
+            Some(("mcp__slow_docs", "mcp__slow_docs__lookup__apply"));
+        host.run(
+            r#"
+            const cached = tools.mcp__slow_docs__lookup;
+            const applyKey = "mcp__slow_docs__lookup__apply";
+            if (cached.apply !== Function.prototype.apply)
+                throw Error("missing inherited apply before publication");
+            if (!(await api("mcp__slow_docs")).includes("tools." + applyKey + "("))
+                throw Error("missing tool named lookup__apply");
+            const published = tools.mcp__slow_docs__lookup;
+            await published.apply(undefined, [{via:"apply"}]);
+            await cached.call(undefined, {via:"call"});
+            await published.bind(undefined, {via:"bind"})();
+            await tools[applyKey]({via:"exact"});
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (
+                    "mcp__slow_docs".into(),
+                    "lookup".into(),
+                    json!({"via":"apply"})
+                ),
+                (
+                    "mcp__slow_docs".into(),
+                    "lookup".into(),
+                    json!({"via":"call"})
+                ),
+                (
+                    "mcp__slow_docs".into(),
+                    "lookup".into(),
+                    json!({"via":"bind"})
+                ),
+                (
+                    "mcp__slow_docs".into(),
+                    "lookup__apply".into(),
+                    json!({"via":"exact"})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn implicit_probes_do_not_traverse_an_embedded_server_boundary() {
         let host = Late::with_servers(&["docs", "docs__then", "docs__toJSON", "docs__constructor"]);
         host.run(
