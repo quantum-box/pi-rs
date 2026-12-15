@@ -586,7 +586,17 @@ impl Conversation {
                     if event["success"] == true {
                         self.tree = None;
                         self.copy_request = None;
+                        self.withdrawal_recovery_request = None;
+                        self.withdrawal_recovery_notice_pending = false;
+                        self.restored_withdrawal = None;
+                        self.withdrawal_ack_pending = false;
+                        self.deferred_restorations = DeferredRestorations::default();
                         view.picker = None;
+                        // A fresh editor also drops undo snapshots from the source session.
+                        view.editor = Editor::default();
+                        view.history_index = None;
+                        view.draft_images.clear();
+                        view.clipboard = None;
                         view.clear_streaming_markdown_cache();
                         view.streaming.clear();
                         view.session_name = event["data"]["sessionId"].as_str().map(str::to_owned);
@@ -1135,7 +1145,10 @@ impl Conversation {
         &mut self,
         send: impl FnOnce(Value) -> Result<()>,
     ) -> Result<()> {
-        if self.withdrawal_ack_pending
+        // A pending fork can switch the RPC connection to the child before
+        // an acknowledgement sent now reaches the companion.
+        if !self.fork_pending
+            && self.withdrawal_ack_pending
             && let Some(identity) = self.restored_withdrawal
         {
             send(json!({"type":"durable_ack_withdrawn_compaction_draft",
@@ -3993,6 +4006,56 @@ for line in sys.stdin:
         assert_eq!(view.editor.text, restored);
         assert_eq!(view.draft_images[0].data, "YWJj");
         assert_eq!(view.draft_images[0].mime_type, "image/jpeg");
+
+        let first = Uuid::new_v4();
+        let leaf = Uuid::new_v4();
+        c.show_tree(
+            &mut view,
+            &args,
+            &json!({"success":true,"data":{"leafId":leaf,"entries":[
+                {"id":first,"type":"message","message":{"role":"user","content":"Earlier prompt"}},
+                {"id":leaf,"parentId":first,"type":"message",
+                    "message":{"role":"user","content":"Latest prompt"}}
+            ]}}),
+            None,
+        );
+        let keys = Keys::default();
+        assert!(
+            c.pick_tree(
+                &mut view,
+                Some(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+                &keys,
+                |_| panic!("moving the selection must not send a request"),
+            )
+            .unwrap()
+        );
+        let fork = |c: &mut Conversation, view: &mut View| {
+            assert!(
+                c.pick_tree(
+                    view,
+                    Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    &keys,
+                    |request| {
+                        assert_eq!(request, json!({"type":"fork_at_entry","entryId":first}));
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            );
+            assert!(c.fork_pending);
+        };
+        fork(&mut c, &mut view);
+        c.acknowledge_withdrawal_draft(|_| panic!("fork is still pending"))
+            .unwrap();
+        c.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":false,"error":"Fork failed"}),
+        );
+        assert_eq!(view.session_name, Some(conversation.to_string()));
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images.len(), 1);
+        assert_eq!(view.draft_images[0].data, "YWJj");
         c.acknowledge_withdrawal_draft(|ack| {
             assert_eq!(ack, json!({"type":"durable_ack_withdrawn_compaction_draft",
                 "operationId":operation,"withdrawalId":withdrawal}));
@@ -4003,6 +4066,66 @@ for line in sys.stdin:
         assert_eq!(view.editor.text, restored);
         assert_eq!(view.draft_images.len(), 1);
         c.acknowledge_withdrawal_draft(|_| panic!("duplicate reply must not acknowledge"))
+            .unwrap();
+
+        fork(&mut c, &mut view);
+        let child = Uuid::new_v4();
+        c.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":true,
+                "data":{"sessionId":child,"messages":[]}}),
+        );
+        assert_eq!(view.session_name, Some(child.to_string()));
+        assert!(view.editor.text.is_empty());
+        assert!(view.draft_images.is_empty());
+        assert!(c.restored_withdrawal.is_none());
+        view.editor.action("tui.editor.undo");
+        assert!(view.editor.text.is_empty());
+        c.submit(&mut view, false, |_| panic!("the child draft must be empty"))
+            .unwrap();
+    }
+
+    #[test]
+    fn successful_fork_invalidates_pending_withdrawal_recovery() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View {
+            session_name: Some(Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        let mut c = Conversation {
+            withdrawal_recovery_capability: true,
+            ..Default::default()
+        };
+        view.editor.replace("/recover-withdrawn".into());
+        let mut request = Value::Null;
+        assert!(
+            c.start_withdrawal_recovery(&mut view, |value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(c.withdrawal_recovery_request.is_some());
+
+        c.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":true,
+                "data":{"sessionId":Uuid::new_v4(),"messages":[]}}),
+        );
+        assert!(c.withdrawal_recovery_request.is_none());
+        view.editor.replace("new child draft".into());
+        let line_count = view.lines.len();
+        c.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"durable_get_withdrawn_compaction_draft",
+                "id":request["id"],"success":false,"error":"Stale recovery failure"}),
+        );
+        assert_eq!(view.lines.len(), line_count);
+        assert_eq!(view.editor.text, "new child draft");
+        c.acknowledge_withdrawal_draft(|_| panic!("the old recovery was invalidated"))
             .unwrap();
     }
 
