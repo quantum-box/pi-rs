@@ -127,9 +127,19 @@ impl ShellConfig {
         script: &str,
         model_tool: bool,
     ) -> Result<Launch> {
-        let context = self.spawn_context(root, local, script, model_tool, true)?;
+        let mut context = self.spawn_context(root, local, script, model_tool, true)?;
         let script = context.command;
         let mut launch = if powershell {
+            // Apply the local default after the spawn hook. Windows environment
+            // variable names are case insensitive, and even an empty value is explicit.
+            const OPT_OUT: &str = "POWERSHELL_TELEMETRY_OPTOUT";
+            if !context
+                .env
+                .keys()
+                .any(|name| name.to_string_lossy().eq_ignore_ascii_case(OPT_OUT))
+            {
+                context.env.insert(OPT_OUT.into(), "1".into());
+            }
             let executable = powershell_executable();
             let mut command = Command::new(executable);
             command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"])
@@ -339,6 +349,41 @@ fn is_legacy_wsl_bash(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_launch_defaults_telemetry_after_the_spawn_hook_only() {
+        const KEY: &str = "POWERSHELL_TELEMETRY_OPTOUT";
+        let env = |powershell: bool, setting: Option<(&'static str, &'static str)>| {
+            let config = ShellConfig::default().with_spawn_hook(Arc::new(move |mut context| {
+                // Make this independent of the environment running the tests.
+                context.env.clear();
+                if let Some((key, value)) = setting {
+                    context.env.insert(key.into(), value.into());
+                }
+                Ok(context)
+            }));
+            let launch = config
+                .launch(Path::new("."), powershell, false, "echo", true)
+                .unwrap();
+            launch
+                .command
+                .as_std()
+                .get_envs()
+                .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            env(true, None),
+            [(OsString::from(KEY), OsString::from("1"))]
+        );
+        for (key, value) in [(KEY, ""), (KEY, "0"), ("PowerShell_Telemetry_OptOut", "0")] {
+            assert_eq!(
+                env(true, Some((key, value))),
+                [(OsString::from(key), OsString::from(value))]
+            );
+        }
+        assert!(env(false, None).is_empty());
+    }
 
     #[test]
     fn external_session_identity_is_forwarded_safely_and_can_be_reset() {
