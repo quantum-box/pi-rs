@@ -2743,7 +2743,10 @@ impl View {
         if self.editor.jump_key(action, key) {
             return true;
         }
-        if action == "tui.editor.deleteCharBackward" && self.editor.text.is_empty() {
+        if action == "tui.editor.deleteCharBackward"
+            && key.kind == KeyEventKind::Press
+            && self.editor.text.is_empty()
+        {
             self.draft_images.pop();
         }
         self.editor.action(action)
@@ -22897,9 +22900,15 @@ exit {exit}
         view.editor.cursor = 1;
         assert!(view.draft_editor_action(action, key));
         assert!(view.editor.text.is_empty());
+        let repeat = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key
+        };
+        assert!(view.draft_editor_action(action, repeat));
         assert_eq!(view.draft_images, [first.clone(), last]);
 
         assert!(view.draft_editor_action(action, key));
+        assert!(view.draft_editor_action(action, repeat));
         assert_eq!(view.draft_images, [first]);
         assert!(view.draft_editor_action(action, key));
         assert!(view.draft_images.is_empty());

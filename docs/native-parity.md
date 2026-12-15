@@ -4032,7 +4032,8 @@ Images use the same bounded PNG preparation as local file reads, retain alpha,
 and can be sent alone or with text as a prompt, steering input or follow-up.
 Prompt-template and skill expansion retain draft images. Ctrl+C clears an idle
 draft, including its attachments. With the text field empty, Backspace removes
-the last attached image. User keybindings can override these actions.
+the last attached image. Repeat events reported by the terminal only edit
+text. User keybindings can override these actions.
 
 Tests cover pixel validation, alpha preservation, draft delivery and image-only
 input validation. Native drafts hold the prepared image in memory. Pi v1.5.0
