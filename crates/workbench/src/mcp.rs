@@ -2510,6 +2510,12 @@ const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
 impl McpToolNameOwners {
+    /// Match recorded names with the same normalization used at registration.
+    #[doc(hidden)]
+    pub fn server_prefix(server: &str) -> String {
+        normalize(server)
+    }
+
     /// Reserve literal names before assigning aliases in the unpublished startup catalog.
     /// The first server wins when two owners have the same literal name.
     #[doc(hidden)]
