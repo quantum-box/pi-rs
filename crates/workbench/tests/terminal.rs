@@ -14313,6 +14313,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
+        fullscreen_edit_preview_waits_for_a_visible_row_in_tiny_panes,
         edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft,
         wrapped_edit_preview_error_shows_its_file_in_seven_row_fullscreen,
         redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen,
@@ -14818,6 +14819,127 @@ fn oversized_edit_preview_shows_both_sides_in_short_fullscreen() {
     });
     assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
     server.join().unwrap();
+}
+
+fn fullscreen_edit_preview_waits_for_a_visible_row_in_tiny_panes() {
+    use serde_json::json;
+
+    // This fixture has no scrollbar or images, so each fullscreen draw starts
+    // at column one and replaces a whole row. Replay the cursor positions,
+    // including moves past the bottom that a terminal clamps to its last row.
+    let cursor = regex::Regex::new(r"\x1b\[(\d+);(\d+)H").unwrap();
+    let screen_rows = |frame: &str, height: u16| {
+        let mut screen = vec![String::new(); usize::from(height)];
+        let mut moves = cursor.captures_iter(frame).peekable();
+        while let Some(position) = moves.next() {
+            let start = position.get(0).unwrap().end();
+            let end = moves
+                .peek()
+                .map_or(frame.len(), |next| next.get(0).unwrap().start());
+            let row_text = completion_terminal_text(&frame[start..end]);
+            if !row_text.is_empty() {
+                assert_eq!(&position[2], "1");
+                let row = position[1].parse::<u16>().unwrap().clamp(1, height);
+                screen[usize::from(row - 1)] = row_text.into_owned();
+            }
+        }
+        screen
+    };
+
+    for height in 1..=6 {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let target = workspace.join("sample.txt");
+        std::fs::write(workspace.join("requested.txt"), "original-value\n").unwrap();
+        std::fs::write(&target, "original-value\n").unwrap();
+        std::fs::create_dir_all(workspace.join("home")).unwrap();
+        std::fs::write(
+            workspace.join("home/settings.json"),
+            r#"{"fullscreenScrollbar":"hidden"}"#,
+        )
+        .unwrap();
+
+        let (started, request) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (endpoint, server) = edit_preview_model_before_reply(
+            vec![json!({
+                "path": "requested.txt", "oldText": "original-value", "newText": "updated-value"
+            })],
+            1,
+            move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            },
+        );
+        let mut command = edit_preview_command(&workspace, &endpoint);
+        // Only the authorized preview and its result can name sample.txt.
+        // The fixture suppresses the execution diff.
+        command
+            .env("PI_RS_TEST_EDIT_REDIRECT", "sample.txt")
+            .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+            .arg(edit_preview_extension(&workspace));
+        let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, 80, 24);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("pi v"))
+        });
+        master.write_all(b"edit the sample\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "the blocked model request",
+            |_| request.try_recv().is_ok(),
+            String::new,
+        );
+        resize_widget_terminal(&master, &process, height, 80);
+        release.send(()).unwrap();
+
+        let has_preview = |frame: &str| {
+            let screen = screen_rows(frame, height);
+            screen.iter().any(|row| row.contains("edit sample.txt"))
+                && (height < 6
+                    || (screen.iter().any(|row| row.contains("-1 original-value"))
+                        && screen.iter().any(|row| row.contains("+1 updated-value"))))
+        };
+        if height >= 3 {
+            read_terminal_until(
+                &mut master,
+                Duration::from_secs(15),
+                "the authorized preview in the final screen rows",
+                |text| completed_frame(text, has_preview),
+                || format!("\nPane height: {height}"),
+            );
+        }
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(15),
+            "the follow-up while the pane is still short",
+            |text| {
+                if height <= 2 {
+                    assert!(!completed_frame(text, has_preview), "height {height}");
+                }
+                server.is_finished()
+            },
+            || format!("\nPane height: {height}"),
+        );
+        resize_widget_terminal(&master, &process, 24, 80);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                if !plain.contains("Edit fixture finished") {
+                    return false;
+                }
+                assert!(plain.contains("Fixture edit committed"), "{plain}");
+                assert_eq!(
+                    plain.contains("terminal did not display it before the deadline"),
+                    height <= 2,
+                    "height {height}:\n{plain}"
+                );
+                true
+            })
+        });
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "updated-value\n");
+        server.join().unwrap();
+    }
 }
 
 fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {

@@ -5441,7 +5441,9 @@ render_call_id: None,
             .editor_padding()
             .min(width.saturating_sub(1) / 2);
         self.editor_width = width - 2 * padding;
-        self.editor_page = (height * 3 / 10).max(5).min(height - 5);
+        self.editor_page = (height * 3 / 10)
+            .max(5)
+            .min(height.saturating_sub(5).max(1));
         let (mut rows, cursor, column) = self
             .editor
             .visible_rows(self.editor_width, self.editor_page);
@@ -5633,10 +5635,15 @@ render_call_id: None,
             .settings
             .string("fullscreenScrollbar")
             .unwrap_or("auto");
-        let height = usize::from(height.max(7));
+        let height = usize::from(height.max(1));
         let hardware_cursor = args.settings.show_hardware_cursor();
         let (prompt, cursor_row, column) = self.prompt_rows(args, width, height);
         let prompt_height = prompt.len();
+        // Keep the editor on screen and give the transcript a row before adding
+        // the lower border. At two rows the upper border still shows busy status.
+        let top_border = usize::from(height > 1);
+        let bottom_border = usize::from(height > 3);
+        let dock_height = prompt_height + top_border + bottom_border;
         let dialog = self.dialog().is_some();
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
@@ -5663,15 +5670,16 @@ render_call_id: None,
         } else {
             1
         };
-        let chrome_space = height.saturating_sub(prompt_height + 2 + min_body);
+        let chrome_space = height.saturating_sub(dock_height + min_body);
+        let limit_chrome = height < 7 || modal || searching || previewing;
         let footer_limit = chrome_space.saturating_sub(usize::from(!modal));
         let mut footer = self.footer_lines(args, theme, width, footer_limit, true);
-        if modal || searching || previewing {
+        if limit_chrome {
             footer.truncate(footer_limit);
         }
         let header_limit = chrome_space.saturating_sub(footer.len());
         let mut header = self.header_lines(args, theme, width, header_limit, true);
-        if modal || searching || previewing {
+        if limit_chrome {
             header.truncate(header_limit);
         }
         let header_rows = header.len();
@@ -5681,7 +5689,7 @@ render_call_id: None,
             picker.clear_mouse_press();
         }
         self.fullscreen_header_rows = header_rows;
-        let available = height.saturating_sub(prompt_height + 2 + header_rows + footer.len());
+        let available = height.saturating_sub(dock_height + header_rows + footer.len());
         // Lay out the focused picker before the dock takes any of its rows.
         let picker = self.picker.as_ref().filter(|_| !dialog);
         let picker_lines =
@@ -5694,7 +5702,7 @@ render_call_id: None,
             let mut below = self.widget_lines(theme, width, pi_rs::WidgetPlacement::BelowEditor);
             below.truncate(
                 height
-                    .saturating_sub(prompt_height + 4 + footer.len())
+                    .saturating_sub(dock_height + 2 + footer.len())
                     .min(widget_space),
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
@@ -5784,8 +5792,8 @@ render_call_id: None,
             self.picker
                 .as_ref()
                 .and_then(|picker| picker.input_cursor(width, available))
-                .filter(|(row, _)| *row < body_height)
-        };
+        }
+        .filter(|(row, _)| *row < body_height);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
             && let Some(line) = lines.get_mut(row)
@@ -5908,12 +5916,15 @@ render_call_id: None,
             queue!(out, MoveTo(0, (header_rows + body_height + row) as u16))?;
             line.draw(&mut out, width, color_mode)?;
         }
-        let border_row = height - prompt_height - 2 - footer.len() - below.len();
-        queue!(out, MoveTo(0, border_row as u16))?;
-        self.input_border(&status, width, theme)
-            .draw(&mut out, width, color_mode)?;
+        let footer_row = height - footer.len();
+        let prompt_start = footer_row - bottom_border - below.len() - prompt_height;
+        if top_border > 0 {
+            queue!(out, MoveTo(0, (prompt_start - 1) as u16))?;
+            self.input_border(&status, width, theme)
+                .draw(&mut out, width, color_mode)?;
+        }
         for (row, line) in prompt.iter().enumerate() {
-            queue!(out, MoveTo(0, (border_row + 1 + row) as u16))?;
+            queue!(out, MoveTo(0, (prompt_start + row) as u16))?;
             let mut line = Line::themed(line, theme, "text");
             if row == cursor_row && !hardware_cursor && !modal && self.search.is_none() {
                 line.mark_cursor(column);
@@ -5923,13 +5934,14 @@ render_call_id: None,
         for (row, line) in below.iter().enumerate() {
             queue!(
                 out,
-                MoveTo(0, (border_row + 1 + prompt_height + row) as u16)
+                MoveTo(0, (prompt_start + prompt_height + row) as u16)
             )?;
             line.draw(&mut out, width, color_mode)?;
         }
-        let footer_row = height - footer.len();
-        queue!(out, MoveTo(0, (footer_row - 1) as u16))?;
-        Line::themed(&"─".repeat(width), theme, "border").draw(&mut out, width, color_mode)?;
+        if bottom_border > 0 {
+            queue!(out, MoveTo(0, (footer_row - 1) as u16))?;
+            Line::themed(&"─".repeat(width), theme, "border").draw(&mut out, width, color_mode)?;
+        }
         for (row, line) in footer.iter().enumerate() {
             queue!(out, MoveTo(0, (footer_row + row) as u16))?;
             line.draw(&mut out, width, color_mode)?;
@@ -5958,7 +5970,7 @@ render_call_id: None,
         } else if !modal {
             queue!(
                 out,
-                MoveTo(column as u16, (border_row + 1 + cursor_row) as u16)
+                MoveTo(column as u16, (prompt_start + cursor_row) as u16)
             )?;
             if hardware_cursor {
                 queue!(out, Show)?;
@@ -5969,7 +5981,7 @@ render_call_id: None,
         Ok(Self::take_ready_edit_previews(
             &mut self.lines,
             &lines[start..end],
-            modal || searching,
+            body_height > 0 && (modal || searching),
         ))
     }
     fn finish_regular(&mut self) -> Result<()> {
