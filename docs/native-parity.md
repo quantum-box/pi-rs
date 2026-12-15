@@ -991,7 +991,9 @@ RPC `export_html` defaults to `pi-session-<session-basename>.html` in the
 invocation directory. An explicit output path selects the destination
 independently of its extension and can replace a previous export. The
 destination is written atomically, and the active session file is protected
-from being replaced by its own export. The export uses the native renderer.
+from being replaced by its own export. RPC waits for worker startup before
+taking the session snapshot, including when a later command starts a worker.
+The native renderer includes usage recorded by startup hooks.
 
 Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
@@ -3578,8 +3580,10 @@ RPC clients can discover and cycle endpoint models, set or cycle thinking,
 inspect native entries and the session tree, retrieve forkable user messages,
 and clone, fork or switch sessions. Selection restores with the chosen branch.
 Forking returns the selected user text and starts its copy before that message.
-Source journals remain intact. `get_entries` accepts a native record ID in
-`since`; entries and tree nodes retain the native journal schema.
+Source journals remain intact. When replacement preparation or startup fails,
+RPC rejects queued session reads and writes before processing later commands
+for the source session. `get_entries` accepts a native record ID in `since`.
+Entries and tree nodes retain the native journal schema.
 
 The native `AgentSession::fork_messages` SDK method and RPC
 `get_fork_messages` use the same journal projection, matching Pi's all-branch
@@ -7281,7 +7285,32 @@ Idle session start, shutdown, and name-change notifications delivered through
 the session-owned lifecycle API also support custom entries. Single-command
 workbench startup and shutdown use this path. The owned SDK also exposes entry
 access to scoped startup and idle input callbacks through their session owner.
-Persistent workers and other callback types do not yet expose it.
+Terminal and RPC workers also expose both operations to `session_start`
+callbacks. When RPC has configured extensions, it starts their worker before
+the first session read. Each request uses the current branch, and a write
+holds the journal lock only while the worker commits it. When RPC replaces a
+worker for `new_session`, `switch_session`, `fork` or `clone`, it publishes the
+destination's startup `entry_appended` events in order after resource
+discovery releases its journal writer and the worker verifies the journal ID
+captured during preparation. The events precede the command response and the
+next session read.
+If a replacement command returns an error or the destination worker fails
+to start, RPC keeps or restores the previous selection, suppresses destination
+events and rejects destination requests accepted through the failure boundary.
+Cancellation requests still reach running shell or model operations on a
+surviving source worker.
+As in Pi, shutdown of the source precedes activation of the destination.
+If the source worker has already shut down, the next request that needs
+a worker starts a fresh one on the restored session. Its startup hooks
+run once for that worker. A new usage report from a hook counts as new
+work. Reading the restored journal alone does not replay hooks or writes.
+Aborting during startup cancels accepted prompts and compactions waiting for
+dispatch, including those still in the stdin queue at readiness.
+`abort_bash` also cancels earlier `bash` requests buffered during startup or
+replacement preparation, including when a replacement completes without
+starting a worker.
+Existing terminal UI actions remain available. Managed journals stay with their host. Persistent workers do not
+offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered
 by type, including entries appended earlier in the callback. Responses over
 8 MiB are rejected. An executable

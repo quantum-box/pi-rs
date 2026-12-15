@@ -389,14 +389,15 @@ pub fn fork(
     target: u64,
     destination: &Path,
     workspace: &Path,
-) -> Result<()> {
+) -> Result<uuid::Uuid> {
     let mut copy = session.fork_session(target)?;
     copy.set_parent_session(&source.to_string_lossy())?;
     copy.set_working_directory(workspace)?;
     if let Some(name) = session.name() {
         copy.set_name(name)?;
     }
-    copy.export_jsonl(destination)
+    copy.export_jsonl(destination)?;
+    Ok(copy.session_id())
 }
 
 pub fn fork_full_history_when_inert(
@@ -406,7 +407,7 @@ pub fn fork_full_history_when_inert(
     workspace: &Path,
 ) -> Result<()> {
     let Some(mut copy) = session.fork_inert_full_history()? else {
-        return fork(session, source, session.head(), destination, workspace);
+        return fork(session, source, session.head(), destination, workspace).map(|_| ());
     };
     copy.set_parent_session(&source.to_string_lossy())?;
     copy.set_working_directory(workspace)?;

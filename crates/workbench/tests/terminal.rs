@@ -5861,6 +5861,56 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
     output_until(&mut master, |text| text.contains("Enter to send"));
 }
 
+fn worker_start_custom_entries_preserve_terminal_ui_and_release_the_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let session = root.path().join("startup.jsonl");
+    let mut initial = pi_rs::Session::open(&session).unwrap();
+    initial.set_working_directory(root.path()).unwrap();
+    drop(initial);
+    let script = ui_extension_fixture_script(
+        r#"
+if event['type'] == 'session_start':
+    def call(**request):
+        print(json.dumps(request), flush=True)
+        return json.loads(sys.stdin.readline())['Ok']
+    assert call(type='append_entry',entry={'customType':'fixture','data':'saved'}) is None
+    rows = call(type='list_custom_entries',custom_type='fixture')
+    assert [row['entry']['data'] for row in rows] == ['saved']
+    notify('Entry saved before prompt')
+    import time
+    from pathlib import Path
+    deadline = time.monotonic() + 8
+    while not Path('release-hook').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    notify('Startup entry released')
+"#,
+        "",
+    );
+    let (mut terminal, _process) = start_ui_extension_script(
+        root.path(),
+        &["--session", session.to_str().unwrap()],
+        &script,
+    );
+    output_until(&mut terminal, |text| {
+        text.contains("Entry saved before prompt")
+    });
+    let journal = pi_rs::Session::open_existing(&session).unwrap();
+    assert_eq!(
+        journal
+            .branch()
+            .iter()
+            .filter(|r| matches!(&r.event, pi_rs::Event::CustomEntry { entry } if entry.custom_type == "fixture"))
+            .count(),
+        1
+    );
+    drop(journal);
+    std::fs::write(root.path().join("release-hook"), "").unwrap();
+    output_until(&mut terminal, |text| {
+        text.contains("Startup entry released")
+    });
+}
+
 fn startup_extension_lists_and_reads_named_theme_palettes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -13146,6 +13196,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         editor_component_edits_then_restores_native_keys_in_both_modes,
         delayed_color_reply_does_not_type_tail_or_open_editor,
         debug_command_and_global_shortcut_write_session_snapshots,
+        worker_start_custom_entries_preserve_terminal_ui_and_release_the_journal,
         startup_extension_lists_and_reads_named_theme_palettes,
         terminal_probe_reply_is_sent_after_raw_mode,
         native_autocomplete_renders_and_applies_in_both_terminal_modes,

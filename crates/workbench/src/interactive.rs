@@ -13058,6 +13058,10 @@ fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> 
 }
 pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
     let session = args.open_session()?;
+    restore_workspace_from_session(args, session)
+}
+
+pub(super) fn restore_workspace_from_session(args: &mut Cli, session: Session) -> Result<()> {
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
     } else if let Some(cwd) = session.working_directory() {
