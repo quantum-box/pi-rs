@@ -11,6 +11,13 @@ use pi_rs_core::{
 use std::sync::{Arc, Mutex};
 
 type Schemas = BTreeMap<String, Arc<Value>>;
+pub(super) type ApiToolOwners<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+#[derive(Default)]
+struct NamedDiscovery<'a> {
+    namespaces: BTreeSet<&'a str>,
+    api_tool_owners: ApiToolOwners<'a>,
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Catalog {
@@ -216,18 +223,25 @@ impl Discovery {
             .await
     }
 
-    fn tool_owners(&self, selector: &str, documents: &[SearchDocument]) -> BTreeSet<usize> {
+    fn tool_owners<'a>(
+        &'a self,
+        selector: &str,
+        documents: &'a [SearchDocument],
+    ) -> BTreeSet<&'a str> {
         let path = selector.trim().replace(['.', '/'], "__");
-        let bare = path.strip_prefix("mcp__").unwrap_or(&path);
+        let bare = match path.split_at_checked("mcp__".len()) {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("mcp__") => rest,
+            _ => &path,
+        };
         let wanted = target_name(selector);
-        let mut matches = BTreeMap::<_, (u8, BTreeSet<usize>)>::new();
-        let mut consider = |owner: &str, index, exact_rank| {
-            let normalized = target_name(owner);
+        let mut matches = BTreeMap::<_, (u8, BTreeSet<&str>)>::new();
+        let mut consider = |spelling: &str, owner: &'a str, exact_rank| {
+            let normalized = target_name(spelling);
             if tool_member(&wanted, &normalized).is_none() {
                 return;
             }
-            let owner = owner.strip_prefix("mcp__").unwrap_or(owner);
-            let rank = if tool_member(bare, owner).is_some() {
+            let spelling = spelling.strip_prefix("mcp__").unwrap_or(spelling);
+            let rank = if tool_member(bare, spelling).is_some() {
                 exact_rank
             } else {
                 1
@@ -240,18 +254,18 @@ impl Discovery {
                 owners.clear();
             }
             if rank == *best {
-                owners.extend(index);
+                owners.insert(owner);
             }
         };
-        for (index, ns) in self.pending.iter().enumerate() {
-            consider(&ns.name, Some(index), 3);
+        for ns in &self.pending {
+            consider(&ns.name, &ns.name, 3);
             for alias in &ns.aliases {
-                consider(alias, Some(index), 2);
+                consider(alias, &ns.name, 2);
             }
         }
         for doc in documents {
             if doc.namespace != "builtin" {
-                consider(&doc.namespace, None, 3);
+                consider(&doc.namespace, &doc.namespace, 3);
             }
         }
         matches
@@ -260,9 +274,14 @@ impl Discovery {
             .collect()
     }
 
-    fn named(&self, op: &str, args: &[Value], documents: &[SearchDocument]) -> BTreeSet<usize> {
-        let mut indices = BTreeSet::new();
-        let mut select = |selector: &Value, allow_tool: bool| {
+    fn named<'a>(
+        &'a self,
+        op: &str,
+        args: &'a [Value],
+        documents: &'a [SearchDocument],
+    ) -> NamedDiscovery<'a> {
+        let mut named = NamedDiscovery::default();
+        let mut select = |selector: &'a Value, allow_tool: bool| {
             let Some(name) = selector.as_str().filter(|name| !name.trim().is_empty()) else {
                 return;
             };
@@ -279,16 +298,14 @@ impl Discovery {
             };
             match target {
                 Namespace::One(target) => {
-                    indices.extend(
-                        self.pending
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, ns)| ns.name == target)
-                            .map(|(i, _)| i),
-                    );
+                    named.namespaces.insert(target);
                 }
                 Namespace::Unknown if allow_tool => {
-                    indices.extend(self.tool_owners(name, documents));
+                    let owners = self.tool_owners(name, documents);
+                    named.namespaces.extend(owners.iter().copied());
+                    if op == "api" && !owners.is_empty() {
+                        named.api_tool_owners.insert(name, owners);
+                    }
                 }
                 _ => {}
             }
@@ -315,7 +332,7 @@ impl Discovery {
             }
             _ => {}
         }
-        indices
+        named
     }
 
     pub(super) async fn lookup(
@@ -323,11 +340,23 @@ impl Discovery {
         op: &str,
         args: &[Value],
     ) -> ExtensionResult<(Value, BTreeMap<String, String>)> {
-        let named = self.named(
-            op,
-            args,
-            &self.visible.lock().expect("visible script tools").documents,
-        );
+        let before_wait = self
+            .visible
+            .lock()
+            .expect("visible script tools")
+            .documents
+            .clone();
+        let NamedDiscovery {
+            namespaces,
+            api_tool_owners,
+        } = self.named(op, args, &before_wait);
+        let named: Vec<_> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, ns)| namespaces.contains(ns.name.as_str()))
+            .map(|(i, _)| i)
+            .collect();
         // Poll the named attempts together. A search across all servers uses
         // only what has arrived, even if another script call is still waiting.
         let waits = named.iter().map(|&index| async move {
@@ -378,6 +407,7 @@ impl Discovery {
                     {
                         *value = Value::String(namespace(name));
                     } else if let Some(name) = selector.as_str()
+                        && !api_tool_owners.contains_key(name)
                         && !documents.iter().any(|d| d.tool.name == name)
                         && !matches!(self.namespace(name, &visible.documents), Namespace::Unknown)
                     {
@@ -388,6 +418,7 @@ impl Discovery {
                     &documents,
                     &schemas,
                     &selectors,
+                    &api_tool_owners,
                     &connecting,
                     &mut record_owner,
                 ))
@@ -525,6 +556,7 @@ fn render_api_with_pending(
     documents: &[SearchDocument],
     schemas: &Schemas,
     selectors: &[Value],
+    tool_owners: &ApiToolOwners<'_>,
     connecting: &[&str],
     record_name: &mut impl FnMut(&str),
 ) -> String {
@@ -532,7 +564,7 @@ fn render_api_with_pending(
         .iter()
         .any(|selector| selector["query"].is_string())
     {
-        return render_api(documents, schemas, selectors, record_name);
+        return render_api(documents, schemas, selectors, tool_owners, record_name);
     }
     let mut blocks = Vec::new();
     let mut previous = 0;
@@ -549,6 +581,7 @@ fn render_api_with_pending(
                 documents,
                 schemas,
                 &selectors[previous..i],
+                tool_owners,
                 record_name,
             ));
         }
@@ -575,7 +608,7 @@ fn render_api_with_pending(
             blocks.push(format!(
                 "// best matches for {}{suffix}\n{}",
                 json!(query),
-                render_api(documents, schemas, &hits, record_name)
+                render_api(documents, schemas, &hits, &BTreeMap::new(), record_name)
             ));
         }
         if !pending.is_empty() {
@@ -587,6 +620,7 @@ fn render_api_with_pending(
             documents,
             schemas,
             &selectors[previous..],
+            tool_owners,
             record_name,
         ));
     }
@@ -736,8 +770,9 @@ mod tests {
             ns: &PendingToolNamespace,
         ) -> ExtensionResult<Option<ScriptToolCatalog>> {
             assert!(self.servers.contains(ns));
-            if !self.waits.lock().unwrap().contains(&ns.name)
-                && self.arrived_on_read.lock().unwrap().as_ref() != Some(&ns.name)
+            let arrived = self.arrived_on_read.lock().unwrap().as_ref() == Some(&ns.name);
+            if !arrived
+                && (ns.name == "mcp__capped" || !self.waits.lock().unwrap().contains(&ns.name))
             {
                 return Ok(None);
             }
@@ -761,6 +796,9 @@ mod tests {
             }
             if ns.name == "mcp__stalled" {
                 return std::future::pending().await;
+            }
+            if ns.name == "mcp__capped" && self.ready_tool_namespace(ns)?.is_none() {
+                return Err(format!("{} is still connecting after a minute", ns.name));
             }
             Ok(self.catalog(ns))
         }
@@ -1221,6 +1259,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_keeps_dotted_mcp_members_bound_to_the_selected_server() {
+        for (sibling, member, flat) in [
+            ("search_", "_lookup", "mcp__search___lookup"),
+            ("_search", "lookup", "mcp___search__lookup"),
+        ] {
+            let sibling_owner = format!("mcp__{sibling}");
+            for first in ["search", sibling] {
+                let host = Late::with_servers(&["search", sibling, "stalled"]);
+                host.run(&format!(
+                    r#"
+                    const server = tools.mcp.search;
+                    const dotted = server[{member}];
+                    const exact = tools[{flat}];
+                    const rejectNamespaceAliases = () => {{
+                        for (const getMember of [
+                            () => tools.mcp[{sibling}].lookup,
+                            () => tools.mcp.Search.lookup,
+                        ]) {{
+                            let error;
+                            try {{ getMember(); }} catch (caught) {{ error = caught; }}
+                            if (!(error instanceof TypeError) || !error.message.includes("Ambiguous namespace")) {{
+                                throw Error("expected a namespace error, got " + error);
+                            }}
+                        }}
+                    }};
+                    rejectNamespaceAliases();
+                    if (!(await api({first})).includes("tools." + {published} + "(")) {{
+                        throw Error("missing published tool");
+                    }}
+                    rejectNamespaceAliases();
+                    await dotted({{id: 1}});
+                    await server[{member}]({{id: 2}});
+                    await tools.mcp.search[{member}]({{id: 3}});
+                    await exact({{id: 4}});
+                    await tools[{flat}]({{id: 5}});
+                    "#,
+                    published = json!(if first == "search" {
+                        "mcp__search__lookup"
+                    } else {
+                        flat
+                    }),
+                    first = json!(first),
+                    sibling = json!(sibling),
+                    member = json!(member),
+                    flat = json!(flat),
+                ))
+                .await;
+                assert_eq!(
+                    *host.calls.lock().unwrap(),
+                    [
+                        ("mcp__search".into(), member.into(), json!({"id":1})),
+                        ("mcp__search".into(), member.into(), json!({"id":2})),
+                        ("mcp__search".into(), member.into(), json!({"id":3})),
+                        (sibling_owner.clone(), "lookup".into(), json!({"id":4})),
+                        (sibling_owner.clone(), "lookup".into(), json!({"id":5})),
+                    ]
+                );
+                let waits = host.waits.lock().unwrap();
+                assert_eq!(waits[0], format!("mcp__{first}"));
+                assert!(waits.iter().all(|owner| owner != "mcp__stalled"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_mixed_pending_path_keeps_exact_flat_resolution() {
         let host = Late::with_servers(&["notes", "notes_", "stalled"]);
         host.run(
@@ -1537,6 +1640,64 @@ mod tests {
             const answer = await api("failed", {namespace:"failed"}, "read");
             if (answer.includes("tools.mcp__Failed") || !answer.includes("tools.read")) throw Error(answer);
         "#).await;
+    }
+
+    #[tokio::test]
+    async fn failed_qualified_api_selectors_do_not_render_a_ready_case_variant() {
+        let host = Late::with_servers(&["Failed", "failed"]);
+        host.run(
+            r#"
+            if (!(await api("Failed")).includes("tools.mcp__Failed__lookup(")) {
+                throw Error("missing catalog");
+            }
+            const selectors = ["mcp__failed__lookup", "failed.lookup", "MCP/failed/LOOKUP"];
+            const answer = await api(...selectors, "read");
+            for (const selector of selectors) {
+                if (!answer.includes("no namespace or tool named " + JSON.stringify(selector))) {
+                    throw Error(answer);
+                }
+            }
+            if (answer.includes("tools.mcp__") || !answer.includes("tools.read(")) throw Error(answer);
+            "#,
+        )
+        .await;
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__Failed", "mcp__failed"]);
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn qualified_api_selectors_keep_their_owner_across_a_wait_cap_and_arrival() {
+        let host = Late::with_ready_tool(&["capped"], Some(("mcp__Capped__lookup", "mcp__Capped")));
+        host.run(
+            r#"
+            const key = "mcp__capped__lookup";
+            const foldedMember = "capped.LOOKUP";
+            const connecting = await api({query: "lookup"});
+            if (!connecting.includes("still connecting: mcp__capped") ||
+                !connecting.includes("tools.mcp__Capped__lookup(")) throw Error(connecting);
+
+            const capped = await api(key, {query: "lookup", namespace: "capped"}, foldedMember);
+            if (!capped.includes("still connecting: mcp__capped") ||
+                !capped.includes("no namespace or tool named " + JSON.stringify(key)) ||
+                !capped.includes("no namespace or tool named " + JSON.stringify(foldedMember)) ||
+                capped.includes("tools.mcp__")) throw Error(capped);
+
+            await tools.read({arrive: "mcp__capped"});
+            for (const selector of [foldedMember, key, foldedMember]) {
+                const answer = await api(selector);
+                if (!answer.includes("tools." + key + "(") ||
+                    !answer.includes("chapter") || answer.includes("tools.mcp__Capped")) {
+                    throw Error(answer);
+                }
+            }
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__capped", "mcp__capped", "mcp__capped"]
+        );
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

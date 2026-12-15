@@ -80,13 +80,14 @@
     };
     const flatMember = (name, member) => exposedTools[name + "__" + member];
     const flatPrefix = (name, call) => memberPath((args = {}) => call(args), key => flatMember(name, key));
-    const publishedOwner = (name, flat) => {
+    const publishedOwner = (name, flat, selectedOwner) => {
         const owner = publishedOwners.get(name);
+        if (selectedOwner !== undefined && owner !== selectedOwner) return undefined;
         return owner !== undefined && (flat || name.startsWith(owner + "__")) ? owner : undefined;
     };
     const routedTool = (name, owner, flat) => memberPath((args = {}) => {
-        // A function may have been read before discovery exposed its owner.
-        const published = publishedOwner(name, flat);
+        // Discovery can bind a cached flat path. A dotted path already chose a server.
+        const published = publishedOwner(name, flat, flat ? undefined : owner);
         if (published === undefined) return invoke(name, args, owner, flat);
         // Detached names still need the host's provider-shortened name check.
         return invoke(name, args, published, !name.startsWith(published + "__"));
@@ -95,8 +96,8 @@
         if (namespaces.has(name)) return namespace(name)[key];
         return pendingTool(name + "__" + key, owner);
     });
-    const publishedTool = (name, flat) => {
-        const owner = publishedOwner(name, flat);
+    const publishedTool = (name, flat, selectedOwner) => {
+        const owner = publishedOwner(name, flat, selectedOwner);
         return owner === undefined ? undefined : routedTool(name, owner, flat);
     };
     const pendingTool = (name, owner, flat = false) => {
@@ -144,7 +145,7 @@
     };
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
-    const members = (target, names, label, prefix) => {
+    const members = (target, names, label, prefix, selectedOwner) => {
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
@@ -157,7 +158,7 @@
                 if (Object.hasOwn(object, key)) return Reflect.get(object, key, receiver);
                 if (prefix !== undefined) {
                     const name = prefix + key;
-                    const published = publishedTool(name, prefix === "");
+                    const published = publishedTool(name, prefix === "", selectedOwner);
                     if (published) return published;
                     if (prefix === "" && pending.size) {
                         const owner = pendingOwner(name);
@@ -326,6 +327,10 @@
         checkEmbeddedNamespace(resolved, "tools." + requested);
         const prefix = resolved.join("__");
         if (groups.has(prefix)) return groups.get(prefix);
+        // The same flattened name can spell search._lookup or search_.lookup.
+        const selectedOwner = resolved[0] === "mcp" && resolved.length > 1
+            ? resolved.slice(0, 2).join("__")
+            : undefined;
         const label = "tools." + prefix;
         const keys = candidates.filter(path => path.at(-1) !== null)
             .map(path => path.slice(parts.length).join("__"));
@@ -344,11 +349,11 @@
             // A script may keep the namespace while discovery publishes an exact
             // tool over a generated alias. Look up its owner at member access.
             const member = pending.size && generatedAliases.has(name)
-                ? { get: () => publishedTool(name, false) ?? tools[name] }
-                : { value: publishedTool(name, false) ?? tools[name] };
+                ? { get: () => publishedTool(name, false, selectedOwner) ?? tools[name] }
+                : { value: publishedTool(name, false, selectedOwner) ?? tools[name] };
             Object.defineProperty(group, key, { ...member, enumerable: true });
         }
-        const view = members(group, keys, label, prefix + "__");
+        const view = members(group, keys, label, prefix + "__", selectedOwner);
         groups.set(prefix, view);
         return view;
     };

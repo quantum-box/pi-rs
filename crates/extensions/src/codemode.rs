@@ -1368,6 +1368,7 @@ fn render_api(
     documents: &[SearchDocument],
     output_schemas: &BTreeMap<String, Arc<Value>>,
     selectors: &[Value],
+    tool_owners: &discovery::ApiToolOwners<'_>,
     record_name: &mut impl FnMut(&str),
 ) -> String {
     let mut types = NamedTypes::new();
@@ -1387,12 +1388,24 @@ fn render_api(
             candidate == wanted
                 || (!mcp_qualified && candidate.strip_prefix("mcp__") == Some(wanted.as_str()))
         };
+        // Keep the server candidates selected before waiting. A folded peer
+        // may be the only server with declarations in the current catalog.
+        let owners = selector.as_str().and_then(|name| tool_owners.get(name));
+        let in_scope = |document: &SearchDocument| {
+            owners.is_none_or(|owners| owners.contains(document.namespace.as_str()))
+        };
         let exact = namespace
             .is_none()
-            .then(|| documents.iter().find(|document| document.tool.name == name))
+            .then(|| {
+                documents
+                    .iter()
+                    .find(|document| in_scope(document) && document.tool.name == name)
+            })
             .flatten();
         let (mut matches, is_namespace) = if let Some(document) = exact {
             (vec![document], false)
+        } else if owners.is_some() {
+            (Vec::new(), false)
         } else {
             let mut matches: Vec<_> = documents
                 .iter()
@@ -1412,13 +1425,15 @@ fn render_api(
         if matches.is_empty() && namespace.is_none() {
             matches = documents
                 .iter()
-                .filter(|document| matches_name(&document.tool.name))
+                .filter(|document| in_scope(document) && matches_name(&document.tool.name))
                 .collect();
             if matches.is_empty() && !mcp_qualified {
                 let suffix = format!("__{wanted}");
                 matches = documents
                     .iter()
-                    .filter(|document| api_name(&document.tool.name).ends_with(&suffix))
+                    .filter(|document| {
+                        in_scope(document) && api_name(&document.tool.name).ends_with(&suffix)
+                    })
                     .take(5)
                     .collect();
             }
