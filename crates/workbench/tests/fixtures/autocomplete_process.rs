@@ -27,7 +27,9 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
             "range" => range_autocomplete_fixture_reply(&request),
             "rewrite" => rewrite_autocomplete_fixture_reply(&request),
             "file-refresh" => file_refresh_fixture_reply(&request),
-            "slash-file-refresh" => slash_file_refresh_fixture_reply(&request),
+            "slash-file-refresh" | "slash-catalog-refresh" => {
+                slash_file_refresh_fixture_reply(&request, scenario == "slash-catalog-refresh")
+            }
             "file-provenance" => file_provenance_fixture_reply(&request),
             _ => autocomplete_fixture_reply(&request, scenario == "gated"),
         },
@@ -50,7 +52,10 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                     "joint" => &["joint"],
                     "range" => &["alias"],
                     "rewrite" => &["alias"],
-                    "file-refresh" | "slash-file-refresh" | "file-provenance" => &["inner"],
+                    "file-refresh"
+                    | "slash-file-refresh"
+                    | "slash-catalog-refresh"
+                    | "file-provenance" => &["inner"],
                     "gated" if !std::path::Path::new("gate-suggestions").exists() => &["inner"],
                     _ => &["inner", "outer"],
                 };
@@ -61,10 +66,15 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                         true
                     );
                 }
-                if scenario == "slash-file-refresh" {
+                let slash_file = match scenario {
+                    "slash-file-refresh" => Some("/quit"),
+                    "slash-catalog-refresh" => Some("/quit notes.txt"),
+                    _ => None,
+                };
+                if let Some(value) = slash_file {
                     assert!(ui(json!({
                         "method":"setAutocompleteProvider", "key":"slash",
-                        "provider":{"trigger":"/","items":[{"value":"/quit","label":"Quit path"}]},
+                        "provider":{"trigger":"/","items":[{"value":value,"label":"Quit path"}]},
                     })).is_null());
                 }
                 if scenario == "wrapped" {
@@ -229,13 +239,20 @@ fn file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value 
     json!({"type":"next"})
 }
 
-fn slash_file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+fn slash_file_refresh_fixture_reply(
+    request: &serde_json::Value,
+    catalog_next: bool,
+) -> serde_json::Value {
     use serde_json::{Value, json};
 
     let call = &request["call"];
     match call["method"].as_str() {
         Some("getSuggestions") => match call["draft"]["text"].as_str() {
             Some("/quit") if !wait_for_release() => Value::Null,
+            Some("/qui" | "/quit") if catalog_next => {
+                assert_eq!(call["force"], false);
+                json!({"type":"next"})
+            }
             Some("/qui" | "/quit") => {
                 let mut delegated = call.clone();
                 delegated["force"] = json!(true);
@@ -243,9 +260,18 @@ fn slash_file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::
             }
             _ => Value::Null,
         },
-        Some("afterDelegate") => {
+        Some("afterNext") if call["call"]["draft"]["text"] == "/qui" => {
+            assert_eq!(call["result"]["items"][0]["value"], "/quit notes.txt");
+            Value::Null
+        }
+        Some("afterDelegate" | "afterNext") => {
             let mut result = call["result"].clone();
-            assert_eq!(result["items"][0]["value"], "/quit");
+            let value = if catalog_next {
+                "/quit notes.txt"
+            } else {
+                "/quit"
+            };
+            assert_eq!(result["items"][0]["value"], value);
             if call["call"]["draft"]["text"] == "/quit" {
                 result["items"][0]["label"] = json!("Refreshed quit path");
             }
