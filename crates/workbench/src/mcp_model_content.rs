@@ -186,7 +186,7 @@ pub(super) fn project_tool_results<'a>(
                     && match is_structured {
                         None => is_legacy_resource_read(name),
                         Some(true) => {
-                            historical_read_name(name)
+                            historical_read_name(name, response)
                                 && serde_json::from_str::<Value>(&call.arguments)
                                     .is_ok_and(|args| args["uri"].is_string())
                         }
@@ -230,21 +230,34 @@ pub(super) fn project_tool_results<'a>(
     }
 }
 
-fn historical_read_name(name: &str) -> bool {
-    // A long synthetic reader can lose even the member separator during
-    // shortening. A plain mcp__ prefix is not sufficient evidence.
+fn split_alias(name: &str) -> Option<&str> {
+    let (stem, hash) = name.rsplit_once('_')?;
+    (hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit())).then_some(stem)
+}
+
+fn historical_read_name(name: &str, response: &Value) -> bool {
     is_legacy_resource_read(name)
-        || (name.len() == 64
-            && name.rsplit_once('_').is_some_and(|(_, hash)| {
-                hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit())
-            }))
+        || split_alias(name).is_some_and(is_legacy_resource_read)
+        || response["piRsResourceReader"].as_str() == Some(name)
+}
+
+fn recorded_tool_result(response: &Value) -> bool {
+    response["content"].is_array()
+        && response.as_object().is_some_and(|fields| {
+            fields.keys().all(|field| {
+                matches!(
+                    field.as_str(),
+                    "content" | "structuredContent" | "isError" | "_meta" | "piRsLinkSource"
+                )
+            })
+        })
 }
 
 fn recorded_resource_read(response: &Value) -> bool {
     response.as_object().is_some_and(|object| {
         object
             .keys()
-            .all(|field| matches!(field.as_str(), "contents" | "_meta"))
+            .all(|field| matches!(field.as_str(), "contents" | "_meta" | "piRsResourceReader"))
     }) && response["contents"].as_array().is_some_and(|items| {
         items.iter().all(|item| {
             item["uri"].is_string() && (item["text"].is_string() || item["blob"].is_string())
@@ -271,9 +284,12 @@ fn historical_tool_origin<'a>(
     }
     // Shortening can remove the separator. Still project the recorded
     // content, but use these names only as display labels.
-    let (server, member) = name
-        .split_once("__")
-        .or_else(|| response["content"].is_array().then_some((name, "tool")))?;
+    if !recorded_tool_result(response) {
+        return None;
+    }
+    let (server, member) = name.split_once("__").or_else(|| {
+        (name.len() + "mcp__".len() == 64 && split_alias(name).is_some()).then_some((name, "tool"))
+    })?;
     Some(ToolOrigin {
         server,
         member,
@@ -928,6 +944,38 @@ mod tests {
             project_tool_results(&mut request, [], &McpToolNames::default());
             assert_eq!(request.messages, original);
         }
+        for (tool, data) in [
+            (
+                "mcp__archive".to_owned(),
+                json!({
+                    "content":[{"type":"text","text":"page"}],
+                    "structuredContent":{"count":1}, "nextCursor":"next"
+                }),
+            ),
+            (
+                "mcp__archive__lookup".to_owned(),
+                json!({
+                    "content":[{"type":"text","text":"entry"}], "nextCursor":"next"
+                }),
+            ),
+            (
+                format!("mcp__{}_1234abcd", "s".repeat(50)),
+                json!({"contents":[{"uri":"mock://entry","text":"entry"}]}),
+            ),
+        ] {
+            let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+                unreachable!();
+            };
+            calls[0].name = tool;
+            calls[0].arguments = r#"{"uri":"mock://entry"}"#.into();
+            let Message::Tool { content, .. } = &mut request.messages[1] else {
+                unreachable!();
+            };
+            *content = tool_content(data);
+            let original = request.messages.clone();
+            project_tool_results(&mut request, [], &McpToolNames::default());
+            assert_eq!(request.messages, original);
+        }
     }
 
     #[test]
@@ -1005,6 +1053,8 @@ mod tests {
             ("mcp__docs__read_resource", false, false, false),
             ("mcp__docs__read_resource", false, true, false),
             ("mcp__docs__read_resource", false, true, true),
+            ("mcp__docs__read_resource_05b6ccda", false, false, false),
+            ("mcp__docs__read_resource_05b6ccda", false, true, false),
             (short, false, false, false),
             (short, false, true, false),
             (short, true, false, false),
@@ -1013,6 +1063,8 @@ mod tests {
             let image = json!({"uri":"mock://image","mimeType":"image/png","blob":"YQ=="});
             let data = if embedded {
                 json!({"content":[{"type":"resource","resource":image}]})
+            } else if name == short {
+                json!({"contents":[image],"piRsResourceReader":name})
             } else {
                 json!({"contents":[image]})
             };
