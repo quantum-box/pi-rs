@@ -13069,11 +13069,20 @@ for line in sys.stdin:
 }
 
 fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
+    run_mcp_manager_oauth_fixture(&[]);
+}
+
+fn mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup() {
+    run_mcp_manager_oauth_fixture(&["interrupt-first-prompt"]);
+}
+
+fn run_mcp_manager_oauth_fixture(args: &[&str]) {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mcp_manager_oauth.py");
     let output = Command::new("python3")
         .arg(fixture)
         .arg(env!("CARGO_BIN_EXE_pi"))
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -14296,5 +14305,6 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_editor_timeout_disconnects_reparented_terminal_reader,
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+        mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup,
     }
 }

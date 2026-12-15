@@ -6688,8 +6688,10 @@ When a configured OAuth server requires sign-in, the terminal or RPC frontend
 can confirm browser authorization before the first prompt uses that server.
 The terminal also offers sign-in through `/mcp`. Accepted credentials use
 the existing private store, and the tool catalog is available to the current
-turn after authorization. Declining continues without the server. Print mode
-and `pi mcp list` keep their noninteractive behavior.
+turn after authorization. Declining continues without the server. If the
+first prompt is interrupted during post-sign-in discovery, `/mcp` Reconnect
+waits for the previous connection to close before initializing another
+session. Print mode and `pi mcp list` keep their noninteractive behavior.
 
 Loopback checks covered rejection without a browser launch, initial consent
 through both terminal and RPC, tool execution during the same turn, and

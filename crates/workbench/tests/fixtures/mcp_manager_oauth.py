@@ -39,6 +39,7 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     disconnected = False
     fail_next_listing = False
     failed_session_started = threading.Event()
+    initialize_before_delete = threading.Event()
     deleting = threading.Event()
     release_delete = threading.Event()
     deleted = threading.Event()
@@ -109,6 +110,7 @@ class OAuth(http.server.BaseHTTPRequestHandler):
         if req["method"] == "initialize":
             if self.fail_next_listing and not self.deleted.is_set():
                 if self.failed_session_started.is_set():
+                    self.initialize_before_delete.set()
                     self.reply(409, {"error": "previous session still active"})
                     return
                 self.failed_session_started.set()
@@ -227,11 +229,11 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         # A previous frame can contain both "MCP servers need attention"
         # and the fixture name before the selection dialog is ready.
         expect("MCP servers", "› fixture ·", "Enter confirm")
-    def manager():
+    def manager(*patterns):
         send(b"/mcp\r")
         expect_server_list()
         send(b"\r")
-        expect("MCP server · fixture", "Exposure")
+        expect("MCP server · fixture", "Exposure", *patterns)
     def close_manager():
         send(b"\x1b")
         expect_server_list()
@@ -245,8 +247,31 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         time.sleep(.7)
         assert len(Chat.offered) == previous + 1, Chat.offered
         return {tool for tool in Chat.offered[-1] if tool.startswith("mcp__")}
-    try:
-        expect("Enter to send")
+    def interrupt_first_prompt():
+        OAuth.fail_next_listing = True
+        send(b"First prompt\r")
+        expect("Sign in to MCP fixture", "Open the browser to connect")
+        send(b"y")
+        assert OAuth.deleting.wait(8), "post-sign-in tool listing failure did not start cleanup"
+        assert OAuth.token_requests == 1
+
+        send(b"\x1b[27u")
+        expect("execution cancelled", timeout=2)
+        assert not Chat.offered, Chat.offered
+        manager("Reconnect")
+        send(b"r")
+        expect("Status · connecting", timeout=2)
+        assert not OAuth.initialize_before_delete.wait(.3), "initialize raced the pending DELETE"
+        assert not OAuth.deleted.is_set()
+
+        OAuth.release_delete.set()
+        expect("Reconnected", "Status · connected", "Tools · 1")
+        assert not OAuth.initialize_before_delete.is_set()
+        assert OAuth.token_requests == 1
+        close_manager()
+        assert prompt("Prompt after reconnect") == {"mcp__fixture__managed"}, Chat.offered
+
+    def manager_sign_in_and_sign_out():
         manager()
         send(b"i")
         expect("Signed in", "Sign out", "Tools · 1")
@@ -293,6 +318,13 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         OAuth.disconnected = True
         send(b"r")
         expect("Status · failed", "Tools · 0")
+
+    try:
+        expect("Enter to send")
+        if sys.argv[2:] == ["interrupt-first-prompt"]:
+            interrupt_first_prompt()
+        else:
+            manager_sign_in_and_sign_out()
     finally:
         OAuth.release_delete.set()
         try:
