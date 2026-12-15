@@ -167,6 +167,13 @@ pub(super) fn project_tool_results<'a>(
                 let Some(response) = value.get("data") else {
                     continue;
                 };
+                // An active server can own an alias that formerly belonged to a
+                // local extension. The current name alone cannot prove the origin
+                // of an older result. Preserve non-protocol fields verbatim.
+                let resource_response = recorded_resource_read(response);
+                if !resource_response && !recorded_tool_result(response) {
+                    continue;
+                }
                 let name = call.name.as_str();
                 let known = if let Some(&origin) = owners.get(name) {
                     Some(origin)
@@ -182,7 +189,7 @@ pub(super) fn project_tool_results<'a>(
                 // A local extension can also use an mcp__ name and return a
                 // contents array. Require evidence of a resource read before
                 // projecting an unknown or reassigned result.
-                let recorded_read = recorded_resource_read(response)
+                let recorded_read = resource_response
                     && match is_structured {
                         None => is_legacy_resource_read(name),
                         Some(true) => {
@@ -284,9 +291,6 @@ fn historical_tool_origin<'a>(
     }
     // Shortening can remove the separator. Still project the recorded
     // content, but use these names only as display labels.
-    if !recorded_tool_result(response) {
-        return None;
-    }
     let (server, member) = name.split_once("__").or_else(|| {
         (name.len() + "mcp__".len() == 64 && split_alias(name).is_some()).then_some((name, "tool"))
     })?;
@@ -959,6 +963,10 @@ mod tests {
                 }),
             ),
             (
+                format!("mcp__{}_0123abcd", "s".repeat(50)),
+                json!({"content":[{"type":"text","text":"first"}], "nextCursor":"next"}),
+            ),
+            (
                 format!("mcp__{}_1234abcd", "s".repeat(50)),
                 json!({"contents":[{"uri":"mock://entry","text":"entry"}]}),
             ),
@@ -966,15 +974,24 @@ mod tests {
             let Message::Assistant { calls, .. } = &mut request.messages[0] else {
                 unreachable!();
             };
-            calls[0].name = tool;
+            calls[0].name = tool.clone();
             calls[0].arguments = r#"{"uri":"mock://entry"}"#.into();
             let Message::Tool { content, .. } = &mut request.messages[1] else {
                 unreachable!();
             };
+            let has_cursor = data.get("nextCursor").is_some();
             *content = tool_content(data);
             let original = request.messages.clone();
             project_tool_results(&mut request, [], &McpToolNames::default());
             assert_eq!(request.messages, original);
+            if has_cursor {
+                project_tool_results(
+                    &mut request,
+                    [(tool.as_str(), "restored", "read_resource", true)],
+                    &McpToolNames::default(),
+                );
+                assert_eq!(request.messages, original);
+            }
         }
     }
 

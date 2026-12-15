@@ -1335,6 +1335,105 @@ async fn check_shortened_resource_projection(allow_background: bool) {
 }
 
 #[tokio::test]
+async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh() {
+    const READ_TOOL: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image-resource", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let scenario = async {
+        let server_name = "s".repeat(54);
+        let server_pattern = format!("mcp__{server_name}__*");
+        let logical_name = format!("mcp__{server_name}__read_resource");
+        let config = serde_json::from_value(json!({
+            "url":url,"oauth":false,"exposure":"direct"
+        }))
+        .unwrap();
+        let direct = Arc::new(
+            McpExtension::connect(&server_name, &config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let deferred = Arc::new(direct.with_exposure("deferred".into()));
+        for pattern in [server_pattern.as_str(), logical_name.as_str(), READ_TOOL] {
+            let mut args =
+                Cli::try_parse_from(["pi", "--offline", "--no-trust", "--exclude-tools", pattern])
+                    .unwrap();
+            args.workspace = workspace.path().into();
+            let mut configured = [direct.clone()];
+            let (mut registry, names) = compose_startup_extensions(
+                vec![],
+                &Default::default(),
+                true,
+                &mut configured,
+                &mut [],
+            )
+            .unwrap();
+            let previous = McpCatalogState {
+                installed_ids: [configured[0].id().to_owned()].into(),
+                servers: configured.to_vec(),
+                declarations: Default::default(),
+                names,
+            };
+            let catalog = LiveMcpCatalog {
+                args,
+                builtin_tool_search: false,
+                resources: Default::default(),
+                configured_namespaces: Default::default(),
+                state: std::sync::Mutex::new(previous.clone()),
+                refresh: tokio::sync::Mutex::new(()),
+                closing: Default::default(),
+            };
+            let check_registry = |registry: &Registry| {
+                let callable = registry.callable_tool_names();
+                assert!(!callable.iter().any(|name| name == READ_TOOL), "{pattern}");
+                assert_eq!(callable.is_empty(), pattern == server_pattern, "{pattern}");
+            };
+
+            assert!(registry.has_tool(READ_TOOL));
+            catalog.select_mcp_tools(&mut registry, &configured).unwrap();
+            check_registry(&registry);
+
+            // An already connected server can change exposure and re-register its tools.
+            let updated = catalog
+                .prepare_refresh(&registry, &previous, vec![deferred.clone()], &mut [])
+                .unwrap();
+            check_registry(&updated.update.registry);
+
+            // A server that connects later enters through the added catalog.
+            let pending = McpCatalogState {
+                servers: vec![],
+                declarations: Default::default(),
+                names: Default::default(),
+                installed_ids: Default::default(),
+            };
+            let mut added = [deferred.clone()];
+            let late = catalog
+                .prepare_refresh(&Registry::default(), &pending, vec![], &mut added)
+                .unwrap();
+            check_registry(&late.update.registry);
+
+            for prepared in [updated, late] {
+                assert!(prepared.servers[0].has_deferred());
+                let (_, documents, _) =
+                    tool_discovery(&catalog.args, &prepared.update.registry, &prepared.servers)
+                        .unwrap();
+                assert!(
+                    documents.iter().all(|doc| doc.tool.name != READ_TOOL),
+                    "{pattern}"
+                );
+                assert_eq!(documents.is_empty(), pattern == server_pattern, "{pattern}");
+            }
+        }
+        direct.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names() {
     let short = format!("{}_35d47bf0", "a".repeat(40));
     let shared = format!("mcp__docs__v2__{short}");
