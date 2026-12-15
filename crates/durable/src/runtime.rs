@@ -6522,7 +6522,19 @@ impl Harness {
         let profile = tx.image_profile_guard.ok_or_else(|| {
             DError::InvalidSessionAdmission("prepared image profile is missing".into())
         })?;
-        tx.into_parts()?;
+        let (state, _, _, _, _) = tx.into_parts()?;
+        let adapter = self.provider_adapter.as_deref().ok_or_else(|| {
+            DError::InvalidSessionAdmission("prepared image adapter is missing".into())
+        })?;
+        // The candidate already contains the new blocks, either in the history
+        // or in the queue, together with any preceding admissions in this step.
+        self.validate_fitted_provider_input(
+            &state,
+            adapter,
+            profile,
+            Self::queued_provider_inputs(&state),
+        )
+        .map_err(task_input_admission_error)?;
         Ok(TaskSubmissionDraft::PreparedInput {
             blocks: output,
             notes: result.notes,
@@ -19020,14 +19032,7 @@ impl Harness {
                 &state,
                 adapter.as_ref(),
                 profile,
-                state
-                    .submissions
-                    .iter()
-                    .filter(|queued| {
-                        queued.status == Status::Queued && queued.kind == SubmissionKind::Input
-                    })
-                    .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
-                    .chain(std::iter::once(("", Some(&input)))),
+                Self::queued_provider_inputs(&state).chain(std::iter::once(("", Some(&input)))),
             )?;
             let sid = Uuid::new_v4();
             let entry_binding =
@@ -19112,6 +19117,18 @@ impl Harness {
                 }
             }
         }
+    }
+
+    fn queued_provider_inputs(
+        state: &Conversation,
+    ) -> impl Iterator<Item = (&str, Option<&crate::transcript::MessageContentBlocks>)> {
+        state
+            .submissions
+            .iter()
+            .filter(|queued| {
+                queued.status == Status::Queued && queued.kind == SubmissionKind::Input
+            })
+            .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
     }
 
     fn validate_fitted_provider_input<'a>(
