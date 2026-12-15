@@ -401,7 +401,7 @@ pub(crate) fn publish_compaction_update(
     });
 }
 
-struct ManualCompaction;
+pub(crate) struct ManualCompaction;
 
 pub(crate) fn finish_manual_compaction_activity(session: &Session) {
     with_compaction_publication(session, |state| {
@@ -410,7 +410,7 @@ pub(crate) fn finish_manual_compaction_activity(session: &Session) {
 }
 
 impl ManualCompaction {
-    fn start(journal: &Session) -> Self {
+    pub(crate) fn start(journal: &Session) {
         with_compaction_publication(journal, |state| {
             state.manual_activity = Some(journal.compaction_status.begin());
         });
@@ -419,11 +419,9 @@ impl ManualCompaction {
             crate::CompactionTrigger::Manual,
             &crate::AutoCompactionUpdate::Started,
         );
-        Self
     }
 
     fn finish(
-        self,
         journal: &Session,
         first_record: usize,
         cancel: &CancellationToken,
@@ -1815,6 +1813,17 @@ impl SessionControl {
         self.auto_compaction.set_enabled(enabled);
         Ok(())
     }
+    /// Cancel an active manual or automatic context compaction.
+    ///
+    /// The cancellation window covers preparation and closes at the compaction
+    /// commit boundary.
+    pub fn abort_compaction(&self) {
+        let Ok(_guard) = self.scoped_guard() else {
+            return;
+        };
+        self.compaction_status.abort_compaction();
+    }
+
     pub fn set_compaction_tokens(&self, settings: crate::CompactionTokens) -> Result<()> {
         let _guard = self.scoped_guard()?;
         if self.input.is_closed() {
@@ -6703,7 +6712,6 @@ impl AgentSession {
         let first_record = journal.records().len();
         let result = events
             .with_compaction_events(async {
-                let progress = ManualCompaction::start(&journal);
                 let result = agent
                     .compact_with_host_and_inputs(
                         &mut journal,
@@ -6715,7 +6723,7 @@ impl AgentSession {
                     .await;
                 let final_inputs =
                     active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
-                progress.finish(&journal, first_record, &active.token, &result);
+                ManualCompaction::finish(&journal, first_record, &active.token, &result);
                 result.and(final_inputs)
             })
             .await;
@@ -6765,7 +6773,6 @@ impl AgentSession {
         let first_record = journal.records().len();
         let result = events
             .with_compaction_events(async {
-                let progress = ManualCompaction::start(&journal);
                 let result = match keep_turns {
                     Some(keep_turns) => {
                         agent
@@ -6794,7 +6801,7 @@ impl AgentSession {
                 let final_inputs =
                     active.finish_inputs(&mut journal, &mut input_queue, &mut observer);
                 if result.is_ok() {
-                    progress.finish(&journal, first_record, &active.token, &result);
+                    ManualCompaction::finish(&journal, first_record, &active.token, &result);
                 }
                 result.and(final_inputs)
             })

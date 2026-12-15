@@ -1129,6 +1129,25 @@ backoff and clears on cancellation or when a pending future is dropped. A
 tree transition clears its status before notifying its completion callbacks.
 [Pi session status](https://github.com/earendil-works/pi/blob/7cf495dd7a90b837afe3ca5eaf35180f561e4b8f/packages/coding-agent/src/core/agent-session.ts#L1753-L1759)
 
+A host can call `SessionControl::abort_compaction()` from another task or
+Tauri command while manual or automatic compaction is preparing its commit.
+An aborted manual request returns cancellation. Aborting an optional threshold
+summary lets the active prompt proceed within its remaining limits, including
+after an interrupted extension continuation is reopened. The continuation
+retains its prepared virtual-model route when the selection is still current.
+Resume requires a recorded optional skip. A cancelled summary without that
+record, including an older journal or a required compaction, stays cancelled.
+Aborting overflow recovery ends that recovery attempt. A subsequent activity
+requested by an extension can proceed in the same run. If the provider already
+produced a successful answer, the answer stays available. If compaction cancellation
+coincides with a summary model preparation error, the SDK records the skipped
+recovery and returns that answer. Cancellation after the summary model reports
+an error or a truncated answer also skips recovery once usage settlement succeeds.
+A failed retention checkpoint reports the original journal error, even if the
+host requests cancellation during the write. Settlement failures and hard
+budget errors still propagate. Branch summaries use separate cancellation.
+[Pi compaction cancellation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L3157-L3170)
+
 The native SDK exposes live manual, threshold, and overflow compaction on
 `AgentSession::subscribe_compaction()`. Manual start precedes compaction
 preparation. Automatic start follows the native eligibility checks. A successful
