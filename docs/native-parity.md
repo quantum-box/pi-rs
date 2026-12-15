@@ -10018,8 +10018,8 @@ Literal lookup resolves parent segments lexically. A parent segment can erase
 a component with glob metacharacters outside the working-directory prefix only
 if that component names an existing directory at its resolved location.
 An unresolved component keeps its parent segments in the native glob pattern.
-If no literal path exists, any remaining metacharacters are expanded using the
-normalized pattern.
+Glob expansion treats the working-directory prefix and existing leading
+directories as literal and expands the remaining pattern.
 
 ### Google Generative AI constrained tools
 

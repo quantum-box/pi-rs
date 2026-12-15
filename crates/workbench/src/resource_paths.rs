@@ -251,7 +251,7 @@ pub(super) fn resolve(
             continue;
         }
         let mut found = if allow_glob {
-            expand_glob(&path, kind, true, warnings)?
+            expand_glob(&workspace, &path, kind, true, warnings)?
         } else {
             collect(&path, kind, true, warnings)?
         };
@@ -316,7 +316,7 @@ pub(super) fn resolve(
                 continue;
             }
             let found = if allow_glob {
-                expand_glob(&path, kind, false, warnings)?
+                expand_glob(&base, &path, kind, false, warnings)?
             } else {
                 collect(&path, kind, false, warnings)?
             };
@@ -695,39 +695,70 @@ fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
     base.join(path)
 }
 fn expand_glob(
+    base: &Path,
     path: &Path,
     kind: Kind,
     required: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
-    // The walk root collapses repeated separators through Path::components.
-    // Use the same separators for matching while retaining glob components and `..`.
+    let (root, suffix) = split_glob_path(base, path);
     let spelling = path.to_string_lossy();
-    let mut pattern = String::with_capacity(spelling.len());
-    for ch in spelling.chars() {
+    let suffix = suffix.to_string_lossy();
+    // Components can trim trailing separators and dots from the suffix.
+    // Keep those bytes in the pattern by splitting the original spelling.
+    let split = spelling.rfind(&*suffix).expect("suffix of the glob path");
+    let (prefix, suffix) = spelling.split_at(split);
+    let escaped = globset::escape(prefix) + suffix;
+    // Use the walker's separators while retaining the original glob components and `..`.
+    let mut pattern = String::with_capacity(escaped.len());
+    for ch in escaped.chars() {
         let ch = if ch == '\\' { '/' } else { ch };
         if ch != '/' || !pattern.ends_with('/') || (cfg!(windows) && pattern == "/") {
             pattern.push(ch);
         }
     }
-    // The '?' in a Windows verbatim prefix is a literal, not a wildcard.
-    #[cfg(windows)]
-    let pattern = pattern.replacen("//?/", "//[?]/", 1);
     let matcher = globset::GlobBuilder::new(&pattern)
         .literal_separator(true)
         .backslash_escape(false)
         .build()
-        .map_err(|error| Error::Config(format!("invalid resource pattern {pattern:?}: {error}")))?
+        .map_err(|error| Error::Config(format!("invalid resource pattern {spelling:?}: {error}")))?
         .compile_matcher();
-    let root = glob_root(path);
     let found = collect_matching(&root, kind, false, warnings, Some(&matcher))?;
     if required && found.is_empty() {
         return Err(Error::Config(format!(
-            "Resource pattern {pattern:?} matched no files"
+            "Resource pattern {spelling:?} matched no files"
         )));
     }
     Ok(found)
 }
+
+fn split_glob_path<'a>(base: &Path, path: &'a Path) -> (PathBuf, &'a Path) {
+    use std::path::Component;
+
+    let mut root = PathBuf::new();
+    let mut components = path.components();
+    loop {
+        let suffix = components.as_path();
+        let Some(component) = components.next() else {
+            return (root, suffix);
+        };
+        if let Component::Normal(name) = component {
+            // The last component can match a file or a directory. Before it,
+            // anchor the walk at the base and descend through literal directories.
+            if components.as_path().as_os_str().is_empty() {
+                return (root, suffix);
+            }
+            if has_pattern(&name.to_string_lossy()) {
+                let directory = root.join(name);
+                if !base.starts_with(&directory) && !directory.is_dir() {
+                    return (root, suffix);
+                }
+            }
+        }
+        root.push(component);
+    }
+}
+
 fn glob_root(path: &Path) -> PathBuf {
     path.components()
         .take_while(|component| {
@@ -1221,6 +1252,66 @@ mod glob_tests {
     }
 
     #[test]
+    fn explicit_skill_globs_use_existing_literal_directories() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        let literal = workspace.join("literal[1]/demo/SKILL.md");
+        let alternate = workspace.join("literal1/demo/SKILL.md");
+        for skill in [&literal, &alternate] {
+            std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            std::fs::write(skill, "---\nname: demo\ndescription: Fixture\n---\n").unwrap();
+        }
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+
+        for (input, expected) in [
+            ("literal[1]/demo*/SKILL.md", literal),
+            ("literal[12]/demo*/SKILL.md", alternate),
+        ] {
+            let mut warnings = Vec::new();
+            let paths = resolve(
+                &args,
+                Kind::Skill,
+                &[],
+                &[ExplicitPath::Cli(input.into())],
+                &mut warnings,
+            )
+            .unwrap();
+            assert_eq!(paths, [expected], "{input}");
+            assert!(warnings.is_empty(), "{input}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn relative_skill_globs_treat_the_workspace_as_literal() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let workspace = root.join("workspace[1]");
+        let skill = workspace.join("demo/SKILL.md");
+        let sibling_skill = root.join("workspace1/demo/SKILL.md");
+        for file in [&skill, &sibling_skill] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "---\nname: demo\ndescription: Fixture\n---\n").unwrap();
+        }
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+        let input = [ExplicitPath::Cli("demo*/SKILL.md".into())];
+
+        let mut warnings = Vec::new();
+        let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
+        assert_eq!(paths.as_slice(), std::slice::from_ref(&skill));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        std::fs::remove_file(skill).unwrap();
+        let error = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap_err();
+        assert!(error.to_string().contains("matched no files"), "{error}");
+    }
+
+    #[test]
     fn resource_globs_expand_files_directories_and_literal_metacharacters() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("a/nested")).unwrap();
@@ -1230,6 +1321,7 @@ mod glob_tests {
         }
         let mut warnings = Vec::new();
         let files = expand_glob(
+            root.path(),
             &root.path().join("{a,b}/*.md"),
             Kind::Prompt,
             true,
@@ -1237,8 +1329,14 @@ mod glob_tests {
         )
         .unwrap();
         assert_eq!(files.len(), 2);
-        let files =
-            expand_glob(&root.path().join("a/*"), Kind::Prompt, true, &mut warnings).unwrap();
+        let files = expand_glob(
+            root.path(),
+            &root.path().join("a/*"),
+            Kind::Prompt,
+            true,
+            &mut warnings,
+        )
+        .unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.iter().any(|path| path.ends_with("deep.md")));
         let input = configured_input(root.path(), "[literal].md").unwrap();
@@ -1249,6 +1347,7 @@ mod glob_tests {
         );
         assert!(
             expand_glob(
+                root.path(),
                 &root.path().join("missing/*.md"),
                 Kind::Prompt,
                 true,
