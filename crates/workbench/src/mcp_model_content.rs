@@ -147,7 +147,7 @@ pub(super) fn project_tool_results<'a>(
         match message {
             Message::Assistant { calls: items, .. } => {
                 for call in items.iter().filter(|call| call.name.starts_with("mcp__")) {
-                    calls.insert(call.id.as_str(), call.name.as_str());
+                    calls.insert(call.id.as_str(), call);
                 }
             }
             Message::Tool {
@@ -156,7 +156,7 @@ pub(super) fn project_tool_results<'a>(
                 is_structured,
                 ..
             } if *is_structured != Some(false) => {
-                let Some(name) = calls.remove(call_id.as_str()) else {
+                let Some(call) = calls.remove(call_id.as_str()) else {
                     continue;
                 };
                 let Ok(value) = serde_json::from_str::<Value>(content) else {
@@ -165,13 +165,25 @@ pub(super) fn project_tool_results<'a>(
                 let Some(response) = value.get("data") else {
                     continue;
                 };
-                let Some(owner) = owners
+                let name = call.name.as_str();
+                let Some(mut owner) = owners
                     .get(name)
                     .copied()
                     .or_else(|| historical_tool_origin(name, *is_structured, response))
                 else {
                     continue;
                 };
+                // The current catalog can reuse a former resources/read name
+                // for a tools/call member. Require both the saved request and
+                // the native result shape before overriding a current owner.
+                if !owner.resource_read
+                    && *is_structured == Some(true)
+                    && recorded_resource_read(response)
+                    && serde_json::from_str::<Value>(&call.arguments)
+                        .is_ok_and(|args| args["uri"].is_string())
+                {
+                    owner.resource_read = true;
+                }
                 let read_tool = readable.get(owner.server).copied();
                 if let Some((text, structured)) =
                     project_result_with_files(response, owner, read_tool, files)
@@ -191,6 +203,13 @@ pub(super) fn project_tool_results<'a>(
     }
 }
 
+fn recorded_resource_read(response: &Value) -> bool {
+    response["contents"].is_array()
+        && response.get("content").is_none()
+        && response.get("structuredContent").is_none()
+        && response.get("isError").is_none()
+}
+
 fn historical_tool_origin<'a>(
     name: &'a str,
     is_structured: Option<bool>,
@@ -200,11 +219,7 @@ fn historical_tool_origin<'a>(
     let qualified = name.rsplit_once("__");
     // Native journals retain the resources/read response as data.contents.
     // A tools/call response uses data.content and may have structuredContent.
-    let recorded_read = is_structured == Some(true)
-        && response["contents"].is_array()
-        && response.get("content").is_none()
-        && response.get("structuredContent").is_none()
-        && response.get("isError").is_none();
+    let recorded_read = is_structured == Some(true) && recorded_resource_read(response);
     let legacy_read = is_structured.is_none()
         && qualified.is_some_and(|(_, member)| is_legacy_resource_read(member));
     if recorded_read || legacy_read {
@@ -215,7 +230,12 @@ fn historical_tool_origin<'a>(
             resource_read: true,
         });
     }
-    let (server, member) = name.split_once("__")?;
+    // A shortened identifier need not contain the separator. Embedded
+    // resources can still be projected from a recorded tools/call result.
+    let (server, member) = name.split_once("__").or_else(|| {
+        (is_structured == Some(true) && response["content"].is_array())
+            .then_some((name, "tool"))
+    })?;
     Some(ToolOrigin {
         server,
         member,
@@ -804,13 +824,24 @@ mod tests {
     }
 
     #[test]
-    fn mcp_model_content_restores_saved_resource_images_without_catalog_owners() {
+    fn mcp_model_content_restores_images_after_catalog_changes() {
         use pi_rs::{Event, Invocation, Outcome, Record, Session};
 
-        for name in [
-            "mcp__docs__read_resource",
-            "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296",
+        let short = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+        for (name, embedded, reused) in [
+            ("mcp__docs__read_resource", false, false),
+            ("mcp__docs__read_resource", false, true),
+            (short, false, false),
+            (short, false, true),
+            (short, true, false),
+            (short, true, true),
         ] {
+            let image = json!({"uri":"mock://image","mimeType":"image/png","blob":"YQ=="});
+            let data = if embedded {
+                json!({"content":[{"type":"resource","resource":image}]})
+            } else {
+                json!({"contents":[image]})
+            };
             let operation_id = uuid::Uuid::new_v4();
             let events = [
                 Event::Created {
@@ -823,7 +854,11 @@ mod tests {
                         call: ToolCall {
                             id: "read".into(),
                             name: name.into(),
-                            arguments: r#"{"uri":"mock://image"}"#.into(),
+                            arguments: if embedded {
+                                "{}".into()
+                            } else {
+                                r#"{"uri":"mock://image"}"#.into()
+                            },
                         },
                     }],
                     usage: None,
@@ -836,9 +871,7 @@ mod tests {
                 Event::ToolFinished {
                     operation_id,
                     outcome: Outcome::Structured {
-                        data: json!({
-                            "contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]
-                        }),
+                        data,
                         attachments: vec![],
                     },
                     states: Default::default(),
@@ -870,7 +903,10 @@ mod tests {
                 })
             ));
 
-            project_tool_results(&mut request, []);
+            // A newly registered tool may own an old public name. Its kind
+            // does not describe the result already saved in the journal.
+            let current = reused.then_some((name, "docs", "read_resource", embedded));
+            project_tool_results(&mut request, current);
             let Some(Message::Tool {
                 content,
                 is_structured: Some(true),

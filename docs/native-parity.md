@@ -3154,9 +3154,11 @@ The client's tool result omits the server's top-level `_meta`. Direct calls
 send text, embedded text resources, and resource links in the model-facing view.
 When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
-image policy. Saved resource reads retain their images when the owning server
-is absent from the current MCP catalog, including reads made under shortened
-tool names. The model still receives distinct structured content alongside
+image policy. Saved resource reads and tools with embedded image resources
+retain their images after a server is removed or a public name changes owner.
+This also applies to shortened names. For a reused name, a saved resource
+request with a URI and a matching resource response shape take precedence
+over the current tool kind. The model still receives distinct structured content alongside
 text blocks. When a local shell tool is available, embedded non-image binary
 resources can be saved to private temporary files. Text beyond 20 KiB shows
 its beginning and end with a link to the full text when an available local
