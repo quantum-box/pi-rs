@@ -167,7 +167,7 @@ async fn request(
 #[derive(Clone, Debug)]
 pub(super) struct Update {
     profile_revision: String,
-    key_revision: String,
+    key_revision: Option<[u8; 32]>,
     previous: Option<[u8; 32]>,
     document: Value,
 }
@@ -181,7 +181,7 @@ impl Update {
         if args.offline
             || overridden(args, &args.model_profiles)
             || args.model_profiles.revision() != self.profile_revision
-            || args.model_keys.revision() != self.key_revision
+            || args.model_keys.openrouter_revision() != self.key_revision
         {
             return Ok(None);
         }
@@ -209,7 +209,7 @@ impl Update {
         // The caller's in-memory revision alone does not notice a successful
         // login in another process while the HTTP request was in flight.
         let auth = path.with_file_name("auth.json");
-        if model_auth::Keys::load_path(&auth)?.revision() != self.key_revision {
+        if model_auth::Keys::load_path(&auth)?.openrouter_revision() != self.key_revision {
             return Ok(false);
         }
         let current = read_cache(path)?;
@@ -267,7 +267,7 @@ pub(super) async fn fetch(args: &Cli) -> Result<Option<Update>> {
         .with_openrouter_catalog(catalog.as_ref())?;
     Ok(Some(Update {
         profile_revision: args.model_profiles.revision().to_owned(),
-        key_revision: args.model_keys.revision().to_owned(),
+        key_revision: args.model_keys.openrouter_revision(),
         previous,
         document: json!({"version":1,"route":route(&url),"models":catalog}),
     }))
@@ -333,7 +333,7 @@ mod tests {
             config::write_json(&auth, &data).unwrap();
             Update {
                 profile_revision: String::new(),
-                key_revision: model_auth::Keys::parse(&data).revision().to_owned(),
+                key_revision: model_auth::Keys::parse(&data).openrouter_revision(),
                 previous: None,
                 document: json!({"version":1,"route":"local","models":{}}),
             }
@@ -342,6 +342,15 @@ mod tests {
         let current = login("fixture-current");
         assert!(!stale.save(&path).unwrap());
         assert!(!path.exists());
+        // Logging out of a different provider must not reject a fresh catalog.
+        let mut credentials = super::config::read_object(&auth).unwrap();
+        credentials["mistral"] = json!({"type":"api_key","key":"other-fixture"});
+        let mut session = model_auth::Keys::parse(&credentials);
+        session.forget("mistral");
+        let current = Update {
+            key_revision: session.openrouter_revision(),
+            ..current
+        };
         assert!(current.save(&path).unwrap());
         assert!(!stale.save(&path).unwrap());
     }
@@ -354,7 +363,7 @@ mod tests {
         let b = models_url("https://example.org/b/chat/completions").unwrap();
         let mut update = Update {
             profile_revision: String::new(),
-            key_revision: model_auth::Keys::parse(&json!({})).revision().to_owned(),
+            key_revision: None,
             previous: None,
             document: json!({"version":1, "route":route(&a), "models":{}}),
         };

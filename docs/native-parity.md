@@ -3678,7 +3678,9 @@ clamps the selected row to the restored list. Ctrl+C on an empty query closes
 the picker. If model discovery fails, the picker uses the running scope and
 any cached catalog. An OpenRouter search with cached matches opens while
 discovery runs. Refresh preserves the current query, caret, visible scope and
-selected model when it is still visible. In a short terminal the search field,
+selected model when it is still visible. In `/scoped-models`, catalog updates
+also preserve the search, caret, highlighted model when it remains visible,
+and session-only toggles. In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
 thinking levels.
@@ -8046,14 +8048,17 @@ Interactive startup, the model and scope pickers, a successful OpenRouter login
 and `pi update --models` refresh the configured OpenRouter account's
 `GET /models/user` list. Only chat models are filtered. The provider's input
 window, output limit and prices override the bundled values. Local model
-definitions and explicit overrides retain their usual precedence. Image and
-decision models use their existing operation catalogs.
+definitions and explicit overrides retain their usual precedence. When a model
+is selected during a reply, the terminal worker applies the same account
+catalog snapshot as the parent. Image and decision models use their existing
+operation catalogs.
 
 The built-in OpenRouter provider accepts its standard and documented
 [US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
 for chat completions and messages. A key explicitly bound to a single endpoint
-remains bound there. Interactive logout uses the saved post-logout revision
-when refreshing the list.
+remains bound there. A refresh compares the OpenRouter login against the
+saved entry before publishing. Signing out of another provider leaves that
+comparison unchanged.
 
 The native workbench starts from its pinned model snapshot. It does not download
 a newer pi.dev catalog during refresh. The agent directory's

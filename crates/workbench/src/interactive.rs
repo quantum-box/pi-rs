@@ -2050,7 +2050,8 @@ impl View {
             ModelListIntent::Scope => model_scope_picker(args, models),
             _ => return,
         });
-        self.idle_model_picker = Some(intent.clone());
+        self.idle_model_picker =
+            matches!(intent, ModelListIntent::Select { .. }).then(|| intent.clone());
     }
 
     fn refresh_catalog_picker(&mut self, args: &Cli) {
@@ -2063,14 +2064,13 @@ impl View {
             if let Some(picker) = &mut self.picker {
                 picker.refresh_model_selector(replacement);
             }
-        } else if picker.title == "Model Configuration"
-            && matches!(self.idle_model_picker, Some(ModelListIntent::Scope))
-        {
-            self.open_catalog_picker(
-                args,
-                &ModelListIntent::Scope,
-                self.cached_model_picker_rows(args),
-            );
+        } else if picker.model_scope().is_some() {
+            let models = self.cached_model_picker_rows(args);
+            let enabled = model_scope_enabled(args, &models);
+            let presentation = model_picker_presentation(args, &models);
+            if let Some(picker) = &mut self.picker {
+                picker.refresh_scoped_models(models, enabled, presentation);
+            }
         }
     }
 
@@ -3053,7 +3053,8 @@ impl View {
             return Line::themed(&format!("{status}{rule}"), theme, "border");
         }
         let mut line = Line::themed(status, theme, "warning");
-        line.spans.extend(Line::themed(&rule, theme, "border").spans);
+        line.spans
+            .extend(Line::themed(&rule, theme, "border").spans);
         line
     }
 
@@ -3219,7 +3220,10 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
-        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
+        self.regular.live_cache_warm = self
+            .regular
+            .live_cache_warm
+            .and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {
@@ -4066,8 +4070,10 @@ impl View {
                 let tail_is_mutable = (self.lines.len() > self.regular.committed
                     && tail != self.regular.live_cache_warm)
                     || !args.settings.notices().shows(NoticeKind::CacheWarming);
-                if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
-                    self.lines.last_mut()
+                if let Some(Entry::CacheWarm {
+                    cost: previous_cost,
+                    note: previous_note,
+                }) = self.lines.last_mut()
                     && previous_note.as_deref() == note
                     && previous_cost.is_some() == cost.is_some()
                     && tail_is_mutable
@@ -4076,7 +4082,10 @@ impl View {
                         *previous = pi_rs::add_reported_cost(*previous, cost);
                     }
                 } else {
-                    self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
+                    self.append_entry(Entry::CacheWarm {
+                        cost,
+                        note: note.map(str::to_owned),
+                    });
                 }
             }
             Some(Notice::Miss(text)) => self.lines.push(Entry::TranscriptNotice {
@@ -4328,6 +4337,7 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected.model_profiles.clone_from(&args.model_profiles);
         selected
             .llama_chat_catalog
             .clone_from(&args.llama_chat_catalog);
@@ -4346,15 +4356,7 @@ impl View {
             return Err(Error::Config("Model selection is still pending".into()));
         }
         let id = uuid::Uuid::new_v4();
-        worker.send(json!({
-            "type": "select_live_model",
-            "id": id,
-            "provider": selected.provider.id(),
-            "model": selected.model,
-            "thinking": selected.thinking,
-            "reported_thinking": super::thinking::reported(&selected).is_some(),
-            "reported_reasoning": super::thinking::adopted_reasoning(&selected),
-        }))?;
+        worker.send(super::backend::terminal_live_model_request(id, &selected))?;
         self.live_model_choices.push_back(LiveModelChoice {
             id,
             selected,
@@ -4514,7 +4516,9 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
-        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
+        let parent_totals = value
+            .get("review_child_session")
+            .map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
         if let Some((tokens, cost)) = parent_totals {
             self.tokens = tokens;
@@ -4549,8 +4553,9 @@ impl View {
                             .saturating_add(record.usage.input_with_cache())
                             .saturating_add(record.usage.output);
                         self.usage_cost = pi_rs::add_reported_cost(
-                            self.usage_cost, record.usage.cost.reported_total().unwrap_or_default());
-
+                            self.usage_cost,
+                            record.usage.cost.reported_total().unwrap_or_default(),
+                        );
                     }
                     pi_rs::Event::CacheWarm { metadata, .. }
                     | pi_rs::Event::ModelFinished {
@@ -4558,15 +4563,21 @@ impl View {
                         usage: pi_rs::UsageReport::Measured { .. },
                         ..
                     } => {
-                        let cost = metadata.cost_usd.as_ref()
-                            .and_then(serde_json::Number::as_f64).unwrap_or_default();
+                        let cost = metadata
+                            .cost_usd
+                            .as_ref()
+                            .and_then(serde_json::Number::as_f64)
+                            .unwrap_or_default();
                         self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, cost);
                     }
                     _ => {}
                 }
                 if let Some((usage, None)) = record.summary_usage(&[]) {
                     // Model-backed summaries carry the already-accounted request's metadata.
-                    self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
+                    self.tokens = self
+                        .tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.output_tokens);
                 }
             }
             if let pi_rs::Event::CustomMessage { message }
@@ -6375,12 +6386,13 @@ render_call_id: None,
         // A status can be replaced and a cache warming receipt can accumulate cost.
         let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
             && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
-        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
-            let body_rows = height.saturating_sub(editor_region + below.len());
-            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
-                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
-        });
+        let warm_fits = trailing_warm
+            && self.lines.last().is_some_and(|entry| {
+                let body_rows = height.saturating_sub(editor_region + below.len());
+                let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+                render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                    && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+            });
         let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
             (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
@@ -6427,8 +6439,10 @@ render_call_id: None,
         if !committing {
             live_prefix_len = images::history_boundary(&active, hidden);
         }
-        let projected_region =
-            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
+        let projected_region = (active.len() - hidden).max(overlay.len())
+            + widgets.len()
+            + editor_region
+            + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -6502,8 +6516,7 @@ render_call_id: None,
                 .flat_map(render_entry)
             {
                 line.draw(&mut out, width, color_mode)?;
-                self.graphics
-                    .paint_history(&line, &mut out, screen_rows)?;
+                self.graphics.paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -6512,8 +6525,7 @@ render_call_id: None,
             let already_written = self.regular.live_prefix.len();
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
-                self.graphics
-                    .paint_history(line, &mut out, screen_rows)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -10851,14 +10863,9 @@ fn advance_cloudflare_login(
 }
 
 fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut View) -> Result<()> {
-    let (removed, stored) = super::model_auth::remove_with_keys(&provider)?;
-    let keys = if provider.id() == "openrouter" {
-        stored
-    } else {
-        let mut keys = args.model_keys.clone();
-        keys.forget(provider.id());
-        keys
-    };
+    let removed = super::model_auth::remove(&provider)?;
+    let mut keys = args.model_keys.clone();
+    keys.forget(provider.id());
     let result = args.replace_model_keys(keys);
     view.invalidate_model_catalog();
     if result.is_ok() && provider.id() == "openrouter" {
@@ -10918,20 +10925,27 @@ fn model_provider_count(models: &[String]) -> usize {
 }
 
 fn is_catalog_picker(picker: &Picker) -> bool {
-    matches!(picker.title.as_str(), "Select model" | "Model Configuration")
+    matches!(
+        picker.title.as_str(),
+        "Select model" | "Model Configuration"
+    )
 }
 
 fn model_scope_picker(args: &Cli, models: Vec<String>) -> Picker {
-    let enabled = if args.model_scope.is_empty() {
-        models.clone()
+    let enabled = model_scope_enabled(args, &models);
+    let presentation = model_picker_presentation(args, &models);
+    Picker::scoped_models(args.provider.id(), models, enabled, presentation)
+}
+
+fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
+    if args.model_scope.is_empty() {
+        models.to_vec()
     } else {
         args.model_scope
             .iter()
             .map(super::model_selection::ScopedChoice::qualified)
             .collect()
-    };
-    let presentation = model_picker_presentation(args, &models);
-    Picker::scoped_models(args.provider.id(), models, enabled, presentation)
+    }
 }
 
 fn model_picker_presentation(
@@ -11127,7 +11141,7 @@ fn select_model_row(
     save_default: bool,
 ) -> Result<()> {
     let (provider, model) =
-        super::model_selection::qualified_model(reference, &view.model_choice(args).model_profiles)
+        super::model_selection::qualified_model(reference, &args.model_profiles)
             .ok_or_else(|| Error::Config(format!("Unknown model provider in {reference:?}")))?;
     select_model(
         args,
@@ -11150,12 +11164,12 @@ fn select_model_input(
     save_default: bool,
 ) -> Result<()> {
     let current = view.model_choice(args);
-    let provider = super::model_selection::qualified_model(input, &current.model_profiles)
+    let provider = super::model_selection::qualified_model(input, &args.model_profiles)
         .map_or_else(|| current.provider.clone(), |(provider, _)| provider);
     let available = view
         .available_models
         .iter()
-        .filter_map(|model| super::model_selection::qualified_model(model, &current.model_profiles))
+        .filter_map(|model| super::model_selection::qualified_model(model, &args.model_profiles))
         .filter(|(candidate, _)| *candidate == provider)
         .map(|(_, model)| model.to_owned())
         .collect::<Vec<_>>();
@@ -11163,7 +11177,7 @@ fn select_model_input(
         input,
         &available,
         &provider,
-        &current.model_profiles,
+        &args.model_profiles,
     )?;
     select_model(args, view, worker, provider, selection, save_default)
 }
@@ -11183,13 +11197,7 @@ fn select_model(
         format!("Model: {}", selection.model)
     };
     if let Some(worker) = worker.filter(|worker| worker.busy) {
-        let mut current = view.prepare_live_choice(args);
-        if provider.id() == "openrouter"
-            && current.model_profiles.revision() != args.model_profiles.revision()
-        {
-            current.apply_model_profiles(args.model_profiles.clone())?;
-        }
-        let selected = current.prepare_model_change(
+        let selected = view.prepare_live_choice(args).prepare_model_change(
             provider,
             selection.model,
             selection.thinking,
@@ -13149,9 +13157,7 @@ fn select(
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
                 if member == "showLinkUrls" && project_sets_show_link_urls(args) {
-                    return Err(Error::Config(
-                        "Show link URLs is set by the project".into(),
-                    ));
+                    return Err(Error::Config("Show link URLs is set by the project".into()));
                 }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
@@ -14397,6 +14403,31 @@ mod tests {
     }
 
     #[test]
+    fn live_model_choices_use_the_latest_openrouter_catalog() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let target = "openai/gpt-6.2-sol";
+        let view = View {
+            live_model_applied: Some(args.clone()),
+            ..Default::default()
+        };
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({
+                (target): {"contextWindow": 12000, "maxTokens": 768}
+            })))
+            .unwrap();
+
+        let choice = view.prepare_live_choice(&args);
+        let provider = choice.model_profiles.provider("openrouter").unwrap();
+        let metadata = choice.model_profiles.model(&provider, target).unwrap();
+        assert_eq!(metadata.context_window, Some(12000));
+        assert_eq!(metadata.max_tokens, Some(768));
+    }
+
+    #[test]
     fn bare_model_queries_require_an_exact_unambiguous_id() {
         use clap::Parser;
         let mut args = super::Cli::parse_from(["pi", "--offline"]);
@@ -14452,7 +14483,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let models = vec![
+            "relay/query-v2".to_owned(),
+            "gateway/relay/query".to_owned(),
+        ];
         let mut view = View::default();
         let keys = Keys::default();
 
@@ -14460,12 +14494,16 @@ mod tests {
             ("relay/query", "relay/query-v2"),
             ("query", "gateway/relay/query"),
         ] {
-            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into())
+                .unwrap();
             let picker = view.picker.as_mut().unwrap();
-            assert!(matches!(
-                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
-                Input::Select(Selection::Model(model)) if model == expected
-            ), "{query}");
+            assert!(
+                matches!(
+                    picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                    Input::Select(Selection::Model(model)) if model == expected
+                ),
+                "{query}"
+            );
         }
     }
 
@@ -14904,11 +14942,16 @@ mod tests {
                 .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
         );
 
-        let negative = session.append_usage(serde_json::from_value(json!({
-            "kind":"subagent","provider":"fixture","model":"child",
-            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
-                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
-        })).unwrap()).unwrap();
+        let negative = session
+            .append_usage(
+                serde_json::from_value(json!({
+                    "kind":"subagent","provider":"fixture","model":"child",
+                    "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         view.receive_worker(json!({"type":"record","record":negative}), &mut args);
         assert_eq!(view.usage_cost, 3.0);
         assert_eq!(session.statistics().cost, None);
@@ -14943,7 +14986,10 @@ mod tests {
                     Ok(ModelEvent::Text("answer".into())),
                     Ok(ModelEvent::Complete {
                         calls: vec![],
-                        usage: Some(Usage {input_tokens:4, output_tokens:6}),
+                        usage: Some(Usage {
+                            input_tokens: 4,
+                            output_tokens: 6,
+                        }),
                     }),
                 ])))
             }
@@ -14971,14 +15017,26 @@ mod tests {
                 limits: pi_rs::Limits::default(),
             };
             let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
-            agent.run_with_events(
-                &mut session, Some(format!("branch {branch}")), &mut inputs,
-                &pi_rs::CancellationToken::new(), &mut |event| {
-                    if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(record)) = event {
-                        view.receive_worker(json!({"type":"record","record":record}), &mut args);
-                    }
-                },
-            ).await.unwrap();
+            agent
+                .run_with_events(
+                    &mut session,
+                    Some(format!("branch {branch}")),
+                    &mut inputs,
+                    &pi_rs::CancellationToken::new(),
+                    &mut |event| {
+                        if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(
+                            record,
+                        )) = event
+                        {
+                            view.receive_worker(
+                                json!({"type":"record","record":record}),
+                                &mut args,
+                            );
+                        }
+                    },
+                )
+                .await
+                .unwrap();
             let record = session.append_usage(serde_json::from_value(json!({
                 "kind":"delegate","provider":provider,"model":model,"note":"accounting only",
                 "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
@@ -14993,25 +15051,41 @@ mod tests {
 
         let assert_session_totals = |view: &mut View, args: &mut Cli| {
             let rows = view.footer_lines(args, &Theme::system(), 100, 2, false);
-            let footer: String = rows.into_iter().flat_map(|line| line.spans).map(|span| span.text).collect();
+            let footer: String = rows
+                .into_iter()
+                .flat_map(|line| line.spans)
+                .map(|span| span.text)
+                .collect();
             assert!(footer.contains("320 tokens · $3.500"), "{footer}");
             let before = view.lines.len();
             slash("/session", args, view, None).unwrap();
-            let Entry::Notice(summary) = &view.lines[before] else { panic!("missing session totals"); };
+            let Entry::Notice(summary) = &view.lines[before] else {
+                panic!("missing session totals");
+            };
             let summary: Value = serde_json::from_str(summary).unwrap();
             assert_eq!(summary["input_tokens"], 248);
             assert_eq!(summary["output_tokens"], 72);
             assert_eq!(summary["cost"], 3.5);
-            let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
-            assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
-                {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
-                {"key":"external/child","tokens":100,"cost":1.0},
-                {"key":"fixture/chat","tokens":10,"cost":0.25},
-            ]));
+            let Entry::Notice(breakdown) = &view.lines[before + 2] else {
+                panic!("missing model totals");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(breakdown).unwrap(),
+                json!([
+                    {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
+                    {"key":"external/child","tokens":100,"cost":1.0},
+                    {"key":"fixture/chat","tokens":10,"cost":0.25},
+                ])
+            );
         };
         assert_session_totals(&mut view, &mut args);
         let html = pi_rs_workbench::session_html::render(&session);
-        assert!(html.contains("Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"), "{html}");
+        assert!(
+            html.contains(
+                "Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"
+            ),
+            "{html}"
+        );
         assert!(html.contains("branch 2") && !html.contains("branch 1"));
         assert!(!html.contains("accounting only"));
 
@@ -15019,7 +15093,12 @@ mod tests {
         view.restore_session(&args, &session).unwrap();
         assert_session_totals(&mut view, &mut args);
         let html = pi_rs_workbench::session_html::render(&session);
-        assert!(html.contains("Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"), "{html}");
+        assert!(
+            html.contains(
+                "Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"
+            ),
+            "{html}"
+        );
         assert!(html.contains("branch 1") && !html.contains("branch 2"));
         drop(session);
 
@@ -15073,19 +15152,34 @@ mod tests {
         use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
 
         let mut args = Cli::parse_from(["pi", "--offline"]);
-        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
+        let mut records = Session::with_store(pi_rs::MemoryStore::default())
+            .unwrap()
+            .records()
+            .to_vec();
         let mut view = View::default();
         let parent = uuid::Uuid::new_v4();
         let child = uuid::Uuid::new_v4();
         let invocation = |operation_id, name: &str| Invocation {
             operation_id,
-            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
+            call: ToolCall {
+                id: operation_id.to_string(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
         };
         for event in [
             pi_rs::Event::ModelFinished {
                 request_id: uuid::Uuid::new_v4(),
-                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
-                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
+                metadata: ModelMetadata {
+                    cost_usd: json!(0.25).as_number().cloned(),
+                    ..Default::default()
+                },
+                usage: UsageReport::Measured {
+                    usage: Usage {
+                        input_tokens: 2,
+                        output_tokens: 3,
+                    },
+                },
                 failure: None,
                 partial: String::new(),
                 reply: None,
@@ -15096,12 +15190,18 @@ mod tests {
                 usage: None,
                 request_id: None,
             },
-            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
+            pi_rs::Event::ToolStarted {
+                operation_id: parent,
+                tool_execution: None,
+            },
             pi_rs::Event::ToolPlanned {
                 invocation: invocation(child, super::super::operation_models::TOOL),
                 parent_operation: parent,
             },
-            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
+            pi_rs::Event::ToolStarted {
+                operation_id: child,
+                tool_execution: None,
+            },
             pi_rs::Event::ToolFinished {
                 operation_id: child,
                 outcome: Outcome::Structured {
@@ -15122,25 +15222,38 @@ mod tests {
                 retain_from: None,
                 tokens_before: Some(100),
                 states: Default::default(),
-                usage: Some(Usage { input_tokens: 10, output_tokens: 2 }),
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                }),
                 usage_metadata: None,
             },
         ] {
             let last = records.last().unwrap();
             let record = Record {
-                id: last.id + 1, parent: Some(last.id), version: last.version,
-                timestamp: None, run_id: None, event,
+                id: last.id + 1,
+                parent: Some(last.id),
+                version: last.version,
+                timestamp: None,
+                run_id: None,
+                event,
             };
             view.receive_worker(json!({"type":"record","record":record}), &mut args);
             if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
-                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
+                view.receive_worker(
+                    json!({"type":"record","record":record, "review_child_session":"child"}),
+                    &mut args,
+                );
             }
             records.push(record);
         }
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
         let directory = tempfile::tempdir().unwrap();
         args.session = directory.path().join("native.jsonl");
-        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
+        Session::from_records(records)
+            .unwrap()
+            .export_jsonl(&args.session)
+            .unwrap();
         view.restore(&args).unwrap();
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
 
@@ -15167,8 +15280,18 @@ mod tests {
                    "model":"chat","note":"shared","usage":{"input":5,"output":1,"cacheRead":0,
                    "cacheWrite":0,"totalTokens":6,"cost":{"total":0.125}}}),
         ];
-        std::fs::write(&path, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-        super::super::session_import::read(&path).unwrap().export_jsonl(&args.session).unwrap();
+        std::fs::write(
+            &path,
+            entries
+                .iter()
+                .map(|entry| format!("{entry}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        super::super::session_import::read(&path)
+            .unwrap()
+            .export_jsonl(&args.session)
+            .unwrap();
         let mut session = Session::open(&args.session).unwrap();
         let mut view = View::default();
         let imported = session.records().iter().find(|record| {
@@ -15179,11 +15302,22 @@ mod tests {
         view.regular.committed = view.lines.len();
         view.regular.redraw = false;
 
-        let built_in = session.record_cache_warm_with_note(
-            session.session_id(), session.head(),
-            ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
-            Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
-        ).unwrap().unwrap();
+        let built_in = session
+            .record_cache_warm_with_note(
+                session.session_id(),
+                session.head(),
+                ModelMetadata {
+                    cost_usd: json!(0.25).as_number().cloned(),
+                    ..Default::default()
+                },
+                Usage {
+                    input_tokens: 5,
+                    output_tokens: 1,
+                },
+                Some("shared".into()),
+            )
+            .unwrap()
+            .unwrap();
         view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
         assert!(!view.regular.redraw);
 
@@ -15197,11 +15331,21 @@ mod tests {
         }
 
         let assert_notices = |view: &View| {
-            let warm: Vec<_> = view.lines.iter().filter_map(|entry| match entry {
-                Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
-                _ => None,
-            }).collect();
-            assert_eq!(warm, [(Some(0.875), Some("shared")), (Some(0.25), Some("distinct"))]);
+            let warm: Vec<_> = view
+                .lines
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                warm,
+                [
+                    (Some(0.875), Some("shared")),
+                    (Some(0.25), Some("distinct"))
+                ]
+            );
         };
         assert_notices(&view);
         drop(session);
@@ -18741,14 +18885,41 @@ exit {exit}
             .expect("built-in command suggestions");
         // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
         for command in [
-            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
-            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
-            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
-            "/compact", "/resume", "/reload", "/quit",
+            "/settings",
+            "/model",
+            "/tree",
+            "/thinking",
+            "/scoped-models",
+            "/export",
+            "/import",
+            "/share",
+            "/bug",
+            "/copy",
+            "/name",
+            "/session",
+            "/changelog",
+            "/hotkeys",
+            "/fork",
+            "/clone",
+            "/trust",
+            "/login",
+            "/logout",
+            "/new",
+            "/compact",
+            "/resume",
+            "/reload",
+            "/quit",
         ] {
-            let found = suggestions.iter().find(|item| item.value == command)
+            let found = suggestions
+                .iter()
+                .find(|item| item.value == command)
                 .unwrap_or_else(|| panic!("missing built-in command {command}"));
-            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
+            assert!(
+                found
+                    .description
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+            );
         }
 
         view.editor.replace("/think".into());
@@ -19500,9 +19671,15 @@ exit {exit}
             } else {
                 assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == expected));
                 let lines = picker.render(&Theme::system(), 80, 10, &Keys::default());
-                let heading: String =
-                    lines[0].spans.iter().map(|span| span.text.as_str()).collect();
-                assert_eq!(heading.trim_end(), format!("Select model · {search}").trim_end());
+                let heading: String = lines[0]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(
+                    heading.trim_end(),
+                    format!("Select model · {search}").trim_end()
+                );
             }
             assert!(view.model_list.is_some());
             assert!(view.openrouter_refresh.is_some());
@@ -19580,11 +19757,14 @@ exit {exit}
 
         picker.input(tab, &keys);
         assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == scoped));
-        assert_eq!(args.model_scope[0].pattern(), "openrouter/fixture/chat-a:low");
+        assert_eq!(
+            args.model_scope[0].pattern(),
+            "openrouter/fixture/chat-a:low"
+        );
     }
 
     #[test]
-    fn scoped_model_toggle_remains_live_after_refresh_and_escape() {
+    fn scoped_model_refresh_preserves_search_selection_and_session_toggles() {
         use super::*;
         use clap::Parser;
 
@@ -19593,34 +19773,133 @@ exit {exit}
         let mut args = Cli::parse_from(["pi", "--offline"]);
         args.settings =
             crate::config::Settings::load_from_paths(home.path(), false, &settings).unwrap();
+        let removed = "openrouter/fixture/chat-a";
+        let selected = "openrouter/fixture/chat-b";
+        let added = "openrouter/fixture/chat-c";
+        let relay = "ollama/relay-only";
+        let (discovery, receiver) = std::sync::mpsc::channel();
+        let mut view = View {
+            available_models: [removed, selected, relay].map(str::to_owned).to_vec(),
+            model_list: Some(ModelDiscovery {
+                receiver,
+                intent: ModelListIntent::Scope,
+                rebase_openrouter: false,
+            }),
+            ..Default::default()
+        };
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+
+        let keys = Keys::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let confirm = keys.first_binding("tui.select.confirm").unwrap();
+        // Paste and key events clear the command's idle marker.
+        view.idle_model_picker = None;
+        let picker = view.picker.as_mut().unwrap();
+        picker.paste("cha");
+        picker.input(key(KeyCode::Char('t')), &keys);
+        let end = picker.input_cursor(80, 10).unwrap();
+        picker.input(key(KeyCode::Left), &keys);
+        picker.input(key(KeyCode::Down), &keys);
+        let cursor = picker.input_cursor(80, 10).unwrap();
+        assert_eq!(cursor, (end.0, end.1 - 1));
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == selected));
+        let Input::UpdateModelScope { save } = picker.input(confirm, &keys) else {
+            panic!("expected to toggle a cached row");
+        };
+        assert!(!save);
+        update_model_scope(&mut args, picker, save);
+        assert_eq!(picker.model_scope().unwrap().1, [removed, relay]);
+
+        replace_openrouter_models(
+            &mut view.available_models,
+            &["fixture/chat-b".into(), "fixture/chat-c".into()],
+        );
+        view.refresh_catalog_picker(&args);
+
+        let mut picker = view.picker.take().unwrap();
+        assert_eq!(picker.input_cursor(80, 10), Some(cursor));
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == selected));
+        let (catalog, enabled) = picker.model_scope().unwrap();
+        assert_eq!(catalog, [selected, added, relay]);
+        assert_eq!(enabled, [relay]);
+        let lines = picker.render(&Theme::system(), 80, 10, &keys);
+        let heading: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(heading.trim_end(), "Model Configuration · chat");
+        let rows: String = lines[1..]
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+            .collect();
+        assert!(rows.contains("fixture/chat-c"));
+        assert!(!rows.contains("fixture/chat-a"));
+        assert!(!rows.contains("relay-only"));
+
+        let Input::UpdateModelScope { save } = picker.input(confirm, &keys) else {
+            panic!("expected to toggle a refreshed row");
+        };
+        assert!(!save);
+        update_model_scope(&mut args, &mut picker, save);
+        let scope: Vec<_> = args
+            .model_scope
+            .iter()
+            .map(|choice| choice.qualified())
+            .collect();
+        assert_eq!(scope, [relay, selected]);
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(picker.input(ctrl_c, &keys), Input::Continue));
+        assert!(matches!(
+            picker.input(key(KeyCode::Esc), &keys),
+            Input::Cancel
+        ));
+        view.cancel_model_discovery();
+        assert!(
+            discovery
+                .send(Ok(DiscoveredModelNames {
+                    models: vec![removed.into()],
+                    provider_count: None,
+                    llama_chat: None,
+                }))
+                .is_err()
+        );
+        view.refresh_catalog_picker(&args);
+        assert!(view.picker.is_none());
+        assert!(!settings.exists());
+    }
+
+    #[test]
+    fn scoped_model_refresh_preserves_a_cleared_picker() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
         let mut view = View {
             available_models: vec!["openrouter/fixture/old".into()],
             ..Default::default()
         };
         view.open_cached_model_picker(&args, &ModelListIntent::Scope);
-
-        replace_openrouter_models(
-            &mut view.available_models,
-            &["fixture/new-a".into(), "fixture/new-b".into()],
-        );
-        view.refresh_catalog_picker(&args);
-
         let keys = Keys::default();
-        let mut picker = view.picker.take().unwrap();
-        let confirm = keys.first_binding("tui.select.confirm").unwrap();
-        let Input::UpdateModelScope { save } = picker.input(confirm, &keys) else {
-            panic!("expected the scope picker to toggle a refreshed row");
+        let picker = view.picker.as_mut().unwrap();
+        let clear = keys.first_binding("app.models.clearAll").unwrap();
+        let Input::UpdateModelScope { save } = picker.input(clear, &keys) else {
+            panic!("expected to clear the scoped models");
         };
         assert!(!save);
-        update_model_scope(&mut args, &mut picker, save);
-        assert_eq!(args.model_scope.len(), 1);
-        assert_eq!(args.model_scope[0].qualified(), "openrouter/fixture/new-b");
+        update_model_scope(&mut args, picker, save);
+        assert!(args.model_scope.is_empty());
 
-        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        assert!(matches!(picker.input(escape, &keys), Input::Cancel));
-        view.cancel_model_discovery();
-        assert_eq!(args.model_scope[0].qualified(), "openrouter/fixture/new-b");
-        assert!(!settings.exists());
+        let added = "openrouter/fixture/new";
+        view.accept_discovered_picker_models(&mut args, None, vec![added.into()])
+            .unwrap();
+
+        let picker = view.picker.as_ref().unwrap();
+        let (catalog, enabled) = picker.model_scope().unwrap();
+        assert_eq!(catalog, [added]);
+        assert!(enabled.is_empty());
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == added));
     }
 
     #[test]

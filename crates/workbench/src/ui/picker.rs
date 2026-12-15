@@ -233,6 +233,7 @@ struct ModelScope {
     provider: String,
     catalog: Vec<String>,
     enabled: Vec<String>,
+    explicitly_empty: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum SessionSort {
@@ -624,22 +625,44 @@ impl Picker {
     pub(crate) fn scoped_models(
         provider: &str,
         catalog: Vec<String>,
-        mut enabled: Vec<String>,
+        enabled: Vec<String>,
         presentation: BTreeMap<String, ModelPickerMetadata>,
     ) -> Self {
-        let available: std::collections::HashSet<_> = catalog.iter().collect();
-        enabled.retain(|model| available.contains(model));
         let mut picker = Self {
-            model_presentation: Some(presentation),
             model_scope: Some(ModelScope {
                 provider: provider.to_owned(),
-                catalog,
-                enabled,
+                catalog: Vec::new(),
+                enabled: Vec::new(),
+                explicitly_empty: false,
             }),
             ..Self::new("Model Configuration", vec![]).with_input_query(String::new())
         };
-        picker.refresh_model_scope(None);
+        picker.refresh_scoped_models(catalog, enabled, presentation);
         picker
+    }
+
+    pub(crate) fn refresh_scoped_models(
+        &mut self,
+        catalog: Vec<String>,
+        mut enabled: Vec<String>,
+        presentation: BTreeMap<String, ModelPickerMetadata>,
+    ) {
+        let selected = match self.selected() {
+            Some(Selection::Model(model)) => Some(model),
+            _ => None,
+        };
+        let scope = self.model_scope.as_mut().expect("model scope picker");
+        if scope.explicitly_empty {
+            enabled.clear();
+        } else {
+            let available: std::collections::HashSet<_> = catalog.iter().collect();
+            enabled.retain(|model| available.contains(model));
+        }
+        scope.catalog = catalog;
+        scope.enabled = enabled;
+        self.model_presentation = Some(presentation);
+        self.clear_mouse_press();
+        self.refresh_model_scope(selected.as_deref());
     }
 
     pub fn model_scope(&self) -> Option<(&[String], &[String])> {
@@ -707,6 +730,7 @@ impl Picker {
             .collect();
         let selected = visible.get(self.selected);
         let scope = self.model_scope.as_mut().expect("model scope picker");
+        let had_enabled = !scope.enabled.is_empty();
         if up || down {
             if let Some(index) =
                 selected.and_then(|model| scope.enabled.iter().position(|id| id == model))
@@ -757,6 +781,9 @@ impl Picker {
                 );
             }
         }
+        // The session falls back to all models when the picker is cleared.
+        scope.explicitly_empty =
+            scope.enabled.is_empty() && (scope.explicitly_empty || had_enabled || clear);
         self.refresh_model_scope(selected.map(String::as_str));
         Some(Input::UpdateModelScope { save: false })
     }

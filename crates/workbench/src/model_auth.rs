@@ -251,6 +251,9 @@ async fn resolve_command(
 pub(super) struct Keys {
     entries: BTreeMap<String, SavedKey>,
     revision: String,
+    // Catalog publication depends on this provider alone. Forgetting another
+    // key changes the session revision without changing the OpenRouter login.
+    openrouter_revision: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -521,6 +524,9 @@ impl Keys {
         Self {
             entries,
             revision: format!("{:x}", Sha256::digest(value.to_string())),
+            openrouter_revision: value
+                .get("openrouter")
+                .map(|entry| Sha256::digest(entry.to_string()).into()),
         }
     }
 
@@ -528,7 +534,14 @@ impl Keys {
         &self.revision
     }
 
+    pub(super) fn openrouter_revision(&self) -> Option<[u8; 32]> {
+        self.openrouter_revision
+    }
+
     pub(super) fn forget(&mut self, provider: &str) {
+        if provider == "openrouter" {
+            self.openrouter_revision = None;
+        }
         if self.entries.remove(provider).is_some() {
             self.revision = format!(
                 "{:x}",
@@ -941,17 +954,8 @@ fn save_bedrock_profile_at(path: &std::path::Path, profile: Option<&str>) -> Res
 }
 
 pub(super) fn remove(provider: &Provider) -> Result<bool> {
-    remove_with_keys(provider).map(|(removed, _)| removed)
-}
-
-pub(super) fn remove_with_keys(provider: &Provider) -> Result<(bool, Keys)> {
-    remove_at(&config::agent_dir().join("auth.json"), provider)
-}
-
-fn remove_at(path: &std::path::Path, provider: &Provider) -> Result<(bool, Keys)> {
     let mut removed = false;
-    let mut snapshot = None;
-    config::update_object(path, |data| {
+    config::update_object(&config::agent_dir().join("auth.json"), |data| {
         let kind = data
             .get(provider.id())
             .and_then(|value| value["type"].as_str());
@@ -969,12 +973,9 @@ fn remove_at(path: &std::path::Path, provider: &Provider) -> Result<(bool, Keys)
             data.remove(provider.id());
             removed = true;
         }
-        // Use exactly the revision written under the auth lock. A synthetic
-        // in-memory revision cannot validate a post-logout catalog refresh.
-        snapshot = Some(Keys::parse(&Value::Object(data.clone())));
         Ok(())
     })?;
-    Ok((removed, snapshot.expect("successful auth update ran its callback")))
+    Ok(removed)
 }
 
 pub(super) use pi_rs_workbench::auth_factory::valid_api_key as valid_key;
@@ -1721,22 +1722,32 @@ mod tests {
 
     #[test]
     fn openrouter_logout_snapshot_matches_the_committed_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.json");
-        let data = json!({
+        let mut data = json!({
             "openrouter":{"type":"api_key","key":"first-fixture"},
-            "unrelated":{"type":"api_key","key":"another-fixture"}
+            "mistral":{"type":"api_key","key":"unrelated-fixture"}
         });
-        super::config::write_json(&path, &data).unwrap();
-        let provider = Provider::named("openrouter").unwrap();
-        let (removed, keys) = super::remove_at(&path, &provider).unwrap();
-        assert!(removed);
-        assert_ne!(keys.revision(), Keys::parse(&data).revision());
-        assert_eq!(keys.revision(), Keys::load_path(&path).unwrap().revision());
-        assert!(keys.get(&provider, provider.default_endpoint()).is_none());
-        let (removed, again) = super::remove_at(&path, &provider).unwrap();
-        assert!(!removed);
-        assert_eq!(again.revision(), keys.revision());
+        let mut keys = Keys::parse(&data);
+        let original = keys.openrouter_revision();
+        assert!(original.is_some());
+        keys.forget("mistral");
+        data.as_object_mut().unwrap().remove("mistral");
+        assert_eq!(keys.openrouter_revision(), original);
+        assert_eq!(
+            keys.openrouter_revision(),
+            Keys::parse(&data).openrouter_revision()
+        );
+        data["openrouter"]["key"] = json!("another-fixture");
+        assert_ne!(
+            keys.openrouter_revision(),
+            Keys::parse(&data).openrouter_revision()
+        );
+        keys.forget("openrouter");
+        data.as_object_mut().unwrap().remove("openrouter");
+        assert_eq!(
+            keys.openrouter_revision(),
+            Keys::parse(&data).openrouter_revision()
+        );
+        assert!(keys.openrouter_revision().is_none());
     }
 
     #[test]

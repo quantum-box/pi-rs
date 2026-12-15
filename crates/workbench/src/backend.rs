@@ -12,7 +12,7 @@ use pi_rs::{
 };
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -330,6 +330,31 @@ struct LiveModelRequest {
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
+    // An omitted field keeps the worker's snapshot. Null restores the bundled catalog.
+    #[serde(default, deserialize_with = "deserialize_openrouter_catalog")]
+    openrouter_catalog: Option<Value>,
+}
+
+fn deserialize_openrouter_catalog<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+pub(super) fn terminal_live_model_request(id: Uuid, selected: &Cli) -> Value {
+    json!({
+        "type": "select_live_model",
+        "id": id,
+        "provider": selected.provider.id(),
+        "model": selected.model,
+        "thinking": selected.thinking,
+        "reported_thinking": super::thinking::reported(selected).is_some(),
+        "reported_reasoning": super::thinking::adopted_reasoning(selected),
+        "openrouter_catalog": selected.model_profiles.openrouter_snapshot(),
+    })
 }
 
 type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
@@ -950,19 +975,29 @@ struct JsonUsageProjection {
 
 impl JsonUsageEntries {
     pub(super) fn new(args: &Cli) -> Self {
-        Self { enabled: args.mode == Some(super::OutputMode::Json), projection: None }
+        Self {
+            enabled: args.mode == Some(super::OutputMode::Json),
+            projection: None,
+        }
     }
 
     pub(super) fn observe(&mut self, args: &Cli, event: &pi_rs::Notification<'_>) {
-        let pi_rs::Notification::Committed(record) = event else { return; };
-        if !self.enabled || (self.projection.is_none() && !matches!(record.event, pi_rs::Event::UsageRecorded { .. })) {
+        let pi_rs::Notification::Committed(record) = event else {
+            return;
+        };
+        if !self.enabled
+            || (self.projection.is_none()
+                && !matches!(record.event, pi_rs::Event::UsageRecorded { .. }))
+        {
             return;
         }
 
-        let next_index = self.projection.as_ref().map_or(
-            record.id.saturating_sub(1) as usize,
-            |projection| projection.cursor.processed(),
-        );
+        let next_index = self
+            .projection
+            .as_ref()
+            .map_or(record.id.saturating_sub(1) as usize, |projection| {
+                projection.cursor.processed()
+            });
         if record.id as usize <= next_index {
             return;
         }
@@ -972,14 +1007,22 @@ impl JsonUsageEntries {
             let result = Session::snapshot(&args.session).and_then(|session| {
                 let mut cursor = super::rpc_entries::Cursor::default();
                 cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
-                let prefix = session.records().get(..next_index)
-                    .ok_or_else(|| Error::Session("session changed while projecting usage".into()))?;
+                let prefix = session.records().get(..next_index).ok_or_else(|| {
+                    Error::Session("session changed while projecting usage".into())
+                })?;
                 cursor.advance(prefix, Some(MetadataSource::Session(&session)));
                 Ok(JsonUsageProjection {
                     cursor,
                     records: session.records().to_vec(),
-                    metadata: session.records().iter()
-                        .filter_map(|record| session.record_metadata(record.id).cloned().map(|metadata| (record.id, metadata)))
+                    metadata: session
+                        .records()
+                        .iter()
+                        .filter_map(|record| {
+                            session
+                                .record_metadata(record.id)
+                                .cloned()
+                                .map(|metadata| (record.id, metadata))
+                        })
                         .collect(),
                 })
             });
@@ -999,7 +1042,11 @@ impl JsonUsageEntries {
 
         let projection = self.projection.as_mut().expect("usage projection");
         for index in next_index..projection.records.len() {
-            for entry in projection.cursor.appended(&projection.records, index, None, &projection.metadata) {
+            for entry in
+                projection
+                    .cursor
+                    .appended(&projection.records, index, None, &projection.metadata)
+            {
                 if entry["type"] == "usage" {
                     output(json!({"type":"entry_appended","entry":entry}));
                 }
@@ -1311,9 +1358,14 @@ async fn run_worker(
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
         && runtime.registry.has_model_selection_hooks())
-    .then(|| RpcSelectionHooks::start(
-        runtime.registry.clone(), inputs.clone(), args.tool_timeout(), args.trace,
-    ));
+    .then(|| {
+        RpcSelectionHooks::start(
+            runtime.registry.clone(),
+            inputs.clone(),
+            args.tool_timeout(),
+            args.trace,
+        )
+    });
     let rpc_selection_hooks = rpc_selection.as_ref().map(|(hooks, _)| hooks);
     read_requests(
         commands,
@@ -1600,7 +1652,11 @@ async fn run_worker(
             {
                 if let Some(hooks) = rpc_selection_hooks {
                     let thinking = matches!(event, LifecycleEvent::ThinkingLevelSelect { .. });
-                    let result = match hooks.enqueue(event, session.extension_states(), session.session_id()) {
+                    let result = match hooks.enqueue(
+                        event,
+                        session.extension_states(),
+                        session.session_id(),
+                    ) {
                         Ok(_) if thinking => Ok(()),
                         Ok(mut completion) => loop {
                             // A model selection can wait for an earlier thinking callback.
@@ -1975,10 +2031,21 @@ async fn run_worker(
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
                     if let Some(input) = content.as_deref() {
-                        match agent.try_extension_command_with_submission(session, input, rpc, &mut observer) {
+                        match agent.try_extension_command_with_submission(
+                            session,
+                            input,
+                            rpc,
+                            &mut observer,
+                        ) {
                             Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
-                                let name = input.split_whitespace().next().unwrap_or(input).trim_start_matches('/');
-                                output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}));
+                                let name = input
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or(input)
+                                    .trim_start_matches('/');
+                                output(
+                                    json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}),
+                                );
                                 return Ok(());
                             }
                             Err(pi_rs::CommandDispatchError::Other(error)) => return Err(error),
@@ -1991,19 +2058,32 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? {
+                                        if let Some(input) = agent
+                                            .prepare_extension_user_input_in_session(
+                                                session,
+                                                input,
+                                                &cancel,
+                                                &mut observer,
+                                            )
+                                            .await?
+                                        {
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
                                             true
                                         } else {
-                                            pending_discovery_trigger = session.pending_custom_trigger();
+                                            pending_discovery_trigger =
+                                                session.pending_custom_trigger();
                                             false
                                         }
                                     }
                                 };
                                 if let Some(id) = prompt_response.take() {
-                                    control_response("prompt", id, Ok(json!({"disposition":"handled"})));
+                                    control_response(
+                                        "prompt",
+                                        id,
+                                        Ok(json!({"disposition":"handled"})),
+                                    );
                                 }
                                 if !starts_run {
                                     return Ok(());
@@ -2040,7 +2120,9 @@ async fn run_worker(
                     }
                     let mut content = content
                         .map(|input| {
-                            if extension_input { return Ok(input); }
+                            if extension_input {
+                                return Ok(input);
+                            }
                             let expanded = runtime.resources.expand(&input);
                             if require_command && expanded.is_none() {
                                 return Err(Error::Config("Unknown command. Use /help.".into()));
@@ -2116,7 +2198,11 @@ async fn run_worker(
                 } => {
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let submission = agent.extension_command_with_submission(
-                        session, &extension_id, &command, &arguments, &mut observer,
+                        session,
+                        &extension_id,
+                        &command,
+                        &arguments,
+                        &mut observer,
                     )?;
                     if !matches!(submission, Submission::Handled) {
                         tokio::select! {
@@ -2133,15 +2219,34 @@ async fn run_worker(
                         let run_id = Uuid::new_v4();
                         let mut text = None;
                         if let Submission::UserMessage(input) = submission {
-                            let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? else {
+                            let Some(input) = agent
+                                .prepare_extension_user_input_in_session(
+                                    session,
+                                    input,
+                                    &cancel,
+                                    &mut observer,
+                                )
+                                .await?
+                            else {
                                 pending_discovery_trigger = session.pending_custom_trigger();
                                 return Ok(());
                             };
                             if input.images.is_empty() {
                                 text = Some(input.text);
                             } else {
-                                agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
-                                observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
+                                agent
+                                    .append_prompt_with_images(
+                                        session,
+                                        input.text,
+                                        input.images,
+                                        run_id,
+                                        &cancel,
+                                        &mut observer,
+                                    )
+                                    .await?;
+                                observer(pi_rs::Notification::Committed(
+                                    session.records().last().expect("appended user input"),
+                                ));
                             }
                         }
                         let answer = Box::pin(agent.run_correlated_with_events(
@@ -2470,8 +2575,13 @@ async fn run_worker(
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
         {
-            notify_session_lifecycle(&args, &runtime, &snapshot, LifecycleEvent::SessionInfoChanged { name })
-                .await;
+            notify_session_lifecycle(
+                &args,
+                &runtime,
+                &snapshot,
+                LifecycleEvent::SessionInfoChanged { name },
+            )
+            .await;
         }
     }
     ui.clear_chrome_renderers().await;
@@ -2541,12 +2651,15 @@ fn apply_idle_inputs(
     let mut replies = Vec::new();
     let result = args.open_session().and_then(|mut session| {
         if session.host_binding().is_some() {
-            return Err(Error::Session("managed session queue controls require its host".into()));
+            return Err(Error::Session(
+                "managed session queue controls require its host".into(),
+            ));
         }
         // Validate pending hook usage against this locked journal before applying
         // input. The terminal can have checked out a branch since the last refresh.
         refresh_snapshot(snapshot, &session);
-        let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
+        let mut observer =
+            |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
         let mut starts_run = false;
         for input in inputs {
             match input {
@@ -2565,7 +2678,10 @@ fn apply_idle_inputs(
                 }
             }
         }
-        Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
+        Ok((
+            starts_run && !session.queued_inputs().is_empty(),
+            pending_worker_run(&session),
+        ))
     });
     for (reply, result) in replies {
         let _ = reply.send(result);
@@ -2649,8 +2765,8 @@ async fn notify_session_lifecycle(
     if !has_hooks {
         return;
     }
-    let with_ui = args.terminal_managed_worker
-        && !matches!(event, LifecycleEvent::SessionShutdown { .. });
+    let with_ui =
+        args.terminal_managed_worker && !matches!(event, LifecycleEvent::SessionShutdown { .. });
     let session = match Session::snapshot(&args.session) {
         Ok(session) => session,
         Err(error) => {
@@ -2669,20 +2785,32 @@ async fn notify_session_lifecycle(
         args.tool_timeout(),
         &mut |event| observe(event, args.trace),
         with_ui,
-        |usage, _| std::future::ready((|| {
-            let mut journal = args.open_session().map_err(|error| error.to_string())?;
-            if journal.session_id() != session_id || journal.host_binding().is_some() {
-                return Err("session changed during the lifecycle callback".into());
-            }
-            if snapshot.lock().expect("session snapshot").records.len() != journal.records().len() {
-                refresh_snapshot(snapshot, &journal);
-            }
-            let record = journal.append_usage(usage).map_err(|error| error.to_string())?.clone();
-            drop(journal);
-            observe_snapshot(pi_rs::Notification::Committed(&record), args.trace, snapshot);
-            Ok(())
-        })()),
-    ).await;
+        |usage, _| {
+            std::future::ready((|| {
+                let mut journal = args.open_session().map_err(|error| error.to_string())?;
+                if journal.session_id() != session_id || journal.host_binding().is_some() {
+                    return Err("session changed during the lifecycle callback".into());
+                }
+                if snapshot.lock().expect("session snapshot").records.len()
+                    != journal.records().len()
+                {
+                    refresh_snapshot(snapshot, &journal);
+                }
+                let record = journal
+                    .append_usage(usage)
+                    .map_err(|error| error.to_string())?
+                    .clone();
+                drop(journal);
+                observe_snapshot(
+                    pi_rs::Notification::Committed(&record),
+                    args.trace,
+                    snapshot,
+                );
+                Ok(())
+            })())
+        },
+    )
+    .await;
 }
 
 fn cancel_active(active: &Mutex<ControlState>) {
@@ -3067,10 +3195,9 @@ fn read_requests(
     let entry_renderers = registry.custom_entry_renderers();
     let tool_cwd = shell.cwd.clone();
     let markdown_transformers = registry.markdown_transformers();
-    let prepare_in_background =
-        registry.has_input_hooks()
-            || registry.has_resource_discovery_hooks()
-            || registry.has_active_input_commands();
+    let prepare_in_background = registry.has_input_hooks()
+        || registry.has_resource_discovery_hooks()
+        || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
         commands: commands.clone(),
         inputs,
@@ -3695,6 +3822,7 @@ async fn select_live_model(
         thinking,
         reported_reasoning,
         reported_thinking,
+        openrouter_catalog,
     } = request;
     let mut args = {
         let state = active.lock().expect("worker control");
@@ -3710,6 +3838,16 @@ async fn select_live_model(
         }
         args
     };
+    // Use the normalized catalog from the terminal parent, just as at bootstrap.
+    if args.terminal_managed_worker
+        && args.worker_settings_stdin
+        && let Some(catalog) = openrouter_catalog.as_ref()
+    {
+        let snapshot = (!catalog.is_null()).then_some(catalog);
+        if snapshot != args.model_profiles.openrouter_snapshot() {
+            args.model_profiles = args.model_profiles.with_openrouter_catalog(snapshot)?;
+        }
+    }
     let provider = args
         .model_profiles
         .provider(&provider)
@@ -3805,6 +3943,80 @@ async fn select_live_model(
     Ok(true)
 }
 
+#[cfg(test)]
+mod live_model_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn terminal_live_switch_uses_parent_openrouter_limits_after_bootstrap() {
+        let target = "openai/gpt-6.2-sol";
+        let mut worker = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--terminal-managed-worker",
+            "--worker-settings-stdin",
+            "--api-key",
+            "fixture-openrouter-key",
+            "--max-output-tokens",
+            "4096",
+        ]);
+        let bundled = crate::model_profiles::Profiles::default();
+        worker.provider = bundled.provider("openrouter").unwrap();
+        worker.endpoint = bundled.endpoint(&worker.provider).into();
+        worker.model = "~openai/gpt-sol-latest".into();
+        worker.model_profiles = bundled
+            .with_openrouter_catalog(Some(&json!({
+                (target): {"contextWindow": 32000, "maxTokens": 4096}
+            })))
+            .unwrap();
+        let run = LiveModelRun::new(&worker, false, Uuid::new_v4());
+        let run_id = run.id;
+        let active = Mutex::new(ControlState {
+            live_model: Some(run),
+            ..Default::default()
+        });
+
+        let mut selected = worker.clone();
+        selected.model = target.into();
+        selected.model_profiles = bundled
+            .with_openrouter_catalog(Some(&json!({
+                (target): {"contextWindow": 12000, "maxTokens": 768}
+            })))
+            .unwrap();
+        assert_eq!(selected.effective_context_window(), Some(12000));
+        assert_eq!(selected.effective_max_output_tokens(), 768);
+
+        for catalog in [selected.model_profiles.clone(), bundled] {
+            selected.model_profiles = catalog;
+            let wire = terminal_live_model_request(Uuid::new_v4(), &selected).to_string();
+            assert!(!wire.contains("fixture-openrouter-key"));
+            let Request::SelectLiveModel(request) = serde_json::from_str(&wire).unwrap() else {
+                panic!("expected a live model request");
+            };
+            assert!(
+                select_live_model(&active, run_id, request, None)
+                    .await
+                    .unwrap()
+            );
+
+            let state = active.lock().unwrap();
+            let live = state.live_model.as_ref().unwrap();
+            let limits = &live.latest.as_ref().unwrap().0.limits;
+            assert_eq!(live.args.model, target);
+            assert_eq!(
+                live.args.model_profiles.revision(),
+                selected.model_profiles.revision()
+            );
+            assert_eq!(limits.context_window, selected.effective_context_window());
+            assert_eq!(
+                limits.output_tokens_per_request,
+                selected.effective_max_output_tokens()
+            );
+        }
+    }
+}
+
 async fn wait_for_stopping(stopping: &AtomicBool) {
     while !stopping.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3850,7 +4062,8 @@ impl RpcSelectionHooks {
                     &mut observer,
                     false,
                     |usage, scope| async move {
-                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None)
+                            .await
                     },
                 );
                 let result = if model {
