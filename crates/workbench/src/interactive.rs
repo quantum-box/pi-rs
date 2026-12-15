@@ -4299,7 +4299,9 @@ impl View {
                 record.event,
                 pi_rs::Event::User { .. } | pi_rs::Event::UserWithImages { .. }
             ) {
-                self.show_user_record(&record, false);
+                if parent_totals.is_none() {
+                    self.show_user_record(&record, false);
+                }
                 return;
             }
             if parent_totals.is_none() {
