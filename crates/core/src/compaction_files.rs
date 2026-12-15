@@ -1,5 +1,6 @@
 //! File operations from the projected context being compacted.
-use crate::{Event, Message, Session, ToolCall};
+use crate::{Event, Message, Record, Result, Session};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -11,29 +12,32 @@ pub(crate) struct FileOperations {
 }
 
 impl FileOperations {
-    fn add_call(&mut self, call: &ToolCall) {
-        let target = match call.name.as_str() {
+    fn add_call(&mut self, name: &str, path: impl FnOnce() -> Option<String>) {
+        let target = match name {
             "read" => &mut self.read,
             "write" | "edit" => &mut self.modified,
             _ => return,
         };
-        if let Ok(arguments) = crate::parse_tool_arguments(&call.arguments)
-            && let Some(path) = arguments
-                .get("path")
-                .and_then(|path| path.as_str())
-                .filter(|path| !path.is_empty())
-        {
-            target.insert(path.to_owned());
+        if let Some(path) = path() {
+            target.insert(path);
         }
     }
 
-    pub(crate) fn collect(session: &Session, boundary: Option<u64>) -> Self {
+    fn add_native_call(&mut self, call: &crate::ToolCall) {
+        self.add_call(&call.name, || {
+            let arguments = crate::parse_tool_arguments(&call.arguments).ok()?;
+            file_path(&arguments).map(str::to_owned)
+        });
+    }
+
+    pub(crate) fn collect(session: &Session, boundary: Option<u64>) -> Result<Self> {
         let branch = session.branch();
         let mut files = Self::default();
-        if let Some(previous) = branch
+        let previous = branch
             .iter()
             .rev()
-            .find(|record| matches!(record.event, Event::Compacted { .. }))
+            .find(|record| matches!(record.event, Event::Compacted { .. }));
+        if let Some(previous) = previous
             && let Some(metadata) = session.record_metadata(previous.id)
             && (metadata["fromExtension"] != true || metadata["nativeGeneratedFileDetails"] == true)
         {
@@ -53,30 +57,57 @@ impl FileOperations {
             }
         }
         let messages = session.current_message_entries();
-        let result_operations: HashMap<_, _> = branch
-            .iter()
-            .filter_map(|record| match record.event {
-                Event::ToolFinished { operation_id, .. }
-                | Event::ToolReconciled { operation_id, .. } => Some((record.id, operation_id)),
-                _ => None,
-            })
-            .collect();
+        // A standalone Pi source beside a native result is only metadata.
+        // In an imported history, inconsistencies in candidate conversions are errors.
+        let import_header = branch.iter().find(|record| {
+            matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == "pi" && entry["type"] == "session")
+        });
         let mut stack = Vec::new();
         for (source, message) in messages
             .iter()
             .filter(|(id, _)| boundary.is_none_or(|cut| *id < cut))
         {
-            match message {
-                Message::Assistant { calls, .. } => {
-                    calls.iter().for_each(|call| files.add_call(call))
+            let record = &session.records()[(*source - 1) as usize];
+            match (&record.event, message) {
+                (_, Message::Assistant { calls, .. }) => {
+                    calls.iter().for_each(|call| files.add_native_call(call))
                 }
-                Message::Tool { .. } => {
-                    if let Some(operation_id) = result_operations.get(source) {
-                        stack.push(*operation_id);
-                    }
-                }
+                (
+                    Event::ToolFinished { operation_id, .. }
+                    | Event::ToolReconciled { operation_id, .. },
+                    Message::Tool { .. },
+                ) => stack.push(*operation_id),
                 _ => {}
             }
+        }
+        if let Some(header) = import_header {
+            // Pi retains nested calls on the result entry even when the prior
+            // compaction dropped its assistant. Use the edited retained tail
+            // before provider tool pairing when the checkpoint has a retained tail.
+            let entries = if previous.is_some_and(|record| {
+                matches!(
+                    record.event,
+                    Event::Compacted {
+                        retain_from: Some(_),
+                        ..
+                    }
+                )
+            }) {
+                crate::journal::conversation_entries_unrepaired(&branch, session.operations())
+            } else {
+                messages
+            };
+            let imported_results: Vec<_> = entries
+                .iter()
+                .filter(|(id, _)| header.id < *id && boundary.is_none_or(|cut| *id < cut))
+                .filter_map(|(id, _)| {
+                    let record = &session.records()[(*id - 1) as usize];
+                    let (source, calls) = imported_nested_calls(session, record)?;
+                    Some((source, *id, calls))
+                })
+                .collect();
+            files.add_imported_results(session, imported_results)?;
         }
         let mut children: HashMap<Uuid, Vec<&crate::Invocation>> = HashMap::new();
         for record in &branch {
@@ -101,13 +132,37 @@ impl FileOperations {
             }
             if let Some(nested) = children.get(&parent) {
                 for invocation in nested {
-                    files.add_call(&invocation.call);
+                    files.add_native_call(&invocation.call);
                     stack.push(invocation.operation_id);
                 }
             }
         }
         files.read.retain(|path| !files.modified.contains(path));
-        files
+        Ok(files)
+    }
+
+    fn add_imported_results(
+        &mut self,
+        session: &Session,
+        results: Vec<(u64, u64, &[Value])>,
+    ) -> Result<()> {
+        if results.is_empty() {
+            return Ok(());
+        }
+        let sources = results.iter().map(|(id, _, _)| *id).collect();
+        let counts = crate::pi_import::validate_conversions(session, &sources)?;
+        for (source_id, result_id, calls) in results {
+            // The tool result is the last record in its source conversion.
+            if counts.get(&source_id) != Some(&(result_id - source_id)) {
+                continue;
+            }
+            for call in calls {
+                if let Some(name) = call["name"].as_str() {
+                    self.add_call(name, || file_path(&call["arguments"]).map(str::to_owned));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn sorted(values: &HashSet<String>) -> Vec<&str> {
@@ -190,10 +245,43 @@ impl FileOperations {
     }
 }
 
+fn file_path(arguments: &Value) -> Option<&str> {
+    arguments["path"].as_str().filter(|path| !path.is_empty())
+}
+
+fn imported_nested_calls<'a>(session: &'a Session, result: &Record) -> Option<(u64, &'a [Value])> {
+    if !matches!(
+        result.event,
+        Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. }
+    ) {
+        return None;
+    }
+    // A valid source can be separated from the result by a usage event.
+    // Its type and count are precisely what replay must check. Find the
+    // preceding Pi source on this branch without crossing another result.
+    let mut parent = result.parent?;
+    loop {
+        let record = session.records().get(parent.checked_sub(1)? as usize)?;
+        match &record.event {
+            Event::SourceEntry { format, entry } if format == "pi" => {
+                if entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
+                    return None;
+                }
+                let calls = entry["message"]["nestedCalls"]["calls"].as_array()?;
+                return (!calls.is_empty()).then_some((record.id, calls.as_slice()));
+            }
+            Event::ToolFinished { .. }
+            | Event::ToolReconciled { .. }
+            | Event::ImportedUnattributedToolResult { .. } => return None,
+            _ => parent = record.parent.filter(|id| *id < parent)?,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Invocation, MemoryStore, Outcome};
+    use crate::{Invocation, MemoryStore, Outcome, ToolCall};
 
     fn call(name: &str, id: &str, path: &str) -> Invocation {
         Invocation {
@@ -290,7 +378,7 @@ mod tests {
                 states: Default::default(),
             })
             .unwrap();
-        let files = FileOperations::collect(&session, Some(boundary));
+        let files = FileOperations::collect(&session, Some(boundary)).unwrap();
         assert_eq!(
             files.details(),
             serde_json::json!({"readFiles":["a"],"modifiedFiles":["b","nested","z"]})
@@ -309,8 +397,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            FileOperations::collect(&session, Some(boundary)).details(),
+            FileOperations::collect(&session, Some(boundary))
+                .unwrap()
+                .details(),
             serde_json::json!({"readFiles":[],"modifiedFiles":[]})
+        );
+    }
+
+    #[test]
+    fn ignores_unverified_nested_metadata_beside_visible_native_result() {
+        let mut session = Session::with_store(MemoryStore::default()).unwrap();
+        let invocation = call("read", "call", "native.txt");
+        session
+            .append(Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation.clone()],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        session
+            .append_with_record_metadata(
+                Event::SourceEntry {
+                    format: "pi".into(),
+                    entry: serde_json::json!({
+                        "type":"message", "id":"source", "parentId":null,
+                        "message":{
+                            "role":"toolResult","toolName":"read","toolCallId":"call","content":"ok",
+                            "nestedCalls":{"complete":true,"calls":[
+                                {"name":"edit","arguments":{"path":"unverified.txt"}}
+                            ]}
+                        }
+                    }),
+                },
+                serde_json::json!({"pi_rs_import_conversion_count_v1":1}),
+            )
+            .unwrap();
+        let result_id = session
+            .append(Event::ToolFinished {
+                operation_id: invocation.operation_id,
+                outcome: Outcome::Succeeded("ok".into()),
+                states: Default::default(),
+            })
+            .unwrap()
+            .id;
+        assert!(
+            session
+                .current_message_entries()
+                .iter()
+                .any(|(id, message)| *id == result_id && matches!(message, Message::Tool { .. }))
+        );
+        assert_eq!(
+            FileOperations::collect(&session, None).unwrap().details(),
+            serde_json::json!({"readFiles":["native.txt"],"modifiedFiles":[]})
         );
     }
 
@@ -331,7 +470,7 @@ mod tests {
                     input_id: None,
                 })
                 .unwrap();
-            let files = FileOperations::collect(&session, Some(session.head()));
+            let files = FileOperations::collect(&session, Some(session.head())).unwrap();
             let expected = if from_hook {
                 serde_json::json!({"readFiles":[],"modifiedFiles":[]})
             } else {

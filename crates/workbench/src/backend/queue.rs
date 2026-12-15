@@ -123,13 +123,16 @@ impl Processor {
         }
         let (generation, cancellation) = {
             let state = self.active.lock().expect("worker control");
-            let Some(cancellation) = state.token.as_ref().filter(|_| state.agent_active) else {
+            let Some(cancellation) = &state.agent_input_scope else {
                 return Ok(false);
             };
             (state.operation_generation, cancellation.clone())
         };
         let records = self.snapshot.lock().expect("session snapshot").records.clone();
-        let states = Session::from_records(records)?.extension_states();
+        let (session_id, managed, states) = {
+            let session = Session::from_records(records)?;
+            (session.session_id(), session.host_binding().is_some(), session.extension_states())
+        };
         let registry = self.registry.clone();
         let command_states = states.clone();
         let content = content.to_owned();
@@ -147,10 +150,23 @@ impl Processor {
         let mut submissions = Vec::with_capacity(events.len());
         for event in events {
             let kind = event.streaming_behavior.expect("active command delivery");
+            let prepare = async {
+                if managed {
+                    self.registry.prepare_input(event, &states).await
+                } else {
+                    self.registry.prepare_queued_input(
+                        event,
+                        &states,
+                        self.inputs.clone(),
+                        session_id,
+                        cancellation.clone(),
+                    ).await
+                }
+            };
             let prepared = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(Error::Cancelled),
-                result = tokio::time::timeout(self.lifecycle_timeout, self.registry.prepare_input(event, &states)) => result
+                result = tokio::time::timeout(self.lifecycle_timeout, prepare) => result
                     .map_err(|_| Error::Config("active extension input preparation timed out".into()))??,
             };
             if let Some(input) = prepared {
@@ -164,7 +180,7 @@ impl Processor {
         }
         let replies = {
             let state = self.active.lock().expect("worker control");
-            if !state.agent_active || state.operation_generation != generation || cancellation.is_cancelled() {
+            if state.operation_generation != generation || cancellation.is_cancelled() {
                 return Err(Error::Config("the active run finished before the extension command submitted input".into()));
             }
             let permits = self.inputs.try_reserve_many(submissions.len()).map_err(|_| queue_full())?;
@@ -218,14 +234,28 @@ impl Processor {
                 .expect("session snapshot")
                 .records
                 .clone();
-            let states = Session::from_records(records)?.extension_states();
+            let (session_id, managed, states) = {
+                let session = Session::from_records(records)?;
+                (session.session_id(), session.host_binding().is_some(), session.extension_states())
+            };
             let event = InputEvent {
                 text: message.input.content,
                 images: message.images,
                 source,
                 streaming_behavior: streaming.then_some(message.input.kind),
             };
-            let Some(prepared) = self.registry.prepare_input(event, &states).await? else {
+            let prepared = if !managed {
+                self.registry.prepare_queued_input(
+                    event,
+                    &states,
+                    self.inputs.clone(),
+                    session_id,
+                    pi_rs::CancellationToken::new(),
+                ).await?
+            } else {
+                self.registry.prepare_input(event, &states).await?
+            };
+            let Some(prepared) = prepared else {
                 return Ok(None);
             };
             message.input.content = prepared.text;
@@ -349,6 +379,7 @@ impl Processor {
         }
         let registry = self.registry.clone();
         let snapshot = self.snapshot.clone();
+        let inputs = self.inputs.clone();
         let timeout = self.lifecycle_timeout;
         let trace = self.trace;
         tokio::spawn(async move {
@@ -362,12 +393,18 @@ impl Processor {
                 let records = snapshot.lock().expect("session snapshot").records.clone();
                 match Session::from_records(records) {
                     Ok(session) if session.host_binding().is_none() => {
-                        pi_rs::notify_extension_lifecycle(
+                        let session_id = session.session_id();
+                        let inputs = &inputs;
+                        pi_rs::notify_extension_lifecycle_with_usage(
                             &registry,
                             pi_rs::LifecycleEvent::SessionInfoChanged { name: Some(name) },
                             &session.extension_states(),
                             timeout,
                             &mut |event| crate::observe(event, trace),
+                            false,
+                            |usage, scope| async move {
+                                AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                            },
                         )
                         .await;
                     }
