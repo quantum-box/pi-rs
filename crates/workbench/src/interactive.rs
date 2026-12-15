@@ -19034,13 +19034,15 @@ exit {exit}
         let id = uuid::Uuid::new_v4();
         let request = json!({
             "type": "extension_ui_request", "id": id, "method": "confirm",
-            "title": "Continue?", "message": "Continue this operation?"
+            "title": "Continue?", "message": "Overwrite sample.txt?"
         });
         assert!(view.ui_request(&request).unwrap().is_none());
 
         let frame = draw(&mut view);
         assert!(frame.contains("Continue?"), "{frame:?}");
+        assert!(frame.contains("Overwrite sample.txt?"), "{frame:?}");
         assert!(frame.contains("› Yes    No"), "{frame:?}");
+        assert!(!frame.contains("Enter confirm"), "{frame:?}");
         assert!(
             view.dialog_mut()
                 .unwrap()
