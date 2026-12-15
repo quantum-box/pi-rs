@@ -3448,6 +3448,13 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
                         };
                         reply(socket, "application/json", "{}");
 
+                        if !sse_first {
+                            // A successful unload request does not confirm the stop.
+                            // Require another poll before advertising the new status.
+                            let (socket, route, body) = next(&listener, &mut pending);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog(socket, Some((model, "downloading")));
+                        }
                         let (socket, route, body) = next(&listener, &mut pending);
                         assert_eq!((route.as_str(), body), (get, None));
                         catalog(socket, Some((model, status)));
