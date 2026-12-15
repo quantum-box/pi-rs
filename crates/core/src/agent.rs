@@ -13,11 +13,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::before_agent_start::{ImagePromptSource, prepared_image_prompt};
 use crate::extension::{RegisteredTool, hook};
 use crate::journal::{OVERFLOW_COMPACTION_HOOKS_STARTED, conversation_entries, ensure_settled};
 use crate::{
@@ -426,7 +427,7 @@ impl ActiveExtensionCommand {
                 // Once admitted, record all inputs even if an abort arrives
                 // while the journal owner is writing them.
                 for message in messages {
-                    queue_message(session, message, observer)?;
+                    queue_message(session, message, true, observer)?;
                 }
                 drop(reserved_slots);
                 return Ok(());
@@ -809,8 +810,100 @@ pub enum Notification<'a> {
     },
 }
 
+#[doc(hidden)]
+pub enum UserImagePreparation {
+    Initial(Option<Arc<crate::LiveModelSelection>>),
+    Queued,
+}
+
+type PreparedImages = (String, Vec<crate::ImageContent>);
+type ImagePreparer = dyn Fn(
+        String,
+        Vec<crate::ImageContent>,
+        UserImagePreparation,
+    ) -> BoxFuture<'static, Result<PreparedImages>>
+    + Send
+    + Sync;
+
 tokio::task_local! {
     static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(bool) + Send + Sync>;
+    static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
+}
+
+/// Prepare marked Workbench queue attachments before user message hooks and journaling.
+#[doc(hidden)]
+pub async fn with_queue_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>) -> P + Send + Sync + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    with_user_image_preparer(
+        move |text, images, delivery| match delivery {
+            UserImagePreparation::Initial(_) => {
+                futures_util::future::Either::Left(std::future::ready(Ok((text, images))))
+            }
+            UserImagePreparation::Queued => {
+                futures_util::future::Either::Right(prepare(text, images))
+            }
+        },
+        operation,
+    )
+    .await
+}
+
+/// Prepare initial extension images after preflight and marked queue images at delivery.
+#[doc(hidden)]
+pub async fn with_user_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>, UserImagePreparation) -> P
+    + Send
+    + Sync
+    + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    USER_IMAGE_PREPARER
+        .scope(
+            Arc::new(move |text, images, delivery| Box::pin(prepare(text, images, delivery))),
+            operation,
+        )
+        .await
+}
+
+pub(crate) async fn prepare_starting_images(
+    session: &mut Session,
+    prompt: crate::before_agent_start::ImagePrompt,
+    observer: &mut Observer<'_>,
+) -> Result<crate::before_agent_start::ImagePrompt> {
+    let Ok(prepare) = USER_IMAGE_PREPARER.try_with(Arc::clone) else {
+        return Ok(prompt);
+    };
+    let selection = if let Some(control) = session.live_model.clone() {
+        control.commit_pending(session, observer);
+        if let Some(next) = control.selection() {
+            if !next.journaled {
+                // Save the route before saving a prompt prepared for it.
+                session.apply_live_model_selection(&next.selection, observer)?;
+            }
+            Some(next.selection)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (text, images) = prepare(
+        prompt.text,
+        prompt.images,
+        UserImagePreparation::Initial(selection),
+    )
+    .await?;
+    Ok(crate::before_agent_start::ImagePrompt { text, images })
 }
 
 /// Observe an agent run becoming active and entering its settled lifecycle hook.
@@ -972,6 +1065,11 @@ enum DriveReply {
 }
 
 type InitialInput = (String, Vec<crate::ImageContent>);
+
+enum InitialPrompt {
+    Gated(InitialInput),
+    OriginalImages(InitialInput),
+}
 
 struct DriveStart<'a> {
     migration_complete: &'a mut bool,
@@ -1575,6 +1673,36 @@ impl<'agent> Agent<'agent> {
         }
     }
 
+    pub(crate) async fn commit_starting_image_prompt(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        source: Option<ImagePromptSource>,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        if let Some(source) = source
+            && !session.branch().iter().any(|record| matches!(
+                record.event,
+                Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                    if id == run_id
+            ))
+        {
+            let event = match source {
+                ImagePromptSource::Interrupted(prompt) => {
+                    // Finalize the admitted input without starting message hooks after abort.
+                    let prompt = prepare_starting_images(session, prompt, observer).await?;
+                    Session::user_input_event(prompt.text, prompt.images, Some(run_id))?
+                }
+                ImagePromptSource::Prepared(source) => {
+                    let event = prepared_image_prompt(session, run_id, source)?;
+                    self.edit_input_event(session, event, observer).await
+                }
+            };
+            commit(session, event, observer)?;
+        }
+        Ok(())
+    }
+
     async fn commit_turn_custom_message(
         &self,
         session: &mut Session,
@@ -1618,7 +1746,29 @@ impl<'agent> Agent<'agent> {
             if cancel.is_cancelled() {
                 break;
             }
-            let event = self.edit_input_event(session, event?, observer).await;
+            let (event, prepare_images) = event?;
+            let event = match (event, USER_IMAGE_PREPARER.try_with(Arc::clone)) {
+                (
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id,
+                    },
+                    Ok(prepare),
+                ) if prepare_images => {
+                    let (content, images) = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        result = prepare(content, images, UserImagePreparation::Queued) => result?,
+                    };
+                    Session::user_input_event(content, images, input_id)?
+                }
+                (event, _) => event,
+            };
+            if cancel.is_cancelled() {
+                break;
+            }
+            let event = self.edit_input_event(session, event, observer).await;
             commit(session, event, observer)?;
             accepted = true;
         }
@@ -1714,6 +1864,75 @@ impl<'agent> Agent<'agent> {
         self.run_correlated_inner(
             session,
             run_id,
+            input.map(InitialPrompt::Gated),
+            followups,
+            cancel,
+            on_started,
+            &mut adapter,
+            None,
+        )
+        .await
+    }
+
+    /// Start a Workbench extension prompt whose original images must reach preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_start_and_images<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<String>,
+        images: Vec<crate::ImageContent>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let input = if images.is_empty() {
+            input.map(|text| (text, images))
+        } else {
+            Some((input.unwrap_or_default(), images))
+        };
+        self.run_correlated_with_extension_prompt_start(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            &mut |run_id| {
+                on_started(run_id);
+                Ok(())
+            },
+            observer,
+        )
+        .await
+    }
+
+    /// Start an already admitted extension prompt and notify its host at the
+    /// start boundary. Original attachments are recoverable during preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_extension_prompt_start<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let input = input.map(|input| {
+            if input.1.is_empty() {
+                InitialPrompt::Gated(input)
+            } else {
+                InitialPrompt::OriginalImages(input)
+            }
+        });
+        let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
+        self.run_correlated_inner(
+            session,
+            run_id,
             input,
             followups,
             cancel,
@@ -1739,7 +1958,7 @@ impl<'agent> Agent<'agent> {
         self.run_correlated_inner(
             session,
             run_id,
-            input.map(|text| (text, Vec::new())),
+            input.map(|text| InitialPrompt::Gated((text, Vec::new()))),
             followups,
             cancel,
             &mut |_| Ok(()),
@@ -1762,7 +1981,7 @@ impl<'agent> Agent<'agent> {
         self.run_correlated_inner(
             session,
             run_id,
-            input.map(|text| (text, Vec::new())),
+            input.map(|text| InitialPrompt::Gated((text, Vec::new()))),
             followups,
             cancel,
             &mut |_| Ok(()),
@@ -1777,14 +1996,18 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<InitialInput>,
+        input: Option<InitialPrompt>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
         run_events: Option<&crate::sdk::RunEventSinks>,
     ) -> Result<String> {
-        if let Some((text, images)) = &input {
+        let has_input = input.is_some();
+        if let Some(prompt) = &input {
+            let (text, images) = match prompt {
+                InitialPrompt::Gated(input) | InitialPrompt::OriginalImages(input) => input,
+            };
             if images.is_empty() {
                 if text.trim().is_empty() {
                     return Err(Error::Config("empty user input".into()));
@@ -1815,7 +2038,7 @@ impl<'agent> Agent<'agent> {
             None
         };
         if branch_recovery.is_some_and(|pending| pending != run_id)
-            || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || input.is_some())
+            || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || has_input)
         {
             return Err(Error::Session(
                 "pending compaction recovery must be resumed before starting another run".into(),
@@ -1834,7 +2057,7 @@ impl<'agent> Agent<'agent> {
         }
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
-        let handoff = if input.is_none() {
+        let handoff = if !has_input {
             let target = handoff_recovery.map(|(_, target)| target);
             match begin_tree_handoff(session, followups, run_id, target, observer, run_events) {
                 Ok(handoff) => handoff,
@@ -1862,10 +2085,11 @@ impl<'agent> Agent<'agent> {
                 Event::Run { state, .. } => Some((record.run_id?, state)),
                 _ => None,
             });
-            let invalid = input.is_some()
+            let invalid = has_input
                 || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
                 || (latest_run.map(|(id, _)| id) != Some(run_id)
+                    && pending_preflight != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
                 if let Some(return_to) = handoff {
@@ -2149,7 +2373,7 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<InitialInput>,
+        input: Option<InitialPrompt>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
@@ -2200,6 +2424,11 @@ impl<'agent> Agent<'agent> {
             && recovered.is_none()
             && Box::pin(self.settle_interrupted_prestart_compaction(session, run_id, observer))
                 .await?;
+        let (input, image_prompt) = match input {
+            Some(InitialPrompt::Gated(input)) => (Some(input), None),
+            Some(InitialPrompt::OriginalImages(input)) => (None, Some(input)),
+            None => (None, None),
+        };
         let (initial, mut effective_input, input_finalized) = match input {
             Some((content, images)) if !images.is_empty() => {
                 self.resolve_prior_turn_end(session, run_id, cancel, observer)
@@ -2263,7 +2492,8 @@ impl<'agent> Agent<'agent> {
         // Use the boundary after the last answer, not the incoming ID.
         // An interrupted replay adds a Running marker to an already finished
         // turn. Conversely, resume() can finish a saved turn with a fresh ID.
-        let can_replay = effective_input.is_none()
+        let can_replay = image_prompt.is_none()
+            && effective_input.is_none()
             && recovered.is_none()
             && !recovered_handoff_compaction
             && session
@@ -2281,14 +2511,18 @@ impl<'agent> Agent<'agent> {
                 })
                 .unwrap_or(false);
         let run_start = session.records().len();
-        commit(
-            session,
-            Event::Run {
-                state: RunState::Running,
-                initial,
-            },
-            observer,
-        )?;
+        if let Some((text, images)) = image_prompt {
+            crate::before_agent_start::append_image_run(session, text, images, observer)?;
+        } else {
+            commit(
+                session,
+                Event::Run {
+                    state: RunState::Running,
+                    initial,
+                },
+                observer,
+            )?;
+        }
         let mut prior_result = if recovered_summary_overrun {
             Err(Error::Budget)
         } else if prior_turn_resolved {
@@ -2460,6 +2694,19 @@ impl<'agent> Agent<'agent> {
                     Err(error)
                 }
             };
+            if matches!(result, Err(Error::Cancelled)) && !in_process_continuation {
+                // AgentStart can be cancelled before drive publishes the prepared input.
+                let preserve_prompt = async {
+                    let source = crate::before_agent_start::plan(session, run_id)?
+                        .and_then(|(_, plan)| plan.image_prompt_record)
+                        .map(ImagePromptSource::Prepared);
+                    self.commit_starting_image_prompt(session, run_id, source, observer)
+                        .await
+                };
+                if let Err(error) = preserve_prompt.await {
+                    result = Err(error);
+                }
+            }
             if retry_attempt > 0 {
                 observer(Notification::Retry(crate::RetryEvent::End {
                     success: result.is_ok(),
@@ -3320,6 +3567,16 @@ impl<'agent> Agent<'agent> {
                 if cancelled_text {
                     return Err(Error::Cancelled);
                 }
+                if cancelled_text {
+                    return Err(Error::Cancelled);
+                }
+            } else {
+                let source = plan
+                    .as_ref()
+                    .and_then(|(_, plan)| plan.image_prompt_record)
+                    .map(ImagePromptSource::Prepared);
+                self.commit_starting_image_prompt(session, run_id, source, observer)
+                    .await?;
             }
             // Only messages queued before this run's initial user entry belong to it.
             // This also covers image prompts and avoids consuming newly queued next-turn
@@ -3350,10 +3607,10 @@ impl<'agent> Agent<'agent> {
                 }
             }
         }
-        if let Some((plan_id, plan)) = plan {
+        if let Some((queue_cutoff, plan)) = plan {
             if captures_next_turn {
                 for (queued_at, input) in session.queued_custom_messages() {
-                    if queued_at < plan_id
+                    if queued_at < queue_cutoff
                         && input.delivery == crate::CustomMessageDelivery::NextTurn
                     {
                         self.commit_turn_custom_message(session, input, cancel, observer)
@@ -12509,7 +12766,10 @@ pub(crate) fn queue_input(
             return Ok(());
         }
         AgentInput::Enqueue { message, reply } => {
-            return reply_to_control(queue_message(session, message, observer), reply);
+            return reply_to_control(queue_message(session, message, false, observer), reply);
+        }
+        AgentInput::EnqueueAndContinue { message, reply } => {
+            return reply_to_control(queue_message(session, message, true, observer), reply);
         }
         AgentInput::EnqueueExtensionInput {
             admission,
@@ -12518,7 +12778,7 @@ pub(crate) fn queue_input(
         } => {
             let result = admission
                 .check_session(session)
-                .and_then(|()| queue_message(session, message, observer));
+                .and_then(|()| queue_message(session, message, true, observer));
             let _ = reply.send(result);
             return Ok(());
         }
@@ -12601,7 +12861,7 @@ pub(crate) fn queue_input(
             return reply_to_control(result, reply);
         }
     };
-    queue_message(session, input, observer)
+    queue_message(session, input, false, observer)
 }
 
 pub(crate) fn clear_queued_inputs(
@@ -12627,9 +12887,12 @@ fn notify_queue(session: &Session, observer: &mut Observer<'_>) {
     });
 }
 
-fn queue_message(
+const PREPARE_QUEUED_IMAGES: &str = "prepareImagesOnDelivery";
+
+pub(crate) fn queue_message(
     session: &mut Session,
     input: QueuedMessage,
+    prepare_images: bool,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
     if input.input.content.trim().is_empty() && input.images.is_empty() {
@@ -12666,12 +12929,20 @@ fn queue_message(
         }
         None => {}
     }
-    let event = if input.images.is_empty() {
-        Event::InputQueued { input: input.input }
+    if input.images.is_empty() {
+        commit(session, Event::InputQueued { input: input.input }, observer)?;
     } else {
-        Event::InputQueuedWithImages { input }
-    };
-    commit(session, event, observer)?;
+        let event = Event::InputQueuedWithImages { input };
+        if prepare_images && session.supports_record_metadata() {
+            let metadata = serde_json::json!({(PREPARE_QUEUED_IMAGES): true});
+            let record = session.append_with_record_metadata(event, metadata.clone())?;
+            with_record_event_metadata(record.id, Some(metadata), || {
+                observer(Notification::Committed(record));
+            });
+        } else {
+            commit(session, event, observer)?;
+        }
+    }
     notify_queue(session, observer);
     Ok(())
 }
@@ -12777,9 +13048,9 @@ fn has_unanswered_queue_delivery(
 fn pending_input_events(
     session: &Session,
     include_followups: bool,
-) -> impl Iterator<Item = Result<Event>> + use<> {
+) -> impl Iterator<Item = Result<(Event, bool)>> + use<> {
     enum Pending {
-        User(QueuedMessage),
+        User(QueuedMessage, bool),
         Custom(crate::QueuedCustomMessage),
     }
     let users = session.queued_inputs();
@@ -12789,12 +13060,17 @@ fn pending_input_events(
         match &record.event {
             Event::InputQueued { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.id) {
-                    pending.push(Pending::User(message.clone()));
+                    pending.push(Pending::User(message.clone(), false));
                 }
             }
             Event::InputQueuedWithImages { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.input.id) {
-                    pending.push(Pending::User(message.clone()));
+                    let prepare_images = session
+                        .record_metadata(record.id)
+                        .and_then(|metadata| metadata.get(PREPARE_QUEUED_IMAGES))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    pending.push(Pending::User(message.clone(), prepare_images));
                 }
             }
             Event::CustomMessageQueued { input } => {
@@ -12810,7 +13086,7 @@ fn pending_input_events(
     let mut seen = HashSet::new();
     pending.into_iter().filter_map(move |message| {
         let kind = match &message {
-            Pending::User(message) => message.input.kind,
+            Pending::User(message, _) => message.input.kind,
             Pending::Custom(message) => match message.delivery {
                 crate::CustomMessageDelivery::Steer => InputKind::Steer,
                 crate::CustomMessageDelivery::FollowUp => InputKind::FollowUp,
@@ -12825,16 +13101,19 @@ fn pending_input_events(
         if mode == crate::QueueMode::OneAtATime && !seen.insert(steering) {
             return None;
         }
-        let event = match message {
-            Pending::Custom(input) => Event::CustomMessageDelivered {
-                id: input.id,
-                message: input.message,
-            },
-            Pending::User(message) => {
+        let (event, prepare_images) = match message {
+            Pending::Custom(input) => (
+                Event::CustomMessageDelivered {
+                    id: input.id,
+                    message: input.message,
+                },
+                false,
+            ),
+            Pending::User(message, prepare_images) => {
                 if let Err(error) = message.validate() {
                     return Some(Err(error));
                 }
-                if message.images.is_empty() {
+                let event = if message.images.is_empty() {
                     Event::User {
                         content: message.input.content,
                         input_id: Some(message.input.id),
@@ -12845,10 +13124,11 @@ fn pending_input_events(
                         input_id: Some(message.input.id),
                         images: message.images,
                     }
-                }
+                };
+                (event, prepare_images)
             }
         };
-        Some(Ok(event))
+        Some(Ok((event, prepare_images)))
     })
 }
 
@@ -12859,7 +13139,7 @@ fn apply_inputs(
 ) -> Result<bool> {
     let mut accepted = false;
     for event in pending_input_events(session, include_followups) {
-        commit(session, event?, observer)?;
+        commit(session, event?.0, observer)?;
         accepted = true;
     }
     if accepted {
@@ -19556,6 +19836,7 @@ mod tree_tests {
             queue_message(
                 &mut session,
                 crate::QueuedInput::from("first steering".to_owned()).into(),
+                false,
                 &mut |_| {},
             )
             .unwrap();
@@ -19659,7 +19940,7 @@ mod tree_tests {
             content: "follow-up queued first".into(),
         });
         for message in [&follow_up, &first, &second] {
-            queue_message(&mut session, message.clone(), &mut |_| {}).unwrap();
+            queue_message(&mut session, message.clone(), false, &mut |_| {}).unwrap();
         }
         let cancel = CancellationToken::new();
 
@@ -21512,6 +21793,7 @@ mod queue_tests {
                 kind: InputKind::Steer,
                 content: "user second".into(),
             }),
+            false,
             &mut |_| {},
         )
         .unwrap();

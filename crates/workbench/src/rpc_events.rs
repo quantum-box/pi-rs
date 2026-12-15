@@ -22,7 +22,7 @@ use super::Cli;
 pub(super) struct Stream {
     compact_message_updates: bool,
     rpc_agent: RpcAgentState,
-    rpc_initial_messages: Vec<Value>,
+    rpc_initial_messages: Vec<(Option<Uuid>, Value)>,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -114,7 +114,7 @@ impl Stream {
 
     pub fn flush_rpc_initial_messages(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
-        for message in std::mem::take(&mut self.rpc_initial_messages) {
+        for (_, message) in std::mem::take(&mut self.rpc_initial_messages) {
             self.message(message, &mut events);
         }
         events
@@ -122,6 +122,16 @@ impl Stream {
 
     pub fn set_request_thinking(&mut self, thinking: Option<String>) {
         self.request_thinking = thinking;
+    }
+
+    pub fn has_committed_rpc_initial_input(&self, input_id: Option<&str>) -> bool {
+        input_id
+            .and_then(|id| id.parse::<Uuid>().ok())
+            .is_some_and(|id| {
+                self.rpc_initial_messages
+                    .iter()
+                    .any(|(committed, _)| *committed == Some(id))
+            })
     }
 
     pub fn aborted(&self) -> bool {
@@ -394,13 +404,15 @@ impl Stream {
 
     fn record(&mut self, event: Event, args: &Cli, events: &mut Vec<Value>) {
         match event {
-            Event::User { content, .. } => {
-                self.user(user_content(&content, &[]), events);
+            Event::User { content, input_id } => {
+                self.user(input_id, user_content(&content, &[]), events);
             }
             Event::UserWithImages {
-                content, images, ..
+                content,
+                images,
+                input_id,
             } => {
-                self.user(user_content(&content, &images), events);
+                self.user(input_id, user_content(&content, &images), events);
             }
             Event::ModelRequested { .. } if self.summary => {}
             Event::ModelRequested {
@@ -666,12 +678,12 @@ impl Stream {
         }
     }
 
-    fn user(&mut self, content: Value, events: &mut Vec<Value>) {
+    fn user(&mut self, input_id: Option<Uuid>, content: Value, events: &mut Vec<Value>) {
         let message = json!({"role":"user","content":content,"timestamp":timestamp()});
         if self.rpc_agent == RpcAgentState::Preparing {
             // Resumed inputs can commit before agent_start. Defer their
             // message events together while RPC forwards the raw records.
-            self.rpc_initial_messages.push(message);
+            self.rpc_initial_messages.push((input_id, message));
             return;
         }
         if self.ended {
@@ -1324,6 +1336,7 @@ mod streaming_tool_tests {
 
     #[test]
     fn rpc_initial_image_waits_for_agent_start() {
+        let input_id = Uuid::from_u128(1);
         let record = Record {
             version: 3,
             id: 2,
@@ -1336,7 +1349,7 @@ mod streaming_tool_tests {
                     data: "aW1hZ2U=".into(),
                     mime_type: "image/png".into(),
                 }],
-                input_id: None,
+                input_id: Some(input_id),
             },
         };
         let args = Cli::parse_from(["pi"]);
@@ -1344,8 +1357,12 @@ mod streaming_tool_tests {
         stream.prepare_rpc_agent();
         let event = json!({"type":"record","record":record});
         assert!(stream.observe(&event, &args).is_empty());
+        assert!(!stream.has_committed_rpc_initial_input(None));
+        assert!(!stream.has_committed_rpc_initial_input(Some(&Uuid::nil().to_string())));
+        assert!(stream.has_committed_rpc_initial_input(Some(&input_id.to_string())));
         let mut next = event.clone();
         next["record"]["id"] = json!(3);
+        next["record"]["event"]["input_id"] = json!(Uuid::from_u128(2));
         next["record"]["parent"] = json!(2);
         next["record"]["event"]["content"] = json!("second prompt");
         next["record"]["event"]["images"][0]["data"] = json!("YW5vdGhlcg==");

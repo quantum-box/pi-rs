@@ -323,6 +323,8 @@ impl Processor {
         else {
             return None;
         };
+        // Use the trimmed text only for lookup. Queue the original draft on a miss.
+        let content = content.trim_matches(crate::resources::is_prompt_space);
         if !images.is_empty() || !content.starts_with('/') {
             return None;
         }

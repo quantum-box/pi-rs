@@ -4280,12 +4280,21 @@ impl View {
                         | "custom_message"
                         | "custom_message_delivered"
                         | "custom_entry"
+                        | "user"
+                        | "user_with_images"
                 )
             ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial"
                 || (value["record"]["event"]["format"] == "pi"
                     && value["record"]["event"]["entry"]["type"] == "usage"))
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
+            if matches!(
+                record.event,
+                pi_rs::Event::User { .. } | pi_rs::Event::UserWithImages { .. }
+            ) {
+                self.show_user_record(&record, false);
+                return;
+            }
             if parent_totals.is_none() {
                 match &record.event {
                     pi_rs::Event::UsageRecorded { record } => {
@@ -4294,8 +4303,9 @@ impl View {
                             .saturating_add(record.usage.input_with_cache())
                             .saturating_add(record.usage.output);
                         self.usage_cost = pi_rs::add_reported_cost(
-                            self.usage_cost, record.usage.cost.reported_total().unwrap_or_default());
-
+                            self.usage_cost,
+                            record.usage.cost.reported_total().unwrap_or_default(),
+                        );
                     }
                     pi_rs::Event::CacheWarm { metadata, .. }
                     | pi_rs::Event::ModelFinished {
@@ -4303,15 +4313,21 @@ impl View {
                         usage: pi_rs::UsageReport::Measured { .. },
                         ..
                     } => {
-                        let cost = metadata.cost_usd.as_ref()
-                            .and_then(serde_json::Number::as_f64).unwrap_or_default();
+                        let cost = metadata
+                            .cost_usd
+                            .as_ref()
+                            .and_then(serde_json::Number::as_f64)
+                            .unwrap_or_default();
                         self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, cost);
                     }
                     _ => {}
                 }
                 if let Some((usage, None)) = record.summary_usage(&[]) {
                     // Model-backed summaries carry the already-accounted request's metadata.
-                    self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
+                    self.tokens = self
+                        .tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.output_tokens);
                 }
             }
             if let pi_rs::Event::CustomMessage { message }
@@ -4483,15 +4499,7 @@ impl View {
                 pi_rs::Event::User { content, .. }
                 | pi_rs::Event::UserWithImages { content, .. } => {
                     self.remember_prompt(content);
-                    self.lines
-                        .push(Entry::user_markdown(TranscriptMarkdown::from_record(
-                            content.clone(),
-                            record,
-                        )));
-                    if let pi_rs::Event::UserWithImages { images, .. } = &record.event {
-                        self.append(&format!("{} attached image(s)", images.len()));
-                        self.add_images(images);
-                    }
+                    self.show_user_record(record, true);
                 }
                 pi_rs::Event::ImportedUnattributedToolResult {
                     call_id,
@@ -4637,6 +4645,25 @@ impl View {
         }
         Ok(())
     }
+    fn show_user_record(&mut self, record: &pi_rs::Record, restored: bool) {
+        let (content, images) = match &record.event {
+            pi_rs::Event::User { content, .. } => (content, None),
+            pi_rs::Event::UserWithImages { content, images, .. } => (content, Some(images)),
+            _ => return,
+        };
+        self.lines
+            .push(Entry::user_markdown(TranscriptMarkdown::from_record(
+                content.clone(),
+                record,
+            )));
+        if let Some(images) = images {
+            if restored {
+                self.append(&format!("{} attached image(s)", images.len()));
+            }
+            self.add_images(images);
+        }
+    }
+
     fn add_images(&mut self, images: &[pi_rs::ImageContent]) {
         self.lines.extend(
             images
@@ -4987,7 +5014,7 @@ render_call_id: None,
             Some("record") => {
                 let event = &value["record"]["event"];
                 match event["type"].as_str() {
-                    Some("user_with_images" | "user_images") => {
+                    Some("user_images") => {
                         if let Ok(images) = serde_json::from_value::<Vec<pi_rs::ImageContent>>(
                             event["images"].clone(),
                         ) {
@@ -6443,8 +6470,10 @@ fn slash(
     view: &mut View,
     worker: Option<&mut Option<Worker>>,
 ) -> Result<Option<Worker>> {
-    let (name, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-    let rest = rest.trim();
+    let (name, rest) = input
+        .split_once(autocomplete::pi_whitespace)
+        .unwrap_or((input, ""));
+    let rest = rest.trim_matches(autocomplete::pi_whitespace);
     match name {
         "/help" => view.append(HELP),
         "/radius" if input.trim() == "/radius" && args.tui_mode != Some(TuiMode::Regular) => {
@@ -7283,12 +7312,7 @@ fn slash(
             view.restore(args)?;
         }
         _ => {
-            if let Some(expanded) = view
-                .resources
-                .expand(input)
-                .or_else(|| input.starts_with("/skill:").then(|| input.to_owned()))
-            {
-                view.lines.push(Entry::user(expanded.clone()));
+            if input.starts_with("/skill:") || view.resources.expand(input).is_some() {
                 view.pending_request = Some(json!({"type":"prompt","content":input}));
                 return Ok(None);
             }
@@ -8562,16 +8586,7 @@ pub(super) async fn run(
             && let Some((prompt, images)) = initial.pop_front()
         {
             match start_prompt(&args, &prompt, &images, &mut worker) {
-                Ok(()) => {
-                    let display = if prompt.starts_with("/skill:") {
-                        view.resources.expand(&prompt)
-                    } else {
-                        None
-                    };
-                    view.lines
-                        .push(Entry::user(display.unwrap_or_else(|| prompt.clone())));
-                    view.remember_prompt(&prompt);
-                }
+                Ok(()) => view.remember_prompt(&prompt),
                 Err(error) => view.append(&error.to_string()),
             }
             dirty = true;
@@ -9439,9 +9454,12 @@ pub(super) async fn run(
                             let submits_command = if picker.is_extension_completion() {
                                 view.dynamic_autocomplete.submits_command()
                             } else {
-                                matches!(&selection, Selection::Completion { range, .. }
-                                    if view.editor.text[..range.start].trim().is_empty()
-                                        && view.editor.text[range.start..].starts_with('/'))
+                                matches!(&selection, Selection::Completion { .. })
+                                    && view.editor.completion_prefix().is_some_and(
+                                        |(boundary, prefix)| {
+                                            boundary == 0 && autocomplete::slash_name(prefix)
+                                        },
+                                    )
                             };
                             if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
@@ -9950,27 +9968,25 @@ pub(super) async fn run(
                         if input.trim().is_empty() && view.draft_images.is_empty() {
                             continue;
                         }
-                        if matches!(input.trim(), "/quit" | "/exit") {
+                        let (command_name, command_input) =
+                            autocomplete::slash_submission(&input).unwrap_or_default();
+                        if matches!(command_input, "/quit" | "/exit") {
                             break;
                         }
                         view.viewport.follow();
-                        let auth_command =
-                            matches!(input.split_whitespace().next(), Some("/login" | "/logout"));
-                        let bug_command = input
-                            .split_once(char::is_whitespace)
-                            .map_or(input.as_str(), |(name, _)| name)
-                            == "/bug";
+                        let auth_command = matches!(command_name, "/login" | "/logout");
+                        let bug_command = command_name == "/bug";
                         if !auth_command && !bug_command {
                             view.remember_prompt(&input);
                         }
                         view.history_index = None;
                         if bug_command {
                             if let Err(error) =
-                                slash(&input, &mut args, &mut view, Some(&mut worker))
+                                slash(command_input, &mut args, &mut view, Some(&mut worker))
                             {
                                 view.append(&error.to_string());
                             }
-                        } else if input.trim() == "/theme" {
+                        } else if command_input == "/theme" {
                             let names = Theme::discover(
                                 &args.theme_paths,
                                 &args.workspace,
@@ -9995,7 +10011,7 @@ pub(super) async fn run(
                                     })
                                     .collect(),
                             ));
-                        } else if let Some(name) = input.strip_prefix("/theme ") {
+                        } else if let Some(name) = command_input.strip_prefix("/theme ") {
                             match load_resolved_theme(
                                 name.trim(),
                                 &args.theme_paths,
@@ -10011,18 +10027,18 @@ pub(super) async fn run(
                                 }
                                 Err(error) => view.append(&error.to_string()),
                             }
-                        } else if input.trim() == "/hotkeys" {
+                        } else if command_input == "/hotkeys" {
                             view.append(&keys.describe());
-                        } else if input.trim() == "/debug" {
+                        } else if command_input == "/debug" {
                             view.show_debug_log(&args, &theme);
-                        } else if input.trim() == "/radius"
+                        } else if command_input == "/radius"
                             && args.tui_mode != Some(TuiMode::Regular)
                             && view.draft_images.is_empty()
                         {
                             view.start_radius_intro(&args);
-                        } else if input.trim() == "/changelog" {
+                        } else if command_input == "/changelog" {
                             view.append_entry(Entry::Changelog(changelog::full()));
-                        } else if input.trim() == "/settings" {
+                        } else if command_input == "/settings" {
                             view.settings_initial_wheel_lines = settings_wheel_lines(
                                 &args.settings.value()["fullscreenWheelScrollLines"],
                             );
@@ -10044,18 +10060,14 @@ pub(super) async fn run(
                                 view.append(&error.to_string());
                                 view.editor.replace(input);
                             }
-                        } else if (matches!(input.trim(), "/session" | "/share" | "/tree")
-                            || (input.starts_with('/')
-                                && matches!(
-                                    input.split_whitespace().next(),
-                                    Some("/model" | "/thinking" | "/llama")
-                                )
+                        } else if (matches!(command_input, "/session" | "/share" | "/tree")
+                            || (matches!(command_name, "/model" | "/thinking" | "/llama")
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
                             && view.draft_images.is_empty()
                         {
                             if let Err(error) =
-                                slash(&input, &mut args, &mut view, Some(&mut worker))
+                                slash(command_input, &mut args, &mut view, Some(&mut worker))
                             {
                                 view.append(&error.to_string());
                             }
@@ -10076,10 +10088,10 @@ pub(super) async fn run(
                                 Ok(()) => view.draft_images.clear(),
                                 Err(error) => view.append(&error.to_string()),
                             }
-                        } else if input.starts_with('/') && is_busy(&worker) {
+                        } else if !command_name.is_empty() && is_busy(&worker) {
                             view.append("Wait for the shell command to finish");
                             view.editor.replace(input);
-                        } else if input.trim() == "/reload" {
+                        } else if command_input == "/reload" {
                             view.cache_warming_status = None;
                             view.dialogs.clear();
                             view.ui_status.clear();
@@ -10148,13 +10160,23 @@ pub(super) async fn run(
                             view.theme_refresh_requested = true;
                             view.append("Reloaded settings, context, skills, prompts, native extensions, MCP, keybindings and theme");
                             args.session_transition = Some(pi_rs::SessionStartReason::Reload);
-                        } else if input.starts_with('/') {
-                            match slash(&input, &mut args, &mut view, Some(&mut worker)) {
+                        } else if !command_name.is_empty() {
+                            match slash(command_input, &mut args, &mut view, Some(&mut worker)) {
                                 Ok(Some(next)) => worker = Some(next),
                                 Ok(None) => {
                                     if let Some(mut request) = view.pending_request.take() {
                                         let prompt = request["type"] == "prompt";
                                         if prompt {
+                                            // Probe using the normalized command, and keep the
+                                            // original padded draft if the worker has no match.
+                                            if request["require_command"] == true
+                                                && input.starts_with(autocomplete::pi_whitespace)
+                                            {
+                                                request["_terminal_command_probe"] =
+                                                    json!(command_input);
+                                                request["content"] = json!(input);
+                                                request["require_command"] = json!(false);
+                                            }
                                             request["images"] = json!(view.draft_images);
                                         }
                                         match start_request(&args, request, &mut worker) {
@@ -10167,7 +10189,6 @@ pub(super) async fn run(
                                 Err(error) => view.append(&error.to_string()),
                             }
                         } else {
-                            view.lines.push(Entry::user(input.clone()));
                             match start_prompt(&args, &input, &view.draft_images, &mut worker) {
                                 Ok(()) => view.draft_images.clear(),
                                 Err(error) => view.append(&error.to_string()),
@@ -13604,7 +13625,7 @@ fn builtin_candidates(
     let (boundary, prefix) = editor.completion_prefix()?;
     let command = command_names && boundary == 0 && autocomplete::slash_name(prefix);
     let start_in_prefix = if command {
-        prefix.len() - prefix.trim_start().len()
+        prefix.len() - prefix.trim_start_matches(autocomplete::pi_whitespace).len()
     } else {
         autocomplete::path_token_start(prefix)
     };
@@ -13649,7 +13670,6 @@ fn builtin_candidates(
             ("/debug", "Show diagnostic information"),
         ]
         .into_iter()
-        .filter(|(name, _)| name.starts_with(word))
         .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
         .collect::<Vec<_>>()
     } else {
@@ -13700,10 +13720,11 @@ fn builtin_candidates(
             .collect::<Vec<_>>()
     };
     if command {
-        for (name, prompt) in &resources.prompts {
+        let mut seen: BTreeSet<_> = candidates.iter().map(|(value, _)| value.clone()).collect();
+        for name in &resources.prompt_load_order {
+            let prompt = &resources.prompts[name];
             let text = format!("/{name}");
-            if text.starts_with(word) && !candidates.iter().any(|(candidate, _)| candidate == &text)
-            {
+            if seen.insert(text.clone()) {
                 if name
                     .strip_prefix("skill:")
                     .is_some_and(|skill| resources.skills.contains_key(skill))
@@ -13723,18 +13744,35 @@ fn builtin_candidates(
             }
         }
         if args.settings.enable_skill_commands() {
-            for name in resources.skills.keys() {
+            for name in &resources.skill_load_order {
                 let text = format!("/skill:{name}");
-                if text.starts_with(word)
-                    && !candidates.iter().any(|(candidate, _)| candidate == &text)
-                {
+                if seen.insert(text.clone()) {
                     candidates.push((text, CompletionSource::Skill));
                 }
             }
         }
+        let query: Vec<_> = word[1..]
+            .split(autocomplete::pi_whitespace)
+            .filter(|token| !token.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        if !query.is_empty() {
+            let mut ranked: Vec<_> = candidates
+                .into_iter()
+                .filter_map(|item| {
+                    autocomplete::command_completion_rank(&query, &item.0)
+                        .map(|rank| (rank, item))
+                })
+                .collect();
+            ranked.sort_by(|(left, _), (right, _)| {
+                left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1))
+            });
+            candidates = ranked.into_iter().map(|(_, item)| item).collect();
+        }
+    } else {
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.dedup_by(|a, b| a.0 == b.0);
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    candidates.dedup_by(|a, b| a.0 == b.0);
     if candidates.is_empty() {
         return None;
     }
@@ -13789,7 +13827,9 @@ fn complete_natural_input(args: &Cli, view: &mut View) {
             range,
             args.settings.autocomplete_max_visible(),
         );
-        picker.focus_completion(prefix);
+        if !prefix.starts_with('/') {
+            picker.focus_completion(prefix);
+        }
         view.picker = Some(picker);
     }
 }
@@ -18350,6 +18390,98 @@ exit {exit}
     }
 
     #[test]
+    fn slash_completion_matches_pi_command_and_skill_order() {
+        use super::*;
+        use crate::resources::{Prompt, Resources, Skill};
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let mut resources = Resources::default();
+        for name in ["approval-review", "skill-notes", "SKILL:mo"] {
+            resources.prompt_load_order.push(name.into());
+            resources.prompts.insert(
+                name.into(),
+                Prompt {
+                    path: PathBuf::new(),
+                    body: String::new(),
+                    description: String::new(),
+                    argument_hint: None,
+                    fallback_surrogate: None,
+                },
+            );
+        }
+        for name in ["review", "zebra", "bb-aab", "bbba-b"] {
+            resources.skill_load_order.push(name.into());
+            resources.skills.insert(
+                name.into(),
+                Skill {
+                    path: PathBuf::new(),
+                    description: String::new(),
+                    automatic: true,
+                },
+            );
+        }
+        // Candidate ordering observed from Pi's pinned CombinedAutocompleteProvider.
+        for (prefix, expected) in [
+            ("/ThK", &["/thinking"][..]),
+            ("/mdl", &["/model", "/scoped-models"]),
+            ("/mo\u{a0}del", &["/model", "/scoped-models"]),
+            ("/mo\tdel", &["/model", "/scoped-models"]),
+            ("/REV", &["/review", "/skill:review", "/approval-review"]),
+            ("/skill", &["/skill-notes", "/SKILL:mo", "/skill:review", "/skill:zebra", "/skill:bb-aab", "/skill:bbba-b"]),
+            ("/ab", &["/skill:bbba-b", "/skill:bb-aab"]),
+            ("/skill:ze", &["/skill:zebra"]),
+            ("/zxq", &[]),
+        ] {
+            let mut editor = Editor::default();
+            editor.replace(prefix.into());
+            let items = builtin_candidates(&args, &editor, &resources, true)
+                .map(|(_, items)| items)
+                .unwrap_or_default();
+            assert_eq!(
+                items.iter().map(|item| item.value.as_str()).collect::<Vec<_>>(),
+                expected,
+                "{prefix}",
+            );
+        }
+        let mut view = View { resources, ..View::default() };
+        view.editor.replace("/ThK".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/thinking");
+        for prefix in ["/mo", "/\u{feff}model", "\u{feff}/mo"] {
+            view.editor.replace(prefix.into());
+            let (range, items) = builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
+            assert!(prefix[range].starts_with('/'));
+            assert_eq!(items[0].value, "/model", "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn slash_completion_ties_follow_explicit_template_order() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("zapt.md");
+        let second = directory.path().join("aapt.md");
+        std::fs::write(&first, "First template").unwrap();
+        std::fs::write(&second, "Second template").unwrap();
+        let args = Cli::parse_from([
+            "pi", "--no-prompt-templates", "--prompt-template", first.to_str().unwrap(),
+            "--prompt-template", second.to_str().unwrap(),
+        ]);
+        let resources = crate::resources::Resources::load(&args).unwrap();
+        let mut editor = Editor::default();
+        editor.replace("/pt".into());
+        let (_, items) = builtin_candidates(&args, &editor, &resources, true).unwrap();
+        let templates: Vec<_> = items.iter().filter_map(|item| match item.value.as_str() {
+            value @ ("/zapt" | "/aapt") => Some(value),
+            _ => None,
+        }).collect();
+        assert_eq!(templates, ["/zapt", "/aapt"]);
+    }
+
+    #[test]
     fn builtin_completion_never_uses_same_named_template_metadata() {
         use super::*;
         use clap::Parser;
@@ -19051,6 +19183,62 @@ exit {exit}
                 }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn committed_user_input_renders_once_live_and_in_replay() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("session.jsonl");
+        let mut session = Session::open(&args.session).unwrap();
+        session
+            .append_user_with_images("ordinary input".into(), vec![], None)
+            .unwrap();
+        session
+            .append_user_with_images(
+                "caption after hooks".into(),
+                vec![pi_rs::ImageContent {
+                    data: "aW1hZ2U=".into(),
+                    mime_type: "image/png".into(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        let mut view = View::default();
+        view.receive_worker(
+            json!({"type":"prompt_fallback","content":" /tmp/path  "}),
+            &mut args,
+        );
+        for record in session.records() {
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+        drop(session);
+        for replay in [false, true] {
+            if replay {
+                view.restore(&args).unwrap();
+            }
+            let texts: Vec<_> = view
+                .lines
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::User(text) => Some(text.original.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, ["ordinary input", "caption after hooks"]);
+            assert_eq!(
+                view.lines
+                    .iter()
+                    .filter(|entry| matches!(entry, Entry::Image(_)))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

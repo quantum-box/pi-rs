@@ -541,6 +541,7 @@ impl Entry {
         }
     }
 
+    #[cfg(test)]
     pub fn user(text: String) -> Self {
         Self::user_markdown(text.into())
     }

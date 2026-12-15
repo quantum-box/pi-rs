@@ -3395,6 +3395,14 @@ fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) ->
     Ok(())
 }
 
+fn emit_rpc_agent_start(stream: &mut super::rpc_events::Stream) -> Result<()> {
+    emit(json!({"type":"agent_start"}))?;
+    for notification in stream.start_rpc_agent() {
+        emit(notification)?;
+    }
+    Ok(())
+}
+
 fn forward_event(
     event: Value,
     busy: &mut bool,
@@ -3505,10 +3513,7 @@ fn forward_event(
                 stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
-            emit(json!({"type":"agent_start"}))?;
-            for notification in stream.start_rpc_agent() {
-                emit(notification)?;
-            }
+            emit_rpc_agent_start(stream)?;
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
@@ -3522,19 +3527,28 @@ fn forward_event(
         }
         Some("agent_settled") => {
             *busy = false;
-            // Queued input can be committed before a cancelled run starts.
-            for mapped in stream.flush_rpc_initial_messages() {
-                emit(mapped)?;
-            }
-            if event["started"] != false {
-                for mapped in stream.settle(event["aborted"] == true, event["success"] == true) {
+            let aborted = event["aborted"] == true;
+            let mut started = event["started"] != false;
+            if !started
+                && aborted
+                && stream.has_committed_rpc_initial_input(event["_rpc_precommitted_input"].as_str())
+            {
+                // An admitted extension image can be committed during cancellation.
+                emit_rpc_agent_start(stream)?;
+                started = true;
+            } else {
+                // Queued input can commit even if its continuation never starts.
+                for mapped in stream.flush_rpc_initial_messages() {
                     emit(mapped)?;
                 }
             }
-            if event["started"] != false || event["preflight"] != true {
-                emit(
-                    json!({"type":"agent_settled","aborted":event["aborted"] == true || stream.aborted()}),
-                )?;
+            if started {
+                for mapped in stream.settle(aborted, event["success"] == true) {
+                    emit(mapped)?;
+                }
+            }
+            if started || event["preflight"] != true {
+                emit(json!({"type":"agent_settled","aborted":aborted || stream.aborted()}))?;
             }
             stream.reset();
             respond_to_aborts(pending_aborts, event["_rpc_operation"].as_u64())?;

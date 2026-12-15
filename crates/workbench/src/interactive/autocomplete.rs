@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{Cli, Editor, Picker, View, Worker, builtin_candidates, catalog_candidates};
 
 fn token_separator(ch: char) -> bool {
-    ch.is_whitespace() || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
+    pi_whitespace(ch) || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
 }
 
 fn wrapper_end(ch: char) -> Option<char> {
@@ -82,20 +82,56 @@ pub(super) fn path_token_start(prefix: &str) -> usize {
     strip_wrappers(prefix, start)
 }
 
+fn at_file_prefix(prefix: &str) -> bool {
+    prefix[path_token_start(prefix)..].starts_with('@')
+}
+
 pub(super) fn slash_name(prefix: &str) -> bool {
     !prefix.contains('\n')
         && prefix
-            .trim_start()
+            .trim_start_matches(pi_whitespace)
             .strip_prefix('/')
-            .is_some_and(|name| !name.contains(|ch: char| ch.is_whitespace() || ch == '/'))
+            .is_some_and(|name| !name.contains([' ', '/']))
+        // Pi lets an active file token take precedence over the slash name.
+        && !at_file_prefix(prefix)
+}
+
+/// Return the command name and the normalized command text for terminal submission.
+pub(super) fn slash_submission(input: &str) -> Option<(&str, &str)> {
+    let command = input.trim_matches(pi_whitespace);
+    let name = command.split(pi_whitespace).next()?;
+    // Picking a multi-component path only edits the draft. Submitting it
+    // explicitly still consults the worker, which owns extension commands
+    // whose names may contain a slash.
+    name.starts_with('/').then_some((name, command))
+}
+
+pub(super) fn command_completion_rank(query: &[String], value: &str) -> Option<(bool, f64)> {
+    use crate::ui::session_search::fuzzy_score_exact;
+
+    let name = value.strip_prefix('/')?;
+    let score = |text: &str| {
+        let text = text.to_lowercase();
+        query.iter().try_fold(0.0, |sum, token| {
+            fuzzy_score_exact(token, &text).map(|score| sum + score)
+        })
+    };
+    if let Some(skill_name) = name.strip_prefix("skill:") {
+        // Pi appends matches found only through the full skill invocation
+        // after all bare-name matches.
+        score(skill_name)
+            .map(|score| (false, score))
+            .or_else(|| score(name).map(|score| (true, score)))
+    } else {
+        score(name).map(|score| (false, score))
+    }
 }
 
 pub(super) fn natural_builtin(view: &View) -> bool {
     view.editor
         .completion_prefix()
         .is_some_and(|(boundary, prefix)| {
-            boundary == 0 && slash_name(prefix)
-                || prefix[symbol_token_start(prefix)..].starts_with('@')
+            boundary == 0 && slash_name(prefix) || at_file_prefix(prefix)
         })
 }
 
@@ -156,7 +192,7 @@ fn pi_command_items(items: &mut [UiAutocompleteItem]) {
     }
 }
 
-fn pi_whitespace(ch: char) -> bool {
+pub(super) fn pi_whitespace(ch: char) -> bool {
     ch == '\u{feff}' || (ch != '\u{0085}' && ch.is_whitespace())
 }
 
@@ -444,6 +480,9 @@ impl View {
             return true;
         }
         let line = prefix.rsplit('\n').next().unwrap_or_default();
+        if at_file_prefix(line) {
+            return true;
+        }
         let Some(trigger) = line[symbol_token_start(line)..].chars().next() else {
             return false;
         };
@@ -705,12 +744,7 @@ impl View {
                 let command = if native {
                     pending.command
                 } else {
-                    let before = &draft.text[..draft.cursor];
-                    let command = before.trim_start_matches(pi_whitespace);
-                    prefix.starts_with('/')
-                        && !before.contains('\n')
-                        && command.starts_with('/')
-                        && !command.contains(' ')
+                    prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor])
                 };
                 let range = native_range.clone().unwrap_or(draft.cursor..draft.cursor);
                 self.dynamic_autocomplete.menu = Some(Menu {
@@ -731,7 +765,9 @@ impl View {
                         range,
                         args.settings.autocomplete_max_visible(),
                     );
-                    picker.focus_completion(&prefix);
+                    if !(native && command) {
+                        picker.focus_completion(&prefix);
+                    }
                     self.picker = Some(picker);
                 }
             }
@@ -821,6 +857,160 @@ mod tests {
         // The same key arriving after the reply bypasses the pending queue.
         assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
         assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn at_file_completion_precedes_slash_name_ranking() {
+        use super::super::{complete_input, complete_natural_input};
+        use crate::ui::keys::Keys;
+        use crate::ui::theme::Theme;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("report.md"), "").unwrap();
+        std::fs::write(directory.path().join("annual notes.md"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        for (before, token, completed) in [
+            ("/model\t", "@rep", "@report.md"),
+            ("/model\u{a0}", "@rep", "@report.md"),
+            ("/model\u{202f}", "@rep", "@report.md"),
+            ("/model\u{feff}", "@rep", "@report.md"),
+            ("/model，", "@rep", "@report.md"),
+            ("/model=", "@rep", "@report.md"),
+            ("/model\t(", "@\"annual n", "@\"annual notes.md\""),
+        ] {
+            view.editor.replace(format!("{before}{token} RIGHT"));
+            view.editor.cursor = before.len() + token.len();
+            complete_natural_input(&args, &mut view);
+            let picker = view.picker.take().expect("file suggestions");
+            for name in ["dark", "light"] {
+                let theme = Theme::load(name, &[], directory.path(), false, false).unwrap();
+                let rows = picker.render(&theme, 80, 10, &Keys::default());
+                assert!(
+                    rows.iter().any(|row| {
+                        row.background == Some(theme.color("selectedBg"))
+                            && row.spans.iter().any(|span| {
+                                span.text == completed && span.color == theme.color("accent")
+                            })
+                    }),
+                    "{before:?}"
+                );
+            }
+
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, format!("{before}{completed} RIGHT"));
+            assert_eq!(view.editor.cursor, before.len() + completed.len());
+        }
+    }
+
+    #[test]
+    fn delegated_at_file_completion_precedes_slash_name_ranking() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("report.md"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        for separator in ['\t', '\u{a0}', '='] {
+            view.editor.replace(format!("/model{separator}@rep"));
+            assert!(!slash_name(&view.editor.text));
+            assert!(view.has_autocomplete_trigger());
+
+            let reply = view.delegated_fallback(
+                &args,
+                &AutocompleteCall::GetSuggestions {
+                    draft: view.autocomplete_draft(),
+                    force: false,
+                },
+            );
+            let Some(AutocompleteReply::Suggestions { prefix, items }) = reply else {
+                panic!("expected file suggestions after {separator:?}");
+            };
+            assert_eq!(prefix, "@rep");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].value, "@report.md");
+        }
+    }
+
+    #[test]
+    fn slash_submission_normalizes_whitespace_only_for_command_inputs() {
+        for (draft, expected) in [
+            ("\u{feff}/model", Some(("/model", "/model"))),
+            (
+                " \u{feff}\u{a0}/model fixture/alternate\t",
+                Some(("/model", "/model fixture/alternate")),
+            ),
+            (
+                "/model\u{feff}fixture",
+                Some(("/model", "/model\u{feff}fixture")),
+            ),
+            ("  \u{feff}ordinary message  ", None),
+            (
+                " \u{feff}/ops/status  ",
+                Some(("/ops/status", "/ops/status")),
+            ),
+            (
+                "/ops/status probe",
+                Some(("/ops/status", "/ops/status probe")),
+            ),
+            (" \u{feff} \t", None),
+        ] {
+            assert_eq!(slash_submission(draft), expected, "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn slash_completion_keeps_the_first_native_choice_when_an_extension_passes_through() {
+        use super::super::Selection;
+        use clap::Parser;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let args = Cli::parse_from(["pi"]);
+        let mut view = View::default();
+        view.editor.replace("/mo".into());
+        let draft = view.autocomplete_draft();
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::GetSuggestions {
+                draft,
+                force: false,
+            },
+        );
+        let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
+        pending.command = true;
+        pending.fallback = Some(AutocompleteReply::Suggestions {
+            prefix: "/mo".into(),
+            items: ["/skill:mo", "/model"]
+                .into_iter()
+                .map(|value| UiAutocompleteItem {
+                    value: value.into(),
+                    label: None,
+                    description: None,
+                })
+                .collect(),
+        });
+        assert!(view.receive_dynamic_autocomplete(
+            &args,
+            None,
+            &json!({
+                "id": id,
+                "native_fallback": true,
+            })
+        ));
+        let selection = view.picker.as_mut().unwrap().input(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &crate::ui::keys::Keys::default(),
+        );
+        assert!(matches!(
+            selection,
+            crate::ui::picker::Input::Select(Selection::Completion { text, .. })
+                if text == "/skill:mo"
+        ));
     }
 
     #[test]
