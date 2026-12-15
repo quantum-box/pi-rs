@@ -5096,6 +5096,35 @@ pub(crate) struct PreparedConversationSave {
 pub(crate) struct StagedTaskInput {
     pub(crate) batch: crate::task_store::OwnedBatch,
     pub(crate) start_leases: Vec<durable_store::controls::MutationLease>,
+    pub(crate) image_admission: Option<TaskImageAdmissionGuard>,
+}
+
+pub(crate) struct TaskImageAdmissionGuard {
+    adapter: Arc<dyn crate::model::ProviderAdapter>,
+    model: String,
+    profile: Option<crate::images::ModelImageProfile>,
+    cancels: Vec<pi_rs_core::CancellationToken>,
+    conversation_key: Vec<u8>,
+    profile_changed: bool,
+}
+
+impl TaskImageAdmissionGuard {
+    pub(crate) fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+        // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
+        self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
+        if self.cancels.iter().any(|cancel| cancel.is_cancelled()) {
+            return Err(TaskInputPreparationError::Rejected(
+                "image admission interrupted".into(),
+            ));
+        }
+        if self.profile_changed {
+            return Err(durable_store::Error::Conflict {
+                key: self.conversation_key.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -6707,43 +6736,50 @@ impl Harness {
                     mutations: vec![],
                 },
                 start_leases: vec![],
+                image_admission: None,
             });
         }
         // Only a newly admitted fitted input sets the guard. Check the full
         // candidate now that later drafts have been applied and deduplicated.
-        if let Some(profile) = fitted_profile {
-            let adapter = self.provider_adapter.as_deref().ok_or_else(|| {
+        let image_admission = if let Some(profile) = fitted_profile {
+            let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
                 DError::InvalidSessionAdmission("prepared image adapter is missing".into())
             })?;
-            self.validate_fitted_provider_input(
+            let validation = self.validate_fitted_provider_input(
                 &state,
-                adapter,
+                adapter.as_ref(),
                 profile,
                 Self::queued_provider_inputs(&state),
-            )
-            .map_err(|error| match error {
-                error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
-                other => task_input_admission_error(other).into(),
-            })?;
+            );
 
             // The adapter may change the profile or cancel an admission while
             // validating the final candidate. Duplicate inputs have no token.
-            let profile_changed = adapter.image_profile(&state.config.model) != profile;
-            if intent.admissions.iter().any(|item| {
-                matches!(
-                    &item.draft,
-                    crate::document::TaskSubmissionDraft::PreparedInput { cancel, .. }
-                        if cancel.is_cancelled()
-                )
-            }) {
-                return Err(TaskInputPreparationError::Rejected(
-                    "image admission interrupted".into(),
-                ));
-            }
-            if profile_changed {
-                return Err(durable_store::Error::Conflict { key }.into());
-            }
-        }
+            let mut guard = TaskImageAdmissionGuard {
+                adapter: adapter.clone(),
+                model: state.config.model.clone(),
+                profile,
+                cancels: intent
+                    .admissions
+                    .iter()
+                    .filter_map(|item| match &item.draft {
+                        crate::document::TaskSubmissionDraft::PreparedInput { cancel, .. } => {
+                            Some(cancel.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                conversation_key: key.clone(),
+                profile_changed: false,
+            };
+            guard.revalidate()?;
+            validation.map_err(|error| match error {
+                error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
+                other => task_input_admission_error(other).into(),
+            })?;
+            Some(guard)
+        } else {
+            None
+        };
         let prepared = match self.prepare_save(&state, Expected::Version(version)) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -6792,6 +6828,7 @@ impl Harness {
         Ok(StagedTaskInput {
             batch: crate::task_store::OwnedBatch { checks, mutations },
             start_leases: prepared.start_leases,
+            image_admission,
         })
     }
 }

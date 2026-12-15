@@ -3796,6 +3796,7 @@ pub struct PreparedSettlement {
     )>,
     transaction: crate::document::Transaction,
     notifications: Option<TaskNotificationAssembly>,
+    image_admission: Option<crate::runtime::TaskImageAdmissionGuard>,
     running: task_store::StoredTask,
     candidate: task_store::StoredTask,
     wait_targets: Vec<Uuid>,
@@ -18549,6 +18550,7 @@ impl Scheduler {
         let mut reservation_destinations = Vec::new();
         let mut reservation_conversations_only = false;
         use crate::runtime::TaskInputPreparationError;
+        let mut image_admission = None;
         let document_result = (|| -> Result<_, TaskInputPreparationError> {
             let mut prepared = documents.prepare(&running)?;
             if let Some(intent) = &prepared.task_input {
@@ -18585,6 +18587,7 @@ impl Scheduler {
                     )
                 })?;
                 let staged_input = harness.prepare_task_input(intent)?;
+                image_admission = staged_input.image_admission;
                 let mut batch = staged_input.batch;
                 staged_start_leases.extend(staged_input.start_leases);
                 let mut ancestry = crate::task_store::OwnedBatch {
@@ -18919,6 +18922,7 @@ impl Scheduler {
             _child_selection_leases: prepared_documents.child_selection_leases,
             transaction,
             notifications,
+            image_admission,
             running,
             candidate: next,
             wait_targets: retry_wait,
@@ -18963,9 +18967,33 @@ impl Scheduler {
         nonblocking_abort: bool,
         deferred: &mut Option<DeferredSettlement>,
     ) -> Result<bool, Error> {
+        use crate::runtime::TaskInputPreparationError;
+
         const GRAPH_RETRIES: usize = 8;
         let mut notification_conflict_exhausted = false;
+        let mut image_profile_conflict = false;
         let committed = loop {
+            // A retry after writer contention or a checked conflict still
+            // has to start a new transaction with valid image admission.
+            if let Some(guard) = &mut prepared.image_admission {
+                match guard.revalidate() {
+                    Ok(()) => (),
+                    Err(TaskInputPreparationError::Rejected(reason)) => {
+                        return self.finish_running_failure(
+                            &prepared.running,
+                            reason,
+                            owner,
+                            _gate,
+                            nonblocking_abort,
+                            deferred,
+                        );
+                    }
+                    Err(TaskInputPreparationError::Document(error)) => {
+                        image_profile_conflict = true;
+                        break Err(error);
+                    }
+                }
+            }
             #[cfg(test)]
             if let Some(hook) = &self.result_commit_hook {
                 hook(prepared.attempts, owner.store());
@@ -19144,6 +19172,7 @@ impl Scheduler {
                         .into());
                     }
                 } else if notification_conflict_exhausted
+                    || image_profile_conflict
                     || prepared.conflict_keys.contains(&key)
                     || key == task_store::PREFIX
                     || key == crate::ownership_edge::PREFIX
@@ -19155,7 +19184,17 @@ impl Scheduler {
                         && self.registered(&prepared.running.task)?.replay_safe)
                         || self.replayable_unsafe_hook_phase(&prepared.running.task)
                     {
-                        self.ts().update(&current, |task| task.yield_ready())?;
+                        let result = self
+                            .ts()
+                            .update(&current, |task| task.yield_ready())
+                            .map_err(Error::from);
+                        if image_profile_conflict
+                            && result.as_ref().is_err_and(pre_transaction_busy)
+                        {
+                            prepared.writer_busy = true;
+                            return Err(Error::Busy);
+                        }
+                        result?;
                     } else {
                         return self.finish_running_conflict(
                             &current,
@@ -24661,6 +24700,7 @@ mod tests {
             _child_selection_leases: Vec::new(),
             transaction: crate::document::Transaction::new(),
             notifications: None,
+            image_admission: None,
             candidate: running.clone(),
             running,
             wait_targets: vec![],
@@ -29465,6 +29505,7 @@ mod tests {
                 _child_selection_leases: Vec::new(),
                 transaction,
                 notifications: None,
+                image_admission: None,
                 running: running.clone(),
                 candidate,
                 wait_targets: vec![],
@@ -29606,6 +29647,7 @@ mod tests {
             _child_selection_leases: Vec::new(),
             transaction,
             notifications: None,
+            image_admission: None,
             running,
             candidate,
             wait_targets: vec![],
