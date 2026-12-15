@@ -60,7 +60,7 @@
         };
         tools[tool.name] = call;
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
-        if (tool.namespace) registered.set(alias, tool.namespace);
+        if (tool.namespace) registered.set(tool.name, tool.namespace);
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
@@ -69,6 +69,23 @@
     }
     const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
     const comparablePath = name => name.split("__").map(comparable).join("__");
+    const mcpServers = new Set([...registered.values()]
+        .filter(owner => owner.startsWith("mcp__"))
+        .map(owner => owner.slice(5)));
+    const mcpServerKeys = new Set([...mcpServers].map(comparable));
+    const resolveMcpServer = (part, paths, label) => {
+        if (mcpServers.has(part)) return part;
+        const wanted = comparable(part);
+        const matches = new Set([...mcpServers].filter(server => comparable(server) === wanted));
+        // Keep path-based lookups for host tools without registration metadata.
+        for (const path of paths) {
+            if (comparable(path[1]) === wanted) matches.add(path[1]);
+        }
+        if (matches.size > 1) {
+            throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
+        }
+        return matches.values().next().value;
+    };
     const checkEmbeddedNamespace = (parts, label) => {
         if (!embeddedServers.size || parts.length < 3) return;
         const path = parts.map(comparable).join("__");
@@ -81,7 +98,7 @@
     };
     const checkMemberPath = (prefix, key, label) => {
         if (embeddedServers.size && prefix !== undefined) {
-            checkEmbeddedNamespace((prefix + key).split("__").slice(0, -1), label);
+            checkEmbeddedNamespace((prefix + key).split("__"), label);
         }
     };
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
@@ -105,18 +122,20 @@
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
                 const split = prefix === undefined ? -1 : key.indexOf("__");
-                const serverPath = prefix === "mcp__" && split !== -1;
+                const serverPath = prefix === "mcp__" && (split !== -1 || mcpServerKeys.has(wanted));
+                const mcpPath = prefix === "" && split !== -1 && mcpServers.size > 0 &&
+                    comparable(key.slice(0, split)) === "mcp";
                 // A flat tool such as web-search may be spelled Web__Search.
                 // Resolve that spelling before traversing a coincidental web
                 // namespace, but never choose between two matching tools.
-                const flat = !serverPath && matches.some(item => !item.name.includes("__"));
+                const flat = !serverPath && !mcpPath && matches.some(item => !item.name.includes("__"));
                 if (flat && split !== -1 && matches.length > 1) {
                     throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 // If the caller joined segments (McpDocs__ListUsers),
                 // the sole whole-name match wins over an unrelated
                 // mcpdocs namespace. Otherwise honor the selected parent.
-                const joined = !serverPath && split !== -1 && matches.length === 1 &&
+                const joined = !serverPath && !mcpPath && split !== -1 && matches.length === 1 &&
                     comparable(key.slice(0, split)) !== comparable(matches[0].name.split("__", 1)[0]);
                 if (!flat && joined && prefix !== undefined && !key.includes("___")) {
                     // A matching namespace still takes precedence over a
@@ -132,7 +151,7 @@
                 if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
-                if (!serverPath && (flat || !key.includes("___")) && matches.length === 1 &&
+                if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     const name = matches[0].name;
                     checkMemberPath(prefix, name, label + "." + key);
@@ -156,7 +175,7 @@
                 }
                 if (prefix !== undefined) {
                     const path = owner ? owner + "." + prefix.slice(owner.length + 2) + key :
-                        serverPath ? "mcp." + key : prefix + key;
+                        serverPath && split !== -1 ? "mcp." + key : prefix + key;
                     message += " await api(" + JSON.stringify(path) + ") shows the APIs it may mean.";
                 }
                 throw new TypeError(message + " Check for a member with " + JSON.stringify(key) + " in " + label + ".");
@@ -177,7 +196,7 @@
     for (const name of aliases.keys()) {
         // A server name is one registered identifier. Do not turn a
         // separator inside it into a child of an unrelated server.
-        const owner = registered.get(name);
+        const owner = registered.get(name) ?? registered.get(aliases.get(name));
         if (owner?.startsWith("mcp__")) {
             const server = owner.slice(5);
             if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
@@ -185,9 +204,11 @@
                     embeddedServers.add(owner);
                     // A server may also be spelled by a different server's
                     // child path. Reserve the alias at each boundary.
-                    for (let i = owner.indexOf("__", 5); i !== -1; i = owner.indexOf("__", i + 2)) {
-                        const parent = comparablePath(owner.slice(0, i + 2));
-                        embeddedAliases.add(parent + comparable(name.slice(i + 2)));
+                    if (name.startsWith(owner + "__")) {
+                        for (let i = owner.indexOf("__", 5); i !== -1; i = owner.indexOf("__", i + 2)) {
+                            const parent = comparablePath(owner.slice(0, i + 2));
+                            embeddedAliases.add(parent + comparable(name.slice(i + 2)));
+                        }
                     }
                 }
                 exactOnly.add(comparable(name));
@@ -195,6 +216,9 @@
                 exactOnly.add("mcp__" + comparable(server));
                 continue;
             }
+            // A shortened name may truncate the server itself. Only names
+            // under the literal owner can contribute members to its view.
+            if (!name.startsWith(owner + "__")) continue;
         }
         const boundary = name.indexOf("___");
         if (boundary === -1) {
@@ -237,7 +261,12 @@
             if (requiresExactName(parent, wanted)) {
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
             }
-            candidates = nested.filter(path => comparable(path[i]) === wanted);
+            if (i === 1 && nested[0][0] === "mcp") {
+                const server = resolveMcpServer(part, nested, "tools." + requested);
+                candidates = nested.filter(path => path[i] === server);
+            } else {
+                candidates = nested.filter(path => comparable(path[i]) === wanted);
+            }
             if (!candidates.length) return undefined;
             if (candidates.some(path => path[i] !== candidates[0][i])) {
                 throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
