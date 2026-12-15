@@ -629,8 +629,11 @@ impl Runtime {
             .iter()
             .position(|server| server.server_name == request.name)
         {
-            let updated =
-                tool_name_owners.resolve(Arc::new(servers[index].with_exposure(exposure.into())));
+            let updated = assign_mcp_tool_names(
+                &self.registry,
+                &tool_name_owners,
+                Arc::new(servers[index].with_exposure(exposure.into())),
+            );
             let mut registry = self.registry.clone();
             registry.replace(updated.clone())?;
             tool_name_owners.remember(&updated);
@@ -801,7 +804,7 @@ impl Runtime {
         };
         let mut tool_name_owners = catalog.tool_name_owners();
         let replacement = match result {
-            Ok(server) => tool_name_owners.resolve(Arc::new(server)),
+            Ok(server) => assign_mcp_tool_names(&self.registry, &tool_name_owners, Arc::new(server)),
             Err(error) => {
                 check_config()?;
                 let failure = FailedMcpStartup::new(name, config, &error, None, true);
@@ -2393,18 +2396,18 @@ impl LiveMcpCatalog {
         }
         let mut tool_name_owners = self.tool_name_owners();
         for server in &mut servers {
-            *server = tool_name_owners.resolve(server.clone());
+            *server = assign_mcp_tool_names(&registry, &tool_name_owners, server.clone());
             if !registry.replace(server.clone())? {
                 registry.register(server.clone())?;
             }
             tool_name_owners.remember(server);
         }
         for server in added {
-            let server = tool_name_owners.resolve(server.clone());
-            match registry.register(server.clone()) {
+            let candidate = assign_mcp_tool_names(&registry, &tool_name_owners, server.clone());
+            match registry.register(candidate.clone()) {
                 Ok(()) => {
-                    tool_name_owners.remember(&server);
-                    servers.push(server);
+                    tool_name_owners.remember(&candidate);
+                    servers.push(candidate);
                 }
                 Err(error) => {
                     eprintln!("MCP {}: {error}", server.server_name);
@@ -2424,6 +2427,19 @@ impl LiveMcpCatalog {
             },
         })
     }
+}
+
+fn assign_mcp_tool_names(
+    registry: &Registry,
+    owners: &McpToolNameOwners,
+    server: Arc<McpExtension>,
+) -> Arc<McpExtension> {
+    let id = server.id().to_owned();
+    owners.resolve_with_occupied(server, |name| {
+        registry
+            .registered_tool(name)
+            .is_some_and(|tool| tool.extension_id != id)
+    })
 }
 
 pub(super) fn shell_config(args: &Cli) -> ShellConfig {
@@ -2610,9 +2626,8 @@ async fn configure_after(
         if let Some(endpoint) = args.fixtures.as_deref() {
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
-        for connection in &mut mcp_connections {
-            *connection = tool_name_owners.resolve(connection.clone());
-            tool_name_owners.remember(connection);
+        let configured_start = extensions.len();
+        for connection in &mcp_connections {
             extensions.push(connection.clone());
         }
 
@@ -2635,7 +2650,7 @@ async fn configure_after(
                 }
             }
         }
-        let disabled = args
+        let disabled: std::collections::BTreeSet<_> = args
             .disable_extension
             .iter()
             .filter(|id| {
@@ -2646,6 +2661,29 @@ async fn configure_after(
             })
             .cloned()
             .collect();
+        if !mcp_connections.is_empty() {
+            // Reserve extension tool names before composing so MCP extensions
+            // participate in dependency ordering with their final names.
+            let occupied: std::collections::BTreeSet<_> = extensions[..configured_start]
+                .iter()
+                .filter(|extension| !disabled.contains(extension.id()))
+                .flat_map(|extension| extension.tools())
+                .map(|tool| tool.spec().name)
+                .collect();
+            for (extension, connection) in extensions[configured_start..]
+                .iter_mut()
+                .zip(&mut mcp_connections)
+            {
+                if !disabled.contains(connection.id()) {
+                    *connection = tool_name_owners.resolve_with_occupied(
+                        connection.clone(),
+                        |name| occupied.contains(name),
+                    );
+                    tool_name_owners.remember(connection);
+                    *extension = connection.clone();
+                }
+            }
+        }
         let mut registry =
             Registry::compose_with_mcp_declarations(extensions, &disabled, mcp_enabled)?;
         if let Some(operations) = &operation_models {
@@ -2732,7 +2770,7 @@ async fn configure_after(
         let startup = startups.rows();
 
         for connection in &mut mcp_connections[configured_count..] {
-            *connection = tool_name_owners.resolve(connection.clone());
+            *connection = assign_mcp_tool_names(&registry, &tool_name_owners, connection.clone());
             registry.register(connection.clone())?;
             tool_name_owners.remember(connection);
         }

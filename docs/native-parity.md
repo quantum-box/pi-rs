@@ -1925,6 +1925,8 @@ For an unresolved flat name such as
 checks the nested-call limits before waiting for either catalog, then compares
 the original declarations from both before dispatch. Renaming a duplicate
 during registration cannot turn an ambiguous pending call into a unique one.
+A registered alias that matches another server's original declaration is also
+ambiguous until the script discovers its published owner.
 Native rejects incomplete or ambiguous matches. Unresolved dotted
 members appended to a flat tool prefix use the same comparison. Crossing an
 embedded `__` in a server name this way requires its exact spelling.
@@ -3114,7 +3116,10 @@ takes precedence over a loosely matching tool here. For example,
 [Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
 
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP.
+with an explicit `mcp__` prefix stay within MCP. `api()`, `describeNamespace()`
+and namespace-filtered `searchTools()` group MCP tools by their registered
+server namespace, including when the server name contains `__` or the
+registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds

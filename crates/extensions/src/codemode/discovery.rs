@@ -133,19 +133,24 @@ impl Discovery {
             catalogs = join_all(waits) => catalogs,
         };
         let mut registered_owner = None;
-        let mut declarations = 0;
+        let mut matching_owners = 0;
         for (&owner, catalog) in owners.iter().zip(catalogs) {
             let catalog = catalog?;
             let exact = catalog.tools.iter().any(|tool| tool.name == name);
-            declarations += usize::from(catalog.tools.iter().any(|tool| {
+            let declared = catalog.tools.iter().any(|tool| {
                 catalog
                     .pre_registration_names
                     .get(&tool.name)
-                    .unwrap_or(&tool.name)
-                    == name
-            }));
-            if declarations > 1 || (exact && registered_owner.replace(owner).is_some()) {
+                    .is_some_and(|original| original == name)
+            });
+            // A published alias can itself collide with another owner's
+            // original declaration. An unresolved caller has no binding yet.
+            matching_owners += usize::from(exact || declared);
+            if matching_owners > 1 {
                 return Err(format!("ambiguous tool {name}"));
+            }
+            if exact {
+                registered_owner = Some(owner);
             }
         }
         registered_owner
@@ -609,7 +614,7 @@ mod tests {
     struct Late {
         servers: Vec<PendingToolNamespace>,
         ready_tool: Option<(&'static str, &'static str)>,
-        renamed_tool: Option<(&'static str, &'static str)>,
+        renames: BTreeMap<&'static str, (&'static str, &'static str)>,
         arrived_on_read: Mutex<Option<String>>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
@@ -639,7 +644,7 @@ mod tests {
                     })
                     .collect(),
                 ready_tool,
-                renamed_tool: None,
+                renames: BTreeMap::new(),
                 arrived_on_read: Mutex::default(),
                 waits: Mutex::default(),
                 calls: Mutex::default(),
@@ -647,14 +652,12 @@ mod tests {
         }
 
         fn member(&self, ns: &PendingToolNamespace) -> &'static str {
-            if let Some((owner, member)) = self.renamed_tool
-                && ns.name == owner
-            {
+            if let Some(&(member, _)) = self.renames.get(ns.name.as_str()) {
                 return member;
             }
             match ns.name.as_str() {
                 "mcp__ready" => "v2",
-                "mcp__docs" if self.renamed_tool.is_some() => "v2__update",
+                "mcp__docs" if !self.renames.is_empty() => "v2__update",
                 "mcp__docs" => "v2__up_date",
                 "mcp__docs__v2" => "update",
                 "mcp__guides" => "v2__items__up_date",
@@ -682,10 +685,8 @@ mod tests {
             };
             if detached {
                 catalog.detached_names.insert(name);
-            } else if self.renamed_tool.is_some_and(|(owner, _)| ns.name == owner) {
-                catalog
-                    .pre_registration_names
-                    .insert(name, "mcp__docs__v2__update".into());
+            } else if let Some(&(_, original)) = self.renames.get(ns.name.as_str()) {
+                catalog.pre_registration_names.insert(name, original.into());
             }
             catalog
         }
@@ -933,7 +934,10 @@ mod tests {
             ("mcp__docs__v2", "update_01234567"),
         ] {
             let mut host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
-            Arc::get_mut(&mut host).unwrap().renamed_tool = Some(renamed);
+            Arc::get_mut(&mut host)
+                .unwrap()
+                .renames
+                .insert(renamed.0, (renamed.1, "mcp__docs__v2__update"));
             host.run(
                 r#"
                 for (const call of [
@@ -988,13 +992,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unresolved_alias_cannot_shadow_another_owners_original_name() {
+        let mut host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
+        Arc::get_mut(&mut host).unwrap().renames = BTreeMap::from([
+            ("mcp__docs", ("v2__update_01234567", "mcp__docs__v2__update")),
+            (
+                "mcp__docs__v2",
+                ("update_01234567_89abcdef", "mcp__docs__v2__update_01234567"),
+            ),
+        ]);
+        host.run(
+            r#"
+            const key = "mcp__docs__v2__update_01234567";
+            let error;
+            try { await tools[key](); } catch (caught) { error = caught; }
+            if (!error?.message.includes("ambiguous tool " + key)) throw Error(String(error));
+            if ((await describeNamespace("docs"))?.tools[0]?.name !== key) {
+                throw Error("wrong published name");
+            }
+            if (await tools[key]() !== "arrived") throw Error("wrong published owner");
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__docs", "mcp__docs__v2", "mcp__docs", "mcp__docs"]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__docs".into(), "v2__update_01234567".into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
     async fn unrelated_discovery_keeps_a_partly_arrived_flat_collision_unresolved() {
         for (first, renamed) in [
             ("mcp__docs", ("mcp__docs__v2", "update_01234567")),
             ("mcp__docs__v2", ("mcp__docs", "v2__update_01234567")),
         ] {
             let mut host = Late::with_servers(&["docs", "docs__v2"]);
-            Arc::get_mut(&mut host).unwrap().renamed_tool = Some(renamed);
+            Arc::get_mut(&mut host)
+                .unwrap()
+                .renames
+                .insert(renamed.0, (renamed.1, "mcp__docs__v2__update"));
             host.run(&format!(
                 r#"
                 const key = "mcp__docs__v2__update";
@@ -1062,8 +1102,10 @@ mod tests {
         ];
         for (lookup, discovery_waits) in cases {
             let mut host = Late::with_servers(&["docs", "docs__v2"]);
-            Arc::get_mut(&mut host).unwrap().renamed_tool =
-                Some(("mcp__docs", "v2__update_01234567"));
+            Arc::get_mut(&mut host)
+                .unwrap()
+                .renames
+                .insert("mcp__docs", ("v2__update_01234567", "mcp__docs__v2__update"));
             host.run(&format!(
                 r#"
                 const key = "mcp__docs__v2__update";
@@ -1097,7 +1139,10 @@ mod tests {
     #[tokio::test]
     async fn a_startup_listing_binds_an_arrived_tool_with_a_pending_competitor() {
         let mut host = Late::with_servers(&["docs", "docs__v2"]);
-        Arc::get_mut(&mut host).unwrap().renamed_tool = Some(("mcp__docs", "v2__update_01234567"));
+        Arc::get_mut(&mut host)
+            .unwrap()
+            .renames
+            .insert("mcp__docs", ("v2__update_01234567", "mcp__docs__v2__update"));
         host.run(r#"await tools.read({arrive: "mcp__docs__v2"});"#)
             .await;
         host.run(
