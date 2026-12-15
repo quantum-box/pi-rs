@@ -4699,8 +4699,8 @@ elicitation regressions, workspace tests and all-target Clippy also passed.
 Embedding hosts can pass the same `mcp::HttpClients` to
 `mcp_auth::login_configured_with_http_clients` and
 `mcp::McpExtension::connect_with_http_clients`. The optional factory creates
-separate reqwest builders for the resource, redirect-checked OAuth discovery,
-and OAuth requests that must stop at redirects. It covers explicit metadata,
+separate reqwest builders for the resource, OAuth operations with checked
+redirects (registration), and OAuth requests that must stop at redirects. It covers explicit metadata,
 registration, code exchange and refresh, and survives reconnects and scope
 upgrades. MCP applies its own redirect and timeout settings, OAuth resolver
 and configured proxies after the host supplies each builder. Hosts should

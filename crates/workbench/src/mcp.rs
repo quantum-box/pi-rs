@@ -632,7 +632,7 @@ pub enum HttpClientKind {
     /// The MCP server itself, including connections restored after sign-in.
     Resource,
     /// OAuth operations for which the protocol permits checked redirects.
-    OAuthDiscovery,
+    OAuthWithRedirects,
     /// OAuth operations that must not follow redirects, including token requests.
     OAuthNoRedirect,
 }

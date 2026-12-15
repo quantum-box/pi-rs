@@ -216,7 +216,7 @@ fn oauth_http(url: &str, clients: &HttpClients) -> Result<OAuthHttp> {
     };
     Ok(OAuthHttp {
         follow: build(
-            HttpClientKind::OAuthDiscovery,
+            HttpClientKind::OAuthWithRedirects,
             reqwest_mcp::redirect::Policy::custom({
                 let resolver = resolver.clone();
                 move |attempt| {
@@ -2934,7 +2934,7 @@ mod tests {
             clients.factory = Some(Arc::new(|kind| {
                 let name = match kind {
                     HttpClientKind::Resource => panic!("unexpected resource request"),
-                    HttpClientKind::OAuthDiscovery => "fixture-discovery",
+                    HttpClientKind::OAuthWithRedirects => "fixture-follow",
                     HttpClientKind::OAuthNoRedirect => "fixture-direct",
                 };
                 // Keep the local fixture independent of ambient proxy settings.
@@ -2964,13 +2964,12 @@ mod tests {
                     key.eq_ignore_ascii_case("user-agent").then(|| value.trim())
                 });
                 if custom {
-                    if first.starts_with("GET /metadata ") || first.starts_with("POST /token ") {
-                        assert_eq!(agent, Some("fixture-direct"));
+                    // rmcp follows checked redirects for registration. Discovery,
+                    // explicit metadata, code exchange and refresh must stop.
+                    if first.starts_with("POST /register ") {
+                        assert_eq!(agent, Some("fixture-follow"));
                     } else {
-                        assert!(matches!(
-                            agent,
-                            Some("fixture-discovery" | "fixture-direct")
-                        ));
+                        assert_eq!(agent, Some("fixture-direct"));
                     }
                 } else {
                     assert!(!agent.is_some_and(|name| name.starts_with("fixture-")));
