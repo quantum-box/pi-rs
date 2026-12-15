@@ -158,6 +158,10 @@ impl VirtualModels {
             .map(|(_, model)| model)
     }
 
+    pub(crate) fn has_owner(&self, id: &str) -> bool {
+        self.entries.values().any(|(owner, _)| owner == id)
+    }
+
     pub(crate) fn for_client(&self, client: &dyn Model) -> Option<&VirtualModel> {
         self.entries.values().find_map(|(_, model)| {
             std::ptr::addr_eq(client, model.as_ref() as &dyn Model).then_some(model.as_ref())
@@ -241,6 +245,8 @@ pub(crate) struct RouteState {
 pub(crate) struct RouteDispatch {
     pub(crate) selected: ResolvedModelIdentity,
     pub(crate) target: ModelRouteTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_ceiling: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -500,6 +506,7 @@ pub(crate) async fn route(
                 model: selected.id.clone(),
             },
             target: result.target,
+            output_ceiling: Some(limits.output_tokens_per_request),
         },
         state,
         limits,

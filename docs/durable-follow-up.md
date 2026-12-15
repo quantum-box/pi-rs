@@ -4,20 +4,20 @@
 
 ## 統合状況と残作業
 
-2026年12月13日（日本時間）に照合した main は [`f0905b411e`](https://github.com/quantum-box/pi-rs/commit/f0905b411e06733bd3e20fe6fb4276f783040e1a)。この時点で統合を進めている Durable PR は27件。矢印は同じ系統での取り込み順を示す。親の統合後に、後続の差分と最新コミットの CI・独立レビューを確認する。
+2026年12月14日（日本時間）に照合した main は [`df2fb4ccec`](https://github.com/quantum-box/pi-rs/commit/df2fb4ccecc2609e8199539b1257d8c0b13174ef)。矢印は同じ系統での取り込み順を示す。親の統合後に、後続の差分と最新コミットの CI・独立レビューを確認する。
 
 | 優先順 | main に入った機能 | 取り込みが残る PR |
 | --- | --- | --- |
-| 1. 子ツールとサブエージェント | 通常ツールから子を明示キーで呼び出し、強制終了後に同じ子の結果を再利用する [#975](https://github.com/quantum-box/pi-rs/pull/975)。許可のない子の実行は拒否する。前景の子の起動と監視は [#850](https://github.com/quantum-box/pi-rs/pull/850)。 | [#842](https://github.com/quantum-box/pi-rs/pull/842)（前景サブエージェントの表示） |
-| 2. キューと中止 | 途中出力の追記・ライブ表示と成功時の引き継ぎ [#730](https://github.com/quantum-box/pi-rs/pull/730)。回答のコピー [#1036](https://github.com/quantum-box/pi-rs/pull/1036)。 [#861](https://github.com/quantum-box/pi-rs/pull/861)（ステアを先に戻す順序） | [#864](https://github.com/quantum-box/pi-rs/pull/864)（中止と同時に画像と待機入力を復元）、[#1064](https://github.com/quantum-box/pi-rs/pull/1064)（待機入力と編集キーのプレビュー） |
-| 3. 要約と再開 | 生成の再試行開始時刻を保存し、再開後も残り秒数を表示する [#957](https://github.com/quantum-box/pi-rs/pull/957)。 | [#1037](https://github.com/quantum-box/pi-rs/pull/1037)（手動要約の再試行と取消） → [#1038](https://github.com/quantum-box/pi-rs/pull/1038)（要約中の延期入力の保存と再開） → [#1039](https://github.com/quantum-box/pi-rs/pull/1039)（延期入力の RPC） → [#1040](https://github.com/quantum-box/pi-rs/pull/1040)（端末での下書きと画像の復元） → [#1050](https://github.com/quantum-box/pi-rs/pull/1050)（再試行回数と上限の表示） |
-| 4. 履歴ツリー | 継承履歴 [#772](https://github.com/quantum-box/pi-rs/pull/772)、セッション名 [#782](https://github.com/quantum-box/pi-rs/pull/782) と文書の統合監視 [#852](https://github.com/quantum-box/pi-rs/pull/852)。 [#786](https://github.com/quantum-box/pi-rs/pull/786)（分岐後のブックマーク保持） | [#800](https://github.com/quantum-box/pi-rs/pull/800)（独自エントリの履歴） → [#803](https://github.com/quantum-box/pi-rs/pull/803)（履歴ツリーの構築） → [#807](https://github.com/quantum-box/pi-rs/pull/807)（履歴ツリーの RPC） → [#811](https://github.com/quantum-box/pi-rs/pull/811)（端末からの履歴参照と分岐） → [#815](https://github.com/quantum-box/pi-rs/pull/815)（同じ会話内の移動） → [#820](https://github.com/quantum-box/pi-rs/pull/820)（過去の入力の再編集） → [#823](https://github.com/quantum-box/pi-rs/pull/823)（複数追記の途中への移動） → [#825](https://github.com/quantum-box/pi-rs/pull/825)（離れた分岐の要約） |
+| 1. 子ツールとサブエージェント | 通常ツールから子を明示キーで呼び出し、強制終了後に同じ子の結果を再利用する [#975](https://github.com/quantum-box/pi-rs/pull/975)。許可のない子の実行は拒否する。前景の子の起動と監視は [#850](https://github.com/quantum-box/pi-rs/pull/850)。シグナル待機と期限の検証は [#1067](https://github.com/quantum-box/pi-rs/pull/1067)。再開時に子の待機リスト順を保つ回帰は [#1074](https://github.com/quantum-box/pi-rs/pull/1074)。 | [#842](https://github.com/quantum-box/pi-rs/pull/842)（前景サブエージェントの表示）、[#1066](https://github.com/quantum-box/pi-rs/pull/1066)（通常ツール結果と拡張状態の同時確定）、[#1086](https://github.com/quantum-box/pi-rs/pull/1086)（途中出力中の拡張ツールによるユーザー入力の保持） |
+| 2. キューと中止 | 途中出力の追記・ライブ表示と成功時の引き継ぎ [#730](https://github.com/quantum-box/pi-rs/pull/730)。回答のコピー [#1036](https://github.com/quantum-box/pi-rs/pull/1036)。 [#861](https://github.com/quantum-box/pi-rs/pull/861)（ステアを先に戻す順序）、[#1064](https://github.com/quantum-box/pi-rs/pull/1064)（待機入力と編集キーのプレビュー）。 | [#864](https://github.com/quantum-box/pi-rs/pull/864)（中止と同時に画像と待機入力を復元） |
+| 3. 要約と再開 | 生成の再試行開始時刻を保存し、再開後も残り秒数を表示する [#957](https://github.com/quantum-box/pi-rs/pull/957)。手動要約の再試行と取消は [#1037](https://github.com/quantum-box/pi-rs/pull/1037)。 | [#1038](https://github.com/quantum-box/pi-rs/pull/1038)（要約中の延期入力の保存と再開） → [#1039](https://github.com/quantum-box/pi-rs/pull/1039)（延期入力の RPC） → [#1040](https://github.com/quantum-box/pi-rs/pull/1040)（端末での下書きと画像の復元） → [#1050](https://github.com/quantum-box/pi-rs/pull/1050)（再試行回数と上限の表示） |
+| 4. 履歴ツリー | 継承履歴 [#772](https://github.com/quantum-box/pi-rs/pull/772)、セッション名 [#782](https://github.com/quantum-box/pi-rs/pull/782) と文書の統合監視 [#852](https://github.com/quantum-box/pi-rs/pull/852)。 [#786](https://github.com/quantum-box/pi-rs/pull/786)（分岐後のブックマーク保持）、[#800](https://github.com/quantum-box/pi-rs/pull/800)（独自エントリの履歴）。 | [#803](https://github.com/quantum-box/pi-rs/pull/803)（履歴ツリーの構築） → [#807](https://github.com/quantum-box/pi-rs/pull/807)（履歴ツリーの RPC） → [#811](https://github.com/quantum-box/pi-rs/pull/811)（端末からの履歴参照と分岐） → [#815](https://github.com/quantum-box/pi-rs/pull/815)（同じ会話内の移動） → [#820](https://github.com/quantum-box/pi-rs/pull/820)（過去の入力の再編集） → [#823](https://github.com/quantum-box/pi-rs/pull/823)（複数追記の途中への移動） → [#825](https://github.com/quantum-box/pi-rs/pull/825)（離れた分岐の要約） |
 | 5. リセット内の位置指定 | 文書の履歴時点を記録し、継承したエントリを元の ID で参照できる。 | [#854](https://github.com/quantum-box/pi-rs/pull/854)（リセット内の継承済みメッセージからの分岐） → [#857](https://github.com/quantum-box/pi-rs/pull/857)（単独のブロックリセット内部からの分岐） → [#867](https://github.com/quantum-box/pi-rs/pull/867)（ブロックリセット内の移動） → [#868](https://github.com/quantum-box/pi-rs/pull/868)（一括リセット内の移動） → [#875](https://github.com/quantum-box/pi-rs/pull/875)（独自エントリへの移動） → [#882](https://github.com/quantum-box/pi-rs/pull/882)（途中位置での文書版の照合） |
 | 6. 分岐要約 | 会話の履歴と文書の参照位置を保持する。 | [#874](https://github.com/quantum-box/pi-rs/pull/874)（拡張による要約とモデルの使用量記録） |
 | 7. 画像付き入力 | RPC の画像付き入力 [#754](https://github.com/quantum-box/pi-rs/pull/754)、端末 [#759](https://github.com/quantum-box/pi-rs/pull/759) と待機中の入力の永続化 [#777](https://github.com/quantum-box/pi-rs/pull/777)。 | [#930](https://github.com/quantum-box/pi-rs/pull/930)（入力メタデータの保持） → [#945](https://github.com/quantum-box/pi-rs/pull/945)（タスクへの画像入力） → [#947](https://github.com/quantum-box/pi-rs/pull/947)（チェックポイント対応ツールへの画像入力） |
-| 8. 履歴回収と復元 | モデルとツールの途中出力の回収 [#826](https://github.com/quantum-box/pi-rs/pull/826)・[#828](https://github.com/quantum-box/pi-rs/pull/828)・[#829](https://github.com/quantum-box/pi-rs/pull/829)、孤立した観測記録の回収 [#962](https://github.com/quantum-box/pi-rs/pull/962)、可逆圧縮 [#798](https://github.com/quantum-box/pi-rs/pull/798)、空きページ回収 [#959](https://github.com/quantum-box/pi-rs/pull/959)、移行・復元手順 [#963](https://github.com/quantum-box/pi-rs/pull/963)。 | [#1048](https://github.com/quantum-box/pi-rs/pull/1048)（圧縮済み履歴の移行・復元と SQLite の容量制限） |
+| 8. 履歴回収と復元 | モデルとツールの途中出力の回収 [#826](https://github.com/quantum-box/pi-rs/pull/826)・[#828](https://github.com/quantum-box/pi-rs/pull/828)・[#829](https://github.com/quantum-box/pi-rs/pull/829)、孤立した観測記録の回収 [#962](https://github.com/quantum-box/pi-rs/pull/962)、可逆圧縮 [#798](https://github.com/quantum-box/pi-rs/pull/798)、空きページ回収 [#959](https://github.com/quantum-box/pi-rs/pull/959)、移行・復元手順 [#963](https://github.com/quantum-box/pi-rs/pull/963)、圧縮済み履歴の移行・復元と SQLite の容量制限 [#1048](https://github.com/quantum-box/pi-rs/pull/1048)。 | [#1089](https://github.com/quantum-box/pi-rs/pull/1089)（Linux ARM64 で規模を広げた移行・復元の検証記録） |
 
-[#861](https://github.com/quantum-box/pi-rs/pull/861) は統合済み。[#864](https://github.com/quantum-box/pi-rs/pull/864) と [#1064](https://github.com/quantum-box/pi-rs/pull/1064) は独立して検証できる。
+[#864](https://github.com/quantum-box/pi-rs/pull/864) は履歴ツリーや要約の PR から独立して検証できる。
 
 実行中の子会話を端末で開く [#842](https://github.com/quantum-box/pi-rs/pull/842) は [#811](https://github.com/quantum-box/pi-rs/pull/811) の後に取り込む。
 
@@ -48,7 +48,7 @@ CI のリンクは記載した変更の検証記録。各 PR の最新状況は�
 - [上流の再試行表示](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/coding-agent/src/modes/interactive/components/status-indicator.ts#L51-L81)は試行番号、上限、残り秒数、取消キーを示す。試行番号と上限は [#1050](https://github.com/quantum-box/pi-rs/pull/1050) で追跡する。
 - [上流の待機入力表示](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5061-L5082)に対応する [#1064](https://github.com/quantum-box/pi-rs/pull/1064) は、ステアを先に表示し、実際に編集欄へ戻せるキーを案内する。表示は8件まで、各入力の先頭行は256文字までとし、画像は件数だけ示す。
 - [上流のコンテキスト保持期間](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/durable/docs/spec.md#L2363-L2375)はメモリ内のキャッシュに適用される。永続化済みの履歴には、外部のカーソルやフォークから参照できる期間の上限がない。
-- [接続中の名前空間への呼び出し](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/durable/CHANGELOG.md)は、[#975](https://github.com/quantum-box/pi-rs/pull/975) の登録済みツールへのキー付き呼び出しとは異なる。接続中の名前空間の解決は未対応。
+- [接続中の名前空間への呼び出し](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/durable/CHANGELOG.md)は、[#975](https://github.com/quantum-box/pi-rs/pull/975) の登録済みツールへのキー付き呼び出しとは異なる。Rust の再実行可能なチェックポイント対応ツールは、許可された名前空間内でツール名を解決し、登録待ちなら実行枠を返してレジストリの更新か期限まで待機できる。Code Mode からの名前空間登録と、スクリプトの再開は引き続き未対応。
 
 ## 実装の優先順位
 
@@ -56,12 +56,16 @@ CI のリンクは記載した変更の検証記録。各 PR の最新状況は�
 | --- | --- | --- |
 | 1 | チェックポイント対応ツールの途中出力 | テキストの追記、会話と個別タスクのライブ表示、出力を省略した成功時のテキスト・詳細の引き継ぎに対応。ツールごとに保持するバイト数・行数と先頭／末尾を指定できる。会話に属する親と子の確定済み途中出力も履歴ストリームで読める。成功時は、選択済みの終了フックにも途中診断を引き継ぎ、フック後の結果に保存する。フックなしの会話ルートでも途中診断を確定結果に保存する。 |
 | 2 | 子ツール・サブエージェント | 会話内の親は、実行中に登録済みのチェックポイント対応の子を開始し、期限付きで結果を待てる。リプレイ不可の親が中断された場合、その実行中に起動した未完了の子は自動で再開しない。子の再接続は明示したキーによる。リプレイ不可の子が中断された場合は照合が必要になり、自動再実行を行わない。フックを選択していない親は、リプレイ可能な汎用タスクツールも呼び出せる。通常の非同期ツールも、リプレイ方針を明示して子として登録できる。途中出力のテキストと詳細を保存し、確定結果はツールの返り値を使う。通常ツールからも、登録済みの子を順序付きで呼び出せる。リプレイ可能な親は、前景サブエージェントを起動して、その応答を待てる。再起動後は同じ会話と入力を使う。通常ツールも明示登録すると、ホストが指定したモデルと許可ツールで子会話を起動し、その回答と会話 ID を受け取れる。Durable CLI の `--foreground-subagent` で前景サブエージェントを有効にでき、再開時に同じ設定を復元する。実行中の子会話 ID はビュー監視と RPC で取得でき、RPC からその子の応答・進捗を読める。既存 TUI から子会話を選んで開く操作と拡張状態の連携は後続。 |
-| 3 | セッション操作 | 会話のトランザクション内で JSON または Rust の型で編集できる文書ドラフトとフォーク時の文書方針を編集し、エントリや通知とまとめて保存できる。上流と同じく、履歴へのエントリ追加を基本とする。定義付きの会話文書は、スキーマ版とフォーク方針を固定し、移行・終了・再作成を同じトランザクション内で扱える。タスク文書にも型とスキーマ版を定義できる。移行は文書の ID を保ち、削除後の再作成には新しい ID を付ける。タスク自体が終了すると文書は削除され、監視も終了する。同じセッションに属する会話とフォークは、現在値だけを持つ型付きのセッション文書を共有する。監視は更新・廃止・再作成を追い、所属の解除とランタイム終了で止まる。会話文書にも現在値だけを保存する定義を追加し、フォーク時に直近の値をコピーするか、子で初期化するか選べる。古い値を保存しない設定でも、履歴を遡るフォークは直近値を参照できる。現在値の監視は会話ごとに独立し、更新・廃止・再作成を追う。 新規フォークは直接の親と分岐位置を子の作成時に記録する。新規フォークの親をたどって、圧縮やリセット前のメッセージを元の ID で一覧できる。セッション名の変更はメッセージと同じ履歴カーソルで読み出せ、継承した変更時点からもフォークできる。履歴の任意の表示可能なエントリをラベルで記録できる。フォークではラベル記録以外の分岐先に残るエントリに対する最新のラベルと消去を引き継ぐ。ラベル記録自体へのラベルは上流と同じく引き継がない。拡張機能などが追加した表示専用のカスタムエントリも、元の ID で履歴を読み、ラベルを付け、分岐位置に使える。 |
+| 3 | セッション操作 | 会話のトランザクション内で JSON または Rust の型で編集できる文書ドラフトとフォーク時の文書方針を編集し、エントリや通知とまとめて保存できる。上流と同じく、履歴へのエントリ追加を基本とする。定義付きの会話文書は、スキーマ版とフォーク方針を固定し、移行・終了・再作成を同じトランザクション内で扱える。タスク文書にも型とスキーマ版を定義できる。移行は文書の ID を保ち、削除後の再作成には新しい ID を付ける。タスク自体が終了すると文書は削除され、監視も終了する。同じセッションに属する会話とフォークは、現在値だけを持つ型付きのセッション文書を共有する。監視は更新・廃止・再作成を追い、所属の解除とランタイム終了で止まる。会話文書にも現在値だけを保存する定義を追加し、フォーク時に直近の値をコピーするか、子で初期化するか選べる。古い値を保存しない設定でも、履歴を遡るフォークは直近値を参照できる。現在値の監視は会話ごとに独立し、更新・廃止・再作成を追う。 新規フォークは直接の親と分岐位置を子の作成時に記録する。新規フォークの親をたどって、圧縮やリセット前のメッセージを元の ID で一覧できる。セッション名の変更はメッセージと同じ履歴カーソルで読み出せ、継承した変更時点からもフォークできる。履歴の任意の表示可能なエントリをラベルで記録できる。フォークではラベル記録以外の分岐先に残るエントリに対する最新のラベルと消去を引き継ぐ。ラベル記録自体へのラベルは上流と同じく引き継がない。拡張機能などが追加した表示専用のカスタムエントリも、元の ID で履歴を読み、ラベルを付け、分岐位置に使える。SDK では、保存済みカーソルから親 ID・ラベル・現在位置付きのエントリツリーを読める。RPC の `get_entries` と `get_tree` で同じ履歴を取得できる。TUI のツリー表示は RPC に続く [#811](https://github.com/quantum-box/pi-rs/pull/811) で扱う。残りは同じセッション内での分岐の切り替え、分岐要約、他のエントリ種別とコンテキスト編集、文書操作の組み合わせの拡張。 |
 | 4 | 履歴・フォーク | 履歴は保存したカーソルから再開でき、会話の状態、アプリケーション履歴、モデル・ツールの途中出力、会話文書と会話に属するタスク文書の操作・削除を同じカーソルで確定順に読み出せる。新しいカーソルでタスク文書を読み出せるのは、所有会話を保存したコミット以降。フォーク先で追加した表示エントリと、作成時の由来を検証できる継承エントリを位置指定に使える。現在値だけを保存する会話文書と共有セッション文書の変更も、同じカーソルからアドレスで通知する。共有文書の通知は現在の所属期間に限る。残りは未対応の位置指定。 |
 | 5 | 既存CLI・TUI・RPCとの統合 | 独立した実験用 CLI で OpenAI Responses のテキスト会話を開始・再開できる。JSON モードで確定済みの途中出力を表示する。既存 CLI からは `--durable` で起動できる。テキスト RPC では入力、ストリーミング、中止、状態とメッセージの取得に対応。実行中と待機中に追加入力を永続キューに登録でき、キューの一括取り消しと配信モード設定にも対応。OpenAI Responses では画像付き入力を保存し、再開後の履歴にも画像を返せる。既存 TUI の描画とエディターを使う実験モードで、入力、応答のライブ表示、履歴再開と画像の扱いに対応。`--coding-tools WORKSPACE` を指定すると `read`、`write`、`edit`、`bash` と、開始・途中出力・結果のツールカードも使える。拡張を含む通常 TUI の操作と、他の RPC コマンドは後続。 |
 | 6 | 履歴の回収 | 終了したツールの作業用途中出力は、タスク指定またはスケジューラーの保存期間設定で回収できる。自動回収は終了状態を確認してから保存期間を数え、確認結果は再起動後も保持する。別のオプトイン設定で、終了タスクの公開済みチェックポイント途中出力も本文を回収できる。通番と確定順、結果、フォークの参照は保たれる。生成中のモデル途中出力も、専用設定を有効にすると終了後に本文を回収できる。既存のインライン形式のモデル途中出力も、別の設定で同じカーソルを保って回収できる。通常ツールとチェックポイント対応ツールのインライン途中出力にも保存期間を適用できる。トランスクリプトとフォーク用スナップショットは、指定期間を経た後に可逆圧縮する。履歴カーソル、フォーク位置、元のバイト列を維持する。外部で保持しているカーソルの有効期限は定めていない。履歴やフォークが参照できる記録は残す。空きページは書き込み元を停止してから物理的に回収できる。 |
 
 途中出力の API と現在の制限は[キャンセル設計書](durable-conversation-cancel-design.md)を参照。その他の詳細は[上流互換性の一覧](pi-durable-parity.md)と[Durable の設計](pi-durable-design.md)を参照。
+
+## SDK で履歴ツリーを読む
+
+`session_entries_start` で取得したカーソルを保存し、`session_tree` に渡す。親の ID、ラベル、選択中の末尾は、カーソルを取得した時点のものになる。リセットで古い経路も残り、空のリセット直後は選択中の末尾がない。同じコミット内の途中を指すページ送り用カーソルは使えない。
 
 ## 実験用テキスト CLI
 
@@ -111,13 +115,24 @@ Unix ではスケジューラーとその他の書き込み元を停止してか
 ### マージ後の CI 確認
 
 - 初回マージ当時の検証は Windows が成功、macOS が失敗、Linux が取り消しになった。[実行結果](https://github.com/quantum-box/pi-rs/actions/runs/45543611515)
-- PR #730 の再検証では Linux と Windows が成功。macOS の競合テストは、SQLite が競合を返す前に固定時間でロックを解放していた。ロック解放を競合の通知に合わせ、ローカルで対象テスト群35件の成功を確認した。[修正前の macOS ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/45551181860/job/138992569329)
-- #800 の取り込み直後の CI は中断された。後続の main `c7cb501619` に #800 が含まれること、Ubuntu で `custom_session_entries_survive_reopen_and_respect_display_fork_cuts` が通ること、同じ main の Windows CI が成功したことを確認した。[Ubuntu ログ](https://github.com/quantum-box/pi-rs/actions/runs/49077198096/job/150963906077)
-- #803 の Ubuntu では、空のリセット後に過去の経路が残ること、同時に確定した複数のリセットで書き込みの位置が保たれること、継承先で同じ位置を参照できることを確認した。[公開 CI](https://github.com/quantum-box/pi-rs/actions/runs/49076686815/job/150962218915)
-- #1074 の Ubuntu では、子の完了後に再開を予約すると待機リスト順を固定すること、再待機した親と期限の予約がプロセスの強制終了後も復旧できることを確認した。[公開 CI](https://github.com/quantum-box/pi-rs/actions/runs/49058985358/job/150905825002)
+- #800 の取り込み直後の CI は中断された。後続の main `c7cb501619` に #800 が含まれること、Ubuntu で `custom_session_entries_survive_reopen_and_respect_display_fork_cuts` が通ること、同じ main の Windows CI が成功したことを確認した。この実行全体では macOS が失敗した。[Ubuntu ログ](https://github.com/quantum-box/pi-rs/actions/runs/49077198096/job/150963906077)
+- #1074 は `df2fb4ccec` に取り込んだ。取り込み後の成否は main の実行履歴で確認する。[マージ後の CI](https://github.com/quantum-box/pi-rs/actions/runs/49128934202)
+- **完了条件**　マージ後の対象ジョブが成功し、結果を実行履歴から確認できる。
+
+### PR の公開 CI
+
+- #730 の再検証では Linux と Windows が成功した。macOS の競合テストでは、SQLite が競合を返す前に固定時間でロックを解放していた。[修正前の macOS ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/45551181860/job/138992569329)
+- #803 の公開ヘッド `5da965c047` は Ubuntu のネイティブ検査に成功した。空のリセット後の履歴、同時に確定したリセット間の書き込み、継承位置からの参照、待機中の子の強制終了後の再開が通った。[Ubuntu ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/49121407775/job/151103331408)
+- #1074 の公開ヘッド `bf023896a2` は CI 11件に成功した。子の完了後の予約時に待機リスト順を固定し、再待機した親と期限の予約が強制終了後も復旧することを確認した。[公開 CI](https://github.com/quantum-box/pi-rs/actions/runs/49098008222)
+- #820 と #823 の Windows 再実行では、履歴を移動したときのセッション名を確認する回帰が成功した。[#820 の Windows ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/49126393942/job/151119125580) [#823 の Windows ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/49126406689/job/151119162890)
+
+### ローカル検証
+
+- #730 の競合テストでは、SQLite が競合を通知してからロックを解放するよう同期し、対象テスト群35件が成功した。
 - #857・#867・#882 のローカル候補では、継承したブロックリセットの分岐・移動、途中位置の範囲、追記とリセットの文書版を検証する7件が成功した。文書版の判定を入れ替えた対照では、許可と拒否が逆転する2件を検出した。
 - Linux ARM64 と Rust 1.89 の統合候補 `42a0175598` では、基本13スイート388件、入力・セッション取引49件、リセット・文書版49件が成功した。待機順の復元1件と、画像付き入力を含む強制終了9ケースの3反復も成功した。
-- **完了条件**　マージ後の対象ジョブが成功し、結果を実行履歴から確認できる。
+
+- #945 の修正 `312ed74053` は画像入力37件に成功した。画像処理中にモデルのプロファイルが変わった場合、再実行可能なタスクは新しい設定でやり直し、再実行できないタスクは未確定の処理を照合する。現行 main に #945 と #947 を重ねた候補 `31f4765fe7` で44件が成功した。
 
 ### 実験機能の既定化判断
 

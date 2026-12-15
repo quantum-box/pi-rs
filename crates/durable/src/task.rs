@@ -44,6 +44,7 @@ impl Task {
             restart_limit,
             delivered_signal: None,
             typed_wake: None,
+            registry_wake: None,
             ended_children: None,
             wake_children: None,
             kind: None,
@@ -153,6 +154,7 @@ impl Task {
             && self.retired_attempt_id.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()
+            && self.registry_wake.is_none()
             && self.ended_children.is_none()
             && self.wake_children.is_none()
     }
@@ -168,6 +170,7 @@ impl Task {
             self.restarts = 0;
         }
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         if matches!(self.state, TaskState::Waiting(_)) {
@@ -214,6 +217,15 @@ impl Task {
 
     pub(crate) fn set_typed_wake(&mut self, wake: TypedWake) {
         self.typed_wake = Some(wake);
+    }
+
+    /// Why the registry wait woke, retained if the resumed attempt is recovered.
+    pub fn registry_wake(&self) -> Option<RegistryWake> {
+        self.registry_wake
+    }
+
+    pub(crate) fn set_registry_wake(&mut self, wake: RegistryWake) {
+        self.registry_wake = Some(wake);
     }
 
     /// Terminal direct-child IDs frozen at reservation after a child wait.
@@ -329,6 +341,7 @@ impl Task {
         self.checkpoint = checkpoint;
         self.restarts = 0;
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         Ok(())
@@ -348,6 +361,14 @@ impl Task {
         {
             return Err(TransitionError::InvalidWait);
         }
+        if let WaitFor::RegistryChange {
+            observed,
+            until_millis,
+        } = &condition
+            && (observed.is_nil() || *until_millis < 0)
+        {
+            return Err(TransitionError::InvalidWait);
+        }
         if let WaitFor::TypedSleep {
             until_millis,
             signals,
@@ -363,6 +384,7 @@ impl Task {
         }
         self.delivered_signal = None;
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         if !self.abort_requested {
@@ -393,6 +415,7 @@ impl Task {
         self.state = TaskState::Succeeded(result);
         self.attempt_id = None;
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         Ok(())
@@ -550,6 +573,7 @@ impl Task {
         self.attempt_id = None;
         self.retired_attempt_id = None;
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         Ok(())
@@ -590,6 +614,7 @@ impl Task {
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         Ok(())
@@ -601,6 +626,7 @@ impl Task {
         }
         self.state = TaskState::Failed("abort restart limit".into());
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         Ok(())
@@ -634,6 +660,7 @@ impl Task {
         self.attempt_id = None;
         self.retired_attempt_id = None;
         self.typed_wake = None;
+        self.registry_wake = None;
         self.ended_children = None;
         self.wake_children = None;
         Ok(())

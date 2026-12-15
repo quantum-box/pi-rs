@@ -1127,7 +1127,11 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     let reopened = frames(rpc(
         dir.path(),
         &["--conversation", id],
-        &[json!({"type":"get_messages"})],
+        &[
+            json!({"type":"get_messages"}),
+            json!({"type":"get_entries"}),
+            json!({"type":"get_tree"}),
+        ],
     ));
     assert!(
         reopened[0]["data"]["messages"]
@@ -1153,6 +1157,27 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
         failed_result["durableOutcome"],
         events[failed]["durableOutcome"]
     );
+    let entries = reopened[1]["data"]["entries"].as_array().unwrap();
+    let roots = reopened[2]["data"]["tree"].as_array().unwrap();
+    let mut pending: Vec<_> = roots.iter().rev().collect();
+    let mut tree_entries = Vec::new();
+    while let Some(node) = pending.pop() {
+        tree_entries.push(&node["entry"]);
+        pending.extend(node["children"].as_array().unwrap().iter().rev());
+    }
+    for collection in [entries.iter().collect::<Vec<_>>(), tree_entries] {
+        for (id, expected) in [("fixture-call", false), ("missing-call", true)] {
+            let message = collection
+                .iter()
+                .map(|entry| &entry["message"])
+                .find(|message| message["toolCallId"] == id)
+                .unwrap_or_else(|| panic!("tool {id} missing from RPC history"));
+            assert_eq!(
+                message["isError"], expected,
+                "history status for {id}: {message}"
+            );
+        }
+    }
     let wrong_workspace = rpc(other.path(), &["--conversation", id], &[]);
     assert!(!wrong_workspace.status.success());
     assert!(String::from_utf8_lossy(&wrong_workspace.stderr).contains("coding tools workspace"));
@@ -1324,6 +1349,34 @@ fn exercise_tool_events_across_compaction(reused: bool) {
         }
         events.push(event);
     };
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_entries","id":"all-history"})
+    )
+    .unwrap();
+    let all_history = loop {
+        let event = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("session entries after compaction");
+        if event["type"] == "response" && event["id"] == "all-history" {
+            break event;
+        }
+        events.push(event);
+    };
+    let history_errors: Vec<_> = all_history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["message"])
+        .filter(|message| message["role"] == "toolResult")
+        .map(|message| message["isError"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        history_errors,
+        [false, true],
+        "tool history after compaction when IDs repeat={reused}"
+    );
     drop(stdin);
     let status = child.wait().unwrap();
     reader.join().unwrap();
@@ -1876,18 +1929,54 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
         &["--model", "fixture"],
         &[
             json!({"type":"get_state"}),
+            json!({"id":"empty","type":"get_tree"}),
             json!({"type":"set_session_name","name":"  Test\r\nTitle  "}),
             json!({"type":"set_session_name","name":"   "}),
             json!({"type":"get_state"}),
+            json!({"id":"history","type":"get_entries"}),
+            json!({"type":"get_entries","since":"unknown"}),
+            json!({"id":"tree","type":"get_tree"}),
         ],
     );
-    assert_eq!(responses.len(), 4);
+    assert_eq!(responses.len(), 8);
     assert!(responses[0]["data"].get("sessionName").is_none());
-    assert_eq!(responses[1]["success"], true);
-    assert_eq!(responses[2]["success"], false);
-    assert_eq!(responses[3]["data"]["sessionName"], "Test Title");
-    let id = responses[3]["data"]["sessionId"].as_str().unwrap();
-    let reopened = rpc(&["--conversation", id], &[json!({"type":"get_state"})]);
+    assert_eq!(responses[1]["data"], json!({"tree": [], "leafId": null}));
+    assert_eq!(responses[2]["success"], true);
+    assert_eq!(responses[3]["success"], false);
+    assert_eq!(responses[4]["data"]["sessionName"], "Test Title");
+    let history = &responses[5]["data"];
+    let first = &history["entries"][0];
+    let leaf = history["leafId"].as_str().unwrap();
+    assert_eq!(first["id"], leaf);
+    assert_eq!(first["type"], "session_info");
+    assert_eq!(first["parentId"], Value::Null);
+    assert_eq!(first["name"], "Test Title");
+    assert_eq!(responses[6]["error"], "Entry not found: unknown");
+    assert_eq!(responses[7]["id"], "tree");
+    assert_eq!(
+        responses[7]["data"]["tree"],
+        json!([{"entry": first, "children": []}])
+    );
+    assert_eq!(responses[7]["data"]["leafId"], leaf);
+
+    let id = responses[4]["data"]["sessionId"].as_str().unwrap();
+    let reopened = rpc(
+        &["--conversation", id],
+        &[
+            json!({"type":"get_state"}),
+            json!({"type":"set_session_name","name":"Updated"}),
+            json!({"type":"get_entries","since":leaf}),
+            json!({"type":"get_tree"}),
+        ],
+    );
+    let new_entry = &reopened[2]["data"]["entries"][0];
+    assert_eq!(reopened[2]["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(new_entry["parentId"], leaf);
+    assert_eq!(new_entry["name"], "Updated");
+    assert_eq!(
+        reopened[3]["data"]["tree"][0]["children"][0]["entry"],
+        *new_entry
+    );
     assert_eq!(reopened[0]["data"]["sessionName"], "Test Title");
     assert_eq!(reopened[0]["data"]["messageCount"], 0);
     let unicode = rpc(
@@ -1900,7 +1989,7 @@ fn rpc_session_name_is_sanitized_and_retained_on_reopen() {
         ],
     );
     assert_eq!(unicode[0]["success"], false);
-    assert_eq!(unicode[1]["data"]["sessionName"], "Test Title");
+    assert_eq!(unicode[1]["data"]["sessionName"], "Updated");
     assert_eq!(unicode[2]["success"], true);
     assert_eq!(unicode[3]["data"]["sessionName"], "\u{0085}");
     assert_eq!(

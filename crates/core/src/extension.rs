@@ -536,6 +536,12 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn has_ui(&self) -> bool {
+        self.messages.has_ui()
+    }
+    async fn ui(&self, request: crate::UiRequest) -> ExtensionResult<crate::UiResponse> {
+        self.messages.ui(request).await
+    }
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
         self.messages.call(name, arguments).await
     }
@@ -1985,6 +1991,16 @@ pub trait Extension: Send + Sync {
         _options: &crate::CustomMessageRenderOptions,
     ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
         Ok(None)
+    }
+
+    /// Render a displayed message with its journal timestamp when available.
+    /// By default this calls the existing layout-only renderer.
+    async fn render_custom_message_with_context(
+        &self,
+        message: &CustomMessage,
+        context: &crate::CustomMessageRenderContext<'_>,
+    ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
+        self.render_custom_message(message, context.options).await
     }
 
     /// Observe when an extension starts and stops waiting on a native UI prompt.
@@ -3868,6 +3884,7 @@ impl Registry {
             input: inputs,
             session_id: Some(session_id),
             custom_messages: false,
+            branch_input: None,
             run: run.clone(),
             callback: None,
         });
@@ -3891,7 +3908,7 @@ impl Registry {
         host: Arc<dyn ToolHost>,
         parent: &CancellationToken,
     ) -> Result<Option<InputEvent>> {
-        prepare_input_inner(&self.extensions, event, states, Some(host), Some(parent)).await
+        prepare_input_with_host_scoped(&self.extensions, event, states, host, parent).await
     }
 
     pub fn set_refresher(&mut self, refresher: Arc<dyn RegistryRefresher>) {
@@ -4444,6 +4461,16 @@ pub(crate) async fn prepare_input_with_host(
     host: Arc<dyn ToolHost>,
 ) -> Result<Option<InputEvent>> {
     prepare_input_inner(extensions, event, states, Some(host), None).await
+}
+
+pub(crate) async fn prepare_input_with_host_scoped(
+    extensions: &[Arc<dyn Extension>],
+    event: InputEvent,
+    states: &ExtensionStates,
+    host: Arc<dyn ToolHost>,
+    parent: &CancellationToken,
+) -> Result<Option<InputEvent>> {
+    prepare_input_inner(extensions, event, states, Some(host), Some(parent)).await
 }
 
 async fn prepare_input_inner(
