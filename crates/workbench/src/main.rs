@@ -1412,15 +1412,30 @@ impl Cli {
     }
 
     fn retirement_requires_relay_catalog(&self, provider: &Provider) -> bool {
-        matches!(
-            provider.id(),
-            "together"
-                | "qwen-token-plan"
-                | "qwen-token-plan-cn"
-                | "qwen-token-plan-individual"
-                | "qwen-token-plan-individual-cn"
-        ) && builtin_chat::find(provider.id())
-            .is_some_and(|builtin| !builtin.is_default_endpoint(self.endpoint_for(provider)))
+        (provider.id() == "together" || model_selection::is_qwen_token_plan(provider))
+            && builtin_chat::find(provider.id())
+                .is_some_and(|builtin| !builtin.is_default_endpoint(self.endpoint_for(provider)))
+    }
+
+    fn include_unconfirmed_qwen_default_in_scope(
+        &self,
+        provider: &Provider,
+        model: &str,
+        catalogs: &mut [model_selection::Catalog],
+    ) {
+        if self.models.is_none()
+            && model_selection::is_qwen_token_plan(provider)
+            && self.retirement_requires_relay_catalog(provider)
+            && self.advertised_models(provider).is_none()
+            && let Some(catalog) = catalogs
+                .iter_mut()
+                .find(|catalog| &catalog.provider == provider)
+            && !catalog.models.iter().any(|id| id.eq_ignore_ascii_case(model))
+        {
+            // The bundled models can resolve a scope when relay discovery fails.
+            // Include the saved ID in that resolution without treating it as discovered.
+            catalog.models.push(model.to_owned());
+        }
     }
 
     fn advertised_models(&self, provider: &Provider) -> Option<&[String]> {
@@ -1914,6 +1929,12 @@ impl Cli {
                     .map(|model| (catalog.provider.id().to_owned(), model.clone()))
             })
             .collect();
+        if !degraded
+            && retired_relay_default
+            && let Some(model) = configured_model
+        {
+            self.include_unconfirmed_qwen_default_in_scope(&provider, model, &mut catalogs);
+        }
         self.model_scope =
             model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
 
@@ -2919,7 +2940,7 @@ async fn execute(
         && !args.model_explicit
         && args.model_is_literal
         && args.explicit_endpoint_for(&args.provider).is_some();
-    let catalogs = if degraded && has_patterns {
+    let mut catalogs = if degraded && has_patterns {
         let provider = args.provider.clone();
         let confirmed = (args.model_is_literal
             && !args.model.is_empty()
@@ -2961,10 +2982,6 @@ async fn execute(
     } else {
         Vec::new()
     };
-    let available = catalogs
-        .iter()
-        .find(|catalog| catalog.provider == args.provider)
-        .map_or(&[][..], |catalog| catalog.models.as_slice());
     args.llama_chat_catalog = catalogs
         .iter()
         .find_map(|catalog| catalog.llama_chat.clone());
@@ -2998,7 +3015,13 @@ async fn execute(
     });
     if missing_retired_default {
         args.model.clear();
+    } else if retired_default && has_patterns {
+        args.include_unconfirmed_qwen_default_in_scope(&args.provider, &saved_model, &mut catalogs);
     }
+    let available = catalogs
+        .iter()
+        .find(|catalog| catalog.provider == args.provider)
+        .map_or(&[][..], |catalog| catalog.models.as_slice());
     // The hidden worker command receives an already-resolved, literal model ID.
     if !args.model.is_empty()
         && !args.model_is_literal

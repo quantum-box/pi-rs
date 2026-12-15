@@ -126,6 +126,16 @@ pub(super) fn configured_retired_model_id<'a>(
         .min_by_key(|configured| *configured != id)
 }
 
+pub(super) fn is_qwen_token_plan(provider: &Provider) -> bool {
+    matches!(
+        provider.id(),
+        "qwen-token-plan"
+            | "qwen-token-plan-cn"
+            | "qwen-token-plan-individual"
+            | "qwen-token-plan-individual-cn"
+    )
+}
+
 fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
     let ids: &[_] = match provider.id() {
         "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
@@ -784,6 +794,16 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         args.model_scope
                             .iter()
                             .filter(|choice| choice.provider == provider)
+                            // An unconfirmed saved Qwen ID may be in the scope.
+                            // Confirmed IDs are already in discovered_models.
+                            .filter(|choice| {
+                                !(is_qwen_token_plan(&provider)
+                                    && is_unconfigured_retired_builtin_model(
+                                        &args.model_profiles,
+                                        &provider,
+                                        &choice.model,
+                                    ))
+                            })
                             .map(|choice| &choice.model),
                     )
                 {

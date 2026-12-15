@@ -11326,6 +11326,27 @@ fn startup_replaces_only_missing_retired_builtin_defaults() {
             ("qwen-token-plan-individual-cn", "qwen3.8-max", "off"),
         ),
         (
+            json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off",
+                "enabledModels":["qwen-token-plan-individual/qwen4-max*"]}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("qwen-token-plan-individual", "qwen4-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off",
+                "enabledModels":["qwen-token-plan-individual/qwen4-max*"]}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            json!({}),
+            vec![
+                "--endpoint",
+                "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+            ],
+            None,
+            ("qwen-token-plan-individual", "qwen4-max", "off"),
+        ),
+        (
             json!({"defaultProvider":"qwen-token-plan","defaultModel":"MiniMax-M2.5","defaultThinkingLevel":"off"}),
             "QWEN_TOKEN_PLAN_TEAM_API_KEY",
             json!({}),
@@ -11640,26 +11661,56 @@ fn startup_replaces_only_missing_retired_builtin_defaults() {
 
 #[test]
 fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation() {
-    for (provider, saved, advertised, expected) in [
+    let individual = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let current = "qwen4-max";
+    for (provider, saved, advertised, scope, expected) in [
+        (individual, preview, None, &[][..], preview),
+        (individual, preview, None, &["qwen4-max*"][..], preview),
         (
-            "qwen-token-plan-individual",
-            "qwen4-max-preview",
+            individual,
+            preview,
             None,
-            "qwen4-max-preview",
+            &["qwen3.8-max*"][..],
+            "qwen3.8-max",
         ),
-        ("qwen-token-plan-cn", "MiniMax-M2.5", None, "MiniMax-M2.5"),
+        (individual, preview, None, &[current][..], current),
+        (individual, preview, None, &[current, preview][..], preview),
+        (
+            individual,
+            preview,
+            Some(current),
+            &["qwen4-max*"][..],
+            current,
+        ),
+        (
+            "qwen-token-plan-cn",
+            "MiniMax-M2.5",
+            None,
+            &[],
+            "MiniMax-M2.5",
+        ),
         (
             "qwen-token-plan-individual-cn",
-            "qwen4-max-preview",
-            Some("qwen4-max-preview"),
-            "qwen4-max-preview",
+            preview,
+            Some(preview),
+            &["qwen4-max*"],
+            preview,
         ),
-        ("qwen-token-plan", "glm-5", Some("qwen4-max"), "qwen4-max"),
+        ("qwen-token-plan", "glm-5", Some(current), &[], current),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let saved_settings =
-            json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"})
-                .to_string();
+        let mut settings =
+            json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"});
+        if !scope.is_empty() {
+            settings["enabledModels"] = json!(
+                scope
+                    .iter()
+                    .map(|pattern| format!("{provider}/{pattern}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let saved_settings = settings.to_string();
         let path = root.path().join("settings.json");
         std::fs::write(&path, &saved_settings).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -11710,25 +11761,25 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
                 Some((listed, body["model"].clone()))
             })
         });
+        let connection = ["--endpoint", endpoint.as_str(), "--api-key", "fixture"];
+        let rpc = saved_model_rpc(root.path(), &connection, &[]);
         let output = relay_fixture_cli(root.path(), false)
-            .args([
-                "--endpoint",
-                &endpoint,
-                "--api-key",
-                "fixture",
-                "--print",
-                "hello",
-            ])
+            .args(connection)
+            .args(["--print", "hello"])
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "{provider}: {}",
+            "{settings}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let (listed, sent_model) = server.join().unwrap();
-        assert!(listed, "{provider}");
-        assert_eq!(sent_model, expected, "{provider}");
+        assert!(listed, "{settings}");
+        assert_eq!(sent_model, expected, "{settings}");
+        for model in saved_model_states(rpc) {
+            assert_eq!(model["provider"], provider, "{settings}");
+            assert_eq!(model["id"], expected, "{settings}");
+        }
         assert_eq!(std::fs::read_to_string(path).unwrap(), saved_settings);
     }
 }
@@ -11750,7 +11801,7 @@ fn relay_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
     command
 }
 
-fn together_saved_model_rpc(
+fn saved_model_rpc(
     root: &std::path::Path,
     extra: &[&str],
     credentials: &[(&str, &str)],
@@ -11774,7 +11825,7 @@ fn together_saved_model_rpc(
     output
 }
 
-fn together_saved_model_states(output: std::process::Output) -> [Value; 2] {
+fn saved_model_states(output: std::process::Output) -> [Value; 2] {
     assert!(
         output.status.success(),
         "{}",
@@ -11899,10 +11950,10 @@ fn together_retired_fallback_uses_the_relay_catalog_across_workspace_restore() {
                 ("TOGETHER_API_KEY", "official-together-fixture"),
             ]
         };
-        let output = together_saved_model_rpc(root.path(), flags, credentials);
+        let output = saved_model_rpc(root.path(), flags, credentials);
         server.join().unwrap();
         if let Some((provider, id)) = expected {
-            for model in together_saved_model_states(output) {
+            for model in saved_model_states(output) {
                 assert_eq!(model["provider"], provider);
                 assert_eq!(model["id"], id);
             }
@@ -11957,9 +12008,9 @@ fn together_relay_fallback_respects_case_insensitive_model_route_ownership() {
             let body = json!({"data":advertised.into_iter().map(|id| json!({"id":id})).collect::<Vec<_>>()}).to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let output = together_saved_model_rpc(root.path(), &["--provider", "together"], &[]);
+        let output = saved_model_rpc(root.path(), &["--provider", "together"], &[]);
         server.join().unwrap();
-        for model in together_saved_model_states(output) {
+        for model in saved_model_states(output) {
             assert_eq!(model["provider"], "together");
             let id = model["id"].as_str().unwrap();
             assert!(!id.eq_ignore_ascii_case("moonshotai/Kimi-K3"), "{id}");
@@ -12415,7 +12466,7 @@ fn together_saved_retired_id_uses_the_configured_case_and_model_route() {
         json!({"defaultModel":"together/thinkingmachines/Inkling"}),
     ] {
         std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
-        for model in together_saved_model_states(together_saved_model_rpc(root.path(), &[], &[])) {
+        for model in saved_model_states(saved_model_rpc(root.path(), &[], &[])) {
             assert_eq!(model["provider"], "together");
             assert_eq!(model["id"], "ThinkingMachines/INKLING");
             assert_eq!(model["api"], "anthropic-messages");
