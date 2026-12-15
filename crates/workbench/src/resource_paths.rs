@@ -716,15 +716,23 @@ fn expand_glob(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
     let lexical_parents = explicit && kind == Kind::Prompt;
-    let (root, suffix) = split_glob_path(base, path, lexical_parents, true);
+    let (root, suffix) = split_glob_path(base, path, lexical_parents);
     let mut found = collect_glob(&root, suffix, path, kind, lexical_parents, warnings)?;
-    // A literal directory can itself spell a valid pattern. Prefer its
-    // results, then try the original CLI skill glob without ever treating
-    // the workspace prefix as a pattern.
-    if explicit && kind == Kind::Skill && found.is_empty() && path_has_pattern(base, &root) {
-        let (alternate, suffix) = split_glob_path(base, path, false, false);
-        if alternate != root {
-            found = collect_glob(&alternate, suffix, path, kind, false, warnings)?;
+    // Start with the longest literal prefix. On a miss, expand one more
+    // patterned directory at a time without unquoting the workspace.
+    if explicit && kind == Kind::Skill && found.is_empty() {
+        for directory in root.ancestors().take_while(|dir| !base.starts_with(dir)) {
+            if directory
+                .file_name()
+                .is_some_and(|name| has_pattern(&name.to_string_lossy()))
+                && let Some(parent) = directory.parent()
+                && let Ok(suffix) = path.strip_prefix(parent)
+            {
+                found = collect_glob(parent, suffix, path, kind, false, warnings)?;
+                if !found.is_empty() {
+                    break;
+                }
+            }
         }
     }
     if explicit && found.is_empty() {
@@ -776,7 +784,6 @@ fn split_glob_path<'a>(
     base: &Path,
     path: &'a Path,
     lexical_parents: bool,
-    prefer_directories: bool,
 ) -> (PathBuf, &'a Path) {
     use std::path::Component;
 
@@ -795,7 +802,7 @@ fn split_glob_path<'a>(
             }
             if has_pattern(&name.to_string_lossy()) {
                 let directory = root.join(name);
-                if !(base.starts_with(&directory) || prefer_directories && directory.is_dir()) {
+                if !base.starts_with(&directory) && !directory.is_dir() {
                     return (root, suffix);
                 }
             }
@@ -1399,6 +1406,33 @@ mod glob_tests {
         std::fs::write(&literal, content).unwrap();
         let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
         assert_eq!(paths, [literal]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn explicit_skill_globs_keep_the_longest_matching_literal_prefix() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(workspace.join("group[12]/demo[12]")).unwrap();
+        let nested = workspace.join("group[12]/demo1/SKILL.md");
+        let expanded = workspace.join("group1/demo2/SKILL.md");
+        for file in [&nested, &expanded] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "---\nname: demo\ndescription: Fixture\n---\n").unwrap();
+        }
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+        let pattern = "missing[1]/../group[12]/demo[12]/SKILL.md";
+        let input = [ExplicitPath::Cli(pattern.into())];
+        let mut warnings = Vec::new();
+        let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
+        assert_eq!(paths.as_slice(), std::slice::from_ref(&nested));
+
+        std::fs::remove_file(nested).unwrap();
+        let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
+        assert_eq!(paths, [expanded]);
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 

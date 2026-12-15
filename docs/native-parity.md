@@ -10061,8 +10061,8 @@ pi-rs expands it after resolving parent segments, before following symlinks.
 If all patterns disappear and the resolved path is missing, the original
 unmatched glob still produces a diagnostic. Glob expansion treats the
 working-directory prefix as literal. Existing leading directories take
-precedence. If they yield no skills, an explicit CLI skill glob can match
-alternate directories at the same location.
+precedence. If they yield no skills, an explicit CLI skill glob expands the
+innermost patterned directory first and keeps the longest matching prefix.
 
 ### Google Generative AI constrained tools
 
