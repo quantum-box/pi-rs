@@ -973,6 +973,327 @@ fn spawn_auth_login(root: &std::path::Path, args: &[&str]) -> (File, File, Proce
     spawn_child_pty(&mut command)
 }
 
+fn startup_git_package_notices_are_noninteractive_and_honor_offline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    let log = home.join("probes");
+    let release = home.join("release");
+    let git = bin.join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+case "$1" in
+  config)
+    printf 'config\n' >> "$HOME/probes"
+    IFS= read -r origin < "$4"
+    printf '%s\n' "$origin"
+    ;;
+  --git-dir)
+    printf 'local\n' >> "$HOME/probes"
+    printf '1111111111111111111111111111111111111111\n'
+    ;;
+  -c)
+    printf 'remote|%s|%s|%s\n' "$GIT_TERMINAL_PROMPT" "$GIT_SSH_COMMAND" "$$" >> "$HOME/probes"
+    test "$GIT_TERMINAL_PROMPT" = 0 || exit 10
+    case "$GIT_SSH_COMMAND" in *BatchMode=yes*) ;; *) exit 11 ;; esac
+    if IFS= read -r line; then exit 12; fi
+    test "$3" = ls-remote && test "$6" = 'ssh://private-user@example.invalid/team/repo.git' || exit 13
+    remaining=750
+    while [ ! -f "$HOME/release" ] && [ "$remaining" -gt 0 ]; do
+      /bin/sleep 0.02
+      remaining=$((remaining - 1))
+    done
+    test -f "$HOME/release" || exit 15
+    printf '2222222222222222222222222222222222222222\tHEAD\n'
+    printf 'private diagnostic\n' >&2
+    ;;
+  *) printf 'unexpected %s\n' "$1" >> "$HOME/probes"; exit 14 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let update = "git:ssh://private-user@example.invalid/team/repo.git";
+    let pinned = "git:https://example.invalid/team/pinned#HEAD";
+    let wrong_origin = "git:https://example.invalid/team/wrong-origin";
+    let untrusted = "git:https://example.invalid/team/untrusted";
+    let mut index = serde_json::Map::new();
+    for (source, origin) in [
+        (update, "ssh://private-user@example.invalid/team/repo.git"),
+        (pinned, "https://example.invalid/team/pinned"),
+        (wrong_origin, "https://example.invalid/team/other"),
+        (untrusted, "https://example.invalid/team/untrusted"),
+    ] {
+        let key = pi_rs_workbench::package_install::cli::key(source);
+        let checkout = home
+            .join("packages")
+            .join(&key)
+            .join("install-fixture/source");
+        std::fs::create_dir_all(checkout.join(".git/objects")).unwrap();
+        std::fs::write(checkout.join(".git/config"), format!("{origin}\n")).unwrap();
+        std::fs::write(
+            checkout.join(".git/HEAD"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        index.insert(
+            key,
+            serde_json::json!({"source": source, "root": checkout, "resources": {}}),
+        );
+    }
+    std::fs::write(
+        home.join("packages/index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({
+            "packages": [update, {"source": update}, pinned, wrong_origin],
+            "theme": "dark"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".pi/settings.json"),
+        serde_json::json!({"packages": [untrusted]}).to_string(),
+    )
+    .unwrap();
+
+    for (offline, cancel) in [(false, false), (true, false), (false, true)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(&workspace)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("PATH", &bin)
+            .env("TERM", "xterm-256color")
+            .env("GIT_SSH_COMMAND", "unexpected inherited SSH command")
+            .args([
+                "--tui-mode",
+                "regular",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--no-session",
+                "--provider",
+                "anthropic",
+                "--model",
+                "claude-sonnet-4-6",
+            ]);
+        if offline {
+            command.env("PI_OFFLINE", "1");
+        }
+        let (mut master, _slave, mut process) = spawn_child_pty(&mut command);
+        output_until(&mut master, |text| text.contains("Enter to send"));
+        if !offline {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if std::fs::read_to_string(&log).is_ok_and(|log| log.contains("remote|")) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the background Git probe never started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // The probe stays in flight while local terminal input is processed.
+        master.write_all(b"/help\r").unwrap();
+        output_until(&mut master, |text| {
+            let text = strip_sgr(text);
+            assert!(!text.contains("Package Updates Available"));
+            text.contains("/quit")
+        });
+        if !offline && !cancel {
+            std::fs::write(&release, "").unwrap();
+            output_until(&mut master, |text| {
+                let text = strip_sgr(text);
+                assert!(!text.contains("private-user"));
+                assert!(!text.contains("private diagnostic"));
+                text.contains("Package Updates Available")
+                    && text.contains("pi update --extensions")
+                    && text.contains("- example.invalid/team/repo")
+            });
+        }
+        master.write_all(b"/quit\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "TUI did not exit");
+            let mut output = [0; 8192];
+            let _ = master.read(&mut output);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if offline {
+            assert!(!log.exists(), "an offline startup invoked the Git probe");
+        } else {
+            let trace = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                trace.lines().filter(|line| *line == "config").count(),
+                2,
+                "{trace}"
+            );
+            assert_eq!(
+                trace.lines().filter(|line| *line == "local").count(),
+                1,
+                "{trace}"
+            );
+            let remote: Vec<_> = trace
+                .lines()
+                .filter(|line| line.starts_with("remote|"))
+                .collect();
+            assert_eq!(remote.len(), 1, "{trace}");
+            assert!(
+                remote[0].starts_with("remote|0|ssh ") && remote[0].contains("BatchMode=yes"),
+                "{trace}"
+            );
+            if cancel {
+                let pid: libc::pid_t = remote[0].rsplit_once('|').unwrap().1.parse().unwrap();
+                // Signal zero checks existence without interrupting any process.
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "Git survived TUI exit");
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+            } else {
+                std::fs::remove_file(&release).unwrap();
+            }
+            std::fs::remove_file(&log).unwrap();
+        }
+    }
+}
+
+fn startup_git_package_notice_uses_cached_user_fallback_and_https_proxy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    let git = bin.join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+case "$1" in
+  config)
+    IFS= read -r origin < "$4" || exit 10
+    printf '%s\n' "$origin"
+    ;;
+  --git-dir)
+    printf '1111111111111111111111111111111111111111\n'
+    ;;
+  -c)
+    test "$3" = ls-remote && test "$6" = 'https://example.invalid/team/repo.git' || exit 11
+    test "$GIT_ALLOW_PROTOCOL" = https && test "$GIT_TERMINAL_PROMPT" = 0 || exit 12
+    test "$https_proxy" = 'http://proxy.invalid:8080' || exit 13
+    test "$NO_PROXY" = 'bypass.invalid' || exit 14
+    test -z "${GIT_ASKPASS+x}${GIT_CONFIG_COUNT+x}${GH_TOKEN+x}" || exit 15
+    printf '2222222222222222222222222222222222222222\tHEAD\n'
+    ;;
+  *) exit 16 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let origin = "https://example.invalid/team/repo.git";
+    let source = format!("git:{origin}");
+    let pinned = format!("{source}#v1");
+    let checkout = |source: &str| {
+        home.join("packages")
+            .join(pi_rs_workbench::package_install::cli::key(source))
+            .join("install-fixture/source")
+    };
+    let available = checkout(&source);
+    std::fs::create_dir_all(available.join(".git/objects")).unwrap();
+    std::fs::write(available.join(".git/config"), format!("{origin}\n")).unwrap();
+    std::fs::write(
+        available.join(".git/HEAD"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+    std::fs::write(available.join("pi-package.json"), "{}").unwrap();
+
+    // Keep the pin indexed after its checkout is gone. The project delta
+    // resolves against the later user declaration with a usable checkout.
+    let mut index = serde_json::Map::new();
+    for (source, checkout) in [(&pinned, checkout(&pinned)), (&source, available)] {
+        index.insert(
+            pi_rs_workbench::package_install::cli::key(source),
+            serde_json::json!({"source": source, "root": checkout, "resources": {}}),
+        );
+    }
+    std::fs::write(
+        home.join("packages/index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"packages": [pinned, source], "theme": "dark"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".pi/settings.json"),
+        serde_json::json!({
+            "packages": [{"source": format!("{source}#project"), "autoload": false}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(&workspace)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("PATH", &bin)
+        .env("TERM", "xterm-256color")
+        .env("https_proxy", "http://proxy.invalid:8080")
+        .env("NO_PROXY", "bypass.invalid")
+        .env("GIT_ASKPASS", "fixture-askpass")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GH_TOKEN", "fixture-token")
+        .args([
+            "--tui-mode",
+            "regular",
+            "--trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-session",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+        ]);
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| {
+        let text = strip_sgr(text);
+        text.contains("Package Updates Available")
+            && text.contains("pi update --extensions")
+            && text.contains("- example.invalid/team/repo")
+    });
+}
+
 fn radius_intro_pty_command(home: &std::path::Path, mode: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
@@ -14335,6 +14656,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         synchronized_terminal_frames_preserve_unread_bytes,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
+        startup_git_package_notices_are_noninteractive_and_honor_offline,
+        startup_git_package_notice_uses_cached_user_fallback_and_https_proxy,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
         radius_command_replays_the_intro_and_confirm_closes_it_for_a_configured_provider,
         radius_intro_yields_to_a_draft_typed_during_startup,
