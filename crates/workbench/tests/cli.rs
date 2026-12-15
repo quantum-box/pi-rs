@@ -11318,6 +11318,43 @@ fn default_model_and_provider_are_read_as_separate_fields() {
 fn startup_replaces_only_missing_retired_builtin_defaults() {
     for (settings, credential, models, extra, saved_session_model, expected) in [
         (
+            json!({"defaultProvider":"qwen-token-plan-individual-cn","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("qwen-token-plan-individual-cn", "qwen3.8-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan","defaultModel":"MiniMax-M2.5","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("qwen-token-plan", "qwen3.8-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-cn","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+            json!({"providers":{"qwen-token-plan-cn":{"models":[{"id":"qwen4-max-preview"}]}}}),
+            vec![],
+            None,
+            ("qwen-token-plan-cn", "qwen4-max-preview", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            json!({}),
+            vec![
+                "--provider",
+                "qwen-token-plan-individual",
+                "--model",
+                "qwen4-max-preview",
+            ],
+            None,
+            ("qwen-token-plan-individual", "qwen4-max-preview", "off"),
+        ),
+        (
             json!({"defaultProvider":"together","defaultModel":"Prism-ML/Ternary-Bonsai-27B"}),
             "TOGETHER_API_KEY",
             json!({}),

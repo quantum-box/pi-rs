@@ -129,6 +129,10 @@ pub(super) fn configured_retired_model_id<'a>(
 fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
     let ids: &[_] = match provider.id() {
         "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
+        "qwen-token-plan" | "qwen-token-plan-cn" => {
+            &["qwen4-max-preview", "glm-5", "kimi-k2.5", "MiniMax-M2.5"]
+        }
+        "qwen-token-plan-individual" | "qwen-token-plan-individual-cn" => &["qwen4-max-preview"],
         "together" => &[
             "deepseek-ai/DeepSeek-V4-Pro-0813",
             "MiniMaxAI/MiniMax-M3",
