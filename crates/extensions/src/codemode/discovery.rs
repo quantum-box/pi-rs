@@ -452,16 +452,10 @@ impl Discovery {
         ) = self.with_arrivals(&mut visible, waited);
         let arrived = &documents[visible.documents.len()..];
 
-        // Only names in the answer can take precedence over an unresolved flat path.
-        let mut arrived_owners: BTreeMap<_, _> = documents[self.registered_count..]
-            .iter()
-            .map(|doc| (doc.tool.name.as_str(), doc.namespace.as_str()))
-            .collect();
-        let mut published_owners = BTreeMap::new();
-        let mut record_owner = |name: &str| {
-            if let Some((name, owner)) = arrived_owners.remove_entry(name) {
-                published_owners.insert(name.to_owned(), owner.to_owned());
-            }
+        // Only names in the answer become visible to this script.
+        let mut shown = BTreeSet::new();
+        let mut record_name = |name: &str| {
+            shown.insert(name.to_owned());
         };
         let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
         let answer = match op {
@@ -472,7 +466,7 @@ impl Discovery {
                 &original_names,
                 &api_tool_targets,
                 &connecting,
-                &mut record_owner,
+                &mut record_name,
             )),
             "search" => {
                 let limit = args.get(1).and_then(Value::as_f64).unwrap_or(8.0) as usize;
@@ -481,7 +475,7 @@ impl Discovery {
                     found
                         .into_iter()
                         .map(|d| {
-                            record_owner(&d.tool.name);
+                            record_name(&d.tool.name);
                             json!({"name":d.tool.name,"description":d.tool.description})
                         })
                         .collect(),
@@ -489,7 +483,7 @@ impl Discovery {
             }
             "tool" => script_tool_by_name(&documents, text(0))
                 .map(|tool| {
-                    record_owner(&tool.name);
+                    record_name(&tool.name);
                     describe_tool(tool, &schemas)
                 })
                 .unwrap_or(Value::Null),
@@ -498,7 +492,7 @@ impl Discovery {
                     .iter()
                     .filter(|d| scope.as_deref() == Some(d.namespace.as_str()))
                     .map(|d| {
-                        record_owner(&d.tool.name);
+                        record_name(&d.tool.name);
                         describe_tool(&d.tool, &schemas)
                     })
                     .collect();
@@ -511,7 +505,7 @@ impl Discovery {
             _ => return Err("unknown discovery operation".into()),
         };
         for doc in arrived {
-            if published_owners.contains_key(&doc.tool.name) {
+            if shown.contains(&doc.tool.name) {
                 visible.push(
                     doc.clone(),
                     schemas.get(&doc.tool.name),
@@ -519,6 +513,12 @@ impl Discovery {
                 );
             }
         }
+        // Include the full visible set so JavaScript can drop withdrawn
+        // names from alias matching without changing its startup exports.
+        let published_owners = visible.documents[self.registered_count..]
+            .iter()
+            .map(|doc| (doc.tool.name.clone(), doc.namespace.clone()))
+            .collect();
         Ok((answer, published_owners))
     }
 
@@ -765,6 +765,7 @@ mod tests {
         renames: BTreeMap<&'static str, (&'static str, &'static str)>,
         extra_tool: Option<(&'static str, &'static str)>,
         arrived_on_read: Mutex<Option<String>>,
+        withdrawn_on_read: Option<&'static str>,
         gate: Option<(&'static str, tokio::sync::Semaphore)>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
@@ -797,6 +798,7 @@ mod tests {
                 renames: BTreeMap::new(),
                 extra_tool: None,
                 arrived_on_read: Mutex::default(),
+                withdrawn_on_read: None,
                 gate: None,
                 waits: Mutex::default(),
                 calls: Mutex::default(),
@@ -844,6 +846,11 @@ mod tests {
                 catalog.detached_names.insert(name);
             } else if let Some(&(_, original)) = self.renames.get(ns.name.as_str()) {
                 catalog.pre_registration_names.insert(name, original.into());
+            }
+            if let Some(withdrawn) = self.withdrawn_on_read
+                && self.arrived_on_read.lock().unwrap().is_some()
+            {
+                catalog.tools.retain(|tool| tool.name != withdrawn);
             }
             catalog
         }
@@ -2124,6 +2131,115 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn loose_aliases_follow_tools_published_by_two_pending_servers() {
+        let host = Late::with_servers(&["other", "Other"]);
+        host.run(
+            r#"
+            const mcp = tools.mcp;
+            const lower = "mcp__other__lookup";
+            const upper = "mcp__Other__lookup";
+            const args = {returnName: true};
+            if (!(await api("mcp__other")).includes("tools." + lower + "(")) {
+                throw Error("missing publication");
+            }
+            const saved = tools.McpOtherLookup;
+            if (await saved(args) !== lower || await mcp.OtherLookup(args) !== lower) {
+                throw Error("missing the only published alias");
+            }
+            if (!(await api("mcp__Other")).includes("tools." + upper + "(")) {
+                throw Error("missing second publication");
+            }
+            if (lower in tools || upper in tools || ALL_TOOLS.some(tool => tool.name.startsWith("mcp__"))) {
+                throw Error("changed startup snapshot");
+            }
+            for (const [target, key] of [[tools, "McpOtherLookup"], [mcp, "OtherLookup"]]) {
+                let error;
+                try { target[key]; } catch (caught) { error = caught; }
+                if (!(error instanceof TypeError) || !error.message.includes("Ambiguous tool")) {
+                    throw Error("wrong error for " + key + ": " + error);
+                }
+            }
+            if (await tools[lower](args) !== lower || await tools[upper](args) !== upper ||
+                await mcp.other.Lookup(args) !== lower || await mcp.Other.Lookup(args) !== upper ||
+                await saved.call(undefined, args) !== lower) {
+                throw Error("lost the exact owner");
+            }
+            "#,
+        )
+        .await;
+
+        let host = Late::with_servers(&["other", "Other"]);
+        host.run(r#"await api("mcp__other");"#).await;
+        host.run(
+            r#"
+            const key = "mcp__other__lookup";
+            const mcp = ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__"));
+            if (mcp.length !== 1 || mcp[0].name !== key) throw Error("wrong startup catalog");
+            if (await tools.McpOtherLookup({returnName: true}) !== key ||
+                await tools.mcp.OtherLookup({returnName: true}) !== key) {
+                throw Error("missing startup alias");
+            }
+            "#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn withdrawn_publication_stops_shadowing_a_loose_startup_alias() {
+        let mut host = Late::with_ready_tool(
+            &["docs", "docs__v2"],
+            Some(("mcp__docs__V2__up_date", "mcp__docs")),
+        );
+        Arc::get_mut(&mut host).unwrap().withdrawn_on_read = Some("mcp__docs__v2__up_date");
+        host.run(r#"await api("mcp__docs");"#).await;
+        host.run(
+            r#"
+            const mcp = tools.mcp;
+            const key = "mcp__docs__v2__up_date";
+            const variant = "mcp__docs__V2__up_date";
+            const saved = tools[key];
+            const bound = saved.bind(undefined, {});
+            if (!ALL_TOOLS.some(tool => tool.name === key)) throw Error("missing startup listing");
+            const aliases = [[tools, "McpDocsV2Update"], [mcp, "DocsV2Update"]];
+            for (const [target, alias] of aliases) {
+                let error;
+                try { target[alias]; } catch (caught) { error = caught; }
+                if (!(error instanceof TypeError) || !error.message.includes("Ambiguous tool")) {
+                    throw Error("missing collision for " + alias + ": " + error);
+                }
+            }
+
+            await tools.read({arrive: "mcp__docs__v2"});
+            const hits = await searchTools("manual", {namespace: "mcp__docs"});
+            if (hits.length !== 1 || hits[0].name !== variant) {
+                throw Error("wrong discovery result: " + JSON.stringify(hits));
+            }
+            for (const [target, alias] of aliases) {
+                if (await target[alias]() !== "static") throw Error("wrong alias " + alias);
+            }
+            if (!(key in tools) || !ALL_TOOLS.some(tool => tool.name === key) ||
+                await tools[variant]() !== "static") {
+                throw Error("changed startup exports");
+            }
+            for (const call of [
+                () => saved.call(undefined, {}),
+                () => saved.apply(undefined, [{}]),
+                bound,
+                () => tools[key](),
+            ]) {
+                let error;
+                try { await call(); } catch (caught) { error = caught; }
+                if (!error?.message.includes("member unavailable")) {
+                    throw Error("withdrawn exact route was callable: " + error);
+                }
+            }
+            "#,
+        )
+        .await;
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

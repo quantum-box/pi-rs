@@ -52,7 +52,9 @@
     const tools = Object.create(null);
     const aliases = new Map();
     const registered = new Map();
+    // Keep exact bindings for names the script has seen, even if withdrawn.
     const publishedOwners = new Map();
+    let livePublishedOwners = new Map();
     // Only namespace names reach JavaScript. The Rust host retains the
     // original connection attempt across awaits, replacement and cancellation.
     const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
@@ -110,6 +112,7 @@
         // pending routes for calls and namespace resolution.
         if (tool.arrived) {
             publishedOwners.set(tool.name, tool.namespace);
+            livePublishedOwners.set(tool.name, tool.namespace);
             continue;
         }
         tools[tool.name] = (args = {}) => invoke(tool.name, args);
@@ -162,7 +165,10 @@
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
     const members = (target, names, label, prefix, selectedOwner) => {
-        const candidates = names.map(name => ({ name, key: comparable(name) }));
+        // Only registered members contribute fixed alias candidates. Startup
+        // arrivals are still exported, but their loose aliases use the live set.
+        const candidates = names.filter(name => prefix === undefined || aliases.has(prefix + name))
+            .map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
                 if (typeof key !== "string") return Reflect.get(object, key, receiver);
@@ -189,6 +195,19 @@
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
+                const published = [];
+                if (prefix !== undefined) {
+                    for (const [name, owner] of livePublishedOwners) {
+                        if (!name.startsWith(prefix) || (selectedOwner !== undefined && owner !== selectedOwner)) continue;
+                        const member = name.slice(prefix.length);
+                        if (comparable(member) !== wanted) continue;
+                        if (selectedOwner !== undefined) {
+                            published.push(name);
+                        } else if (!matches.some(item => aliases.get(prefix + item.name) === name)) {
+                            matches.push({ name: member, publishedName: name });
+                        }
+                    }
+                }
                 const split = prefix === undefined ? -1 : key.indexOf("__");
                 const serverPath = prefix === "mcp__" && (split !== -1 || mcpServerKeys.has(wanted));
                 const mcpPath = prefix === "" && split !== -1 && mcpServers.size > 0 &&
@@ -225,31 +244,34 @@
                 if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
-                if (selectedOwner !== undefined && !key.includes("___")) {
-                    // Discoveries can add loose matches without changing the startup members.
-                    const published = [...publishedOwners].filter(([name, owner]) =>
-                        owner === selectedOwner && name.startsWith(prefix) &&
-                        comparable(name.slice(prefix.length)) === wanted);
-                    if (published.length) {
-                        for (const [name] of published) checkMemberPath("", name, label + "." + key);
-                        // The host can also see exact members renamed during registration.
-                        return routedTool(prefix + key, selectedOwner, false);
-                    }
+                if (selectedOwner !== undefined && !key.includes("___") && published.length) {
+                    for (const name of published) checkMemberPath("", name, label + "." + key);
+                    // Resolve the member against the captured owner's current
+                    // catalog, including its names from before registration.
+                    return routedTool(prefix + key, selectedOwner, false);
                 }
                 if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length) {
-                    // Include published names, even when the namespace was cached
-                    // before discovery. Compare within the resolved namespace.
-                    if (prefix !== undefined && [...publishedOwners].some(([published, owner]) =>
-                        published.startsWith(prefix) && (selectedOwner === undefined || owner === selectedOwner) &&
-                        comparable(published.slice(prefix.length)) === wanted &&
-                        matches.some(({ name }) => published !== (aliases.get(prefix + name) ?? prefix + name)))) {
+                    if (matches.length > 1 && matches.some(item => item.publishedName !== undefined)) {
                         throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                     }
-                    const { name } = matches[0];
+                    const { name, publishedName } = matches[0];
                     if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + name) !== null)) {
-                        checkMemberPath(prefix, name, label + "." + key);
-                        // Loose aliases do not inherit a ready tool's flat pending route.
-                        return prefix === "" ? tools[name] : object[name];
+                        const owner = publishedName === undefined
+                            ? registeredOwner(prefix + name)
+                            : livePublishedOwners.get(publishedName);
+                        // A collapsed alias of a registered MCP tool selects
+                        // the whole name without traversing a server path.
+                        const wholeMcpName = split === -1 && (prefix === "" || prefix === "mcp__") &&
+                            owner?.startsWith("mcp__") && (prefix + name).startsWith(owner + "__");
+                        if (!wholeMcpName) checkMemberPath(prefix, name, label + "." + key);
+                        if (publishedName !== undefined) {
+                            if (!aliasablePublished.has(publishedName)) {
+                                throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                            }
+                            return publishedTool(publishedName, prefix === "");
+                        }
+                        // Loose aliases do not inherit a published tool's exact route.
+                        return prefix === undefined ? object[name] : tools[prefix + name];
                     }
                 }
                 if (prefix !== undefined && key.includes("___")) {
@@ -291,11 +313,11 @@
     const identifiers = [];
     const paths = [];
     const namespaces = new Set();
-    for (const name of new Set([...aliases.keys(), ...publishedOwners.keys()])) {
+    const aliasablePublished = new Set();
+    const registeredOwner = name => registered.get(name) ?? registered.get(aliases.get(name));
+    const indexToolPath = (name, owner) => {
         // A server name is one registered identifier. Do not turn a
         // separator inside it into a child of an unrelated server.
-        const owner = publishedOwner(name, false) ?? registered.get(name) ?? registered.get(aliases.get(name));
-        if (owner === undefined && !aliases.has(name)) continue;
         if (owner?.startsWith("mcp__")) {
             const server = owner.slice(5);
             if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
@@ -313,21 +335,14 @@
                 exactOnly.add(comparable(name));
                 exactOnly.add("mcp__" + comparable(name.slice(5)));
                 exactOnly.add("mcp__" + comparable(server));
-                continue;
+                return false;
             }
             // A shortened name may truncate the server itself. Only names
             // under the literal owner can contribute members to its view.
-            if (!name.startsWith(owner + "__")) continue;
+            if (!name.startsWith(owner + "__")) return false;
         }
         const boundary = name.indexOf("___");
-        if (boundary === -1) {
-            if (aliases.has(name)) identifiers.push(name);
-            paths.push(name.split("__"));
-            for (let i = name.indexOf("__"); i !== -1; i = name.indexOf("__", i + 2)) {
-                namespaces.add(name.slice(0, i));
-            }
-            continue;
-        }
+        if (boundary === -1) return true;
         const parts = name.split(/_{2,}/);
         let parent = "";
         for (const [i, part] of parts.entries()) {
@@ -342,16 +357,38 @@
             if (parent.length > boundary) break;
             parent += part + "__";
         }
-    }
+        return false;
+    };
+    const rebuildAliasRules = (startup = false) => {
+        exactOnly.clear();
+        embeddedAliases.clear();
+        embeddedServers.clear();
+        aliasablePublished.clear();
+        for (const name of new Set([...aliases.keys(), ...livePublishedOwners.keys()])) {
+            const owner = livePublishedOwners.get(name);
+            const livePath = owner !== undefined && indexToolPath(name, owner);
+            const registeredPath = aliases.has(name) && indexToolPath(name, registeredOwner(name));
+            if (livePath) aliasablePublished.add(name);
+            if (!startup || !(livePath || registeredPath)) continue;
+            if (aliases.has(name)) identifiers.push(name);
+            paths.push(name.split("__"));
+            for (let i = name.indexOf("__"); i !== -1; i = name.indexOf("__", i + 2)) {
+                namespaces.add(name.slice(0, i));
+            }
+        }
+        for (const name of pending) {
+            if (!name.startsWith("mcp__")) continue;
+            const server = name.slice(5);
+            if (server.includes("__")) embeddedServers.add(name);
+            if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
+                exactOnly.add("mcp__" + comparable(server));
+            }
+        }
+    };
+    rebuildAliasRules(true);
     for (const name of pending) {
         const server = name.startsWith("mcp__") ? name.slice(5) : name;
-        if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
-            // As for ready tools, require the full flat name when the
-            // registered server cannot safely be split into segments.
-            if (server.includes("__")) embeddedServers.add(name);
-            if (name.startsWith("mcp__")) exactOnly.add("mcp__" + comparable(server));
-            continue;
-        }
+        if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) continue;
         const segments = name.split("__");
         for (let i = 1; i <= segments.length; i++) namespaces.add(segments.slice(0, i).join("__"));
         paths.push([...segments, null]);
@@ -453,10 +490,10 @@
     const discover = async (operation, args) => {
         const reply = JSON.parse(await __discover(operation, JSON.stringify(args)));
         if (!reply.ok) throw new Error(reply.error);
-        // Exact routes are learned from names shown in this discovery reply.
-        for (const [name, owner] of Object.entries(reply.publishedOwners)) {
-            publishedOwners.set(name, owner);
-        }
+        // Rust reports the names still visible after this discovery.
+        livePublishedOwners = new Map(Object.entries(reply.publishedOwners));
+        for (const [name, owner] of livePublishedOwners) publishedOwners.set(name, owner);
+        rebuildAliasRules();
         return reply.value;
     };
     globalThis.searchTools = async (...args) => {

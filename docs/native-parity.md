@@ -1932,8 +1932,12 @@ lookups and within the selected owner in dotted lookups. A loose dotted member
 also prefers a unique discovered tool from that owner over a loose startup
 alias, including through a namespace obtained before discovery. A loose alias
 that matches tools from multiple servers is ambiguous at either `tools` or
-`tools.mcp`, including after discovery. An unresolved flat callable uses the
-published owner if that exact name has been discovered by the time it is called.
+`tools.mcp`. Both views resolve a unique loose alias from the tools currently
+visible to the script, including names learned through discovery. An alias
+without a `__` separator matches the whole name in these views. A withdrawn
+publication stops contributing to the match. An unresolved flat callable uses
+the published owner if that exact name has been discovered by the time it is
+called.
 For an unresolved flat name such as
 `mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
 checks the nested-call limits before waiting for either catalog, then compares
