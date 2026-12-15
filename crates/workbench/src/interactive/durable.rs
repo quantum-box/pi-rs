@@ -16,6 +16,7 @@ use crate::ui::{
     editor::TrackedRange,
     input::{InputEvent, Reader},
 };
+use crate::ui::picker::TreeEntryKind;
 
 mod pending_inputs;
 pub(super) use pending_inputs::InputQueue;
@@ -179,6 +180,13 @@ struct DeferredDraft {
 struct DeferredDequeue {
     operation: Uuid,
     submissions: HashSet<Uuid>,
+    retain_for_recovery: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WithdrawalDraftId {
+    operation: Uuid,
+    withdrawal: Uuid,
 }
 
 const DRAFT_SEPARATOR: &str = "\n\n";
@@ -321,7 +329,13 @@ struct Conversation {
     compaction_capability: Option<bool>,
     compaction_cancel_waiting: bool,
     deferred_compaction_capability: bool,
+    deferred_compaction_opt_in: bool,
     detached_recovery_capability: bool,
+    withdrawal_recovery_capability: bool,
+    withdrawal_recovery_notice_pending: bool,
+    withdrawal_recovery_request: Option<(Uuid, Instant)>,
+    restored_withdrawal: Option<WithdrawalDraftId>,
+    withdrawal_ack_pending: bool,
     recovery: Option<Recovery>,
     recovered_operations: HashSet<Uuid>,
     recovered_submissions: HashSet<Uuid>,
@@ -334,6 +348,10 @@ struct Conversation {
     compaction_request: Option<Uuid>,
     compaction_operation: Option<Uuid>,
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
+    tree: Option<TerminalTree>,
+    tree_request: Option<Uuid>,
+    tree_leaf_check: Option<(Uuid, Uuid)>,
+    fork_pending: bool,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
     pending_events: Vec<Value>,
@@ -385,7 +403,7 @@ impl CopyRequest {
 
 impl Conversation {
     fn busy(&self) -> bool {
-        self.active || self.compaction_busy() || !self.submissions.is_empty()
+        self.active || self.fork_pending || self.compaction_busy() || !self.submissions.is_empty()
     }
 
     fn compaction_busy(&self) -> bool {
@@ -524,6 +542,10 @@ impl Conversation {
                     self.receive_recovery(view, &event);
                     return;
                 }
+                if event["command"] == "durable_get_withdrawn_compaction_draft" {
+                    self.receive_withdrawal_recovery(view, &event);
+                    return;
+                }
                 if event["command"] == "durable_defer_compaction_input" {
                     self.deferred_acknowledgement(view, &event);
                     return;
@@ -532,8 +554,9 @@ impl Conversation {
                     self.receive_deferred_status(view, &event);
                     return;
                 }
-                let id = event["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
-                if event["command"] == "get_last_assistant_text" {
+                let id = entry_id(&event["id"]);
+                let command = event["command"].as_str();
+                if command == Some("get_last_assistant_text") {
                     if let Some(request) = self.copy_request.take_if(|copy| Some(copy.id) == id) {
                         request.apply(view, args.tui_mode, &event, sessions::copy_text);
                     }
@@ -543,6 +566,51 @@ impl Conversation {
                     && (id.is_none() || id != self.compaction_request)
                 {
                     return;
+                }
+                if command == Some("get_entries") {
+                    if id.is_some() && id == self.tree_request {
+                        self.tree_request = None;
+                        self.show_tree(view, args, &event, None);
+                    }
+                    return;
+                }
+                if command == Some("set_session_label") {
+                    let focus = id.and_then(|id| view.picker.as_mut()?.take_tree_label(id));
+                    if let Some(focus) = focus {
+                        self.show_tree(view, args, &event, Some(focus));
+                    }
+                    return;
+                }
+                if command == Some("fork_at_entry") {
+                    self.fork_pending = false;
+                    if event["success"] == true {
+                        self.tree = None;
+                        self.copy_request = None;
+                        view.picker = None;
+                        view.clear_streaming_markdown_cache();
+                        view.streaming.clear();
+                        view.session_name = event["data"]["sessionId"].as_str().map(str::to_owned);
+                        if let Some(model) = event["data"]["model"]["id"].as_str() {
+                            args.model = model.to_owned();
+                        }
+                        // Start a new transcript after the already printed scrollback.
+                        // A full redraw purges regular-mode scrollback.
+                        view.regular.committed = 0;
+                        view.regular.committed_rows = 0;
+                        view.regular.live_prefix.clear();
+                        view.regular.max_rows = 0;
+                        restore_messages(view, &event["data"]);
+                        view.append("Forked to new session");
+                        view.viewport.follow();
+                        return;
+                    }
+                    if let Some(picker) = view.picker.as_mut() {
+                        picker.show_feedback(Err(event["error"]
+                            .as_str()
+                            .unwrap_or("Durable fork failed")
+                            .into()));
+                        return;
+                    }
                 }
                 let pending = id.and_then(|id| self.submissions.remove(&id));
                 let dequeue = if event["command"] == "clear_queue" {
@@ -568,6 +636,8 @@ impl Conversation {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
                         self.abort_restores_queue = event["data"]["durableAbortRestore"] == 1;
+                        view.durable_queue.dequeue_blocked = self.deferred_compaction_opt_in
+                            && event["data"]["durableClearQueuePreservesActivated"] != 1;
                         self.compaction_capability =
                             Some(event["data"]["durableCompaction"]["version"] == 1);
                         self.compaction_cancel_waiting = self.compaction_capability == Some(true)
@@ -581,6 +651,14 @@ impl Conversation {
                             && deferred["terminalStatus"] == true
                             && deferred["statusQuery"] == true;
                         self.detached_recovery_capability = supports_detached_recovery(deferred);
+                        self.withdrawal_recovery_capability =
+                            deferred["version"] == 1 && deferred["withdrawalRecovery"] == 1;
+                        self.withdrawal_recovery_notice_pending = self.deferred_compaction_opt_in
+                            && self.withdrawal_recovery_capability
+                            && deferred["withdrawalDraftPending"] == true;
+                        if !self.awaiting_history {
+                            self.show_withdrawal_recovery_notice(view);
+                        }
                         self.deferred_compaction_operation = None;
                         if self.deferred_compaction_capability {
                             self.deferred_compaction_operation = deferred["operationId"]
@@ -689,6 +767,8 @@ impl Conversation {
                         });
                         self.deferred_compaction_capability |=
                             self.deferred_compaction_operation.is_some();
+                        self.withdrawal_recovery_capability |= self.deferred_compaction_operation.is_some()
+                            && event["data"]["withdrawalRecovery"] == 1;
                         if self.compaction_operation.is_none() {
                             view.append("Nothing to compact.");
                         }
@@ -698,11 +778,16 @@ impl Conversation {
                     }
                     Some("clear_queue" | "abort") => {
                         let data = &event["data"];
-                        let deferred = dequeue.map_or_else(Vec::new, |request| {
-                            self.take_dequeued_drafts(request, &data["deferredCompaction"])
-                        });
+                        let (deferred, acknowledgement) = dequeue.map_or_else(
+                            || (Vec::new(), None),
+                            |request| self.take_dequeued_drafts(view, request, id, data),
+                        );
                         restore_queue(view, data, deferred);
                         self.restore_deferred_drafts(view, Vec::new());
+                        if let Some(acknowledgement) = acknowledgement {
+                            self.restored_withdrawal = Some(acknowledgement);
+                            self.withdrawal_ack_pending = true;
+                        }
                     }
                     _ => {}
                 }
@@ -806,6 +891,7 @@ impl Conversation {
         assistant_watermark: Option<u64>,
     ) {
         self.awaiting_history = false;
+        self.show_withdrawal_recovery_notice(view);
         for event in std::mem::take(&mut self.pending_events) {
             if event["type"] == "message_start"
                 && event["message"]["role"] == "user"
@@ -907,7 +993,12 @@ impl Conversation {
         send(json!({"type":"abort","restoreQueue":true}))
     }
 
-    fn dequeue(&mut self, send: impl FnOnce(Value) -> Result<()>) -> Result<()> {
+    fn dequeue(&mut self, view: &mut View, send: impl FnOnce(Value) -> Result<()>) -> Result<()> {
+        if view.durable_queue.dequeue_blocked {
+            // Legacy clear_queue can withdraw activated inputs, including after reconnect.
+            view.append("This companion cannot safely edit the queue with deferred inputs enabled.");
+            return Ok(());
+        }
         let mut request = json!({"type":"clear_queue","includeContent":true});
         if let Some(operation) = self.deferred_compaction_operation {
             let id = Uuid::new_v4();
@@ -920,12 +1011,17 @@ impl Conversation {
             request["id"] = json!(id);
             request["deferredCompaction"] =
                 json!({"operationId":operation,"submissionIds":submissions});
+            let retain_for_recovery = self.withdrawal_recovery_capability && !submissions.is_empty();
+            if retain_for_recovery {
+                request["deferredCompaction"]["retainForRecovery"] = json!(1);
+            }
             send(request)?;
             self.deferred_dequeues.insert(
                 id,
                 DeferredDequeue {
                     operation,
                     submissions: submissions.into_iter().collect(),
+                    retain_for_recovery,
                 },
             );
             Ok(())
@@ -936,19 +1032,117 @@ impl Conversation {
 
     fn take_dequeued_drafts(
         &mut self,
+        view: &mut View,
         request: DeferredDequeue,
+        id: Option<Uuid>,
         data: &Value,
-    ) -> Vec<DeferredDraft> {
-        let Some(ids) = deferred_submission_ids(data).filter(|ids| {
-            data["operationId"] == json!(request.operation) && ids.is_subset(&request.submissions)
+    ) -> (Vec<DeferredDraft>, Option<WithdrawalDraftId>) {
+        // Only the scoped reply confirms which pending submissions were withdrawn.
+        let scope = &data["deferredCompaction"];
+        let Some(ids) = deferred_submission_ids(scope).filter(|ids| {
+            scope["operationId"] == json!(request.operation) && ids.is_subset(&request.submissions)
         }) else {
-            return Vec::new();
+            view.append("Could not confirm deferred input withdrawal.");
+            return (Vec::new(), None);
         };
-        self.deferred_drafts
+        let drafts: Vec<_> = self.deferred_drafts
             .extract_if(.., |draft| {
                 draft.operation == request.operation && ids.contains(&draft.submission)
             })
-            .collect()
+            .collect();
+        let acknowledgement = id
+            .filter(|id| request.retain_for_recovery && scope["withdrawalId"] == json!(id))
+            .filter(|_| !drafts.is_empty() && drafts.len() == ids.len())
+            .map(|withdrawal| WithdrawalDraftId {
+                operation: request.operation,
+                withdrawal,
+            });
+        (drafts, acknowledgement)
+    }
+
+    fn show_withdrawal_recovery_notice(&mut self, view: &mut View) {
+        if std::mem::take(&mut self.withdrawal_recovery_notice_pending) {
+            view.append("Use /recover-withdrawn to edit the unconfirmed withdrawn draft.");
+        }
+    }
+
+    fn start_withdrawal_recovery(
+        &mut self,
+        view: &mut View,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<bool> {
+        if !self.withdrawal_recovery_capability
+            || view.editor.text.trim() != "/recover-withdrawn"
+            || !view.draft_images.is_empty()
+        {
+            return Ok(false);
+        }
+        if self.withdrawal_recovery_request.is_some() {
+            view.append("Withdrawn draft recovery is already in progress.");
+        } else {
+            let id = Uuid::new_v4();
+            send(json!({"type":"durable_get_withdrawn_compaction_draft","id":id}))?;
+            self.withdrawal_recovery_request =
+                Some((id, Instant::now() + Duration::from_secs(30)));
+        }
+        view.editor.take();
+        view.history_index = None;
+        Ok(true)
+    }
+
+    fn receive_withdrawal_recovery(&mut self, view: &mut View, response: &Value) {
+        if !self.withdrawal_recovery_request
+            .is_some_and(|(id, _)| response["id"] == json!(id))
+        {
+            return;
+        }
+        self.withdrawal_recovery_request = None;
+        if response["success"] != true {
+            view.append(response["error"].as_str().unwrap_or("Withdrawn draft recovery failed."));
+            return;
+        }
+        let data = &response["data"];
+        if data.is_null() {
+            view.append("There is no unconfirmed withdrawn draft in this conversation.");
+            return;
+        }
+        let parse_id = |key: &str| {
+            data[key].as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|id| !id.is_nil())
+        };
+        let identity = parse_id("operationId").zip(parse_id("withdrawalId"))
+            .filter(|_| data["conversationId"].as_str() == view.session_name.as_deref()
+                && parse_id("conversationId").is_some())
+            .map(|(operation, withdrawal)| WithdrawalDraftId { operation, withdrawal });
+        let Some(identity) = identity else {
+            view.append("Withdrawn draft identity mismatch.");
+            return;
+        };
+        if self.restored_withdrawal != Some(identity) {
+            let Some(draft) = decode_withdrawal_draft(view, data) else {
+                view.append("Invalid withdrawn draft. The saved draft was preserved.");
+                return;
+            };
+            restore_draft(view, draft);
+            self.restored_withdrawal = Some(identity);
+            view.append("Restored withdrawn inputs to the draft.");
+        }
+        self.withdrawal_ack_pending = true;
+    }
+
+    fn acknowledge_withdrawal_draft(
+        &mut self,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<()> {
+        if self.withdrawal_ack_pending
+            && let Some(identity) = self.restored_withdrawal
+        {
+            send(json!({"type":"durable_ack_withdrawn_compaction_draft",
+                "operationId":identity.operation,"withdrawalId":identity.withdrawal}))?;
+            self.withdrawal_ack_pending = false;
+        }
+        Ok(())
     }
 
     fn deferred_acknowledgement(&mut self, view: &mut View, response: &Value) {
@@ -1124,6 +1318,12 @@ impl Conversation {
     }
 
     fn expire_recovery(&mut self, view: &mut View, now: Instant) -> bool {
+        let withdrawal_expired = self.withdrawal_recovery_request
+            .is_some_and(|(_, deadline)| now >= deadline);
+        if withdrawal_expired {
+            self.withdrawal_recovery_request = None;
+            view.append("Withdrawn draft recovery timed out. Try /recover-withdrawn again.");
+        }
         if self
             .recovery
             .as_ref()
@@ -1136,7 +1336,7 @@ impl Conversation {
             );
             return true;
         }
-        false
+        withdrawal_expired
     }
 
     fn receive_recovery(&mut self, view: &mut View, response: &Value) {
@@ -1505,7 +1705,7 @@ impl Conversation {
         follow_up: bool,
         send: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if view.clipboard.is_some() {
+        if view.clipboard.is_some() || self.fork_pending {
             return Ok(());
         }
         let text = &view.editor.text;
@@ -1588,6 +1788,286 @@ impl Conversation {
             request["streamingBehavior"] = json!(if follow_up { "followUp" } else { "steer" });
         }
         serde_json::to_vec(&request)
+    }
+
+    fn request_tree(&mut self, worker: &mut Companion) -> Result<()> {
+        if self.tree_request.is_none() && !self.fork_pending {
+            let id = Uuid::new_v4();
+            worker.send(json!({"type":"get_entries","id":id}))?;
+            self.tree_request = Some(id);
+        }
+        Ok(())
+    }
+
+    fn show_tree(&mut self, view: &mut View, args: &Cli, response: &Value, focus: Option<u64>) {
+        let filter = TreeFilter::parse(args.settings.string("treeFilterMode").unwrap_or("default"));
+        let result = if response["success"] == true {
+            TerminalTree::from_rpc(&response["data"], filter)
+        } else {
+            Err(Error::Config(
+                response["error"]
+                    .as_str()
+                    .unwrap_or("Session tree unavailable")
+                    .into(),
+            ))
+        };
+        match result {
+            Ok(Some((picker, tree))) => {
+                self.tree = Some(tree);
+                if let (Some(focus), Some(old_picker)) = (focus, view.picker.as_mut()) {
+                    old_picker.refresh_tree(picker, focus);
+                } else {
+                    view.picker = Some(picker);
+                }
+            }
+            Ok(None) => view.append("No entries in session"),
+            Err(error) => {
+                if let Some(picker) = view.picker.as_mut() {
+                    picker.show_feedback(Err(error.to_string()));
+                } else {
+                    view.append(&error.to_string());
+                }
+            }
+        }
+    }
+
+    fn pick_tree(
+        &mut self,
+        view: &mut View,
+        key: Option<KeyEvent>,
+        keys: &Keys,
+        mut send: impl FnMut(Value) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(tree) = &self.tree else {
+            return Ok(false);
+        };
+        let Some(mut picker) = view.picker.take() else {
+            return Ok(false);
+        };
+        if self.fork_pending {
+            view.picker = Some(picker);
+            return Ok(true);
+        }
+        let input = match key {
+            Some(key) => picker.input(key, keys),
+            None => picker.activate_mouse_selection(keys),
+        };
+        match input {
+            Input::Cancel => {
+                self.tree = None;
+                return Ok(true);
+            }
+            Input::Select(Selection::Checkout(record)) => {
+                if let Some(row) = tree.row(record) {
+                    if Some(row.id) == tree.leaf {
+                        // The picker can outlive the turn that produced its snapshot.
+                        let request = Uuid::new_v4();
+                        send(json!({"type":"get_entries","id":request,"since":row.id}))?;
+                        self.tree_leaf_check = Some((request, row.id));
+                        self.fork_pending = true;
+                    } else if self.busy() {
+                        picker
+                            .show_feedback(Err("Wait for the current turn before forking".into()));
+                    } else {
+                        send(json!({"type":"fork_at_entry","entryId":row.id}))?;
+                        self.fork_pending = true;
+                    }
+                }
+            }
+            Input::CopyTreeRecord(record) => {
+                if let Some(row) = tree.row(record) {
+                    picker.show_feedback(
+                        sessions::copy_text(&row.text)
+                            .map(|()| "Copied entry".into())
+                            .map_err(|error| error.to_string()),
+                    );
+                }
+            }
+            Input::SetTreeLabel(record, label) => {
+                if let Some(row) = tree.row(record) {
+                    let request = Uuid::new_v4();
+                    send(json!({
+                        "type":"set_session_label","target":row.id,"label":label,"id":request
+                    }))?;
+                    picker.track_tree_label(request, record);
+                }
+            }
+            _ => {}
+        }
+        view.picker = Some(picker);
+        Ok(true)
+    }
+
+    fn confirm_tree_pick(
+        &mut self,
+        view: &mut View,
+        response: &Value,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<bool> {
+        let Some((request, selected)) = self.tree_leaf_check else {
+            return Ok(false);
+        };
+        if response["type"] != "response"
+            || response["command"] != "get_entries"
+            || entry_id(&response["id"]) != Some(request)
+        {
+            return Ok(false);
+        }
+        self.tree_leaf_check = None;
+        self.fork_pending = false;
+        if response["success"] != true {
+            if let Some(picker) = view.picker.as_mut() {
+                picker.show_feedback(Err(response["error"]
+                    .as_str()
+                    .unwrap_or("Session tree unavailable")
+                    .into()));
+            }
+        } else if entry_id(&response["data"]["leafId"]) == Some(selected) {
+            self.tree = None;
+            view.picker = None;
+            view.append("Already at this point");
+        } else if self.busy() {
+            if let Some(picker) = view.picker.as_mut() {
+                picker.show_feedback(Err("Wait for the current turn before forking".into()));
+            }
+        } else {
+            send(json!({"type":"fork_at_entry","entryId":selected}))?;
+            self.fork_pending = true;
+        }
+        Ok(true)
+    }
+}
+
+fn entry_id(value: &Value) -> Option<Uuid> {
+    Uuid::parse_str(value.as_str()?).ok()
+}
+
+fn restore_messages(view: &mut View, data: &Value) {
+    if let Some(messages) = data["messages"].as_array() {
+        view.lines.clear();
+        append_session_reference(view);
+        for message in messages {
+            append_message(view, message);
+        }
+    }
+}
+
+struct TerminalTree {
+    rows: Vec<TreeRow>,
+    leaf: Option<Uuid>,
+}
+
+struct TreeRow {
+    id: Uuid,
+    text: String,
+}
+
+impl TerminalTree {
+    fn row(&self, record: u64) -> Option<&TreeRow> {
+        self.rows.get(usize::try_from(record.checked_sub(1)?).ok()?)
+    }
+
+    fn from_rpc(data: &Value, filter: TreeFilter) -> Result<Option<(Picker, Self)>> {
+        use session_tree::{tree_description, tree_preview};
+
+        let invalid = || Error::Config("Invalid Durable session history".into());
+        let entries = data["entries"].as_array().ok_or_else(invalid)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = BTreeMap::new();
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut parents = BTreeMap::new();
+        let mut labels = BTreeMap::new();
+        let mut timestamps = BTreeMap::new();
+        let mut descriptions = BTreeMap::new();
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry_id(&entry["id"]).ok_or_else(invalid)?;
+            let record = rows.len() as u64 + 1;
+            let parent = entry_id(&entry["parentId"]).and_then(|id| ids.get(&id).copied());
+            if ids.insert(id, record).is_some() {
+                return Err(invalid());
+            }
+            let message = &entry["message"];
+            let (kind, heading, role, text) = match entry["type"].as_str() {
+                Some("message") => {
+                    let (kind, heading, role) = match message["role"].as_str() {
+                        Some("user") => (TreeEntryKind::User, "user: ", "accent"),
+                        Some("assistant") => (TreeEntryKind::Message, "assistant: ", "success"),
+                        Some("toolResult") => (TreeEntryKind::Tool, "[tool]: ", "muted"),
+                        _ => (TreeEntryKind::Message, "[system]: ", "dim"),
+                    };
+                    (kind, heading.to_owned(), role, message_text(message))
+                }
+                Some("compaction") => (
+                    TreeEntryKind::Message,
+                    "[compaction]: ".into(),
+                    "borderAccent",
+                    entry["summary"].as_str().unwrap_or_default().to_owned(),
+                ),
+                Some("session_info") => (
+                    TreeEntryKind::Bookkeeping,
+                    "[title]: ".into(),
+                    "dim",
+                    entry["name"].as_str().unwrap_or_default().to_owned(),
+                ),
+                Some("label") => {
+                    let value = entry["label"].as_str();
+                    if let Some(target) =
+                        entry_id(&entry["targetId"]).and_then(|id| ids.get(&id).copied())
+                    {
+                        if let Some(label) = value {
+                            labels.insert(target, label.to_owned());
+                            if let Some(timestamp) = entry["timestamp"].as_str() {
+                                timestamps.insert(target, timestamp.to_owned());
+                            }
+                        } else {
+                            labels.remove(&target);
+                            timestamps.remove(&target);
+                        }
+                    }
+                    (
+                        TreeEntryKind::Bookkeeping,
+                        "[label]: ".into(),
+                        "dim",
+                        value.unwrap_or_default().to_owned(),
+                    )
+                }
+                Some("custom") => (
+                    TreeEntryKind::Bookkeeping,
+                    format!(
+                        "[custom: {}]: ",
+                        entry["customType"].as_str().unwrap_or_default()
+                    ),
+                    "dim",
+                    entry.get("data").map(Value::to_string).unwrap_or_default(),
+                ),
+                _ => (
+                    TreeEntryKind::Bookkeeping,
+                    "[entry]".into(),
+                    "dim",
+                    String::new(),
+                ),
+            };
+            let description = tree_description(heading, role, tree_preview(&text, 200));
+            items.push(Item {
+                label: format!("{id} {}{}", description.heading, description.body),
+                selection: Selection::Checkout(record),
+            });
+            parents.insert(record, (parent, kind));
+            descriptions.insert(record, description);
+            rows.push(TreeRow { id, text });
+        }
+        let leaf = entry_id(&data["leafId"]);
+        let head = leaf
+            .and_then(|id| ids.get(&id).copied())
+            .unwrap_or_default();
+        let mut picker = Picker::tree(items, parents, labels, head, filter);
+        picker.title = "Session tree (Enter to fork)".into();
+        picker.set_tree_descriptions(descriptions);
+        picker.set_label_timestamps(timestamps);
+        Ok(Some((picker, Self { rows, leaf })))
     }
 }
 
@@ -1706,6 +2186,46 @@ fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a V
         .chain(follow_up)
         .map(|text| by_text.get_mut(text.as_str()?)?.pop_front())
         .collect()
+}
+
+fn decode_withdrawal_draft(view: &View, data: &Value) -> Option<pi_rs::QueuedMessage> {
+    let inputs = data["inputs"].as_array().filter(|inputs| !inputs.is_empty())?;
+    let mut ids = HashSet::new();
+    let mut parts = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let id = Uuid::parse_str(input["submissionId"].as_str()?).ok()?;
+        if id.is_nil() || !ids.insert(id) {
+            return None;
+        }
+        let mut images = Vec::new();
+        let mut texts = Vec::new();
+        for block in input["content"].as_array()? {
+            match block["type"].as_str()? {
+                "text" => texts.push(block["text"].as_str()?),
+                "image" => images.push(serde_json::from_value::<pi_rs::ImageContent>(block.clone()).ok()?),
+                _ => return None,
+            }
+        }
+        let text = texts.join("\n");
+        if text.trim().is_empty() && images.is_empty()
+            || images.iter().any(|image| image.validate().is_err())
+        {
+            return None;
+        }
+        parts.push((input["followUp"].as_bool()?, text, images));
+    }
+    parts.sort_by_key(|(follow_up, ..)| *follow_up);
+    let mut draft = view.draft_message("");
+    draft.images.clear();
+    let mut texts = Vec::new();
+    for (_, text, images) in parts {
+        if !text.is_empty() {
+            texts.push(text);
+        }
+        draft.images.extend(images);
+    }
+    draft.input.content = texts.join(DRAFT_SEPARATOR);
+    Some(draft)
 }
 
 fn restore_queue(view: &mut View, data: &Value, deferred: Vec<DeferredDraft>) {
@@ -1910,8 +2430,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     worker.send(json!({"type":"get_state"}))?;
     worker.send(json!({"type":"get_messages"}))?;
     let mut view = prepare_view(&mut args)?;
+    let deferred_compaction_opt_in = options
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--resume-deferred-compaction-inputs");
+    view.durable_queue.dequeue_blocked = deferred_compaction_opt_in;
     let mut conversation = Conversation {
         awaiting_history: true,
+        deferred_compaction_opt_in,
         ..Default::default()
     };
     #[cfg(any(unix, windows))]
@@ -1957,7 +2483,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         loop {
             loop {
                 match worker.events.try_recv() {
-                    Ok(event) => conversation.event(&mut view, &mut args, event?),
+                    Ok(event) => {
+                        let event = event?;
+                        if !conversation
+                            .confirm_tree_pick(&mut view, &event, |request| worker.send(request))?
+                        {
+                            conversation.event(&mut view, &mut args, event);
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         let status = worker.child.wait()?;
@@ -2002,6 +2535,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
             {
                 view.draw(&args, &theme, conversation.busy(), &keys)?;
             }
+            if !waiting_for_first_frame {
+                conversation.acknowledge_withdrawal_draft(|request| worker.send(request))?;
+            }
             let event = if !waiting_for_first_frame && !deferred_input.is_empty() {
                 deferred_input.pop_front()
             } else {
@@ -2013,6 +2549,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     deferred_input.push_back(event);
                 }
                 Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Esc && conversation.tree_request.take().is_some() {
+                        continue;
+                    }
+                    if conversation
+                        .pick_tree(&mut view, Some(key), &keys, |request| worker.send(request))?
+                    {
+                        continue;
+                    }
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
                         view.viewport.navigate(action);
                         view.scrollbar_activity = Some(Instant::now());
@@ -2044,9 +2588,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             view.draft_images.clear();
                         }
                         "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
+                        "app.session.tree" => conversation.request_tree(&mut worker)?,
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
-                            conversation.dequeue(|request| worker.send(request))?;
+                            conversation.dequeue(&mut view, |request| worker.send(request))?;
                         }
                         "app.interrupt" if conversation.busy() => {
                             conversation.interrupt(&mut view, |request| worker.send(request))?;
@@ -2059,9 +2604,19 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             view.editor.take();
                             conversation.request_copy(&mut worker, false)?;
                         }
+                        "tui.input.submit"
+                            if view.editor.text.trim() == "/tree"
+                                && view.draft_images.is_empty() =>
+                        {
+                            view.editor.take();
+                            conversation.request_tree(&mut worker)?;
+                        }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
-                                && conversation.start_recovery(&mut view)
+                                && deferred_compaction_opt_in
+                                && (conversation.start_withdrawal_recovery(&mut view, |request| {
+                                    worker.send(request)
+                                })? || conversation.start_recovery(&mut view))
                             {
                                 continue;
                             }
@@ -2090,13 +2645,36 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     }
                 }
                 Some(InputEvent::Event(Event::Mouse(mouse)))
+                    if args.tui_mode != Some(TuiMode::Regular) && view.picker.is_some() =>
+                {
+                    let picker = view.picker.as_mut().expect("checked above");
+                    if usize::from(mouse.column) < view.fullscreen_width
+                        && let Some(row) =
+                            usize::from(mouse.row).checked_sub(view.fullscreen_header_rows)
+                    {
+                        if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate) {
+                            conversation.pick_tree(&mut view, None, &keys, |request| {
+                                worker.send(request)
+                            })?;
+                        }
+                    } else {
+                        picker.clear_mouse_press();
+                    }
+                }
+                Some(InputEvent::Event(Event::Mouse(mouse)))
                     if args.tui_mode != Some(TuiMode::Regular) =>
                 {
                     dirty = view.fullscreen_mouse_with_copy(mouse, &args, |view, text| {
                         conversation.copy_selection(view, text)
                     });
                 }
-                Some(InputEvent::Event(Event::Paste(text))) => view.paste_editor_text(&text),
+                Some(InputEvent::Event(Event::Paste(text))) => {
+                    if let Some(picker) = &mut view.picker {
+                        picker.paste(&text);
+                    } else {
+                        view.paste_editor_text(&text);
+                    }
+                }
                 Some(InputEvent::Event(Event::Resize(_, _))) => {
                     view.mouse.clear();
                     if view.graphics.enabled() {
@@ -2157,6 +2735,219 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_regular_pty_preserves_scrollback() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, RawFd};
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "PI_FORK_REGULAR_PTY_CHILD";
+        if let Some(companion) = std::env::var_os(CHILD) {
+            let _ = run(Path::new(&companion), &[]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("companion.py");
+        std::fs::write(&script, r##"#!/usr/bin/env python3
+import json,sys,time,os
+from pathlib import Path
+gate=Path(os.environ["PI_FORK_GATE"])
+for line in sys.stdin:
+    req=json.loads(line)
+    if req['type']=='get_state':
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'old-session','isStreaming':False}}),flush=True)
+    if req['type']=='get_messages':
+        def msg(text):
+            content=[{'type':'text','text':text}]
+            if text=='first-fork-history': content.append({'type':'image','mimeType':'image/png','data':'aW1hZ2U='})
+            return {'role':'user','content':content}
+        def send(session, texts):
+            print(json.dumps({'type':'response','command':'fork_at_entry','success':True,'data':{'sessionId':session,'messages':[msg(t) for t in texts]}}),flush=True)
+        print(json.dumps({'type':'message_start','message':msg('old-unique-history'),'durableUserEventSequence':1}),flush=True)
+        time.sleep(.2)
+        print(json.dumps({'type':'response','command':'get_messages','success':True,'data':{'messages':[msg('common-ancestor'),msg('old-unique-history')],'durableUserEventWatermark':1,'durableAssistantEventWatermark':0}}),flush=True)
+        print(json.dumps({'type':'message_start','message':msg('startup-late'),'durableUserEventSequence':2}),flush=True)
+        while not (gate/'first').exists(): time.sleep(.01)
+        print(json.dumps({'type':'response','command':'get_state','success':True,'data':{'sessionId':'GATE-ONE','isStreaming':False}}),flush=True)
+        time.sleep(.3)
+        send('fork-one',['common-ancestor','first-fork-history'])
+        time.sleep(.3)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'late-answer'}]}}),flush=True)
+        while not (gate/'second').exists(): time.sleep(.01)
+        send('fork-two',['common-ancestor','second-fork-history'])
+        time.sleep(10)
+"##).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let system_theme = std::env::var_os("PI_FORK_TEST_SYSTEM_THEME").is_some();
+        let fullscreen = std::env::var_os("PI_FORK_TEST_FULLSCREEN").is_some();
+        let settings = json!({"tuiMode": if fullscreen { "fullscreen" } else { "regular" }, "theme": if system_theme { "system" } else { "dark" }, "terminal": {"images":false}});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::addr_of_mut!(size),
+                )
+            },
+            0
+        );
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "interactive::durable::tests::fork_regular_pty_preserves_scrollback",
+            "--nocapture",
+        ])
+        .env(CHILD, &script)
+        .env("PI_FORK_GATE", dir.path())
+        .env("PI_RS_HOME", dir.path())
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(cmd.spawn().unwrap());
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+        let mut output = Vec::new();
+        {
+            let mut wait_for = |needle: &[u8]| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    let mut bytes = [0u8; 8192];
+                    match master.read(&mut bytes) {
+                        Ok(n) => output.extend_from_slice(&bytes[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => panic!("PTY read: {e}"),
+                    }
+                    if output.windows(needle.len()).any(|w| w == needle) {
+                        return;
+                    }
+                }
+                panic!("missing PTY output: {}", String::from_utf8_lossy(needle));
+            };
+            wait_for(b"startup-late");
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::write(dir.path().join("first"), b"go").unwrap();
+            wait_for(b"late-answer");
+            std::fs::write(dir.path().join("second"), b"go").unwrap();
+            wait_for(b"second-fork-history");
+        }
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        let text = String::from_utf8_lossy(&output);
+        let old = text
+            .find("old-unique-history")
+            .expect("old transcript not rendered");
+        let first = text
+            .find("first-fork-history")
+            .expect("first fork not rendered");
+        let second = text
+            .find("second-fork-history")
+            .expect("second fork not rendered");
+        let late = text.find("late-answer").expect("late event not rendered");
+        let startup_late = text
+            .find("startup-late")
+            .expect("startup late input not rendered");
+        assert!(
+            old < startup_late && startup_late < first && first < late && late < second,
+            "{text}"
+        );
+        if !fullscreen && !system_theme {
+            assert_eq!(
+                text.matches("common-ancestor").count(),
+                3,
+                "ancestor must appear once per session: {text}"
+            );
+        }
+        for value in [
+            "old-unique-history",
+            "startup-late",
+            "first-fork-history",
+            "late-answer",
+            "second-fork-history",
+            "1 attached image(s)",
+        ] {
+            if !(fullscreen || system_theme && value == "old-unique-history") {
+                assert_eq!(text.matches(value).count(), 1, "duplicate {value}: {text}");
+            }
+        }
+        let boundary = text.find("GATE-ONE").expect("fork gate not rendered");
+        if fullscreen {
+            assert!(text.contains("\x1b[?1049h"), "fullscreen was not entered");
+        } else if system_theme {
+            eprintln!(
+                "system theme startup purge: {}",
+                text[..boundary].contains("\x1b[3J")
+            );
+            assert!(
+                !text[boundary..].contains("\x1b[3J"),
+                "scrollback purged after fork gate: {text}"
+            );
+        } else {
+            assert!(!text.contains("\x1b[3J"), "scrollback purged: {text}");
+        }
+    }
+
+    #[test]
+    fn fork_restarts_regular_commit_without_purging_scrollback() {
+        let mut view = View::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut conversation = Conversation::default();
+        view.append("old transcript");
+        view.regular.started = true;
+        view.regular.committed = view.lines.len();
+        view.regular.committed_rows = 3;
+        view.regular.max_rows = 8;
+        let theme = Theme::parse(include_str!("../../assets/themes/dark.json"), None).unwrap();
+        for session in ["first", "second"] {
+            view.regular.live_prefix.push(Line::plain(
+                "a streamed row already in the original session's scrollback",
+                crossterm::style::Color::Reset,
+            ));
+            view.streaming = "Old *paragraph*\n\n\nNext *paragraph*\n\n\nTail".into();
+            view.render_live_markdown(&args, &theme, 80, false);
+            assert!(view.assistant_markdown_cache.borrow().retained_blocks() > 0);
+            conversation.event(&mut view, &mut args, json!({
+                "type":"response", "command":"fork_at_entry", "success":true,
+                "data":{"sessionId":session,"messages":[{"role":"user","content":[{"type":"text","text":"fork prompt"}]}]}
+            }));
+            assert_eq!(view.regular.committed, 0);
+            assert_eq!(view.regular.committed_rows, 0);
+            assert!(view.regular.live_prefix.is_empty());
+            assert_eq!(view.regular.max_rows, 0);
+            assert!(!view.regular.redraw);
+            assert_eq!(view.session_name.as_deref(), Some(session));
+            assert!(view.streaming.is_empty());
+            assert_eq!(view.assistant_markdown_cache.borrow().retained_blocks(), 0);
+            view.regular.committed = view.lines.len();
+            view.regular.committed_rows = 3;
+            view.regular.max_rows = 8;
+        }
+    }
 
     #[test]
     fn explicit_recovery_rechecks_inventory_and_preserves_draft() {
@@ -2469,28 +3260,37 @@ mod tests {
 
     #[test]
     fn recovery_rechecks_old_companions_without_consuming_a_new_draft() {
-        let mut args = Cli::try_parse_from(["pi"]).unwrap();
-        let mut view = View::default();
-        let mut c = Conversation::default();
-        view.editor.replace(format!("/recover-deferred {}", Uuid::new_v4()));
-        assert!(c.start_recovery(&mut view));
-        assert!(view.editor.text.is_empty());
-        let mut request = Value::Null;
-        c.poll_recovery(|value| {
-            request = value;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(request["type"], "get_state");
-        assert!(!request["id"].is_null());
-        view.editor.replace("typed during capability check".into());
-        c.event(&mut view, &mut args, json!({
-            "type":"response", "id":request["id"], "command":"get_state", "success":true, "data":{}
-        }));
-        assert!(c.recovery.is_none());
-        assert!(!c.detached_recovery_capability);
-        assert_eq!(view.editor.text, "typed during capability check");
-        c.poll_recovery(|_| panic!("an old companion cannot recover detached inputs")).unwrap();
+        for success in [true, false] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut view = View::default();
+            let mut c = Conversation::default();
+            view.editor.replace(format!("/recover-deferred {}", Uuid::new_v4()));
+            assert!(c.start_recovery(&mut view));
+            assert!(view.editor.text.is_empty());
+            let mut request = Value::Null;
+            c.poll_recovery(|value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(request["type"], "get_state");
+            assert!(!request["id"].is_null());
+            view.editor.replace("typed during capability check".into());
+            let mut reply = json!({
+                "type":"response", "id":request["id"], "command":"get_state", "success":success,
+            });
+            if success {
+                reply["data"] = json!({});
+            } else {
+                reply["error"] = json!("unsupported durable RPC command");
+            }
+            c.event(&mut view, &mut args, reply);
+            assert!(c.recovery.is_none());
+            assert!(!c.detached_recovery_capability);
+            assert_eq!(view.editor.text, "typed during capability check");
+            c.poll_recovery(|_| panic!("an old companion cannot recover detached inputs"))
+                .unwrap();
+        }
     }
 
     #[test]
@@ -3117,6 +3917,96 @@ mod tests {
     }
 
     #[test]
+    fn reconnected_withdrawal_requires_user_action_and_acknowledges_after_restoring() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Fullscreen);
+        let mut view = View::default();
+        let mut c = Conversation {
+            awaiting_history: true,
+            deferred_compaction_opt_in: true,
+            ..Default::default()
+        };
+        let conversation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let withdrawal = Uuid::new_v4();
+        let mut request = Value::Null;
+        c.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_state","success":true,
+            "data":{"sessionId":conversation,"durableDeferredCompactionInputs":{
+                "version":1,"withdrawalRecovery":1,"withdrawalDraftPending":true
+            }}
+        }));
+        c.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_messages","success":true,
+            "data":{"messages":[{"role":"user","content":[{"type":"text","text":"saved message"}]}]}
+        }));
+        assert!(view.lines.iter().any(|line| matches!(line, Entry::User(_))));
+        assert_eq!(
+            view.lines.iter().filter(|line| matches!(line, Entry::Notice(text)
+                if text.contains("/recover-withdrawn"))).count(),
+            1
+        );
+        assert!(view.editor.text.is_empty());
+        c.acknowledge_withdrawal_draft(|_| panic!("startup must not acknowledge"))
+            .unwrap();
+
+        let mut start = |c: &mut Conversation, view: &mut View| {
+            view.editor.replace("/recover-withdrawn".into());
+            assert!(c.start_withdrawal_recovery(view, |value| {
+                request = value;
+                Ok(())
+            }).unwrap());
+            assert_eq!(request["type"], "durable_get_withdrawn_compaction_draft");
+            request["id"].clone()
+        };
+        let id = start(&mut c, &mut view);
+        view.editor.replace("new unsent draft".into());
+        let mut reply = json!({
+            "type":"response","command":"durable_get_withdrawn_compaction_draft",
+            "success":true,"id":id,
+            "data":{"conversationId":Uuid::new_v4(),"operationId":operation,"withdrawalId":withdrawal,
+                "inputs":[
+                    {"submissionId":Uuid::new_v4(),"followUp":true,"content":[
+                        {"type":"text","text":"ordinary follow-up"}
+                    ]},
+                    {"submissionId":Uuid::new_v4(),"followUp":false,"content":[
+                        {"type":"text","text":"ordinary steering"}
+                    ]},
+                    {"submissionId":Uuid::new_v4(),"followUp":false,"content":[
+                        {"type":"text","text":"original deferred text"},
+                        {"type":"image","mimeType":"image/jpeg","data":"YWJj"}
+                    ]}
+                ]
+            }
+        });
+        c.event(&mut view, &mut args, reply.clone());
+        assert_eq!(view.editor.text, "new unsent draft");
+        c.acknowledge_withdrawal_draft(|_| panic!("foreign draft must not be acknowledged"))
+            .unwrap();
+
+        reply["data"]["conversationId"] = json!(conversation);
+        reply["id"] = start(&mut c, &mut view);
+        view.editor.replace("new unsent draft".into());
+        c.event(&mut view, &mut args, reply.clone());
+        let restored =
+            "ordinary steering\n\noriginal deferred text\n\nordinary follow-up\n\nnew unsent draft";
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images[0].data, "YWJj");
+        assert_eq!(view.draft_images[0].mime_type, "image/jpeg");
+        c.acknowledge_withdrawal_draft(|ack| {
+            assert_eq!(ack, json!({"type":"durable_ack_withdrawn_compaction_draft",
+                "operationId":operation,"withdrawalId":withdrawal}));
+            Ok(())
+        }).unwrap();
+
+        c.event(&mut view, &mut args, reply);
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images.len(), 1);
+        c.acknowledge_withdrawal_draft(|_| panic!("duplicate reply must not acknowledge"))
+            .unwrap();
+    }
+
+    #[test]
     fn dequeue_restores_only_confirmed_originals_in_queue_order() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();
@@ -3163,11 +4053,16 @@ mod tests {
         let steer = submit(&mut c, &mut view, "deferred steering".into(), false, "cw==".into());
         let kept = submit(&mut c, &mut view, "kept deferred".into(), true, "aw==".into());
         view.editor.replace("unfinished draft".into());
-        let mut clear = Value::Null;
-        c.dequeue(|request| {
-            clear = request;
-            Ok(())
-        }).unwrap();
+        let dequeue = |c: &mut Conversation, view: &mut View| {
+            let mut clear = Value::Null;
+            c.dequeue(view, |request| {
+                clear = request;
+                Ok(())
+            })
+            .unwrap();
+            clear
+        };
+        let clear = dequeue(&mut c, &mut view);
         assert_eq!(clear["type"], "clear_queue");
         assert_eq!(clear["includeContent"], true);
         assert_eq!(clear["deferredCompaction"], json!({
@@ -3175,6 +4070,27 @@ mod tests {
         }));
         assert_eq!(view.editor.text, "unfinished draft");
 
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "command":"clear_queue", "id":clear["id"], "success":false,
+            "error":"queue busy",
+            "data":{"deferredCompaction":{"operationId":operation, "submissionIds":[follow]}}
+        }));
+        assert_eq!(c.deferred_drafts.len(), 3);
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text == "queue busy"));
+
+        let clear = dequeue(&mut c, &mut view);
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
+            "data":{"deferredCompaction":{"operationId":Uuid::new_v4(), "submissionIds":[follow]}}
+        }));
+        assert_eq!(c.deferred_drafts.len(), 3);
+        assert_eq!(view.editor.text, "unfinished draft");
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text))
+            if text == "Could not confirm deferred input withdrawal."));
+
+        c.withdrawal_recovery_capability = true;
+        let clear = dequeue(&mut c, &mut view);
+        assert_eq!(clear["deferredCompaction"]["retainForRecovery"], 1);
         let reply = json!({
             "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
             "data":{
@@ -3182,10 +4098,13 @@ mod tests {
                     {"inputMode":"followUp", "content":[{"type":"text","text":"ordinary follow-up"}]},
                     {"inputMode":"steer", "content":[{"type":"text","text":"ordinary steering"}]}
                 ],
-                "deferredCompaction":{"operationId":operation, "submissionIds":[follow, steer]}
+                "deferredCompaction":{"operationId":operation, "submissionIds":[follow, steer],
+                    "withdrawalId":clear["id"]}
             }
         });
+        let line_count = view.lines.len();
         c.event(&mut view, &mut args, reply);
+        assert_eq!(view.lines.len(), line_count);
         assert_eq!(c.deferred_drafts.len(), 1);
         assert_eq!(json!(c.deferred_drafts[0].submission), kept);
         let restored = "ordinary steering\n\ndeferred steering\n\nordinary follow-up\n\ndeferred follow-up\n\nunfinished draft";
@@ -3194,6 +4113,12 @@ mod tests {
             view.draft_images.iter().map(|image| image.data.as_str()).collect::<Vec<_>>(),
             ["cw==", "Zg=="]
         );
+
+        c.acknowledge_withdrawal_draft(|ack| {
+            assert_eq!(ack["operationId"], json!(operation));
+            assert_eq!(ack["withdrawalId"], clear["id"]);
+            Ok(())
+        }).unwrap();
 
         c.event(&mut view, &mut args, json!({
             "type":"durable_compaction_end", "operationId":operation, "status":"Applied",
@@ -3893,6 +4818,29 @@ mod tests {
     }
 
     #[test]
+    fn history_error_releases_buffered_events() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            ..Default::default()
+        };
+        conversation.event(&mut view, &mut args, json!({"type":"message_start", "message":{"role":"user","content":[{"type":"text","text":"pending input"}]}}));
+        assert!(view.lines.is_empty());
+        conversation.event(&mut view, &mut args, json!({"type":"response", "command":"get_messages", "success":false, "error":"history unavailable"}));
+        assert!(!conversation.awaiting_history);
+        assert!(conversation.pending_events.is_empty());
+        assert!(
+            view.lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::User(_)))
+        );
+        assert!(view.lines.iter().any(
+            |entry| matches!(entry, Entry::Notice(text) if text.contains("history unavailable"))
+        ));
+    }
+
+    #[test]
     fn runtime_drives_spawned_terminal_tasks() {
         let runtime = durable_runtime().unwrap();
         let _guard = runtime.enter();
@@ -4224,6 +5172,89 @@ mod tests {
             &view.lines[..],
             [Entry::Notice(text), Entry::User(_)] if text == &format!("Durable session ID {session}")
         ));
+    }
+
+    #[test]
+    fn durable_tree_projects_stable_entries_into_the_native_picker() {
+        let first = Uuid::from_u128(1);
+        let last = Uuid::from_u128(2);
+        let response = json!({
+            "leafId":last,
+            "entries":[
+                {"id":first,"parentId":null,"type":"message","message":{
+                    "role":"user","content":[{"type":"text","text":"Earlier prompt"}]
+                }},
+                {"id":last,"parentId":first,"type":"label","targetId":first,"label":"bookmark"}
+            ]
+        });
+        let (picker, tree) = TerminalTree::from_rpc(&response, TreeFilter::LabeledOnly)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tree.leaf, Some(last));
+        assert_eq!(tree.row(1).unwrap().id, first);
+        assert_eq!(tree.row(1).unwrap().text, "Earlier prompt");
+        assert!(matches!(picker.selected(), Some(Selection::Checkout(1))));
+    }
+
+    #[test]
+    fn durable_tree_checks_the_current_leaf_when_the_picker_outlives_a_turn() {
+        let selected = Uuid::from_u128(1);
+        let next = Uuid::from_u128(2);
+        let snapshot = json!({"success":true,"data":{"leafId":selected,"entries":[
+            {"id":selected,"type":"message","message":{"role":"user","content":"Previous leaf"}}
+        ]}});
+        for leaf in [selected, next] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut view = View::default();
+            let mut conversation = Conversation {
+                active: true,
+                ..Default::default()
+            };
+            conversation.show_tree(&mut view, &args, &snapshot, None);
+            if leaf != selected {
+                conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+            }
+            let mut requests = Vec::new();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                conversation
+                    .pick_tree(&mut view, Some(enter), &Keys::default(), |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["type"], "get_entries");
+            assert_eq!(requests[0]["since"], json!(selected));
+            let response = json!({
+                "type":"response","command":"get_entries","id":requests[0]["id"],
+                "success":true,"data":{"leafId":leaf}
+            });
+            assert!(
+                conversation
+                    .confirm_tree_pick(&mut view, &response, |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            if leaf == selected {
+                assert_eq!(requests.len(), 1);
+                assert!(view.picker.is_none());
+                assert!(!conversation.fork_pending);
+                assert!(view.lines.iter().any(|entry| matches!(
+                    entry, Entry::Notice(text) if text == "Already at this point"
+                )));
+            } else {
+                assert_eq!(
+                    requests[1],
+                    json!({"type":"fork_at_entry","entryId":selected})
+                );
+                assert!(view.picker.is_some());
+                assert!(conversation.fork_pending);
+            }
+        }
     }
 
     #[test]

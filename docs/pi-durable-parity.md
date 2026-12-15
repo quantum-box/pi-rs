@@ -182,6 +182,8 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 **Durable RPC startup boundary:** The companion adds `durableUserEventSequence` and `durableSubmissionId` to emitted user-message events. `get_messages` returns `durableUserEventWatermark` and `durablePendingVisibleInputIds`, covering inputs already in the snapshot whose events have not yet been emitted. Assistant completion events include `durableCommitted`, `durableAssistantEventSequence` and, for a settled answer, `durableAnswerId`; `get_messages` returns `durableAssistantEventWatermark` and `durablePendingVisibleAnswerIds`. Committed assistant messages also carry `durableMessageId` when a transcript entry is available, including while an answer is visible before settlement; history and later events use that display-only identity. The terminal also matches tool-call responses by projected invocation identity. These pi-rs extensions reconcile history and events even when separate messages have identical contents. Sequence and watermark values are process-local; submission and answer IDs are durable when available. Upstream's RPC `get_messages` supplies messages without this boundary metadata. For an older companion without it, the terminal retains unidentifiable live messages to avoid losing distinct inputs; an event already represented in history may therefore be displayed twice.
 
+**Terminal session tree:** The native Durable terminal opens the existing picker with `/tree`, supports label edits, and switches to a new conversation from a verified historical entry using `fork_at_entry`. This is an inclusive cut. The terminal verifies the current leaf with the companion before treating a selection as a no-op. An active turn must finish before creating the fork.
+
 **Session info entries:** Durable display names follow upstream's append-only `session_info` behavior. The SDK flattens line breaks and permits clearing a name. RPC `set_session_name` requires a nonempty name and projects it through `get_state.sessionName`. Combined session history pages interleave messages and name changes in commit order. Forks inherit the name at the selected cut, including cuts at original session-info entries. Names do not enter the model transcript.
 
 **Session labels:** The SDK appends label changes to the same ordered session history as messages and session-info entries. Each change has its own ID and timestamp. Passing an empty label clears the bookmark, and unknown or out-of-branch targets are rejected. Forks preserve the latest resolved labels of retained entries, including clears made after the chosen cut. The original label records remain in Durable history. As in upstream, a label can target a label record, but such bookmarks are not inherited by a fork because label records are excluded from the retained path. Name and label changes never enter the model transcript.
@@ -528,7 +530,16 @@ freezes the ended child IDs in wait-list order. For example, if B completed
 after A but the list is `[B, A]` and both finished before reservation, the
 parent sees `[B, A]`. Restarting the reserved attempt preserves that list.
 Using its first ID as the winner of a JavaScript `Promise.race` would give
-the wrong answer.
+the wrong answer. For replay adapters, `DurableTaskHost::settled_children_in_commit_order`
+now reads the eligible direct children at one storage boundary. It orders them
+by their first terminal commit, with caller-supplied call order breaking ties
+within a commit. Saving a terminal task again preserves that order. For an
+older task with no completion marker, the host uses the commit of its stored
+terminal version and preserves that value on the first rewrite.
+A replay adapter still needs to read each authenticated outcome
+and record its delivery before resuming the script. Upstream uses its harness clock
+for completion timestamps. The Rust host currently uses the SQLite commit
+sequence and does not change the ordinary wake list.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
 deadline for the current invocation. The Durable host has no built-in adapter
