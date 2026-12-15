@@ -314,6 +314,7 @@ fn register_with_policy(
     let spec = tool.spec();
     let has_hook = hook.is_some();
     let handler: Arc<dyn Handler> = Arc::new(Executor {
+        stateful: None,
         tool,
         identity,
         implementation: implementation.into(),
@@ -347,7 +348,7 @@ fn register_with_policy(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn register_conversation_candidate(
     registry: &mut crate::task_scheduler::Registry,
-    tool: Arc<dyn DurableAsyncTool>,
+    tool: impl Into<super::ConversationTool>,
     implementation: &str,
     version: u32,
     children: Vec<Arc<TaskTool>>,
@@ -359,6 +360,15 @@ pub(super) fn register_conversation_candidate(
     replay_safe: bool,
     conversation_cancel: Option<(String, Arc<dyn DurableParkCancel>, bool, bool)>,
 ) -> Result<Arc<TaskTool>, String> {
+    let (tool, stateful): (Arc<dyn DurableAsyncTool>, _) = match tool.into() {
+        super::ConversationTool::Checkpointable(tool) => (tool, None),
+        super::ConversationTool::Stateful(tool) => {
+            if !replay_safe || selected.is_some() || conversation_cancel.is_some() {
+                return Err("transactional tool state requires replay-safe conversation execution without hooks".into());
+            }
+            (tool.clone(), Some(tool))
+        }
+    };
     let identity_tool: Arc<dyn Tool> = tool.clone();
     let identity_guard = if conversation_cancel.is_some() {
         Some(
@@ -412,11 +422,20 @@ pub(super) fn register_conversation_candidate(
         child_identities.push((name, id));
     }
     child_identities.sort_by(|a, b| a.0.cmp(&b.0));
-    let encoded = serde_json::to_vec(&(
-        if selected.is_some() { 4u32 } else { 1u32 },
-        &identity,
-        &child_identities,
-    ))
+    let encoded = if let Some(ordinary) = &stateful {
+        serde_json::to_vec(&(
+            "conversation-tool-state-v1",
+            &identity,
+            &child_identities,
+            ordinary.child_timeout,
+        ))
+    } else {
+        serde_json::to_vec(&(
+            if selected.is_some() { 4u32 } else { 1u32 },
+            &identity,
+            &child_identities,
+        ))
+    }
     .map_err(|e| e.to_string())?;
     let encoded = if let Some((cancel_identity, _, enabled, woken)) = &conversation_cancel {
         serde_json::to_vec(&(
@@ -463,6 +482,7 @@ pub(super) fn register_conversation_candidate(
     let has_hook = hook.is_some();
     let has_conversation_cancel = conversation_cancel.is_some();
     let handler: Arc<dyn Handler> = Arc::new(Executor {
+        stateful,
         tool,
         identity,
         implementation: implementation.into(),
@@ -511,7 +531,7 @@ pub(crate) fn park_cancel_provenance_checks(
     if !task.replay_safe() {
         return super::unsafe_park_proof::cancel_checks(store, task, graph_version);
     }
-    if task.ended_children().is_some() {
+    if task.ended_children().is_some() || task.registry_wake().is_some() {
         return Err("park epoch was already woken".into());
     }
     let parked: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
@@ -567,7 +587,7 @@ pub(crate) fn park_cancel_provenance_checks(
         }
         if later.attempt_id() != Some(attempt)
             && later.checkpoint() == task.checkpoint()
-            && later.ended_children().is_some()
+            && (later.ended_children().is_some() || later.registry_wake().is_some())
         {
             return Err("park epoch has a woken execution intent".into());
         }
@@ -1110,6 +1130,7 @@ impl crate::extension::Memo for ConversationAbortMemo<'_, '_> {
 }
 
 struct Executor {
+    stateful: Option<Arc<super::CheckpointableTool>>,
     tool: Arc<dyn DurableAsyncTool>,
     identity: ToolIdentity,
     implementation: String,
@@ -1138,7 +1159,42 @@ struct Host<'a, 'b> {
     output_limits: crate::output::OutputLimits,
 }
 
+fn encode_tool_state(state: &pi_rs_core::ExtensionState) -> Result<serde_json::Value, String> {
+    let bytes = serde_json::to_vec(state).map_err(|_| "invalid tool state")?;
+    if bytes.len() > 64 * 1024 {
+        return Err("tool state exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "invalid tool state".into())
+}
+
 impl Host<'_, '_> {
+    fn load_tool_state(
+        &self,
+    ) -> Result<(crate::document::Address, Option<pi_rs_core::ExtensionState>), String> {
+        if !self.admission.is_conversation_checkpointable() {
+            return Err("extension state requires a conversation tool".into());
+        }
+        let mut docs = self.docs.lock().map_err(|_| "task documents unavailable")?;
+        let conversation = docs.active_tool_conversation()?;
+        let address = super::state_address(
+            conversation,
+            self.task.kind().ok_or("missing tool definition")?,
+        );
+        let value = docs.get(&address).map_err(|_| "cannot read tool state")?;
+        let state = if let Some(doc) = value {
+            let value = serde_json::Value::Object(doc.value);
+            let state: pi_rs_core::ExtensionState =
+                serde::Deserialize::deserialize(&value).map_err(|_| "invalid tool state")?;
+            if encode_tool_state(&state)? != value {
+                return Err("invalid tool state".into());
+            }
+            Some(state)
+        } else {
+            None
+        };
+        Ok((address, state))
+    }
+
     fn commit_progress(&self, progress: &DurableToolProgress) -> Result<(), String> {
         let encoded = serde_json::to_vec(progress).map_err(|error| error.to_string())?;
         validate_durable_progress(progress, encoded.len())?;
@@ -1178,6 +1234,59 @@ impl DurableTaskHost for Host<'_, '_> {
         self.admission
             .admit_checkpointable_subagent(request, self.cancellation)
             .map_err(|error| error.to_string())
+    }
+
+    async fn start_namespaced_child_now(
+        &self,
+        request: super::NamespacedChildRequest,
+    ) -> Result<super::NamespacedChild, String> {
+        use super::NamespacedChild;
+        use crate::task_scheduler::NamespacedToolResolution;
+
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        self.check_immediate_child_key(&docs, &request.key)?;
+        match self
+            .admission
+            .resolve_namespaced_child(&request)
+            .map_err(|error| error.to_string())?
+        {
+            NamespacedToolResolution::Registered(tool) => {
+                let name = tool.spec_ref().name.clone();
+                let id = self
+                    .admission
+                    .admit_namespaced_child(
+                        &tool,
+                        &request.key,
+                        request.namespace,
+                        request.name,
+                        request.input,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let call = self.record_immediate_child(id)?;
+                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
+                Ok(NamespacedChild::Started { name, call })
+            }
+            NamespacedToolResolution::Pending {
+                observed,
+                until_millis,
+            } => Ok(NamespacedChild::Pending {
+                observed,
+                until_millis,
+            }),
+            NamespacedToolResolution::Unavailable(reason) => {
+                Ok(NamespacedChild::Unavailable { reason })
+            }
+        }
+    }
+
+    fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
+        self.admission
+            .registry_epoch()
+            .map_err(|error| error.to_string())
+    }
+
+    fn registry_wake(&self) -> Option<crate::task::RegistryWake> {
+        self.task.registry_wake()
     }
 
     fn child_tools(&self) -> Vec<ToolSpec> {
@@ -1244,26 +1353,12 @@ impl DurableTaskHost for Host<'_, '_> {
     ) -> Result<AsyncTaskCall, String> {
         let child = self.children.get(tool).ok_or("child is not registered")?;
         let docs = self.docs.lock().map_err(|error| error.to_string())?;
-        if self.cancellation.is_cancelled()
-            || docs
-                .keyed_children
-                .iter()
-                .any(|(staged, _, _)| staged == key)
-        {
-            return Err("cannot immediately admit a cancelled or already staged child".into());
-        }
+        self.check_immediate_child_key(&docs, key)?;
         let id = self
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.immediate
-            .lock()
-            .map_err(|error| error.to_string())?
-            .insert(id);
-        Ok(AsyncTaskCall(crate::task_tool::NestedTaskCall::new(
-            self.task.id(),
-            id,
-        )))
+        self.record_immediate_child(id)
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
@@ -1324,18 +1419,28 @@ impl DurableTaskHost for Host<'_, '_> {
                 _ => return Err("invalid unsafe child terminal state".into()),
             }));
         }
-        Ok(match child.0.result(&self.task, &mut docs)? {
-            None => None,
-            Some(NestedTaskResult::Succeeded(value))
-                if immediate
+        let result = child.0.result(&self.task, &mut docs)?;
+        let generic = if matches!(result, Some(NestedTaskResult::Succeeded(_))) {
+            if let Some(key) = child.0.admission_key() {
+                !docs
+                    .code_mode_child_identity(key, child.task_id())?
+                    .is_checkpointable()
+            } else {
+                immediate
                     && task.kind().is_some_and(|kind| {
                         self.children.values().any(|child| {
                             child
                                 .identity()
                                 .is_some_and(|id| id.kind == kind && !id.is_checkpointable())
                         })
-                    }) =>
-            {
+                    })
+            }
+        } else {
+            false
+        };
+        Ok(match result {
+            None => None,
+            Some(NestedTaskResult::Succeeded(value)) if generic => {
                 Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
                     value
                         .as_str()
@@ -1411,15 +1516,26 @@ impl DurableTaskHost for Host<'_, '_> {
                     return Err("child belongs to another parent".into());
                 }
                 let task = docs.get_owned_child(child.task_id())?;
-                let adapter = self.children.values().find(|adapter| {
-                    adapter.identity().is_some_and(|identity| {
-                        task.kind() == Some(identity.kind.as_str())
-                            && task.definition_version() == identity.definition_version
-                    })
-                });
-                match adapter {
-                    Some(adapter) => docs.read_nested_woken_after(&task, adapter),
-                    None => Ok(None),
+                if let Some(key) = child.0.admission_key() {
+                    let identity = docs.code_mode_child_identity(key, child.task_id())?;
+                    let handler = self
+                        .admission
+                        .registered_checkpointable_child_handler(&identity)
+                        .map_err(|error| error.to_string())?;
+                    docs.read_nested_woken_after(&task, &identity, handler.as_deref())
+                } else {
+                    let registered = self.children.values().find_map(|adapter| {
+                        let identity = adapter.identity()?;
+                        (task.kind() == Some(identity.kind.as_str())
+                            && task.definition_version() == identity.definition_version)
+                            .then(|| (identity, adapter.handler()))
+                    });
+                    match registered {
+                        Some((identity, handler)) => {
+                            docs.read_nested_woken_after(&task, &identity, Some(handler.as_ref()))
+                        }
+                        None => Ok(None),
+                    }
                 }
             };
             match after {
@@ -1439,6 +1555,33 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 }
 impl Host<'_, '_> {
+    fn check_immediate_child_key(
+        &self,
+        documents: &crate::document::TaskDocuments<'_>,
+        key: &str,
+    ) -> Result<(), String> {
+        if self.cancellation.is_cancelled()
+            || documents
+                .keyed_children
+                .iter()
+                .any(|(staged, _, _)| staged == key)
+        {
+            return Err("cannot immediately admit a cancelled or already staged child".into());
+        }
+        Ok(())
+    }
+
+    fn record_immediate_child(&self, id: uuid::Uuid) -> Result<AsyncTaskCall, String> {
+        self.immediate
+            .lock()
+            .map_err(|error| error.to_string())?
+            .insert(id);
+        Ok(AsyncTaskCall(crate::task_tool::NestedTaskCall::new(
+            self.task.id(),
+            id,
+        )))
+    }
+
     fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
         if calls.is_empty() || calls.len() > 256 {
             return Err("invalid wait size".into());
@@ -3585,7 +3728,10 @@ impl Handler for Executor {
                     Some(stored.arguments),
                 )
             }
-            "replay-safe-async-wait" if task.ended_children().is_some() => {
+            "replay-safe-async-wait"
+                if task.ended_children().is_some()
+                    || (self.replay_safe && task.registry_wake().is_some()) =>
+            {
                 let stored: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
                     .map_err(|_| "invalid durable checkpoint")?;
                 if !matches!(stored.version, 1 | 2)
@@ -3635,6 +3781,7 @@ impl Handler for Executor {
             progress: Mutex::new(ReportedProgress::default()),
             output_limits,
         };
+        let mut pending_state = None;
         let (result, args, no_dispatch) = runtime.block_on(async {
             let args = match saved_args {
                 Some(args) => args,
@@ -3659,18 +3806,30 @@ impl Handler for Executor {
                 }
                 return Err("normalized arguments do not match schema".into());
             }
-            let result = self
-                .tool
-                .execute_durable(
-                    args.clone(),
-                    ToolContext {
-                        operation_id: task.id(),
-                        cancellation: cancellation.clone(),
-                    },
-                    resume,
-                    &host,
-                )
-                .await?;
+            let context = ToolContext {
+                operation_id: task.id(),
+                cancellation: cancellation.clone(),
+            };
+            let result = if let Some(ordinary) = &self.stateful {
+                let (address, state) = host.load_tool_state()?;
+                let reply = ordinary
+                    .run_ordinary(
+                        args.clone(),
+                        context,
+                        &host,
+                        super::OrdinaryInvocation::Transaction(state.as_ref()),
+                    )
+                    .await?;
+                if let Some(replacement) = reply.state {
+                    let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
+                        return Err("invalid tool state".into());
+                    };
+                    pending_state = Some((address, value));
+                }
+                DurableToolStep::Complete(reply.outcome)
+            } else {
+                self.tool.execute_durable(args.clone(), context, resume, &host).await?
+            };
             Ok::<_, String>((result, args, false))
         })?;
         if !self.replay_safe && !no_dispatch {
@@ -3746,6 +3905,18 @@ impl Handler for Executor {
                 let condition = match wait {
                     DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
                     DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
+                    DurableWait::RegistryChange {
+                        observed,
+                        until_millis,
+                    } => {
+                        if !self.replay_safe {
+                            return Err("registry waits require a replay-safe tool".into());
+                        }
+                        WaitFor::RegistryChange {
+                            observed: *observed,
+                            until_millis: *until_millis,
+                        }
+                    }
                     #[cfg(test)]
                     DurableWait::Signal(_) => return Err("signal waits are unsupported".into()),
                 };
@@ -3800,6 +3971,10 @@ impl Handler for Executor {
         {
             docs.stage_unsafe_park_proof(checkpoint, condition)?;
         }
+        if let Some((address, value)) = pending_state {
+            docs.put(&address, value)
+                .map_err(|_| "cannot stage tool state")?;
+        }
         #[cfg(test)]
         crash_test_boundary(&self.tool.spec().name, task.id(), "result");
         Ok(step)
@@ -3809,6 +3984,112 @@ impl Handler for Executor {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn park_cancel_rejects_persisted_registry_wake_after_abort() {
+        use crate::task::{RegistryWake, TaskOwner};
+        use durable_store::Mutation;
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = durable_store::Store::open(dir.path().join("tasks")).unwrap();
+        let argument = json!({});
+        let id = Uuid::new_v4();
+        let park_attempt = Uuid::new_v4();
+        let mut intent = Task::new(
+            id,
+            TaskOwner::Conversation(Uuid::new_v4()),
+            Checkpoint {
+                phase: "replay-safe-async-prepared".into(),
+                data: json!({"arguments":argument}),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("registry-wait-tool".into(), true);
+        intent.start_attempt(park_attempt).unwrap();
+        let checkpoint = json!({"original_deadline":100});
+        let observed = Uuid::new_v4();
+        let result = DurableToolStep::Park {
+            checkpoint: checkpoint.clone(),
+            wait: DurableWait::RegistryChange {
+                observed,
+                until_millis: 100,
+            },
+        };
+        let mut waiting = intent.clone();
+        waiting
+            .advance(Checkpoint {
+                phase: "replay-safe-async-wait".into(),
+                data: serde_json::to_value(ParkCheckpoint {
+                    version: 2,
+                    arguments: argument,
+                    checkpoint,
+                    park_attempt: Some(park_attempt),
+                })
+                .unwrap(),
+            })
+            .unwrap();
+        waiting
+            .wait(WaitFor::RegistryChange {
+                observed,
+                until_millis: 100,
+            })
+            .unwrap();
+
+        let intent_prefix = format!("durable/replay-safe-async/{id}");
+        store
+            .commit(
+                &[],
+                &[
+                    Mutation::Put {
+                        key: format!("{intent_prefix}/{park_attempt}/intent").into_bytes(),
+                        value: serde_json::to_vec(&intent).unwrap(),
+                    },
+                    Mutation::Put {
+                        key: format!("{intent_prefix}/{park_attempt}/intent/result").into_bytes(),
+                        value: serde_json::to_vec(&result).unwrap(),
+                    },
+                ],
+            )
+            .unwrap();
+        let mut aborted_while_parked = waiting.clone();
+        aborted_while_parked.request_abort().unwrap();
+        assert!(
+            park_cancel_provenance_checks(
+                &store,
+                &aborted_while_parked,
+                store.put_version().unwrap()
+            )
+            .is_ok()
+        );
+
+        waiting.wake().unwrap();
+        waiting.set_registry_wake(RegistryWake::Published);
+        let resumed_attempt = Uuid::new_v4();
+        waiting.start_attempt(resumed_attempt).unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: format!("{intent_prefix}/{resumed_attempt}/intent").into_bytes(),
+                    value: serde_json::to_vec(&waiting).unwrap(),
+                }],
+            )
+            .unwrap();
+        waiting.request_abort().unwrap();
+        assert_eq!(
+            waiting.registry_wake(),
+            None,
+            "abort clears transient wake fields"
+        );
+        assert_eq!(
+            park_cancel_provenance_checks(&store, &waiting, store.put_version().unwrap())
+                .unwrap_err(),
+            "park epoch has a woken execution intent",
+        );
+    }
+
     #[test]
     fn rejects_ambiguous_or_malformed_after_evidence() {
         let checkpoint = |outcome: Outcome, host_error: Option<&str>| {

@@ -44,6 +44,80 @@ pub fn register_conversation_replay_safe_durable_tool(
     )
 }
 
+/// A replay-safe ordinary tool registered with conversation document state.
+/// Register `tool()` with the Harness and use `address()` to observe the
+/// committed state separately from the model-facing tool result.
+pub struct StatefulToolRegistration {
+    tool: Arc<crate::task_tool::TaskTool>,
+    kind: String,
+}
+
+impl StatefulToolRegistration {
+    pub fn tool(&self) -> &Arc<crate::task_tool::TaskTool> {
+        &self.tool
+    }
+
+    pub fn address(&self, conversation: uuid::Uuid) -> crate::document::Address {
+        state_address(conversation, &self.kind)
+    }
+}
+
+fn state_address(conversation: uuid::Uuid, kind: &str) -> crate::document::Address {
+    crate::document::Address {
+        scope: conversation.to_string(),
+        name: "tool-extension-state.v1".into(),
+        key: kind.into(),
+    }
+}
+
+/// Register an ordinary Tool whose `invoke_transaction` reads and replaces
+/// its own serialized `ExtensionState`. The state is a conversation document,
+/// copied at the fork boundary by default. Its key binds the tool definition,
+/// including the implementation, version, children and timeout. Changing one
+/// starts a new state. Keep implementation IDs stable and non-secret.
+///
+/// Only use this with replay-safe tools and without selected hooks. A document
+/// conflict can repeat the invocation. Progress and immediate child admission
+/// have their own commits. A replacement of at most 64 KiB commits with the
+/// task result. Pending and unknown outcomes cannot publish a replacement.
+pub fn register_conversation_replay_safe_tool_with_state(
+    registry: &mut crate::task_scheduler::Registry,
+    tool: Arc<dyn Tool>,
+    implementation: &str,
+    version: u32,
+    children: Vec<Arc<crate::task_tool::TaskTool>>,
+    child_timeout: std::time::Duration,
+    _authorization: ReplaySafeAuthorization,
+) -> Result<StatefulToolRegistration, String> {
+    let tool = replay_safe::register_conversation_candidate(
+        registry,
+        ConversationTool::Stateful(Arc::new(CheckpointableTool {
+            tool,
+            child_timeout: Some(child_timeout),
+            foreground: None,
+        })),
+        implementation,
+        version,
+        children,
+        None,
+        true,
+        None,
+    )?;
+    let kind = tool.identity().ok_or("missing stateful registration")?.kind;
+    Ok(StatefulToolRegistration { tool, kind })
+}
+
+enum ConversationTool {
+    Checkpointable(Arc<dyn DurableAsyncTool>),
+    Stateful(Arc<CheckpointableTool>),
+}
+
+impl From<Arc<dyn DurableAsyncTool>> for ConversationTool {
+    fn from(tool: Arc<dyn DurableAsyncTool>) -> Self {
+        Self::Checkpointable(tool)
+    }
+}
+
 /// Register a conversation-owned non-replayable checkpointable tool without
 /// hooks. Interrupted execution requires reconciliation; only a committed
 /// park authorizes a later wake. All children must use matching conversation
@@ -823,6 +897,12 @@ pub fn read_raw_outcome_for_reconciliation(
 pub enum DurableWait {
     All(Vec<AsyncTaskCall>),
     Any(Vec<AsyncTaskCall>),
+    /// Park a replay-safe tool until a registry publication, a scheduler reopen,
+    /// or the persisted absolute Unix millisecond deadline.
+    RegistryChange {
+        observed: uuid::Uuid,
+        until_millis: i64,
+    },
     #[cfg(test)]
     Signal(String),
 }
@@ -883,6 +963,32 @@ pub struct ForegroundSubagentRequest {
     pub allowed_tools: Vec<String>,
 }
 
+/// One call to a tool under a namespace authorized for this Durable parent.
+pub struct NamespacedChildRequest {
+    pub namespace: String,
+    /// Qualified tool name, with the namespace and `__` prefix.
+    pub name: String,
+    pub key: String,
+    pub input: serde_json::Value,
+    /// Reuse the first pending deadline when retrying this request.
+    pub until_millis: Option<i64>,
+}
+
+pub enum NamespacedChild {
+    Started {
+        name: String,
+        call: AsyncTaskCall,
+    },
+    /// Persist the deadline in the parent checkpoint and return a registry wait.
+    Pending {
+        observed: uuid::Uuid,
+        until_millis: i64,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
 /// Task-owned nested admission and result access. Implementations must fence
 /// every operation against the current parent reservation and abort state.
 #[async_trait::async_trait]
@@ -904,6 +1010,25 @@ pub trait DurableTaskHost: Send + Sync {
         _timeout: std::time::Duration,
     ) -> Result<Option<crate::runtime::Status>, String> {
         Err("foreground subagent waits are unavailable".into())
+    }
+
+    /// Resolve and immediately admit a namespaced child through the keyed task
+    /// path. The registry must authorize the parent to call the namespace.
+    async fn start_namespaced_child_now(
+        &self,
+        _request: NamespacedChildRequest,
+    ) -> Result<NamespacedChild, String> {
+        Err("namespaced child admission is unavailable".into())
+    }
+
+    /// Registry publication to record with a `DurableWait::RegistryChange`.
+    fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
+        Err("registry waits are unavailable".into())
+    }
+
+    /// The wake reason when resuming from a registry wait.
+    fn registry_wake(&self) -> Option<crate::task::RegistryWake> {
+        None
     }
 
     /// Child tools registered for this invocation.
@@ -1299,6 +1424,26 @@ impl DurableAsyncTool for CheckpointableTool {
         _resume: DurableToolResume,
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
+        let reply = self
+            .run_ordinary(arguments, context, host, OrdinaryInvocation::Plain)
+            .await?;
+        Ok(DurableToolStep::Complete(reply.outcome))
+    }
+}
+
+enum OrdinaryInvocation<'a> {
+    Plain,
+    Transaction(Option<&'a pi_rs_core::ExtensionState>),
+}
+
+impl CheckpointableTool {
+    async fn run_ordinary(
+        &self,
+        arguments: serde_json::Value,
+        context: pi_rs_core::ToolContext,
+        host: &dyn DurableTaskHost,
+        invocation: OrdinaryInvocation<'_>,
+    ) -> Result<pi_rs_core::ToolReply, String> {
         use futures_util::{StreamExt, stream::FuturesUnordered};
 
         let (requests, mut incoming) = tokio::sync::mpsc::channel(1);
@@ -1312,17 +1457,26 @@ impl DurableAsyncTool for CheckpointableTool {
             }
             tools.push(ForegroundSubagent::spec());
         }
-        let invocation = self.tool.invoke_with_host(
-            arguments,
-            context,
-            None,
-            Arc::new(CheckpointableToolHost {
-                requests,
-                tools,
-                has_foreground_subagent,
-                next_call: std::sync::atomic::AtomicUsize::new(0),
-            }),
-        );
+        let ordinary_host = Arc::new(CheckpointableToolHost {
+            requests,
+            tools,
+            has_foreground_subagent,
+            next_call: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let invocation = async {
+            match invocation {
+                OrdinaryInvocation::Plain => self
+                    .tool
+                    .invoke_with_host(arguments, context, None, ordinary_host)
+                    .await
+                    .into(),
+                OrdinaryInvocation::Transaction(state) => {
+                    self.tool
+                        .invoke_transaction(arguments, context, state, ordinary_host)
+                        .await
+                }
+            }
+        };
         tokio::pin!(invocation);
         let mut calls = FuturesUnordered::new();
         let mut requests_open = true;
@@ -1370,7 +1524,7 @@ impl DurableAsyncTool for CheckpointableTool {
                 },
             }
         };
-        Ok(DurableToolStep::Complete(outcome))
+        Ok(outcome)
     }
 }
 
@@ -1619,6 +1773,19 @@ impl StandaloneNoHooksHost {
             false,
             None,
         )
+    }
+
+    /// Copy the standalone host's registrations to prepare a namespace update.
+    pub fn registry_snapshot(&self) -> crate::task_scheduler::Registry {
+        self.scheduler.registry_snapshot()
+    }
+
+    /// Publish an updated registry before transferring the host to its driver.
+    pub fn replace_registry(
+        &mut self,
+        registry: crate::task_scheduler::Registry,
+    ) -> Result<(), crate::task_scheduler::Error> {
+        self.scheduler.replace_registry(registry)
     }
 
     /// Create a standalone root before transferring this host to its driver.
@@ -5304,6 +5471,448 @@ mod tests {
             crate::task_scheduler::Step::Succeed(json!(null))
         )));
         registry
+    }
+
+    struct NamespaceLeaf(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for NamespaceLeaf {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool uses the Durable entry point")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for NamespaceLeaf {
+        async fn execute_durable(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+            _: DurableToolResume,
+            _: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            Ok(DurableToolStep::Complete(Outcome::Succeeded(self.0.into())))
+        }
+    }
+
+    struct NamespaceParent;
+
+    #[async_trait::async_trait]
+    impl Tool for NamespaceParent {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "namespace_parent".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool uses the Durable entry point")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for NamespaceParent {
+        async fn execute_durable(
+            &self,
+            input: serde_json::Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            let checkpoint = resume.checkpoint.unwrap_or_default();
+            let until_millis = checkpoint["deadline"]
+                .as_i64()
+                .or(input["deadline"].as_i64());
+            let request = |name: &str| NamespacedChildRequest {
+                namespace: input["namespace"].as_str().unwrap_or("files").into(),
+                name: name.into(),
+                key: "lookup".into(),
+                input: json!({}),
+                until_millis,
+            };
+            let name = input["name"].as_str().unwrap();
+            match host.start_namespaced_child_now(request(name)).await {
+                Ok(NamespacedChild::Pending {
+                    observed,
+                    until_millis,
+                }) => Ok(DurableToolStep::Park {
+                    checkpoint: json!({"deadline":until_millis}),
+                    wait: DurableWait::RegistryChange {
+                        observed,
+                        until_millis,
+                    },
+                }),
+                Ok(NamespacedChild::Unavailable { reason }) | Err(reason) => {
+                    Ok(DurableToolStep::Complete(Outcome::Failed(reason)))
+                }
+                Ok(NamespacedChild::Started { name, call }) => {
+                    if let Some(child) = checkpoint["child"].as_str() {
+                        assert_eq!(child, call.task_id().to_string());
+                        assert_eq!(checkpoint["name"], name);
+                        if input["assert_alias_rejected"] == true {
+                            assert!(
+                                host.start_namespaced_child_now(request("files__Search-Files"))
+                                    .await
+                                    .is_err()
+                            );
+                        }
+                        let result = host
+                            .child_result(&call)
+                            .await?
+                            .ok_or("missing child result")?;
+                        assert_eq!(
+                            result,
+                            AsyncTaskResult::Outcome(Outcome::Succeeded(name.clone()))
+                        );
+                        return Ok(DurableToolStep::Complete(Outcome::Succeeded(name)));
+                    }
+                    Ok(DurableToolStep::Park {
+                        checkpoint: json!({"deadline":until_millis,"child":call.task_id(),"name":name}),
+                        wait: DurableWait::Any(vec![call]),
+                    })
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn namespaced_child_waits_for_publication_and_keeps_the_committed_tool() {
+        use crate::task::{TaskState, WaitFor};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = StandaloneNoHooksHost::open(
+            directory.path().join("tasks.sqlite"),
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let parent = host
+            .register_replay_safe_durable_tool(
+                Arc::new(NamespaceParent),
+                "namespace-parent-v1",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let register = |host: &mut StandaloneNoHooksHost, name| {
+            host.register_replay_safe_durable_tool(
+                Arc::new(NamespaceLeaf(name)),
+                "namespace-leaf-v1",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap()
+        };
+        let first = register(&mut host, "files__Search-Files");
+        let exact = register(&mut host, "files__search_files");
+        let private = register(&mut host, "other__private");
+        let mut registry = host.registry_snapshot();
+        assert!(
+            registry
+                .set_child_namespace(&parent, "files", true, vec![private])
+                .is_err()
+        );
+        registry
+            .set_child_namespace(&parent, "files", true, vec![])
+            .unwrap();
+        host.replace_registry(registry.clone()).unwrap();
+
+        let root = host
+            .start_replay_safe_root(
+                &parent,
+                json!({
+                    "name":"files__search_files",
+                    "assert_alias_rejected":true,
+                }),
+                4,
+            )
+            .unwrap();
+        let denied = host
+            .start_replay_safe_root(
+                &parent,
+                json!({
+                    "namespace":"other","name":"other__private",
+                }),
+                4,
+            )
+            .unwrap();
+        let expired = host
+            .start_replay_safe_root(
+                &parent,
+                json!({
+                    "name":"files__never_added","deadline":0,
+                }),
+                4,
+            )
+            .unwrap();
+        let mut scheduler = host.into_scheduler_for_test();
+        let now = crate::runtime::wall_time_millis();
+        let drain = |scheduler: &mut crate::task_scheduler::Scheduler| {
+            for _ in 0..20 {
+                if !scheduler.tick(now).unwrap() {
+                    return;
+                }
+            }
+            panic!("namespace fixture did not become idle");
+        };
+        drain(&mut scheduler);
+        let root_task = scheduler.get(root).unwrap().unwrap();
+        let TaskState::Waiting(WaitFor::RegistryChange {
+            observed,
+            until_millis,
+        }) = root_task.state()
+        else {
+            panic!("expected a registry wait: {:?}", root_task.state());
+        };
+        let deadline = *until_millis;
+        assert!(deadline > now);
+        assert!(matches!(scheduler.get(denied).unwrap().unwrap().state(),
+            TaskState::Succeeded(value) if value == &serde_json::to_value(Outcome::Failed(crate::task_scheduler::Error::Registration.to_string())).unwrap()));
+        assert!(matches!(scheduler.get(expired).unwrap().unwrap().state(),
+            TaskState::Succeeded(value) if value == &serde_json::to_value(Outcome::Failed("Tool files__never_added is not available: files is still connecting after a minute".into())).unwrap()));
+
+        scheduler.replace_registry(registry.clone()).unwrap();
+        drain(&mut scheduler);
+        let retried = scheduler.get(root).unwrap().unwrap();
+        assert!(matches!(retried.state(),
+            TaskState::Waiting(WaitFor::RegistryChange { observed: current, until_millis })
+                if current != observed && *until_millis == deadline));
+
+        let reopened_registry = scheduler.registry_snapshot();
+        drop(scheduler);
+        let mut scheduler = crate::task_scheduler::Scheduler::open(
+            directory.path().join("tasks.sqlite"),
+            reopened_registry,
+        )
+        .unwrap();
+        drain(&mut scheduler);
+        assert!(matches!(scheduler.get(root).unwrap().unwrap().state(),
+            TaskState::Waiting(WaitFor::RegistryChange { until_millis, .. })
+                if *until_millis == deadline));
+
+        registry
+            .set_child_namespace(&parent, "files", false, vec![first.clone()])
+            .unwrap();
+        scheduler.replace_registry(registry.clone()).unwrap();
+        assert!(scheduler.tick(now).unwrap());
+        let admitted = scheduler.get(root).unwrap().unwrap();
+        assert!(
+            matches!(admitted.state(), TaskState::Waiting(WaitFor::TasksAny(ids)) if ids.len() == 1)
+        );
+
+        // The later exact spelling would win a fresh lookup. This key already
+        // chose a different canonical name under an earlier publication.
+        registry
+            .set_child_namespace(&parent, "files", false, vec![first, exact])
+            .unwrap();
+        scheduler.replace_registry(registry).unwrap();
+        drain(&mut scheduler);
+        assert_eq!(
+            scheduler.get(root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("files__Search-Files".into())).unwrap()
+            )
+        );
+        let exact_root = scheduler
+            .submit_checkpointable_async_root(
+                &parent,
+                json!({"name":"files__search_files"}),
+                4,
+                true,
+            )
+            .unwrap();
+        let ambiguous_root = scheduler
+            .submit_checkpointable_async_root(
+                &parent,
+                json!({"name":"files__searchFiles"}),
+                4,
+                true,
+            )
+            .unwrap();
+        drain(&mut scheduler);
+        assert_eq!(
+            scheduler.get(exact_root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(
+                serde_json::to_value(Outcome::Succeeded("files__search_files".into())).unwrap()
+            )
+        );
+        assert_eq!(
+            scheduler.get(ambiguous_root).unwrap().unwrap().state(),
+            &TaskState::Succeeded(serde_json::to_value(Outcome::Failed(
+                "Tool files__searchFiles is not available: files has no such tool. Its tools: files__Search-Files, files__search_files".into()
+            )).unwrap())
+        );
+    }
+
+    struct RegistryWaitTool;
+
+    #[async_trait::async_trait]
+    impl Tool for RegistryWaitTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "registry_wait".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable tool uses the Durable entry point")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for RegistryWaitTool {
+        async fn execute_durable(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            match resume.checkpoint {
+                None => Ok(DurableToolStep::Park {
+                    checkpoint: json!({"stable_deadline": 100}),
+                    wait: DurableWait::RegistryChange {
+                        observed: host.registry_epoch()?,
+                        until_millis: 100,
+                    },
+                }),
+                Some(checkpoint) if checkpoint == json!({"stable_deadline": 100}) => {
+                    let wake = match host.registry_wake() {
+                        Some(crate::task::RegistryWake::Published) => "publication",
+                        Some(crate::task::RegistryWake::Deadline) => "deadline",
+                        None => return Err("missing registry wake reason".into()),
+                    };
+                    Ok(DurableToolStep::Complete(Outcome::Succeeded(wake.into())))
+                }
+                _ => Err("invalid registry wait checkpoint".into()),
+            }
+        }
+    }
+
+    #[test]
+    fn registry_wait_resumes_on_publication_reopen_or_deadline() {
+        use crate::task::{TaskState, WaitFor};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Trigger {
+            Publication,
+            Reopen,
+            Deadline,
+            ReopenAfterWake,
+        }
+
+        for wake in [
+            Trigger::Publication,
+            Trigger::Reopen,
+            Trigger::Deadline,
+            Trigger::ReopenAfterWake,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tasks.sqlite");
+            let mut host = StandaloneNoHooksHost::open(
+                &path,
+                Registry::default(),
+                UnhookedAuthorization::standalone_only(),
+            )
+            .unwrap();
+            let tool = host
+                .register_replay_safe_durable_tool(
+                    Arc::new(RegistryWaitTool),
+                    "registry-wait-v1",
+                    1,
+                    vec![],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let id = host.start_replay_safe_root(&tool, json!({}), 3).unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+
+            assert!(scheduler.tick(0).unwrap());
+            let parked = scheduler.get(id).unwrap().unwrap();
+            assert!(matches!(
+                parked.state(),
+                TaskState::Waiting(WaitFor::RegistryChange {
+                    until_millis: 100,
+                    observed,
+                }) if !observed.is_nil()
+            ));
+            let before = scheduler.wake_snapshot(99).unwrap();
+            assert!(!before.active, "{wake:?}");
+            assert_eq!(before.at, Some(100));
+            assert!(!scheduler.tick(99).unwrap());
+
+            let now = match wake {
+                Trigger::Publication => {
+                    let mut registry = scheduler.registry_for_test();
+                    assert!(registry.register("new-tool", true, |_: &Task| {
+                        Ok(crate::task_scheduler::Step::Succeed(json!(null)))
+                    }));
+                    scheduler.replace_registry(registry).unwrap();
+                    99
+                }
+                Trigger::Reopen => {
+                    let registry = scheduler.registry_for_test();
+                    drop(scheduler);
+                    scheduler = crate::task_scheduler::Scheduler::open(&path, registry).unwrap();
+                    99
+                }
+                Trigger::Deadline => 100,
+                Trigger::ReopenAfterWake => {
+                    let owner = scheduler.owner();
+                    let store = crate::task_store::TaskStore::new(owner.store());
+                    let waiting = store.load(id).unwrap().unwrap();
+                    assert!(matches!(
+                        store.poll_wait(&waiting, 100).unwrap(),
+                        crate::task_store::WakeResult::Woken { signal: None }
+                    ));
+                    let ready = store.load(id).unwrap().unwrap();
+                    store.reserve(&ready).unwrap();
+                    drop(owner);
+                    let registry = scheduler.registry_for_test();
+                    drop(scheduler);
+                    scheduler = crate::task_scheduler::Scheduler::open(&path, registry).unwrap();
+                    let recovered = scheduler.get(id).unwrap().unwrap();
+                    assert_eq!(
+                        recovered.registry_wake(),
+                        Some(crate::task::RegistryWake::Deadline)
+                    );
+                    assert_eq!(recovered.restarts(), 1);
+                    100
+                }
+            };
+            assert!(scheduler.wake_snapshot(now).unwrap().active, "{wake:?}");
+            for _ in 0..4 {
+                if scheduler.get(id).unwrap().unwrap().is_terminal() {
+                    break;
+                }
+                assert!(scheduler.tick(now).unwrap(), "{wake:?}");
+            }
+            let expected = match wake {
+                Trigger::Publication | Trigger::Reopen => "publication",
+                Trigger::Deadline | Trigger::ReopenAfterWake => "deadline",
+            };
+            assert_eq!(
+                scheduler.get(id).unwrap().unwrap().state(),
+                &TaskState::Succeeded(
+                    serde_json::to_value(Outcome::Succeeded(expected.into())).unwrap()
+                ),
+                "{wake:?}",
+            );
+        }
     }
 
     struct ChainTool {

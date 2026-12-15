@@ -4,7 +4,7 @@ use pi_rs_core::{
     Error, Event, Extension, ExtensionState, LifecycleEvent, MemoryStore, Model,
     ModelCycleDirection, ModelCycleEntry, ModelRequest, ModelStream, Record, Registry, Session,
     SessionBuilder, SessionEvent, SessionStore, ThinkingLevelBinding, ThinkingLevelCapabilities,
-    ThinkingLevelChanged,
+    ThinkingLevelChanged, ToolHost,
 };
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
@@ -146,6 +146,48 @@ impl SessionStore for RevokingStore {
     }
 }
 
+struct UsageHook(Mutex<Receiver<ThinkingLevelChanged>>);
+
+#[async_trait::async_trait]
+impl Extension for UsageHook {
+    fn id(&self) -> &str {
+        "recovery-usage-hook"
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_model_selection(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle_with_host(
+        &self,
+        event: &LifecycleEvent,
+        _: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> pi_rs_core::ExtensionResult<()> {
+        if let LifecycleEvent::ThinkingLevelSelect {
+            previous_level,
+            level,
+        } = event
+        {
+            assert_eq!(&self.0.lock().unwrap().try_recv().unwrap().level, level);
+            assert!(host.supports_usage_records());
+            let record = serde_json::from_value(serde_json::json!({
+                "kind":"cache_warm", "provider":"fixture", "model":"restored",
+                "note":format!("{previous_level} -> {level}"),
+                "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                         "cost":{"input":0.25,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.25}}
+            }))
+            .unwrap();
+            host.append_usage(record).await?;
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn recovery_compares_with_the_level_before_revocation() {
     for recovery_level in ["low", "high"] {
@@ -163,6 +205,9 @@ async fn recovery_compares_with_the_level_before_revocation() {
             .await
             .unwrap();
         assert_eq!(changes.try_recv().unwrap().level, "high");
+        session
+            .register_extension(Arc::new(UsageHook(Mutex::new(changes.resubscribe()))))
+            .unwrap();
 
         let models = [
             ("first", "high"),
@@ -193,6 +238,14 @@ async fn recovery_compares_with_the_level_before_revocation() {
         );
         assert!(session.model_provider().is_err());
         assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+        assert!(
+            !session
+                .journal()
+                .unwrap()
+                .records()
+                .iter()
+                .any(|record| { matches!(record.event, Event::UsageRecorded { .. }) })
+        );
 
         let restored = session
             .cycle_model(ModelCycleDirection::Forward, &models, &[], None, bind_model)
@@ -216,6 +269,22 @@ async fn recovery_compares_with_the_level_before_revocation() {
             .unwrap();
         assert_eq!(next.model, "next");
         assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+        let journal = session.journal().unwrap();
+        let usage = journal
+            .records()
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::UsageRecorded { record } => {
+                    Some((record.note.as_deref(), record.usage.cost.reported_total()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if recovery_level == "low" {
+            assert_eq!(usage, [(Some("high -> low"), Some(0.25))]);
+        } else {
+            assert!(usage.is_empty());
+        }
     }
 }
 

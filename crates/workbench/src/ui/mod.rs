@@ -1,5 +1,6 @@
 pub(super) mod cell_width;
 pub mod color;
+pub(super) mod config_picker;
 pub mod dialog;
 pub mod diff;
 pub mod editor;

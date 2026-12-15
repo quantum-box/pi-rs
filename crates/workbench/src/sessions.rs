@@ -1,4 +1,5 @@
 //! Local session presentation, snapshot exports, and independent branch copies.
+use std::cell::OnceCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -214,6 +215,8 @@ pub struct SessionSummary {
     pub messages: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_usage: Option<ModelUsage>,
 }
@@ -258,34 +261,126 @@ pub fn summary(path: &Path, session: &Session) -> SessionSummary {
         messages: 0,
         input_tokens: 0,
         output_tokens: 0,
+        total_tokens: 0,
+        cost: 0.0,
         operation_usage: None,
     };
     for record in session.branch() {
-        match &record.event {
-            Event::User { .. } | Event::UserWithImages { .. } | Event::Assistant { .. } => {
-                summary.messages += 1
-            }
-            Event::ModelFinished {
-                usage: pi_rs::UsageReport::Measured { usage },
-                ..
-            }
-            | Event::CacheWarm { usage, .. } => {
-                summary.input_tokens = summary.input_tokens.saturating_add(usage.input_tokens);
-                summary.output_tokens = summary.output_tokens.saturating_add(usage.output_tokens);
-            }
-            _ => {}
+        if matches!(record.event, Event::User { .. } | Event::UserWithImages { .. } | Event::Assistant { .. }) {
+            summary.messages += 1;
         }
     }
-    if let Some(operations) = model_operation_usage(session.branch()) {
+    let (stats, cost) = session.statistics_with_reported_cost();
+    let tokens = stats.tokens;
+    summary.input_tokens = tokens.input.saturating_add(tokens.cache_read).saturating_add(tokens.cache_write);
+    summary.output_tokens = tokens.output;
+    summary.total_tokens = tokens.total;
+    summary.cost = cost;
+    if let Some(operations) = model_operation_usage(session.records()) {
         summary.input_tokens = summary
             .input_tokens
             .saturating_add(operations.input)
             .saturating_add(operations.cache_read)
             .saturating_add(operations.cache_write);
         summary.output_tokens = summary.output_tokens.saturating_add(operations.output);
+        summary.total_tokens = summary.total_tokens.saturating_add(operations.total_tokens);
+        summary.cost = pi_rs::add_reported_cost(summary.cost, operations.cost.total);
         summary.operation_usage = Some(operations);
     }
     summary
+}
+
+#[derive(Serialize)]
+pub(super) struct ModelUsageTotal {
+    key: String,
+    cost: f64,
+    tokens: u64,
+}
+
+fn model_key(provider: &str, model: &str) -> String {
+    format!("{provider}/{model}")
+}
+
+fn billed_model_key(
+    session: &Session,
+    record: &Record,
+    summary_requests: &std::collections::HashSet<uuid::Uuid>,
+    projection: &OnceCell<super::rpc_messages::Projection>,
+) -> String {
+    let identity = match &record.event {
+        Event::UsageRecorded { record } => return model_key(&record.provider, &record.model),
+        Event::ModelFinished { request_id, metadata, .. } => {
+            let source = record.parent.filter(|parent| record.run_id.is_none() && parent.checked_add(1) == Some(record.id))
+                .and_then(|parent| session.records().get(parent.saturating_sub(1) as usize));
+            if let Some(Event::SourceEntry { format, entry }) = source.map(|source| &source.event)
+                && format == "pi"
+            {
+                let key = match (entry["type"].as_str(), entry["message"]["role"].as_str()) {
+                    (Some("usage"), _) => Some(model_key(entry["provider"].as_str().unwrap_or_default(), entry["model"].as_str().unwrap_or_default())),
+                    (Some("message"), Some("assistant")) => {
+                        let message = &entry["message"];
+                        Some(model_key(message["provider"].as_str().unwrap_or_default(),
+                            message["responseModel"].as_str().or_else(|| message["model"].as_str()).unwrap_or_default()))
+                    }
+                    (Some("message"), Some("toolResult")) | (Some("compaction" | "branch_summary"), _) =>
+                        Some("Tools/summaries".to_owned()),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    return key;
+                }
+            }
+            if summary_requests.contains(request_id) {
+                return "Tools/summaries".into();
+            }
+            if metadata.resolved_model.is_none() {
+                let records = session.records();
+                if let Some((provider, model)) = projection
+                    .get_or_init(|| super::rpc_messages::Projection::new(records))
+                    .requested_model_identity(records, *request_id)
+                {
+                    return model_key(provider, model);
+                }
+            }
+            metadata.resolved_model.as_ref()
+        }
+        Event::CacheWarm { metadata, .. } => metadata.resolved_model.as_ref(),
+        Event::Compacted { .. } | Event::BranchSummary { .. } => return "Tools/summaries".into(),
+        _ => None,
+    };
+    identity.map_or_else(|| "Other recorded usage".into(), |identity| model_key(&identity.provider, &identity.model))
+}
+
+pub(super) fn usage_breakdown(session: &Session, summary: &SessionSummary) -> Vec<ModelUsageTotal> {
+    let records = session.records();
+    let summary_requests = records.iter().filter_map(|record| {
+        record.summary_usage(records).and_then(|(_, metadata)| metadata.map(|metadata| metadata.request_id))
+    }).collect();
+    let mut totals: Vec<ModelUsageTotal> = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut add = |key: String, tokens: u64, cost: f64| {
+        let index = *indices.entry(key.clone()).or_insert_with(|| {
+            totals.push(ModelUsageTotal { key, cost:0.0, tokens:0 });
+            totals.len() - 1
+        });
+        let total = &mut totals[index];
+        total.tokens = total.tokens.saturating_add(tokens);
+        total.cost = pi_rs::add_reported_cost(total.cost, cost);
+    };
+    let projection = OnceCell::new();
+    for usage in session.billed_usage() {
+        add(
+            billed_model_key(session, usage.record, &summary_requests, &projection),
+            usage.tokens,
+            usage.cost.unwrap_or_default(),
+        );
+    }
+    if let Some(operations) = &summary.operation_usage {
+        add("Tools/summaries".into(), operations.total_tokens, operations.cost.total);
+    }
+    totals.retain(|entry| entry.tokens > 0 || entry.cost > 0.0);
+    totals.sort_by(|a,b| b.cost.total_cmp(&a.cost));
+    totals
 }
 
 pub fn fork(
@@ -294,14 +389,15 @@ pub fn fork(
     target: u64,
     destination: &Path,
     workspace: &Path,
-) -> Result<()> {
+) -> Result<uuid::Uuid> {
     let mut copy = session.fork_session(target)?;
     copy.set_parent_session(&source.to_string_lossy())?;
     copy.set_working_directory(workspace)?;
     if let Some(name) = session.name() {
         copy.set_name(name)?;
     }
-    copy.export_jsonl(destination)
+    copy.export_jsonl(destination)?;
+    Ok(copy.session_id())
 }
 
 pub fn fork_full_history_when_inert(
@@ -311,7 +407,7 @@ pub fn fork_full_history_when_inert(
     workspace: &Path,
 ) -> Result<()> {
     let Some(mut copy) = session.fork_inert_full_history()? else {
-        return fork(session, source, session.head(), destination, workspace);
+        return fork(session, source, session.head(), destination, workspace).map(|_| ());
     };
     copy.set_parent_session(&source.to_string_lossy())?;
     copy.set_working_directory(workspace)?;
@@ -602,11 +698,15 @@ pub fn copy_text(text: &str) -> Result<()> {
 // Async variant for cancellable device-code actions. Dropping the future
 // terminates an in-progress clipboard process rather than leaving a late write.
 pub(super) async fn copy_text_async(text: &str) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
     #[cfg(target_os = "linux")]
     if crate::platform::is_wsl() {
         return super::clipboard_wsl::copy_text(text).await;
     }
+    copy_text_native_async(text).await
+}
+
+pub(super) async fn copy_text_native_async(text: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     for (program, arguments) in clipboard_write_commands() {
         let mut command = tokio::process::Command::new(program);
         command

@@ -112,6 +112,7 @@ impl Drop for Companion {
 struct Conversation {
     session_id: Option<String>,
     active: bool,
+    abort_restores_queue: bool,
     compaction_capability: Option<bool>,
     compaction_cancel_waiting: bool,
     compaction_request: Option<Uuid>,
@@ -119,6 +120,7 @@ struct Conversation {
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     tree: Option<TerminalTree>,
     tree_request: Option<Uuid>,
+    tree_leaf_check: Option<(Uuid, Uuid, u64)>,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
     pending_events: Vec<Value>,
@@ -397,6 +399,7 @@ impl Conversation {
                 match event["command"].as_str() {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
+                        self.abort_restores_queue = event["data"]["durableAbortRestore"] == 1;
                         self.compaction_capability =
                             Some(event["data"]["durableCompaction"]["version"] == 1);
                         self.compaction_cancel_waiting = self.compaction_capability == Some(true)
@@ -511,7 +514,7 @@ impl Conversation {
                     Some("durable_cancel_compaction") if event["data"]["cancelled"] == false => {
                         view.append("That compaction is no longer active.");
                     }
-                    Some("clear_queue") => restore_queue(view, &event["data"]),
+                    Some("clear_queue" | "abort") => restore_queue(view, &event["data"]),
                     _ => {}
                 }
             }
@@ -695,8 +698,11 @@ impl Conversation {
             }
             return send(json!({"type":"durable_cancel_compaction", "operationId":operation}));
         }
-        send(json!({"type":"clear_queue", "includeContent":true}))?;
-        send(json!({"type":"abort"}))
+        if !self.abort_restores_queue {
+            send(json!({"type":"clear_queue","includeContent":true}))?;
+            return send(json!({"type":"abort"}));
+        }
+        send(json!({"type":"abort","restoreQueue":true}))
     }
 
     fn submit(
@@ -791,10 +797,10 @@ impl Conversation {
     fn pick_tree(
         &mut self,
         view: &mut View,
-        worker: &mut Companion,
         args: &Cli,
         key: Option<KeyEvent>,
         keys: &Keys,
+        mut send: impl FnMut(Value) -> Result<()>,
     ) -> Result<bool> {
         let Some(tree) = &self.tree else {
             return Ok(false);
@@ -806,7 +812,7 @@ impl Conversation {
             if self.summary_pending
                 && key.is_some_and(|key| keys.action(key, true) == Some("app.interrupt"))
             {
-                worker.send(json!({"type":"abort"}))?;
+                send(json!({"type":"abort"}))?;
                 self.summary_pending = false;
             }
             view.picker = Some(picker);
@@ -831,9 +837,11 @@ impl Conversation {
                         && Some(row.id) == tree.leaf
                         && !row.is_user_input
                     {
-                        self.tree = None;
-                        view.append("Already at this point");
-                        return Ok(true);
+                        // The picker can outlive the turn that produced its snapshot.
+                        let request = Uuid::new_v4();
+                        send(json!({"type":"get_entries","id":request,"since":row.id}))?;
+                        self.tree_leaf_check = Some((request, row.id, record));
+                        self.navigation_pending = true;
                     } else if self.busy() {
                         picker.show_feedback(Err(
                             "Wait for the current turn before changing the session position".into(),
@@ -846,7 +854,7 @@ impl Conversation {
                         self.tree_before_summary = Some(picker);
                         return Ok(true);
                     } else {
-                        self.navigate(worker, row.id, false, None, args)?;
+                        self.navigate(row.id, false, None, args, &mut send)?;
                     }
                 }
             }
@@ -855,7 +863,7 @@ impl Conversation {
             ) => {
                 let summarize = matches!(input, Input::Select(Selection::CheckoutWithSummary(_)));
                 if let Some(row) = tree.row(record) {
-                    self.navigate(worker, row.id, summarize, None, args)?;
+                    self.navigate(row.id, summarize, None, args, &mut send)?;
                 }
                 view.picker = self.tree_before_summary.take();
                 if self.summary_pending
@@ -891,7 +899,7 @@ impl Conversation {
             Input::SetTreeLabel(record, label) => {
                 if let Some(row) = tree.row(record) {
                     let request = Uuid::new_v4();
-                    worker.send(json!({
+                    send(json!({
                         "type":"set_session_label","target":row.id,"label":label,"id":request
                     }))?;
                     picker.track_tree_label(request, record);
@@ -905,23 +913,67 @@ impl Conversation {
 
     fn navigate(
         &mut self,
-        worker: &mut Companion,
         entry: Uuid,
         summarize: bool,
         instructions: Option<String>,
         args: &Cli,
+        send: impl FnOnce(Value) -> Result<()>,
     ) -> Result<()> {
         let command = match self.tree_action {
             TreeAction::Checkout => "navigate_entry",
             TreeAction::Fork => "fork_at_entry",
         };
-        worker.send(json!({
+        send(json!({
             "type":command, "entryId":entry, "summarize":summarize,
             "instructions":instructions, "reserve_tokens":branch_summary_reserve(args),
         }))?;
         self.navigation_pending = true;
         self.summary_pending = summarize;
         Ok(())
+    }
+
+    fn confirm_tree_pick(
+        &mut self,
+        view: &mut View,
+        args: &Cli,
+        response: &Value,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<bool> {
+        let Some((request, selected, record)) = self.tree_leaf_check else {
+            return Ok(false);
+        };
+        if response["type"] != "response"
+            || response["command"] != "get_entries"
+            || entry_id(&response["id"]) != Some(request)
+        {
+            return Ok(false);
+        }
+        self.tree_leaf_check = None;
+        self.navigation_pending = false;
+        if response["success"] != true {
+            if let Some(picker) = view.picker.as_mut() {
+                picker.show_feedback(Err(response["error"]
+                    .as_str()
+                    .unwrap_or("Session tree unavailable")
+                    .into()));
+            }
+        } else if entry_id(&response["data"]["leafId"]) == Some(selected) {
+            self.tree = None;
+            view.picker = None;
+            view.append("Already at this point");
+        } else if self.busy() {
+            if let Some(picker) = view.picker.as_mut() {
+                picker.show_feedback(Err(
+                    "Wait for the current turn before changing the session position".into(),
+                ));
+            }
+        } else if args.settings.value()["branchSummary"]["skipPrompt"] != true {
+            self.tree_before_summary = view.picker.take();
+            view.picker = Some(tree_summary_picker(record));
+        } else {
+            self.navigate(selected, false, None, args, send)?;
+        }
+        Ok(true)
     }
 }
 
@@ -1156,12 +1208,40 @@ fn message_images(message: &Value) -> Vec<pi_rs::ImageContent> {
         .collect()
 }
 
+// Older companions returned the two text queues and an untagged block list
+// in admission order. Only use a complete, one-to-one match. Equal texts
+// have no other identity on the wire, so keep their blocks in arrival order.
+fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a Value>> {
+    let steering = data["steering"].as_array()?;
+    let follow_up = data["followUp"].as_array()?;
+    if steering.is_empty()
+        || follow_up.is_empty()
+        || steering.len().checked_add(follow_up.len())? != inputs.len()
+        || inputs.iter().any(|input| input.get("inputMode").is_some())
+    {
+        return None;
+    }
+    let mut by_text = BTreeMap::<_, VecDeque<_>>::new();
+    for input in inputs {
+        let text = input["content"][0]["text"].as_str().unwrap_or_default();
+        by_text.entry(text).or_default().push_back(input);
+    }
+    steering
+        .iter()
+        .chain(follow_up)
+        .map(|text| by_text.get_mut(text.as_str()?)?.pop_front())
+        .collect()
+}
+
 fn restore_queue(view: &mut View, data: &Value) {
     let mut draft = view.draft_message("");
     draft.images.clear();
     let text = if let Some(inputs) = data["inputs"].as_array() {
-        let mut inputs: Vec<_> = inputs.iter().collect();
-        inputs.sort_by_key(|input| input["inputMode"] == "followUp");
+        let inputs = legacy_queue_order(data, inputs).unwrap_or_else(|| {
+            let mut inputs: Vec<_> = inputs.iter().collect();
+            inputs.sort_by_key(|input| input["inputMode"] == "followUp");
+            inputs
+        });
         draft.images = inputs
             .iter()
             .flat_map(|input| message_images(input))
@@ -1378,7 +1458,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         loop {
             loop {
                 match worker.events.try_recv() {
-                    Ok(event) => conversation.event(&mut view, &mut args, event?),
+                    Ok(event) => {
+                        let event = event?;
+                        if !conversation.confirm_tree_pick(&mut view, &args, &event, |request| {
+                            worker.send(request)
+                        })? {
+                            conversation.event(&mut view, &mut args, event);
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         let status = worker.child.wait()?;
@@ -1440,11 +1527,11 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                                     conversation.tree.as_ref().and_then(|tree| tree.row(record))
                                 {
                                     conversation.navigate(
-                                        &mut worker,
                                         row.id,
                                         true,
                                         Some(text),
                                         &args,
+                                        |request| worker.send(request),
                                     )?;
                                 }
                                 view.picker = conversation.tree_before_summary.take();
@@ -1463,7 +1550,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     if key.code == KeyCode::Esc && conversation.tree_request.take().is_some() {
                         continue;
                     }
-                    if conversation.pick_tree(&mut view, &mut worker, &args, Some(key), &keys)? {
+                    if conversation.pick_tree(&mut view, &args, Some(key), &keys, |request| {
+                        worker.send(request)
+                    })? {
                         continue;
                     }
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
@@ -1563,7 +1652,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             usize::from(mouse.row).checked_sub(view.fullscreen_header_rows)
                     {
                         if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate) {
-                            conversation.pick_tree(&mut view, &mut worker, &args, None, &keys)?;
+                            conversation.pick_tree(&mut view, &args, None, &keys, |request| {
+                                worker.send(request)
+                            })?;
                         }
                     } else {
                         picker.clear_mouse_press();
@@ -2084,6 +2175,122 @@ for line in sys.stdin:
         assert!(!resumed.busy());
         assert_eq!(view.editor.text, "later unsent draft");
         assert_eq!(view.durable_retry_deadline_ms, None);
+    }
+
+    #[test]
+    fn graph_interrupt_restores_the_queue_in_the_abort_request() {
+        let mut view = View::default();
+        view.editor.replace("unsent".into());
+        let mut sent = None;
+        let mut c = Conversation::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        c.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"isStreaming":true,"durableAbortRestore":1}}));
+        c.interrupt(&mut view, |request| {
+            sent = Some(request);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent, Some(json!({"type":"abort","restoreQueue":true})));
+        assert_eq!(view.editor.text, "unsent");
+    }
+
+    #[test]
+    fn graph_interrupt_uses_the_advertised_queue_protocol() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        for (data, modern) in [
+            (json!({"isStreaming":true, "durableAbortRestore":1}), true),
+            (json!({"isStreaming":true}), false),
+            (json!({"isStreaming":true, "durableAbortRestore":2}), false),
+        ] {
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"get_state","success":true,"data":data}),
+            );
+            assert!(c.busy());
+            view.editor.replace("draft".into());
+            let mut sent = Vec::new();
+            c.interrupt(&mut view, |request| {
+                sent.push(request);
+                Ok(())
+            })
+            .unwrap();
+            let command = if modern {
+                assert_eq!(sent, [json!({"type":"abort","restoreQueue":true})]);
+                "abort"
+            } else {
+                assert_eq!(
+                    sent,
+                    [
+                        json!({"type":"clear_queue","includeContent":true}),
+                        json!({"type":"abort"}),
+                    ]
+                );
+                "clear_queue"
+            };
+            assert_eq!(view.editor.text, "draft");
+            c.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"response", "command":command, "success":true,
+                    "data":{"inputs":[
+                        {"inputMode":"followUp","content":[{"type":"text","text":"later"}]},
+                        {"inputMode":"steer","content":[{"type":"text","text":"first"},
+                            {"type":"image","mimeType":"image/png","data":"YWJj"}]}
+                    ]}
+                }),
+            );
+            if !modern {
+                c.event(
+                    &mut view,
+                    &mut args,
+                    json!({"type":"response","command":"abort","success":true}),
+                );
+            }
+            assert_eq!(view.editor.text, "first\n\nlater\n\ndraft");
+            assert_eq!(view.draft_images.len(), 1);
+            assert_eq!(view.draft_images[0].data, "YWJj");
+            view.draft_images.clear();
+        }
+    }
+
+    #[test]
+    fn restores_untagged_inputs_by_queue_without_losing_repeated_text_or_images() {
+        let input = |text, image| {
+            json!({"content":[
+                {"type":"text","text":text},
+                {"type":"image","mimeType":"image/png","data":image}
+            ]})
+        };
+        let mut view = View::default();
+        view.editor.replace("draft".into());
+        let mut data = json!({
+            "steering":["first", "", "same"],
+            "followUp":["later", "same"],
+            "inputs":[
+                input("later","MQ=="), input("first","Mg=="), input("","Mw=="),
+                input("same","NA=="), input("same","NQ==")
+            ]
+        });
+        restore_queue(&mut view, &data);
+        assert_eq!(view.editor.text, "first\n\nsame\n\nlater\n\nsame\n\ndraft");
+        let images = |v: &View| {
+            v.draft_images
+                .iter()
+                .map(|image| image.data.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(images(&view), ["Mg==", "Mw==", "NA==", "MQ==", "NQ=="]);
+
+        // An incomplete match must not discard any original payload.
+        data["steering"][2] = json!("unknown");
+        let mut view = View::default();
+        restore_queue(&mut view, &data);
+        assert_eq!(view.editor.text, "later\n\nfirst\n\nsame\n\nsame");
+        assert_eq!(images(&view), ["MQ==", "Mg==", "Mw==", "NA==", "NQ=="]);
     }
 
     #[test]
@@ -3017,6 +3224,68 @@ for line in sys.stdin:
         assert_eq!(tree.row(1).unwrap().id, first);
         assert_eq!(tree.row(1).unwrap().text, "Earlier prompt");
         assert!(matches!(picker.selected(), Some(Selection::Checkout(1))));
+    }
+
+    #[test]
+    fn durable_tree_checks_the_current_leaf_when_the_picker_outlives_a_turn() {
+        let selected = Uuid::from_u128(1);
+        let next = Uuid::from_u128(2);
+        let snapshot = json!({"success":true,"data":{"leafId":selected,"entries":[
+            {"id":selected,"type":"message","message":{"role":"assistant","content":"Previous leaf"}}
+        ]}});
+        for leaf in [selected, next] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut view = View::default();
+            let mut conversation = Conversation {
+                active: true,
+                ..Default::default()
+            };
+            conversation.show_tree(&mut view, &args, &snapshot, None);
+            if leaf != selected {
+                conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+            }
+            let mut requests = Vec::new();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                conversation
+                    .pick_tree(&mut view, &args, Some(enter), &Keys::default(), |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["type"], "get_entries");
+            assert_eq!(requests[0]["since"], json!(selected));
+            let response = json!({
+                "type":"response","command":"get_entries","id":requests[0]["id"],
+                "success":true,"data":{"leafId":leaf}
+            });
+            assert!(
+                conversation
+                    .confirm_tree_pick(&mut view, &args, &response, |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            if leaf == selected {
+                assert_eq!(requests.len(), 1);
+                assert!(view.picker.is_none());
+                assert!(!conversation.navigation_pending);
+                assert!(view.lines.iter().any(|entry| matches!(
+                    entry, Entry::Notice(text) if text == "Already at this point"
+                )));
+            } else {
+                assert_eq!(requests.len(), 1);
+                assert!(conversation.tree_before_summary.is_some());
+                assert!(matches!(
+                    view.picker.as_ref().and_then(Picker::selected),
+                    Some(Selection::CheckoutWithoutSummary(1) | Selection::CheckoutWithSummary(1))
+                ));
+                assert!(!conversation.navigation_pending);
+            }
+        }
     }
 
     #[test]
