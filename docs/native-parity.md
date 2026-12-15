@@ -5898,8 +5898,10 @@ a transient Ollama discovery failure, including a disconnect before headers
 or during the response body, can preserve scoped IDs from the latest successful
 list for the same endpoint, connection profile, and proxy setting. A new
 session in the same workspace rebuilds its scope from the latest successful
-list, including lists fetched through RPC. An authentication failure during
-workspace discovery discards the prior list. A successful response replaces
+list, including lists fetched through RPC. A proxy change during a session
+switch triggers fresh discovery for scoped Ollama models even in the same
+directory. An authentication failure during workspace discovery discards
+the prior list. A successful response replaces
 it, including an empty model list. Older results cannot restore discarded IDs.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,

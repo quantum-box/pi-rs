@@ -5742,9 +5742,16 @@ mod tests {
             (Http("503 Service Unavailable"), false, true, true, false),
             (Http("503 Service Unavailable"), true, false, true, false),
             (Http("503 Service Unavailable"), true, true, false, false),
+            (Http("200 OK"), true, true, false, true),
             (Http("401 Unauthorized"), true, true, true, false),
             (Http("200 OK"), true, true, true, false),
         ] {
+            let proxy_switch = !same_proxy && matches!(reply, Http("200 OK"));
+            let next = if proxy_switch {
+                "relay-fixture-new"
+            } else {
+                gamma
+            };
             let root = tempfile::tempdir().unwrap();
             let target = root.path().join("target");
             std::fs::create_dir(&target).unwrap();
@@ -5770,6 +5777,11 @@ mod tests {
                 };
                 let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
                 let updated = json!({"data":[{"id":alpha},{"id":gamma}]}).to_string();
+                let switched = if proxy_switch {
+                    json!({"data":[{"id":alpha},{"id":next}]}).to_string()
+                } else {
+                    r#"{"data":[]}"#.to_owned()
+                };
                 let path = if same_endpoint {
                     "/v1/models"
                 } else {
@@ -5778,7 +5790,7 @@ mod tests {
                 for (path, reply, body) in [
                     ("/v1/models", Http("200 OK"), initial.as_str()),
                     ("/v1/models", Http("200 OK"), updated.as_str()),
-                    (path, reply, r#"{"data":[]}"#),
+                    (path, reply, switched.as_str()),
                 ] {
                     if matches!(reply, ConnectionRefused) {
                         drop(listener);
@@ -5901,7 +5913,9 @@ mod tests {
                         .unwrap();
             }
 
-            args.workspace = target;
+            if !proxy_switch {
+                args.workspace = target;
+            }
             args.session = target_session;
             args.refresh_workspace_selection().unwrap();
             assert_eq!(
@@ -5912,9 +5926,9 @@ mod tests {
             old.list_response(&mut args);
             let advertised = args.advertised_models(&Provider::Ollama);
             if keep_scope {
-                assert_eq!(advertised.unwrap(), [alpha, gamma]);
-                assert_eq!(scope(&args), [alpha, gamma], "{reply:?}");
-                for id in [gamma, alpha] {
+                assert_eq!(advertised.unwrap(), [alpha, next]);
+                assert_eq!(scope(&args), [alpha, next], "{reply:?}");
+                for id in [next, alpha] {
                     let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
                         .unwrap()
                         .unwrap();

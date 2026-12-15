@@ -2023,7 +2023,10 @@ impl Cli {
         // scope resolve locally. Reuse a complete catalog for the same route.
         let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
         let refresh_workspace_catalogs = self.selection_discovery_pending || workspace_changed;
-        if !degraded && (refresh_workspace_catalogs || saved_relay_provider.is_some()) {
+        // Settings may have changed between sessions in the same directory.
+        let refresh_ollama = discarded_ollama_catalog && ollama_scope.is_some();
+        let refresh_selection = refresh_workspace_catalogs || refresh_ollama;
+        if !degraded && (refresh_selection || saved_relay_provider.is_some()) {
             let generation = rpc::next_model_generation(self);
             let args = self.clone();
             let patterns = patterns.clone();
@@ -2055,8 +2058,10 @@ impl Cli {
                                 .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
                         let retired_default = retired_relay_provider.as_ref() == Some(&provider);
                         let saved_relay = saved_relay_provider.as_ref() == Some(&provider);
-                        let workspace_probe = refresh_workspace_catalogs
-                            && (in_scope || needs_default || retired_default);
+                        let refresh = refresh_workspace_catalogs
+                            || (refresh_ollama && provider == Provider::Ollama);
+                        let workspace_probe =
+                            refresh && (in_scope || needs_default || retired_default);
                         if (workspace_probe || saved_relay)
                             && !selected.iter().any(|(selected, _, _)| selected == &provider)
                             && args.allow_endpoint_probes(args.endpoint_for(&provider))
@@ -2095,7 +2100,7 @@ impl Cli {
             })
             .join()
             .unwrap_or_else(|_| Err(Error::Config("model discovery worker stopped".into())));
-            if refresh_workspace_catalogs {
+            if refresh_selection {
                 self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
                     results.iter().any(|(_, workspace_probe, result)| {
                         *workspace_probe
