@@ -932,7 +932,7 @@ mod tests {
             };
             calls[0].arguments = arguments.into();
             let original = request.messages.clone();
-            project_tool_results(&mut request, [], &McpToolNames::default());
+            project_tool_results(&mut request, [], &McpToolNameOwners::default());
             assert_eq!(request.messages, original);
         }
         for (tool, data) in [
@@ -978,7 +978,7 @@ mod tests {
                 calls[0].arguments = arguments.into();
                 let original = request.messages.clone();
                 for registered in [None, reader] {
-                    project_tool_results(&mut request, registered, &McpToolNames::default());
+                    project_tool_results(&mut request, registered, &McpToolNameOwners::default());
                     assert_eq!(request.messages, original, "{tool} {arguments}");
                 }
             }

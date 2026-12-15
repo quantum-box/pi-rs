@@ -632,31 +632,16 @@ impl BackgroundDiscovery {
     pub(super) fn spawn<F>(
         config: ServerConfig,
         reconnecting: bool,
-        connect: impl FnOnce(oneshot::Sender<McpStartupConnection>) -> F,
+        connect: impl FnOnce(oneshot::Sender<McpStartupConnection>) -> F + Send + 'static,
     ) -> Self
     where
         F: std::future::Future<Output = Result<McpExtension>> + Send + 'static,
     {
         let (sender, outcome) = tokio::sync::watch::channel(None);
-        let (initialized, mut connection) = oneshot::channel();
-        let connect = connect(initialized);
         let cancel = CancellationToken::new();
         let cancelled = cancel.clone();
         let task = tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => None,
-                result = connect => Some(result),
-            };
-            // Keep the initialized HTTP session until close completes on failure
-            // or cancellation. A replacement can join this task during cleanup.
-            if !matches!(&result, Some(Ok(_)))
-                && let Ok(connection) = connection.try_recv()
-            {
-                connection.close().await;
-            }
-            drop(connection);
-            if let Some(result) = result {
+            if let Some(result) = connect_until_cancelled(&cancelled, connect).await {
                 sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
             }
         });
@@ -1081,8 +1066,40 @@ where
     Ok(discovery)
 }
 
-pub(super) async fn connect(args: &Cli, name: &str, server: &ServerConfig) -> Result<McpExtension> {
-    connect_for_discovery(args, name, server, None, None).await
+pub(super) async fn connect(
+    args: &Cli,
+    name: &str,
+    server: &ServerConfig,
+    cancel: &CancellationToken,
+) -> Result<McpExtension> {
+    connect_until_cancelled(cancel, |initialized| {
+        connect_for_discovery(args, name, server, None, Some(initialized))
+    })
+    .await
+    .unwrap_or(Err(Error::Cancelled))
+}
+
+async fn connect_until_cancelled<F>(
+    cancel: &CancellationToken,
+    connect: impl FnOnce(oneshot::Sender<McpStartupConnection>) -> F,
+) -> Option<Result<McpExtension>>
+where
+    F: Future<Output = Result<McpExtension>>,
+{
+    let (initialized, mut connection) = oneshot::channel();
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = connect(initialized) => Some(result),
+    };
+    // Keep the initialized HTTP session until close completes on failure
+    // or cancellation, before reporting the result to the caller.
+    if !matches!(&result, Some(Ok(_)))
+        && let Ok(connection) = connection.try_recv()
+    {
+        connection.close().await;
+    }
+    result
 }
 
 async fn connect_for_discovery(
