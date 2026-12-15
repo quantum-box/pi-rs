@@ -370,7 +370,7 @@ This is a host authorization building block, not upstream Session ownership or a
 
 **Task-side input, continue and display-write admission:** `TaskDocuments::submit_input`, `submit_input_with_options`, `submit_continue`, and `submit_write` stage up to 16 ordered submissions per task step for its owning conversation, including through generic task ancestors. Each draft observes earlier staged drafts; a rejected draft leaves the preceding candidates intact. This multi-admission behavior is a pi-rs extension: upstream `submit(tx, draft)` rejects another admission after the first table write. The keyed methods require a nonempty request ID; duplicates retain the original submission and notification. The `*_without_request_id` variants match upstream optional request IDs: each accepted draft is distinct, and a retry of the same uncommitted task step remains atomic under its attempt and conversation fences. Separate successful task steps do not deduplicate these admissions. Inputs use the host busy/idle policy and queue behavior. Continue deduplicates before its busy check and otherwise requires an idle conversation; it uses the existing transactional continue boundary and preserves its reset proof fences. A pending summary or unplaced display write remains a busy rejection, and multiple queued block-bearing resets remain unsupported in one continue. Display-only writes are placed immediately, including while busy, except behind a queued reset. Optional `SubmissionNotify` delivers a settlement signal; an immediate write's delivery is composed against the candidate task and signals in the same atomic commit. As with host signals, an existing valid receipt for the key wins. A notification-only deadline or signal-revision conflict rebuilds the delivery against the original task, graph, document, and signal checks, with a monotonic retry clock; original checks are never weakened. After three reassemblies, a further conflict follows the task’s replay-safe or reconciliation policy. Later input and queued-write settlements use the ordinary runtime notification path. The task step, checked documents, conversation, observer, and immediate notification commit together under the task, every traversed task ancestor version, and conversation fences. Cyclic, missing, terminal, or aborting ancestry is rejected; ancestry changes force the checked step to retry or reconcile. A failed or aborted step discards them; replay-safe conflicts replay the handler, and non-replay-safe work needs reconciliation. Capability validation uses the captured conversation snapshot. A running conversation scheduler discovers a durable wake marker; a paused `Harness` leaves work pending until resumed. Markers survive process death, are cleared after driving, and remain after failure for reopen or a newer admission. Runtime checkpoints cannot be combined with these admissions in one step. This slice returns no provisional submission ID and does not support multi-target batches, model-affecting writes, batches over 16 drafts, or general `submit(tx, draft)`. It uses pi-rs UUIDs and its existing settlement signal format. See [task submission tests](../crates/durable/tests/task_submission_transaction.rs) and [task input recovery tests](../crates/durable/tests/task_input_transaction.rs).
 
-**Task-side fitted image inputs:** `TaskDocuments::submit_fitted_user_blocks` and `submit_fitted_user_blocks_to_session_conversation` prepare ordered text/image blocks asynchronously using a host-supplied `UserImageAdmission`, optional input-entry metadata, the selected adapter and its model profile. Authorization and the conversation snapshot precede image processing; the task step, fitted input, checked documents and notification commit together. Duplicate request IDs skip processing. Cancellation leaves the candidate unstaged, and a changed adapter/profile follows the task's conflict and replay/reconciliation policy. A same-session target uses the same membership, ancestry and notification fences as text admission. These methods stage into `TaskDocuments` and do not expose a provisional submission ID. Checkpointable asynchronous tools can also stage fitted blocks using `DurableTaskHost::submit_fitted_user_blocks`; the host supplies task cancellation, serializes concurrent document access without blocking the async executor, and preserves panic fencing. Other host implementations return an unavailable error unless they implement the method. See [image admission tests](../crates/durable/tests/user_image_admission.rs).
+**Task-side fitted image inputs:** `TaskDocuments::submit_fitted_user_blocks` and `submit_fitted_user_blocks_to_session_conversation` prepare ordered text/image blocks asynchronously using a host-supplied `UserImageAdmission`, optional input-entry metadata, the selected adapter and its model profile. Authorization and the conversation snapshot precede image processing. Before staging, the selected adapter checks the fitted input against the target model, history, and queued inputs using the same admission check as direct fitted inputs. The task step, fitted input, checked documents and notification commit together. Duplicate request IDs skip processing. Cancellation leaves the candidate unstaged, and a changed adapter/profile follows the task's conflict and replay/reconciliation policy. A same-session target uses the same membership, ancestry and notification fences as text admission. These methods stage into `TaskDocuments` and do not expose a provisional submission ID. Checkpointable asynchronous tools can also stage fitted blocks using `DurableTaskHost::submit_fitted_user_blocks`; the host supplies task cancellation, serializes concurrent document access without blocking the async executor, and preserves panic fencing. Other host implementations return an unavailable error unless they implement the method. See [image admission tests](../crates/durable/tests/user_image_admission.rs).
 
 Reset-proof evidence observed during candidate preparation is fenced in the same commit, including for duplicate requests. Checked proof conflicts during handler admission or preparation discard the attempt and follow the task's replay-safety policy; non-replay-safe outcomes require reconciliation. Non-conflict storage failures retain their storage cause through validation and settlement and require scheduler recovery; malformed proof data remains an invalid admission.
 
@@ -400,6 +400,29 @@ original audit table below remains a historical baseline.
 **Durable terminal manual compaction:** `/compact` and `/compact instructions` use the companion's versioned compaction capability. An older companion reports no capability, so the terminal retains the command in the editor and displays an explanation. While compaction runs, the terminal displays its status; Escape sends an operation-ID-fenced cancellation when the companion supports it. Cancellation currently succeeds only at the persisted provider retry wait, after failed-request usage has been settled; active provider calls and other phases are not cancelled, and the terminal displays the refusal. An older companion is not sent a graph abort as a fallback. Terminal-staged follow-up inputs use the retain-on-abort policy. Completion, failure and cancellation are reported. Unlike upstream, ordinary Enter currently keeps its draft while compacting, and staged inputs need a later explicit prompt to run; automatically releasing only inputs belonging to the completed compaction is not yet supported.
 
 A companion observing a manual compaction admitted by a foreground SDK host reads the underlying status. The storage fence is never an RPC status. A pending retry keeps the operation tracked until settlement or worker failure.
+
+**Foreground inputs during compaction.** With both `text-cli` and
+`experimental-compaction-deferred` enabled, start the Durable RPC host with
+`--rpc --resume-deferred-compaction-inputs`. Check
+`get_state.data.durableDeferredCompactionInputs` before sending inputs.
+Only an authorized provider adapter exposes version 1. An interrupted text
+CLI run resumes on its saved route before an adapter can be selected. During
+that recovery the capability is absent. If the text route has no supported
+adapter, the run can still finish and ordinary text prompts continue to work
+after reopening the conversation. The capability stays absent and deferred
+requests report that the foreground provider route is unavailable. A saved
+adapter or deferred batch still requires its matching route.
+
+Use `durable_compact_with_retry` to start a foreground operation,
+`durable_defer_compaction_input` to queue input for it and
+`durable_get_deferred_compaction_status` to check its status.
+`durable_compaction_end` can also carry `deferredInputs`. It precedes the
+start of the deferred turn. A failure of that turn does not change an
+applied compaction into a failed one.
+Use `durable_list_detached_compaction_batches` and
+`durable_get_detached_compaction_input` to inspect detached inputs.
+Withdrawing the last selected input clears the selection once none is
+running. Older inputs held for a different selection stay held.
 
 **Manual compaction provider retry:** SDK hosts can opt in per operation with `request_manual_compaction_with_provider_retry`. Before a retry, the runtime records unconfirmed usage for the failed request and persists the retry window. Reopening with the SDK scheduler preserves the window and uses a new request ID for the same summary preparation. A final provider failure still returns through the existing recovery path, with abandoned request accounting on reopen. The companion `get_state` exposes the waiting window as `durableCompactionRetry` with epoch milliseconds in `from` and `at`. The companion RPC extension `durable_compact_with_retry` explicitly admits an operation and returns its `operationId` (or null when there is nothing to compact); it emits `durable_compaction_end` with that ID, status and any worker error. On reopening a paused conversation, an already pending retry-enabled standalone compaction resumes automatically and produces the same completion event. `isCompacting` covers that operation. This asynchronous extension differs from upstream’s completion-response `compact` command. Settle an opted-in operation before opening the store with an older version, or restore a backup made before admission. Older versions reject the versioned preparation while the operation remains active; historical downgrade compatibility is not generally established.
 
@@ -513,7 +536,16 @@ freezes the ended child IDs in wait-list order. For example, if B completed
 after A but the list is `[B, A]` and both finished before reservation, the
 parent sees `[B, A]`. Restarting the reserved attempt preserves that list.
 Using its first ID as the winner of a JavaScript `Promise.race` would give
-the wrong answer.
+the wrong answer. For replay adapters, `DurableTaskHost::settled_children_in_commit_order`
+now reads the eligible direct children at one storage boundary. It orders them
+by their first terminal commit, with caller-supplied call order breaking ties
+within a commit. Saving a terminal task again preserves that order. For an
+older task with no completion marker, the host uses the commit of its stored
+terminal version and preserves that value on the first rewrite.
+A replay adapter still needs to read each authenticated outcome
+and record its delivery before resuming the script. Upstream uses its harness clock
+for completion timestamps. The Rust host currently uses the SQLite commit
+sequence and does not change the ordinary wake list.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
 deadline for the current invocation. The Durable host has no built-in adapter
@@ -522,6 +554,26 @@ that parks the VM, replays the script journal, or manages a
 tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
 child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
 are outside this Rust API.
+
+A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
+The wait stores the publication returned by `DurableTaskHost::registry_epoch`
+and an absolute deadline. A new registry publication or a scheduler reopen
+before the deadline lets the tool resolve its request again. The deadline also
+wakes the parked task. The scheduler preserves the wake reason through recovery
+and exposes it through `DurableTaskHost::registry_wake`. The wait releases the
+worker before the registry is replaced. A tool that parks again can carry the
+original deadline forward in its checkpoint.
+
+A host can authorize a replay-safe checkpointable parent for a catalog of registered
+namespace children with `Registry::set_child_namespace`. The Rust tool
+uses `DurableTaskHost::start_namespaced_child_now` for a qualified name.
+An exact name wins, then a unique case- and punctuation-insensitive match.
+If a catalog is pending, the first lookup returns a one-minute deadline.
+Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
+attempt. The keyed child transaction records both the request spelling and
+the resolved definition, so later catalog changes do not redirect the call.
+Native Code Mode still needs to route namespace declarations through this
+catalog and resume its script from a durable call journal.
 
 ### Parallel parked nested calls: compatibility boundary
 

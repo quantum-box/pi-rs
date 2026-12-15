@@ -31,6 +31,13 @@ optional `durableInputEntry` on input commands and returns it with session
 history entries and retained queued inputs. Requests without it keep the usual
 pi-compatible format.
 
+**Rust host migration.** The experimental `runtime::Submission` and `runtime::SessionMessageEntry`
+structs now expose `input_entry`. Rust hosts that construct either struct
+directly must supply `input_entry: None` when there is no metadata. Include
+`..` in destructuring patterns that only need the older fields. Submissions
+created with the existing submit methods need no change. Old stored inputs
+without this field still load, and serialization omits absent metadata.
+
 `Scheduler::abort` durably withdraws queued inputs unless marked `OnAbort::Keep` and fences further local
 dispatch for that conversation; `abort_and_wait` also waits for its workers.
 Queued resets remain. Uncertain dispatched effects require reconciliation, even

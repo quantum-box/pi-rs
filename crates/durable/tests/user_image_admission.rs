@@ -118,27 +118,30 @@ fn config(model: &str) -> Config {
 }
 
 #[cfg(all(feature = "builtin-images", feature = "openai-responses"))]
-#[tokio::test]
-async fn responses_rejects_aggregate_image_overflow_before_admission() {
+fn responses_test_image(size: u32) -> Value {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use pi_rs_durable::{images::BuiltinImageProcessor, openai_responses::OpenAiResponsesAdapter};
 
     let mut seed = 1u32;
-    let mut image_block = |size| {
-        let pixels = image::RgbImage::from_fn(size, size, |_, _| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            image::Rgb([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8])
-        });
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        pixels
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-        json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(bytes.into_inner())})
-    };
-    let big = image_block(800);
-    let small = image_block(2);
+    let pixels = image::RgbImage::from_fn(size, size, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        image::Rgb([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(bytes.into_inner())})
+}
+
+#[cfg(all(feature = "builtin-images", feature = "openai-responses"))]
+#[tokio::test]
+async fn responses_rejects_aggregate_image_overflow_before_admission() {
+    use pi_rs_durable::{images::BuiltinImageProcessor, openai_responses::OpenAiResponsesAdapter};
+
+    let big = responses_test_image(800);
+    let small = responses_test_image(2);
     let fit = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
     let adapter = Arc::new(
         OpenAiResponsesAdapter::new("http://127.0.0.1:1/v1/responses", "fixture".into()).unwrap(),
@@ -173,6 +176,137 @@ async fn responses_rejects_aggregate_image_overflow_before_admission() {
             .unwrap();
     }
 }
+
+#[cfg(all(feature = "builtin-images", feature = "openai-responses"))]
+#[test]
+fn responses_rejects_task_image_overflow_against_target_context() {
+    use durable_store::Store;
+    use pi_rs_durable::{
+        document::TaskDocuments,
+        images::BuiltinImageProcessor,
+        openai_responses::OpenAiResponsesAdapter,
+        runtime::AdmissionOptions,
+        session_membership::SessionMembership,
+        task::{
+            Checkpoint, Task, TaskOwner, TaskState,
+            scheduler::{Handler, Registry, Step},
+        },
+    };
+
+    struct SubmitImage {
+        target: Uuid,
+        image: Value,
+    }
+
+    impl Handler for SubmitImage {
+        fn run(&self, _: &Task) -> Result<Step, String> {
+            unreachable!()
+        }
+
+        fn run_with_documents(
+            &self,
+            _: &Task,
+            docs: &mut TaskDocuments<'_>,
+        ) -> Result<Step, String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let fit = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
+            let result = runtime.block_on(docs.submit_fitted_user_blocks_to_session_conversation(
+                self.target,
+                Some("task-image".into()),
+                vec![self.image.clone()],
+                &fit,
+                AdmissionOptions::default(),
+                None,
+                None,
+                &CancellationToken::new(),
+            ));
+            Ok(match result {
+                Ok(()) => Step::Succeed(json!(null)),
+                Err(error) => Step::Fail(format!("image staging failed: {error}")),
+            })
+        }
+    }
+
+    let image = responses_test_image(800);
+    let fit = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for queued in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let adapter = Arc::new(
+            OpenAiResponsesAdapter::new("http://127.0.0.1:1/v1/responses", "fixture".into())
+                .unwrap(),
+        );
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let owner = h.create_conversation(config("gpt-4.1-mini")).unwrap();
+        let target = h.create_conversation(config("gpt-4.1")).unwrap();
+        h.select_provider_adapter(owner, true).unwrap();
+        h.select_provider_adapter(target, true).unwrap();
+        {
+            let store = Store::open(&path).unwrap();
+            let membership = SessionMembership::new(&store);
+            let session = membership.create().unwrap();
+            membership.enroll(session, owner).unwrap();
+            membership.enroll(session, target).unwrap();
+        }
+        if queued {
+            h.submit(target, None, "keep this turn active".into())
+                .unwrap();
+        }
+        runtime
+            .block_on(h.submit_fitted_user_blocks(
+                target,
+                None,
+                vec![image.clone()],
+                &fit,
+                &CancellationToken::new(),
+            ))
+            .unwrap();
+        let before = h.conversation(target).unwrap();
+        let mut registry = Registry::default();
+        registry.register(
+            "image-overflow",
+            true,
+            SubmitImage {
+                target,
+                image: image.clone(),
+            },
+        );
+        let mut tasks = h.attach_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(owner),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!(null),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("image-overflow".into(), true);
+        tasks.submit(&task).unwrap();
+        assert!(tasks.tick(0).unwrap());
+        let task = tasks.get(task.id()).unwrap().unwrap();
+        assert!(
+            matches!(task.state(), TaskState::Failed(reason)
+                if reason.contains("image staging failed") && reason.contains("Responses request size limit")),
+            "queued={queued}: {:?}",
+            task.state()
+        );
+        drop(tasks);
+        drop(h);
+        let reopened = Harness::open_paused(&path, options()).unwrap();
+        let after = reopened.conversation(target).unwrap();
+        assert_eq!(after.submissions.len(), before.submissions.len());
+        assert_eq!(after.messages, before.messages);
+    }
+}
+
 struct Switch;
 impl pi_rs_durable::task::scheduler::Handler for Switch {
     fn run(

@@ -263,6 +263,38 @@ struct SavedKey {
     env: Option<serde_json::Map<String, Value>>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct CopilotListingSnapshot {
+    reader: Arc<tokio::sync::Mutex<()>>,
+    current: Arc<Mutex<Option<Keys>>>,
+}
+
+impl CopilotListingSnapshot {
+    pub(super) async fn refresh_keys(&self, path: &std::path::Path, keys: &mut Keys) {
+        const PROVIDER: &str = "github-copilot";
+        const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+        // Serialize a read and its publication, including the read-only store
+        // path. A caller that times out can still use the last complete result.
+        let refresh = async {
+            let _reader = self.reader.lock().await;
+            if let Ok(mut current) = Keys::load_path_async(path).await {
+                current.entries.retain(|provider, _| provider == PROVIDER);
+                *self.current.lock().expect("Copilot listing snapshot") = Some(current);
+            }
+        };
+        let _ = tokio::time::timeout(LOCK_WAIT, refresh).await;
+        let snapshot = self.current.lock().expect("Copilot listing snapshot");
+        if let Some(snapshot) = snapshot.as_ref() {
+            if let Some(entry) = snapshot.entries.get(PROVIDER) {
+                keys.entries.insert(PROVIDER.into(), entry.clone());
+            } else {
+                keys.forget(PROVIDER);
+            }
+        }
+    }
+}
+
 impl Keys {
     pub fn load() -> Result<Self> {
         Self::load_path(&config::agent_dir().join("auth.json"))
@@ -1189,6 +1221,144 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn copilot_listing_updates_across_key_and_subscription_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let endpoint = provider.default_endpoint();
+        let snapshot = CopilotListingSnapshot::default();
+        let mut keys = Keys::default();
+        let subscription = json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": ["fixture-model"]
+            }
+        });
+        std::fs::write(&path, subscription.to_string()).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        assert_eq!(
+            keys.available_model_ids(&provider, endpoint).unwrap(),
+            ["fixture-model"]
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"github-copilot":{"type":"api_key","key":"fixture"}}"#,
+        )
+        .unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        assert!(matches!(
+            keys.credential(&provider, endpoint),
+            Some(Credential::Literal(_))
+        ));
+        assert!(keys.available_model_ids(&provider, endpoint).is_none());
+
+        std::fs::write(&path, "{}").unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        assert!(keys.credential(&provider, endpoint).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_listing_reads_updated_ids_in_a_read_only_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let snapshot = CopilotListingSnapshot::default();
+        let mut keys = Keys::default();
+        let saved = |model: &str| {
+            json!({
+                "github-copilot": {
+                    "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                    "expires": 1, "availableModelIds": [model]
+                }
+            })
+            .to_string()
+        };
+        std::fs::write(&path, saved("before")).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        let original = std::fs::metadata(dir.path()).unwrap().permissions();
+        std::fs::write(&path, saved("after")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        snapshot.refresh_keys(&path, &mut keys).await;
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        assert_eq!(
+            keys.available_model_ids(&provider, provider.default_endpoint())
+                .unwrap(),
+            ["after"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copilot_listing_has_one_wait_budget_for_read_and_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let endpoint = provider.default_endpoint();
+        let snapshot = CopilotListingSnapshot::default();
+        let subscriber = snapshot.clone();
+        let saved = Keys::parse(&json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": ["last-readable"]
+            }
+        }));
+        let mut keys = Keys::default();
+        std::fs::write(&path, "{}").unwrap();
+
+        // The first listing takes 75 ms to publish. Waiting on the file
+        // lock afterwards must consume only the remainder of the 100 ms.
+        let held = super::super::auth_lock::acquire_async(&path).await.unwrap();
+        let reader = snapshot.reader.lock().await;
+        let start = tokio::time::Instant::now();
+        tokio::join!(subscriber.refresh_keys(&path, &mut keys), async {
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            *snapshot.current.lock().unwrap() = Some(saved);
+            drop(reader);
+        });
+        assert!((100..=101).contains(&start.elapsed().as_millis()));
+        assert_eq!(
+            keys.available_model_ids(&provider, endpoint).unwrap(),
+            ["last-readable"]
+        );
+        held.check().unwrap();
+        drop(held);
+        subscriber.refresh_keys(&path, &mut keys).await;
+        assert!(keys.credential(&provider, endpoint).is_none());
+    }
+
+    #[tokio::test]
+    async fn copilot_listing_uses_startup_keys_on_first_contended_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let provider = Provider::named("github-copilot").unwrap();
+        let mut keys = Keys::parse(&json!({
+            "github-copilot": {
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 1, "availableModelIds": ["gpt-6.2-sol"]
+            }
+        }));
+        let held = super::super::auth_lock::acquire_async(&path).await.unwrap();
+        std::fs::write(&path, "{}").unwrap();
+
+        let snapshot = CopilotListingSnapshot::default();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            snapshot.refresh_keys(&path, &mut keys),
+        )
+        .await
+        .expect("model listing must return while the auth lock is held");
+        held.check().unwrap();
+        assert_eq!(
+            keys.available_model_ids(&provider, provider.default_endpoint())
+                .unwrap(),
+            ["gpt-6.2-sol"]
+        );
+    }
 
     #[tokio::test]
     async fn async_key_read_and_openrouter_save_wait_for_shared_lock() {

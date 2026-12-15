@@ -5996,6 +5996,23 @@ async fn prototype_default_compaction_preserves_provider_cancelled_error() {
     ));
 }
 
+#[test]
+fn legacy_submission_round_trip_omits_unset_entry_metadata() {
+    use pi_rs_durable::runtime::{Status, Submission};
+    let id = uuid::Uuid::from_u128(37);
+    let original = serde_json::json!({
+        "id": id, "request_id": "legacy", "content": "existing input", "status": "Queued"
+    });
+    let submission: Submission = serde_json::from_value(original.clone()).unwrap();
+    assert!(submission.input_entry.is_none());
+    assert_eq!(submission.status, Status::Queued);
+    let encoded = serde_json::to_value(&submission).unwrap();
+    assert!(encoded.get("input_entry").is_none());
+    for field in ["id", "request_id", "content", "status"] {
+        assert_eq!(encoded[field], original[field], "{field}");
+    }
+}
+
 #[tokio::test]
 async fn input_entry_metadata_survives_queue_reopen_and_historical_fork() {
     use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
