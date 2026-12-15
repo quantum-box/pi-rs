@@ -458,7 +458,7 @@ impl Discovery {
                 original_names,
             },
             connecting,
-        ) = self.with_arrivals(visible.clone(), waited);
+        ) = self.with_arrivals(&mut visible, waited);
         let arrived = &documents[visible.documents.len()..];
 
         // Only names in the answer can take precedence over an unresolved flat path.
@@ -532,12 +532,12 @@ impl Discovery {
     }
 
     pub(super) fn snapshot_startup(&mut self) -> Arc<Vec<SearchDocument>> {
-        let initial = self
+        let mut initial = self
             .visible
             .get_mut()
             .expect("visible script tools")
             .clone();
-        let (startup, _) = self.with_arrivals(initial, BTreeMap::new());
+        let (startup, _) = self.with_arrivals(&mut initial, BTreeMap::new());
         let documents = startup.documents.clone();
         *self.visible.get_mut().expect("visible script tools") = startup;
         documents
@@ -545,18 +545,14 @@ impl Discovery {
 
     fn with_arrivals(
         &self,
-        mut visible: Catalog,
+        visible: &mut Catalog,
         mut waited: BTreeMap<usize, ExtensionResult<ScriptToolCatalog>>,
     ) -> (Catalog, Vec<&str>) {
         let mut connecting = Vec::new();
         if self.pending.is_empty() {
-            return (visible, connecting);
+            return (visible.clone(), connecting);
         }
-        let mut known: BTreeSet<_> = visible
-            .documents
-            .iter()
-            .map(|doc| doc.tool.name.clone())
-            .collect();
+        let mut catalogs = Vec::new();
         for (i, ns) in self.pending.iter().enumerate() {
             let catalog = if let Some(Ok(catalog)) = waited.remove(&i) {
                 catalog
@@ -572,11 +568,61 @@ impl Discovery {
                     Err(_) => continue,
                 }
             };
+            catalogs.push((ns, catalog));
+        }
+
+        // A named wait or a readiness read can publish a server and change
+        // which tools in another settled catalog are callable.
+        for (ns, catalog) in &mut catalogs {
+            if let Ok(Some(current)) = self.host.ready_tool_namespace(ns) {
+                *catalog = current;
+            }
+            catalog.tools.retain(|tool| {
+                catalog.detached_names.contains(&tool.name)
+                    || tool_member(&tool.name, &ns.name).is_some()
+            });
+        }
+        let available: BTreeMap<_, BTreeSet<_>> = catalogs
+            .iter()
+            .map(|(ns, catalog)| {
+                (
+                    ns.name.as_str(),
+                    catalog
+                        .tools
+                        .iter()
+                        .map(|tool| tool.name.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        let stale: BTreeSet<_> = visible.documents[self.registered_count..]
+            .iter()
+            .filter(|doc| {
+                available
+                    .get(doc.namespace.as_str())
+                    .is_some_and(|names| !names.contains(doc.tool.name.as_str()))
+            })
+            .map(|doc| doc.tool.name.clone())
+            .collect();
+        if !stale.is_empty() {
+            Arc::make_mut(&mut visible.documents).retain(|doc| !stale.contains(&doc.tool.name));
+            let schemas = Arc::make_mut(&mut visible.schemas);
+            let original_names = Arc::make_mut(&mut visible.original_names);
+            for name in stale {
+                schemas.remove(&name);
+                original_names.remove(&name);
+            }
+        }
+
+        let mut visible = visible.clone();
+        let mut known: BTreeSet<_> = visible
+            .documents
+            .iter()
+            .map(|doc| doc.tool.name.clone())
+            .collect();
+        for (ns, catalog) in catalogs {
             for tool in catalog.tools {
-                let detached = catalog.detached_names.contains(&tool.name);
-                if (!detached && tool_member(&tool.name, &ns.name).is_none())
-                    || !known.insert(tool.name.clone())
-                {
+                if !known.insert(tool.name.clone()) {
                     continue;
                 }
                 let schema = catalog.output_schemas.get(&tool.name);

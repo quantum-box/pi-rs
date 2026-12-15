@@ -1921,9 +1921,11 @@ prefix, the alias stays associated with the server that published it. After
 discovery, scripts can call it by that exact registered name.
 Disabling the built-in tool search leaves script-only and deferred tools
 available to nested calls without adding their schemas to model requests.
-An exact tool name listed in `ALL_TOOLS` or returned by discovery calls its
+An exact tool name listed in `ALL_TOOLS` or returned by discovery routes to its
 registered owner without waiting for other possible owners. `describeTool` and
 `api` can also look up that exact name without waiting for another server.
+Later discovery replies omit late-arriving tools that a new publication makes
+unavailable.
 The exact name takes precedence over generated and loose aliases in flat
 lookups and within the selected owner in dotted lookups. A loose dotted member
 also prefers a unique discovered tool from that owner over a loose startup

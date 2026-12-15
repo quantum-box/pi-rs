@@ -475,6 +475,7 @@ const lateKey = {json.dumps(late_key)};
 await tools.write({{path: "release", content: "release docs"}});
 const docs = await describeNamespace("mcp__docs");
 if (docs?.tools.length !== 1 || docs.tools[0].name !== firstKey) throw Error(JSON.stringify(docs));
+if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing docs declaration");
 const callFirst = tools[firstKey];
 if ((await callFirst({{}})).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
 
@@ -486,8 +487,11 @@ const rejected = async call => {{
 }};
 const lateRejected = await rejected(() => tools[lateKey]({{}}));
 const cachedRejected = await rejected(() => callFirst({{}}));
-if (late !== undefined || !lateRejected || !cachedRejected)
-    throw Error(JSON.stringify({{late, lateRejected, cachedRejected}}));
+const first = await describeTool(firstKey);
+const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
+if (late !== undefined || first !== undefined || hits.length || !lateRejected || !cachedRejected)
+    throw Error(JSON.stringify({{late, first, hits, lateRejected, cachedRejected}}));
+if ((await describeTool("write"))?.name !== "write") throw Error("missing write declaration");
 return "ambiguous late and cached calls rejected";
 """}),
             ("codemode", {"code": """
