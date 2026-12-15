@@ -2534,7 +2534,10 @@ impl View {
         let model = self.model_display(args);
         let mut totals = format!("{} tokens", self.tokens);
         if self.usage_cost > 0.0 {
-            totals.push_str(&format!(" · ${:.3}", self.usage_cost));
+            let cost = format!(" · ${:.3}", self.usage_cost);
+            if fullscreen || text_width(&format!("↑↓ {totals}{cost} · {model}")) <= width {
+                totals.push_str(&cost);
+            }
         }
         let usage = if fullscreen {
             let model_width = text_width(&model);
@@ -3809,10 +3812,11 @@ impl View {
                 if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
                     self.lines.last_mut()
                     && previous_note.as_deref() == note
+                    && previous_cost.is_some() == cost.is_some()
                     && tail_is_mutable
                 {
-                    if let Some(cost) = cost {
-                        *previous_cost = Some(pi_rs::add_reported_cost(previous_cost.unwrap_or_default(), cost));
+                    if let (Some(previous), Some(cost)) = (previous_cost.as_mut(), cost) {
+                        *previous = pi_rs::add_reported_cost(*previous, cost);
                     }
                 } else {
                     self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
@@ -14508,6 +14512,44 @@ mod tests {
         assert_session_totals(&mut resumed, &mut args);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn regular_footer_keeps_the_model_prefix_at_25_columns_and_the_cost_when_it_fits() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.provider = Provider::Ollama;
+        args.thinking = None;
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let draw = |args: &Cli, width| {
+            let mut view = View {
+                tokens: 100,
+                usage_cost: 0.250,
+                ..View::default()
+            };
+            let mut output = Vec::new();
+            view.draw_regular(args, &theme, false, &Keys::default(), (width, 16), || {
+                &mut output
+            })
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let plain = crate::ui::render::strip_shell_ansi(&output);
+            plain.lines().last().unwrap().to_owned()
+        };
+
+        args.model = "fixture-model".into();
+        assert_eq!(draw(&args, 25), "↑↓ 100 tokens · fixture-m");
+
+        // The model and its thinking label occupy 70 cells, leaving exactly
+        // 25 cells for the priced prefix and separator.
+        args.model = "界".repeat(30);
+        assert_eq!(
+            draw(&args, 95),
+            format!("↑↓ 100 tokens · $0.250 · {} · default", args.model)
+        );
+    }
+
     #[test]
     fn footer_preserves_codemode_billed_attempts_and_extension_compaction_on_resume() {
         use super::*;
@@ -14649,6 +14691,95 @@ mod tests {
         drop(session);
         view.restore(&args).unwrap();
         assert_notices(&view);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_cache_warming_notices_separate_known_and_unknown_costs_live_and_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelMetadata, Usage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"quietStartup":true,"notices":{"cacheWarming":true},"terminal":{"hyperlinks":false,"images":false}}"#,
+        )
+        .unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("native.jsonl");
+        args.settings =
+            crate::config::Settings::load_from_paths(&args.workspace, false, &settings).unwrap();
+
+        let mut session = Session::open(&args.session).unwrap();
+        let mut live = View::default();
+        for cost in [None, None, Some(0.125), Some(0.25), None, Some(0.0)] {
+            let metadata = ModelMetadata {
+                cost_usd: cost.and_then(serde_json::Number::from_f64),
+                ..ModelMetadata::default()
+            };
+            let record = session
+                .record_cache_warm_with_note(
+                    session.session_id(),
+                    session.head(),
+                    metadata,
+                    Usage {
+                        input_tokens: 5,
+                        output_tokens: 1,
+                    },
+                    Some("shared".into()),
+                )
+                .unwrap()
+                .unwrap();
+            live.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+        drop(session);
+
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let assert_rendered = |view: &mut View| {
+            let mut output = Vec::new();
+            view.draw_regular(&args, &theme, false, &Keys::default(), (31, 20), || {
+                &mut output
+            })
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let plain = crate::ui::render::strip_shell_ansi(&output);
+            let rows: Vec<_> = plain.lines().collect();
+            let notices: Vec<_> = rows
+                .windows(2)
+                .filter(|pair| pair[1].contains("Cache warmed"))
+                .map(|pair| {
+                    assert!(pair[0].trim().is_empty(), "{plain}");
+                    pair[1]
+                })
+                .collect();
+            assert_eq!(
+                notices,
+                [
+                    " Cache warmed (shared)         ",
+                    " Cache warmed (shared): $0.375 ",
+                    " Cache warmed (shared)         ",
+                    " Cache warmed (shared): $0.000 ",
+                ],
+                "{plain}"
+            );
+            let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
+            let dim = crossterm::style::SetForegroundColor(color_mode.encode(theme.color("dim")))
+                .to_string();
+            assert!(
+                output
+                    .lines()
+                    .filter(|row| row.contains("Cache warmed"))
+                    .all(|row| row.contains(&dim))
+            );
+        };
+        assert_rendered(&mut live);
+
+        let mut resumed = View::default();
+        resumed.restore(&args).unwrap();
+        assert_rendered(&mut resumed);
     }
 
     #[test]

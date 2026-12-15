@@ -9979,17 +9979,27 @@ breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
 new entry through `entry_appended`. RPC dispatches startup hooks when its first
 worker-backed request starts the worker. Workbench input hooks can record usage
-for queued inputs and inputs submitted by extensions. Executable extensions that
-do not advertise support for usage entries receive a source-entry placeholder
-in tree and compaction hooks, with the journal IDs and parent links preserved.
+for queued inputs and inputs submitted by extensions. A queued input hook can
+record usage as its branch advances. The Workbench rejects a pending usage write
+when a checkout or another branch transition changes the selected branch, even
+if another process made the change. CLI prompt replays with an already
+recorded `--run-id` are rejected before their input hooks run. The same check
+runs before dispatching `pi extension` commands and covers image inputs saved
+before their run record was written.
+Executable extensions that do not advertise support for usage entries receive
+a source-entry placeholder in tree and compaction hooks, with the journal IDs
+and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
 selection or session shutdown. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
-Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
-with the same note share a cache warming notice, including native and imported
-entries. Regular terminal mode starts a new notice once an earlier one is part
-of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+Native HTML exports show usage for the selected branch. Consecutive native and
+imported `cache_warm` entries with the same note share a dim, inset notice with a
+blank row above it when their costs are all known or all unknown. Known costs
+are summed. Regular terminal mode starts a new notice once an earlier one is
+part of terminal scrollback. Reopening the journal groups the consecutive records.
+Native extensions use an acknowledged asynchronous host call. A
 file-backed native journal writes the entry immediately, including before the
 first user or assistant message. Pi defers creating the session file until
 one of those messages exists. The terminal retains its native footer and
-session information layout.
+session information layout. In regular terminal mode, the footer shows the
+cost when the full model label fits alongside it.

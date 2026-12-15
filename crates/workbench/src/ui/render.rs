@@ -648,7 +648,16 @@ impl Entry {
                 }
                 let text = crate::cache_stats::format_warm_notice(*cost, note.as_deref());
                 let text = crate::interactive::plain_notice_text(&text);
-                return wrap(&[Span::themed(&text, theme, "muted")], width);
+                let inset = usize::from(width >= 3);
+                let mut lines = vec![Line::default()];
+                let mut notice = wrap_words(&[Span::themed(&text, theme, "dim")], width - 2 * inset);
+                if inset != 0 {
+                    for line in &mut notice {
+                        line.spans.insert(0, Span::new(" ", Color::Reset));
+                    }
+                }
+                lines.extend(notice);
+                return lines;
             }
             Self::Changelog(notice) => {
                 let border = Line::themed(&"─".repeat(inner), theme, "border");
