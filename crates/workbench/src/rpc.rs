@@ -70,6 +70,8 @@ pub(super) fn run(
     let (sender, receiver) = mpsc::channel();
     let accepted = std::sync::Arc::new(AtomicUsize::new(0));
     let input_count = accepted.clone();
+    let input_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_eof = input_eof.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
@@ -81,7 +83,10 @@ pub(super) fn run(
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    reader_eof.store(true, Ordering::Release);
+                    break;
+                }
                 Err(error) => {
                     let _ = sender.send(Err(error));
                     break;
@@ -94,7 +99,7 @@ pub(super) fn run(
     let mut pending_bash: Option<Value> = None;
     let mut pending_compact: Option<Value> = None;
     let mut pending_queries: Vec<Value> = Vec::new();
-    let mut pending_inputs = Vec::new();
+    let mut pending_inputs = Vec::<PendingInput>::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     // Subscribe before an extension can append entries, even if the first
     // command will be a read that normally never starts a worker.
@@ -429,17 +434,26 @@ pub(super) fn run(
             .filter(|drain| drain.contains(received));
         let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
         let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
+        let clear_pending = pending_inputs
+            .iter()
+            .any(|pending| pending.request["type"] == "clear_queue")
+            || (pending_start.is_some()
+                && deferred.iter().any(|request| request["type"] == "clear_queue"));
+        // Wait until every stdin line has been routed before starting EOF grace.
+        let eof_waiting_for_clear = clear_pending
+            && input_eof.load(Ordering::Acquire)
+            && received == accepted.load(Ordering::Acquire);
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
                 let shutting_down = pending_shutdown.is_some();
-                if shutting_down {
+                if shutting_down || eof_waiting_for_clear {
                     shutdown_deadline.get_or_insert_with(|| {
                         let _ = active.send(json!({"type":"stop_prompt_preparation"}));
                         Instant::now() + SHUTDOWN_INPUT_GRACE
                     });
                 }
                 if (shutting_down && pending_inputs.is_empty())
-                    || ((shutting_down || input_pending_before_mode)
+                    || ((shutting_down || eof_waiting_for_clear || input_pending_before_mode)
                         && shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     // Use the exit drain for replies and committed shutdown entries.
@@ -486,6 +500,7 @@ pub(super) fn run(
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
+                        && !clear_pending
                         && transition.is_none()
                         && pending_start.is_none()
                         && deferred.is_empty()
@@ -1623,13 +1638,17 @@ fn submit_prompt(
         _ => None,
     };
     if let Some(kind) = queue_kind {
-        // A submitted prompt can still be settling when its phase turns idle.
-        // A different active operation must keep its own queue behavior.
+        // Keep the originating operation even for a worker-started continuation.
+        // A reserved submission can still be settling when its phase turns idle.
         let prompt_operation = if name == "prompt" {
             worker.as_ref().and_then(|worker| {
-                let pending = worker.rpc_pending_submission()?;
                 let (operation, phase) = worker.rpc_phase();
-                (phase == 0 || operation == pending).then_some(pending)
+                let operation = if phase == 0 {
+                    worker.rpc_pending_submission().unwrap_or(operation)
+                } else {
+                    operation
+                };
+                (operation != 0).then_some(operation)
             })
         } else {
             None

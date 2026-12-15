@@ -1868,9 +1868,15 @@ if r["type"] == "describe":
               "before_agent_start_hook":hook == "before_agent_start",
               "lifecycle_hook":hook in ("agent_end", "shutdown_trigger"),
               "lifecycle_host_calls":hook == "shutdown_trigger",
-              "input_hook":hook in ("shutdown_trigger", "handled_prompt")}
+              "input_hook":hook in ("shutdown_trigger", "handled_prompt", "late_prompt")}
 elif r["type"] == "input":
-    if hook == "handled_prompt":
+    if hook == "late_prompt":
+        if r["event"]["text"] == "follow-up":
+            with (root / "follow-up-calls").open("a") as calls:
+                calls.write("called\n")
+            wait_for_release("follow-up")
+        result = {"action":"continue"}
+    elif hook == "handled_prompt":
         text = r["event"]["text"]
         if text == "follow-up":
             with (root / "follow-up-calls").open("a") as calls:
@@ -1907,9 +1913,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
     let listener = loopback_model(root);
     let (send_request, requests) = mpsc::channel();
+    let model_gate = (hook == "late_prompt").then(|| root.to_path_buf());
     let server = std::thread::spawn(move || {
-        for _ in 0..expected_requests {
+        for index in 0..expected_requests {
             let (socket, request) = read_loopback_request(&listener);
+            if index == 0
+                && let Some(root) = &model_gate
+            {
+                std::fs::write(root.join("model-started"), "").unwrap();
+                wait_for_callback_file(root, "model", "release-model", Duration::from_secs(20));
+            }
             write_loopback_response(
                 socket,
                 "200 OK",
@@ -1943,6 +1956,99 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         gate_queue_resume.then_some(("PI_RS_TEST_RPC_QUEUE_RESUME_GATE", root)),
     );
     (rpc, requests, server)
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_starts_prompt_when_input_hook_outlasts_model_turn() {
+    for (behavior, control) in [
+        ("followUp", None),
+        ("steer", None),
+        ("followUp", Some("clear_queue")),
+        ("followUp", Some("shutdown")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let expected_requests = if control.is_some() { 1 } else { 2 };
+        let (mut rpc, requests, server) =
+            command_boundary_fixture(root, "late_prompt", false, expected_requests);
+
+        rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+        assert_eq!(rpc.response("first")["data"]["disposition"], "started");
+        wait_for_callback_file(root, "model", "model-started", Duration::from_secs(20));
+        rpc.send(json!({
+            "type":"prompt","id":"late","message":"follow-up","streamingBehavior":behavior
+        }));
+        wait_for_callback_file(root, "input", "follow-up-started", Duration::from_secs(20));
+        std::fs::write(root.join("release-model"), "").unwrap();
+        while rpc.next()["type"] != "agent_settled" {}
+        requests.recv_timeout(Duration::from_secs(20)).unwrap();
+
+        if let Some(command) = control {
+            rpc.send(json!({"type":command,"id":command}));
+            rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+            assert_eq!(rpc.response("barrier")["success"], true);
+        }
+        std::fs::write(root.join("release-follow-up"), "").unwrap();
+
+        let late = rpc.response("late");
+        match control {
+            Some("clear_queue") => {
+                assert_eq!(late["data"]["disposition"], "queued", "{late}");
+                assert_eq!(
+                    rpc.response("clear_queue")["data"]["followUp"],
+                    json!(["follow-up"])
+                );
+            }
+            Some("shutdown") => {
+                assert_eq!(late["success"], false, "{late}");
+            }
+            None => {
+                assert_eq!(late["data"]["disposition"], "started", "{late}");
+                let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+                let users: Vec<_> = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .map(|message| message["content"].as_str().unwrap())
+                    .collect();
+                assert_eq!(users, ["first", "follow-up"], "{request}");
+                while rpc.next()["type"] != "agent_settled" {}
+            }
+            Some(command) => unreachable!("unexpected control {command}"),
+        }
+
+        let shutting_down = control == Some("shutdown");
+        if !shutting_down {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        }
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "agent_start", "{event}");
+            assert_ne!(event["id"], "late", "{event}");
+            if event["id"] == "shutdown" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+        let session = pi_rs::Session::snapshot(root.join("session.jsonl")).unwrap();
+        assert_eq!(session.queued_inputs().len(), usize::from(shutting_down));
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, pi_rs::Event::ModelRequested { .. }))
+                .count(),
+            expected_requests,
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("follow-up-calls")).unwrap(),
+            "called\n"
+        );
+    }
 }
 
 #[cfg(unix)]

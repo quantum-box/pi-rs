@@ -401,6 +401,23 @@ impl LiveModelRun {
 struct RpcPromptPreflight {
     operation: Option<u64>,
     handled: AtomicBool,
+    completed_run: AtomicBool,
+}
+
+impl RpcPromptPreflight {
+    fn new(operation: Option<u64>) -> Self {
+        Self {
+            operation,
+            handled: AtomicBool::new(false),
+            completed_run: AtomicBool::new(false),
+        }
+    }
+}
+
+struct RpcQueuedPrompt {
+    preflight: Arc<RpcPromptPreflight>,
+    id: Option<serde_json::Value>,
+    idle_when_prepared: bool,
 }
 
 #[derive(Default)]
@@ -409,7 +426,8 @@ struct ControlState {
     token: Option<CancellationToken>,
     rpc_prompt_preparing: bool,
     // Kept until the journal owner takes or acknowledges the matching Enqueue.
-    rpc_queue_preflights: HashMap<Uuid, Arc<RpcPromptPreflight>>,
+    rpc_queued_prompts: HashMap<Uuid, RpcQueuedPrompt>,
+    rpc_prompt_preflight: Option<Arc<RpcPromptPreflight>>,
     agent_input_scope: Option<CancellationToken>,
     input_image_profile: Option<ImageResizeProfile>,
     queued: usize,
@@ -1505,71 +1523,80 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
-    notify_worker_start(
-        &args,
-        &runtime,
-        &snapshot,
-        startup_reason,
-        previous_session_file,
-        expected_session_id,
-    )
-    .await?;
-    let mut session = Session::snapshot(&args.session)?;
-    check_startup_session(&session, expected_session_id)?;
-    // Startup entry writes have already released their journal locks.
-    // Discovery needs its own writer only if it can save state.
-    if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
-        session = if let Some(id) = expected_session_id {
-            open_existing_startup_session(&args, id)?
-        } else {
-            args.open_session()?
-        };
-    }
-    let needs_recovery_refresh =
-        snapshot.lock().expect("session snapshot").records.len() != session.records().len();
-    if needs_recovery_refresh {
-        refresh_snapshot(&snapshot, &session);
-    }
-    let discovered = runtime
-        .discover_resources_observed(
+    let startup = async {
+        notify_worker_start(
             &args,
-            &mut session,
-            if matches!(startup_reason, SessionStartReason::Reload) {
-                pi_rs::ResourceDiscoveryReason::Reload
-            } else {
-                pi_rs::ResourceDiscoveryReason::Startup
-            },
-            &mut |event| observe_snapshot(event, args.trace, &snapshot),
+            &runtime,
+            &snapshot,
+            startup_reason,
+            previous_session_file,
+            expected_session_id,
         )
         .await?;
-    if replacement {
-        // A rename can also replace the journal path while discovery holds its writer.
-        // The parent publishes the buffered startup entries only after readiness.
-        check_startup_session(&Session::snapshot(&args.session)?, expected_session_id)?;
-    }
-    *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
-    let refreshed = {
-        let mut snapshot = snapshot.lock().expect("session snapshot");
-        let entries = snapshot.refresh(&session);
-        snapshot.share_base = Some(Arc::new(runtime.share_base()));
-        entries
+        let mut session = Session::snapshot(&args.session)?;
+        check_startup_session(&session, expected_session_id)?;
+        // Startup entry writes have already released their journal locks.
+        // Discovery needs its own writer only if it can save state.
+        if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
+            session = if let Some(id) = expected_session_id {
+                open_existing_startup_session(&args, id)?
+            } else {
+                args.open_session()?
+            };
+        }
+        let needs_recovery_refresh =
+            snapshot.lock().expect("session snapshot").records.len() != session.records().len();
+        if needs_recovery_refresh {
+            refresh_snapshot(&snapshot, &session);
+        }
+        let discovered = runtime
+            .discover_resources_observed(
+                &args,
+                &mut session,
+                if matches!(startup_reason, SessionStartReason::Reload) {
+                    pi_rs::ResourceDiscoveryReason::Reload
+                } else {
+                    pi_rs::ResourceDiscoveryReason::Startup
+                },
+                &mut |event| observe_snapshot(event, args.trace, &snapshot),
+            )
+            .await?;
+        if replacement {
+            // A rename can also replace the journal path while discovery holds its writer.
+            // The parent publishes the buffered startup entries only after readiness.
+            check_startup_session(&Session::snapshot(&args.session)?, expected_session_id)?;
+        }
+        *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
+        let refreshed = {
+            let mut snapshot = snapshot.lock().expect("session snapshot");
+            let entries = snapshot.refresh(&session);
+            snapshot.share_base = Some(Arc::new(runtime.share_base()));
+            entries
+        };
+        emit_refreshed_entries(refreshed);
+        share_ready.send_replace(true);
+        let startup_trigger = pending_worker_run(&session);
+        drop(session);
+        *shared_resources.lock().expect("resource catalog") = runtime.resources.clone();
+        *command_catalog.lock().expect("command catalog") = runtime.command_catalog(&args);
+        if runtime.registry.has_resource_discovery_hooks() {
+            ui.refresh_themes(&runtime.resources.themes);
+            output(json!({"type":"resources_discovered","resources":discovered}));
+        }
+        resources_ready.send_replace(true);
+        if rpc_phase.is_some() {
+            // Ordered after the final startup entry and after discovery releases
+            // its writer. An immediate fork or clone can now open the journal.
+            output(json!({"type":"worker_session_started","pid":std::process::id()}));
+        }
+        Ok::<_, Error>(startup_trigger)
     };
-    emit_refreshed_entries(refreshed);
-    share_ready.send_replace(true);
-    let mut startup_trigger = pending_worker_run(&session);
-    drop(session);
-    *shared_resources.lock().expect("resource catalog") = runtime.resources.clone();
-    *command_catalog.lock().expect("command catalog") = runtime.command_catalog(&args);
-    if runtime.registry.has_resource_discovery_hooks() {
-        ui.refresh_themes(&runtime.resources.themes);
-        output(json!({"type":"resources_discovered","resources":discovered}));
-    }
-    resources_ready.send_replace(true);
-    if rpc_phase.is_some() {
-        // Ordered after the final startup entry and after discovery releases
-        // its writer. An immediate fork or clone can now open the journal.
-        output(json!({"type":"worker_session_started","pid":std::process::id()}));
-    }
+    // Stop after the parent has given startup and accepted controls their grace period.
+    let mut startup_trigger = tokio::select! {
+        biased;
+        _ = stop.cancelled(), if rpc_phase.is_some() => None,
+        result = startup => result?,
+    };
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
         let entries = runtime.registry.custom_entry_renderers();
@@ -1587,10 +1614,10 @@ async fn run_worker(
             "markdown_transformers":!markdown.is_empty(),
             "custom_markdown_transformers":markdown.has_custom()
         }));
-    } else {
+    } else if !stop.is_cancelled() {
         output(json!({"type":"backend_ready"}));
     }
-    let mut resume_inputs = HashSet::new();
+    let mut resume_inputs = ResumeInputs::default();
     let mut post_run_inputs = Vec::new();
     let mut pending_discovery_trigger = None;
     #[cfg(debug_assertions)]
@@ -1644,7 +1671,7 @@ async fn run_worker(
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
                     }
-                }, if requests.is_empty() && queued.is_empty() && (!resume_inputs.is_empty() || !post_run_inputs.is_empty()) => {
+                }, if requests.is_empty() && queued.is_empty() && (!resume_inputs.ids.is_empty() || !post_run_inputs.is_empty()) => {
                     // A clear can arrive after select evaluates the guard.
                     // Apply pending work before choosing a continuation.
                     if !requests.is_empty() || !queued.is_empty() {
@@ -1652,11 +1679,12 @@ async fn run_worker(
                     }
                     // A clear or an intervening turn can consume the inputs
                     // that requested this continuation before we select it.
-                    let mut scheduled = std::mem::take(&mut resume_inputs);
+                    let mut scheduled = std::mem::take(&mut resume_inputs.ids);
                     scheduled.extend(post_run_inputs.drain(..));
                     if !args.open_session().is_ok_and(|session| {
                         session.queued_inputs().iter().any(|message| scheduled.contains(&message.input.id))
                     }) {
+                        resume_inputs.acknowledge_prompts();
                         #[cfg(debug_assertions)]
                         if let Some(path) = &queue_resume_gate {
                             let _ = std::fs::write(path.join("queue-resume-settled"), "");
@@ -1857,7 +1885,8 @@ async fn run_worker(
             let previous_session = args.session.clone();
             let switched = previous_session != session;
             if switched {
-                resume_inputs.clear();
+                resume_inputs.ids.clear();
+                resume_inputs.acknowledge_prompts();
                 post_run_inputs.clear();
                 ui.clear_chrome_renderers().await;
                 share_ready.send_replace(false);
@@ -1964,7 +1993,16 @@ async fn run_worker(
         };
         let queued_prompt = matches!(&request, Request::Prompt { queued_only: true, .. });
         if queued_prompt {
-            resume_inputs.clear();
+            resume_inputs.ids.clear();
+            if !resume_inputs.prompts.is_empty() {
+                let queued = Session::snapshot(&args.session)
+                    .map(|session| session.queued_inputs())
+                    .unwrap_or_default();
+                prompt_response = resume_inputs.take_prompt(&queued);
+            }
+        } else {
+            // An intervening operation keeps these inputs on the ordinary queue.
+            resume_inputs.acknowledge_prompts();
         }
         let preflight = match &request {
             Request::Prompt { preflight, .. } => preflight.clone(),
@@ -1980,7 +2018,7 @@ async fn run_worker(
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let session_id = snapshot.lock().expect("session snapshot").session_id();
-        let (live_model, rpc_operation) = {
+        let (live_model, rpc_operation, preflight) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
             state.set_agent_input_active(false);
@@ -2006,6 +2044,11 @@ async fn run_worker(
                     phase.begin()
                 }
             });
+            let preflight = preflight.or_else(|| {
+                (rpc_agent && state.rpc_operation.is_some())
+                    .then(|| Arc::new(RpcPromptPreflight::new(state.rpc_operation)))
+            });
+            state.rpc_prompt_preflight = preflight.clone();
             if let Some(operation) = state.rpc_operation {
                 state.queued_rpc_operations.remove(&operation);
                 if state.pending_rpc_cancels.remove(&operation) {
@@ -2024,6 +2067,7 @@ async fn run_worker(
             (
                 state.live_model.as_ref().map(|run| run.control.clone()),
                 state.rpc_operation,
+                preflight,
             )
         };
         if rpc_agent {
@@ -2834,16 +2878,16 @@ async fn run_worker(
             pending_discovery_trigger = run_session.as_ref().and_then(pending_worker_run);
         }
         drop(run_session);
-        if input_handled
-            && result.is_ok()
+        if result.is_ok()
             && !cancel.is_cancelled()
             && !shutdown_prompt.is_cancelled()
             && let Some(preflight) = preflight
         {
-            preflight.handled.store(true, Ordering::Release);
+            preflight.handled.store(input_handled, Ordering::Release);
+            preflight.completed_run.store(started, Ordering::Release);
         }
         if started && rpc_agent {
-            resume_inputs.clear();
+            resume_inputs.ids.clear();
         }
         // A message hook can be cancelled after committing the next input,
         // before the model starts. Resume only if that attempt made progress.
@@ -2872,7 +2916,10 @@ async fn run_worker(
                 id,
                 result
                     .as_ref()
-                    .map(|_| json!({"disposition":"handled"}))
+                    .map(|_| {
+                        let disposition = if queued_prompt { "queued" } else { "handled" };
+                        json!({"disposition":disposition})
+                    })
                     .map_err(|error| Error::Config(error.to_string())),
             );
         } else if compact_response.is_none()
@@ -2922,6 +2969,7 @@ async fn run_worker(
             );
         }
     }
+    resume_inputs.acknowledge_prompts();
     finish_with_usage(rpc_commands.drain(), &mut queued, &args, &snapshot).await;
     while let Ok(request) = requests.try_recv() {
         if let Request::SessionInfoChanged { session, name } = request
@@ -3018,9 +3066,32 @@ async fn finish_with_usage(
     }
 }
 
+#[derive(Default)]
+struct ResumeInputs {
+    ids: HashSet<Uuid>,
+    prompts: Vec<(Uuid, Option<serde_json::Value>)>,
+}
+
+impl ResumeInputs {
+    fn take_prompt(&mut self, queued: &[QueuedMessage]) -> Option<Option<serde_json::Value>> {
+        let selected = self.prompts.iter().position(|(id, _)| {
+            queued.iter().any(|message| message.input.id == *id)
+        });
+        let response = selected.map(|index| self.prompts.remove(index).1);
+        self.acknowledge_prompts();
+        response
+    }
+
+    fn acknowledge_prompts(&mut self) {
+        for (_, id) in self.prompts.drain(..) {
+            control_response("prompt", id, Ok(json!({"disposition":"queued"})));
+        }
+    }
+}
+
 struct IdleQueue<'a> {
     queued: &'a mut mpsc::Receiver<AgentInput>,
-    resume_inputs: &'a mut HashSet<Uuid>,
+    resume_inputs: &'a mut ResumeInputs,
     pending_trigger: &'a mut Option<Uuid>,
 }
 
@@ -3032,8 +3103,21 @@ async fn clear_idle_queue(
     ready: oneshot::Receiver<oneshot::Sender<()>>,
     stop: &CancellationToken,
 ) -> Result<serde_json::Value> {
-    let applied =
-        drain_queue_through_clear(args, snapshot, active, queue, ready, stop).await?;
+    let IdleQueue { queued, resume_inputs, pending_trigger } = queue;
+    let applied = drain_queue_through_clear(
+        args,
+        snapshot,
+        active,
+        IdleQueue {
+            queued,
+            resume_inputs: &mut *resume_inputs,
+            pending_trigger,
+        },
+        ready,
+        stop,
+    )
+    .await?;
+    resume_inputs.acknowledge_prompts();
     let (reply, mut receiver) = oneshot::channel();
     apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply }, Some(stop))?;
     let result = receiver.try_recv().map_err(|_| queue::channel_closed())?;
@@ -3086,7 +3170,7 @@ fn apply_idle_inputs(
     snapshot: &Mutex<SessionSnapshot>,
     active: &Mutex<ControlState>,
     inputs: impl IntoIterator<Item = AgentInput>,
-    resume_inputs: &mut HashSet<Uuid>,
+    resume_inputs: &mut ResumeInputs,
     before_clear: Option<&CancellationToken>,
 ) -> Result<(bool, Option<Uuid>)> {
     let mut replies = Vec::new();
@@ -3113,20 +3197,32 @@ fn apply_idle_inputs(
                 }
                 AgentInput::Enqueue { message, reply } => {
                     let id = message.input.id;
-                    let preflight = active
-                        .lock()
-                        .expect("worker control")
-                        .rpc_queue_preflights
-                        .remove(&id);
                     let result = AgentInput::from(message).apply(&mut session, &mut observer);
-                    if result.is_ok()
-                        && preflight.is_some_and(|preflight| preflight.handled.load(Ordering::Acquire))
-                    {
-                        resume_inputs.insert(id);
+                    if result.is_ok() {
+                        let mut state = active.lock().expect("worker control");
+                        if let Some(prompt) = state.rpc_queued_prompts.get(&id) {
+                            let origin = &prompt.preflight;
+                            let completed_run = origin.completed_run.load(Ordering::Acquire);
+                            if completed_run || origin.handled.load(Ordering::Acquire) {
+                                resume_inputs.ids.insert(id);
+                            }
+                            if completed_run && prompt.idle_when_prepared {
+                                // A prompt prepared while idle gets its response from
+                                // the continuation that actually starts.
+                                let prompt = state
+                                    .rpc_queued_prompts
+                                    .remove(&id)
+                                    .expect("queued prompt");
+                                resume_inputs.prompts.push((id, prompt.id));
+                            }
+                        }
                     }
                     replies.push((reply, result));
                 }
                 input => {
+                    if matches!(&input, AgentInput::ClearQueue { .. }) {
+                        resume_inputs.acknowledge_prompts();
+                    }
                     let has_reply =
                         !matches!(&input, AgentInput::Message(_) | AgentInput::CacheWarm { .. });
                     if let AgentInput::Message(message) = &input {
@@ -3147,7 +3243,7 @@ fn apply_idle_inputs(
         }
         let starts_run = !immediate_inputs.is_empty()
             && session.queued_inputs().iter().any(|message| immediate_inputs.contains(&message.input.id));
-        resume_inputs.extend(immediate_inputs);
+        resume_inputs.ids.extend(immediate_inputs);
         Ok((starts_run, pending_worker_run(&session)))
     });
     for (reply, result) in replies {
@@ -4168,7 +4264,16 @@ fn read_requests(
                         *preflight = last_prompt_preflight
                             .as_ref()
                             .filter(|origin| origin.operation == *prompt_operation)
-                            .cloned();
+                            .cloned()
+                            .or_else(|| {
+                                active
+                                    .lock()
+                                    .expect("worker control")
+                                    .rpc_prompt_preflight
+                                    .as_ref()
+                                    .filter(|origin| origin.operation == *prompt_operation)
+                                    .cloned()
+                            });
                     }
                     if let Request::ClearQueue { id } = &request {
                         let state = active.lock().expect("worker control");
@@ -4237,11 +4342,8 @@ fn read_requests(
                             queued_only: false,
                             preflight,
                             ..
-                        } if processor.registry.has_input_hooks() => {
-                            let origin = Arc::new(RpcPromptPreflight {
-                                operation: rpc_operation,
-                                handled: AtomicBool::new(false),
-                            });
+                        } => {
+                            let origin = Arc::new(RpcPromptPreflight::new(rpc_operation));
                             *preflight = Some(origin.clone());
                             Some(origin)
                         }

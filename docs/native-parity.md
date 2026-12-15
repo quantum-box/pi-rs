@@ -871,6 +871,9 @@ Set `includeNative: true` to include the native model projection in `nativeMessa
 can queue input before the next prompt without starting the model. The same
 queue accepts prompts with `streamingBehavior` during a turn, expands prompt
 templates and skills, and emits `queue_update` as inputs are saved or consumed.
+If the preceding model turn settles successfully while the new prompt's input
+hook is still running, the prepared prompt can start the next turn and reports
+`started` when that turn begins.
 A concurrent prompt accepted as `queued` during an RPC input hook can start a
 turn automatically if the hook handles the original prompt without starting
 the model, including when the concurrent hook finishes after the worker returns
@@ -981,7 +984,9 @@ cancellation commands identify the corresponding operation, so a prior settlemen
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
 An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
-commands up to five seconds to reply. It interrupts an outstanding MCP catalog
+commands up to five seconds to reply. Stdin EOF gives pending `clear_queue`
+requests the same grace period, including during `session_start`. Shutdown
+interrupts an outstanding MCP catalog
 refresh during prompt preparation so queued inputs can reach the journal owner
 during that grace period. A pending input hook can still acknowledge a handled
 prompt. Shutdown during preparation cancels the prompt before RPC acknowledges

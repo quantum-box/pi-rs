@@ -10129,11 +10129,13 @@ async fn rpc_get_entries_cursor_errors_match_while_idle_and_streaming() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn rpc_shutdown_replies_to_clears_accepted_during_session_start() {
+async fn rpc_shutdown_and_eof_reply_to_clears_accepted_during_session_start() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    for release_startup in [false, true] {
+    for (close_stdin, release_startup) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let root = tempfile::tempdir().unwrap();
         let extension = root.path().join("startup.py");
         let journal = root.path().join("session.jsonl");
@@ -10207,17 +10209,34 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 concat!(
                     "{\"type\":\"clear_queue\"}\n",
                     "{\"type\":\"clear_queue\",\"id\":\"shared\"}\n",
-                    "{\"type\":\"shutdown\",\"id\":\"stop\"}\n",
-                    "{\"type\":\"get_state\",\"id\":\"after-shutdown\"}\n",
                 )
                 .as_bytes(),
             )
             .await
             .unwrap();
+        if close_stdin {
+            drop(input);
+            if release_startup {
+                std::fs::write(&release, "").unwrap();
+            }
+        } else {
+            input
+                .write_all(
+                    concat!(
+                        "{\"type\":\"shutdown\",\"id\":\"stop\"}\n",
+                        "{\"type\":\"get_state\",\"id\":\"after-shutdown\"}\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
 
-        let replies = tokio::time::timeout(Duration::from_secs(20), async {
+        // The unreleased callback can hold startup for ten seconds.
+        // Verify that shutdown and EOF finish before that timeout.
+        let replies = tokio::time::timeout(Duration::from_secs(9), async {
             let mut replies = Vec::new();
-            // Keep stdin open so only the explicit shutdown can end the RPC loop.
+            // Keep stdin open in the explicit shutdown cases.
             while let Some(line) = lines.next_line().await.unwrap() {
                 let event: Value = serde_json::from_str(&line).unwrap();
                 if event["type"] != "response" {
@@ -10237,10 +10256,14 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             replies
         })
         .await
-        .expect("RPC did not exit after shutdown");
+        .expect("RPC did not finish draining clears after shutdown or EOF");
         group.disarm();
 
-        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert_eq!(
+            replies.len(),
+            if close_stdin { 3 } else { 4 },
+            "{replies:?}"
+        );
         for (reply, id) in replies[..3]
             .iter()
             .zip([Some("shared"), None, Some("shared")])
@@ -10257,10 +10280,12 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 );
             }
         }
-        assert_eq!(
-            replies[3],
-            json!({"type":"response","command":"shutdown","id":"stop","success":true})
-        );
+        if !close_stdin {
+            assert_eq!(
+                replies[3],
+                json!({"type":"response","command":"shutdown","id":"stop","success":true})
+            );
+        }
         if release_startup {
             assert_eq!(
                 replies[0]["data"]["followUp"],

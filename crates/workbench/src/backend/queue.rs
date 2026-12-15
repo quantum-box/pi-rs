@@ -16,8 +16,8 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::{
-    ActiveModelRun, ControlState, Request, RpcPromptPreflight, RpcSelectionHooks, SessionSnapshot,
-    control_response, output,
+    ActiveModelRun, ControlState, Request, RpcPromptPreflight, RpcQueuedPrompt, RpcSelectionHooks,
+    SessionSnapshot, control_response, output,
 };
 use crate::process::RpcModelRun;
 
@@ -756,11 +756,19 @@ impl Processor {
         let (reply, receiver) = oneshot::channel();
         let delivery = {
             let mut state = self.active.lock().expect("worker control");
+            let idle_when_prepared = state.token.is_none() && state.queued == 0;
             self.inputs
                 .try_send(AgentInput::Enqueue { message, reply })
                 .map(|()| {
                     if let Some(preflight) = preflight {
-                        state.rpc_queue_preflights.insert(input_id, preflight);
+                        state.rpc_queued_prompts.insert(
+                            input_id,
+                            RpcQueuedPrompt {
+                                preflight,
+                                id: id.clone(),
+                                idle_when_prepared,
+                            },
+                        );
                     }
                 })
         };
@@ -775,14 +783,16 @@ impl Processor {
                 .map_err(|_| channel_closed())
                 .and_then(|result| result)
                 .map(|()| json!({"disposition":"queued"}));
-            if tracked {
-                active
+            if !tracked
+                || active
                     .lock()
                     .expect("worker control")
-                    .rpc_queue_preflights
-                    .remove(&input_id);
+                    .rpc_queued_prompts
+                    .remove(&input_id)
+                    .is_some()
+            {
+                control_response(&command, id, result);
             }
-            control_response(&command, id, result);
         });
     }
 
@@ -1158,11 +1168,11 @@ mod tests {
                 session: "second.jsonl".into(),
             };
             if clear_first {
-                work.submit_idle_clear(&commands, None);
+                work.submit_clear(&commands, None, true);
                 assert!(commands.try_send(configure).is_ok());
             } else {
                 assert!(commands.try_send(configure).is_ok());
-                work.submit_idle_clear(&commands, None);
+                work.submit_clear(&commands, None, true);
             }
             let first = requests.try_recv().unwrap();
             let second = requests.try_recv().unwrap();
@@ -1274,7 +1284,7 @@ mod tests {
                 }
                 let head = selected.head();
                 drop(selected);
-                let mut resume_inputs = std::collections::HashSet::new();
+                let mut resume_inputs = super::super::ResumeInputs::default();
                 super::super::apply_idle_inputs(
                     &args,
                     &processor.snapshot,
@@ -1346,7 +1356,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_clear_follows_enqueue_waiting_for_its_journal_reply() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::Ordering;
 
         let root = tempfile::tempdir().unwrap();
         let mut args = <super::super::Cli as clap::Parser>::parse_from(["pi"]);
@@ -1360,10 +1370,7 @@ mod tests {
             },
         );
         drop(session);
-        let preflight = Arc::new(RpcPromptPreflight {
-            operation: Some(1),
-            handled: AtomicBool::new(false),
-        });
+        let preflight = Arc::new(RpcPromptPreflight::new(Some(1)));
         let message = |content: &str| QueuedMessage {
             input: QueuedInput {
                 id: Uuid::new_v4(),
@@ -1384,7 +1391,7 @@ mod tests {
 
         let (commands, mut requests) = mpsc::channel(1);
         let (work, dispatch) = Dispatcher::start(&processor, &tokio::runtime::Handle::current());
-        work.submit_idle_clear(&commands, None);
+        work.submit_clear(&commands, None, true);
         let fresh = message("after clear");
         let fresh_id = fresh.input.id;
         work.submit(
@@ -1407,7 +1414,7 @@ mod tests {
         let Request::IdleClearQueue { ready, .. } = requests.try_recv().unwrap() else {
             panic!("idle clear must use the request FIFO");
         };
-        let mut resume_inputs = std::collections::HashSet::new();
+        let mut resume_inputs = super::super::ResumeInputs::default();
         let mut pending_trigger = None;
         let result = super::super::clear_idle_queue(
             &args,
@@ -1446,7 +1453,7 @@ mod tests {
             (true, None)
         );
         assert_eq!(
-            resume_inputs,
+            resume_inputs.ids,
             [concurrent_id, start_id].into_iter().collect()
         );
         let session = Session::snapshot(&args.session).unwrap();
@@ -1513,7 +1520,7 @@ mod tests {
             let (reserve, ready) = oneshot::channel();
             let (applied, mut completion) = oneshot::channel();
             let stop = CancellationToken::new();
-            let mut resume_inputs = std::collections::HashSet::new();
+            let mut resume_inputs = super::super::ResumeInputs::default();
             let mut pending_trigger = None;
             let clear = super::super::clear_idle_queue(
                 &args,
@@ -1580,7 +1587,7 @@ mod tests {
             let mut reserve = Some(reserve);
             let (applied, mut completion) = oneshot::channel();
             let stop = CancellationToken::new();
-            let mut resume_inputs = std::collections::HashSet::new();
+            let mut resume_inputs = super::super::ResumeInputs::default();
             let mut pending_trigger = None;
             {
                 let clear = super::super::clear_idle_queue(
