@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
     io::{BufRead, BufReader, Read},
+    ops::Range,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -149,6 +150,26 @@ struct Recovery {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct DraftOrigin {
+    text: Vec<Range<usize>>,
+    images: Vec<bool>,
+}
+
+impl DraftOrigin {
+    fn withdrawn(message: &pi_rs::QueuedMessage) -> Self {
+        let len = message.input.content.len();
+        Self {
+            text: (len != 0).then_some(0..len).into_iter().collect(),
+            images: vec![true; message.images.len()],
+        }
+    }
+
+    fn has_withdrawn_content(&self) -> bool {
+        !self.text.is_empty() || self.images.contains(&true)
+    }
+}
+
 struct DeferredDraft {
     operation: Uuid,
     submission: Uuid,
@@ -157,6 +178,7 @@ struct DeferredDraft {
     acknowledged: bool,
     follow_up: bool,
     message: pi_rs::QueuedMessage,
+    origin: DraftOrigin,
 }
 
 struct DeferredDequeue {
@@ -194,8 +216,16 @@ struct DeferredRestorations {
 }
 
 impl DeferredRestorations {
-    fn restore(&mut self, view: &mut View, mut drafts: Vec<DeferredDraft>) {
+    fn restore(
+        &mut self,
+        view: &mut View,
+        image_origins: &mut Vec<bool>,
+        mut drafts: Vec<DeferredDraft>,
+    ) {
         drafts.sort_by_key(|draft| draft.order);
+        let restores_withdrawal = drafts
+            .iter()
+            .any(|draft| draft.origin.has_withdrawn_content());
         if drafts
             .iter()
             .any(|draft| !draft.message.input.content.is_empty())
@@ -203,7 +233,10 @@ impl DeferredRestorations {
             self.restore_text(&mut view.editor, &drafts);
         }
         if drafts.iter().any(|draft| !draft.message.images.is_empty()) {
-            self.restore_images(view, drafts);
+            self.restore_images(view, image_origins, drafts);
+        }
+        if restores_withdrawal {
+            view.editor.clear_undo_history();
         }
     }
 
@@ -256,8 +289,17 @@ impl DeferredRestorations {
                 } else {
                     ""
                 };
+                let bound_tail =
+                    at == 0 && covers_text(editor.session_bound_ranges(), editor.text.len());
                 let inserted = format!("{leading}{text}{trailing}");
                 editor.edit(at..at, &inserted);
+                editor.mark_session_bound(at + leading.len(), &draft.origin.text);
+                if covers_text(&draft.origin.text, text.len()) {
+                    mark_separator_origin(editor, at, leading.len());
+                    mark_separator_origin(editor, at + leading.len() + text.len(), trailing.len());
+                } else if bound_tail {
+                    mark_separator_origin(editor, text.len(), trailing.len());
+                }
                 if editor.cursor > at || (editor.cursor == at && !needs_leading_separator) {
                     editor.cursor += inserted.len();
                 }
@@ -276,38 +318,62 @@ impl DeferredRestorations {
         });
     }
 
-    fn restore_images(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
+    fn restore_images(
+        &mut self,
+        view: &mut View,
+        image_origins: &mut Vec<bool>,
+        drafts: Vec<DeferredDraft>,
+    ) {
         let image_count = self.images.values().sum::<usize>();
         let image_count = view
             .draft_images
             .get(..image_count)
-            .filter(|images| image_fingerprint(images) == self.image_fingerprint)
+            .filter(|images| image_fingerprint(images.iter()) == self.image_fingerprint)
             .map_or(0, <[_]>::len);
         let mut ordered = BTreeMap::new();
+        image_origins.resize(view.draft_images.len(), false);
         {
-            let mut old_images = view.draft_images.drain(..image_count);
+            let mut old_images = view
+                .draft_images
+                .drain(..image_count)
+                .zip(image_origins.drain(..image_count));
             for (order, count) in std::mem::take(&mut self.images) {
                 ordered.insert(order, old_images.by_ref().take(count).collect::<Vec<_>>());
             }
         }
-        for draft in drafts {
+        for mut draft in drafts {
             if !draft.message.images.is_empty() {
-                ordered.insert(draft.order, draft.message.images);
+                draft
+                    .origin
+                    .images
+                    .resize(draft.message.images.len(), false);
+                ordered.insert(
+                    draft.order,
+                    draft
+                        .message
+                        .images
+                        .into_iter()
+                        .zip(draft.origin.images)
+                        .collect(),
+                );
             }
         }
 
         let mut images = Vec::new();
+        let mut origins = Vec::new();
         for (order, attachments) in ordered {
             self.images.insert(order, attachments.len());
-            images.extend(attachments);
+            for (image, withdrawn) in attachments {
+                images.push(image);
+                origins.push(withdrawn);
+            }
         }
-        self.image_fingerprint = image_fingerprint(&images);
-        images.append(&mut view.draft_images);
-        view.draft_images = images;
+        self.image_fingerprint = image_fingerprint(images.iter());
+        prepend_draft_images(view, image_origins, images, origins);
     }
 }
 
-fn image_fingerprint(images: &[pi_rs::ImageContent]) -> u64 {
+fn image_fingerprint<'a>(images: impl Iterator<Item = &'a pi_rs::ImageContent>) -> u64 {
     let mut hasher = DefaultHasher::new();
     for image in images {
         image.mime_type.hash(&mut hasher);
@@ -341,7 +407,8 @@ struct Conversation {
     withdrawal_recovery_request: Option<WithdrawalRecoveryRequest>,
     restored_withdrawal: Option<WithdrawalAcknowledgement>,
     withdrawal_ack_pending: bool,
-    withdrawal_images: bool,
+    // Per-attachment origin. Newly appended clipboard images are implicitly ordinary.
+    draft_image_origins: Vec<bool>,
     recovery: Option<Recovery>,
     recovered_operations: HashSet<Uuid>,
     recovered_submissions: HashSet<Uuid>,
@@ -353,7 +420,7 @@ struct Conversation {
     deferred_status_queries: BTreeMap<Uuid, DeferredStatusQuery>,
     compaction_request: Option<Uuid>,
     compaction_operation: Option<Uuid>,
-    submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
+    submissions: BTreeMap<Uuid, (pi_rs::QueuedMessage, DraftOrigin)>,
     tree: Option<TerminalTree>,
     tree_request: Option<Uuid>,
     tree_leaf_check: Option<(Uuid, Uuid, u64)>,
@@ -679,8 +746,8 @@ impl Conversation {
                     if event["command"] == "get_messages" {
                         self.finish_history(view, args, None, None);
                     }
-                    if let Some(pending) = pending {
-                        restore_draft(view, pending, false);
+                    if let Some((pending, origin)) = pending {
+                        self.restore_draft(view, pending, origin);
                     }
                     view.append(event["error"].as_str().unwrap_or("Durable request failed"));
                     return;
@@ -845,10 +912,8 @@ impl Conversation {
                                 "The restored draft would exceed the 4 MiB RPC limit. Use /recover-withdrawn to recover the saved inputs after sending the current draft.",
                             );
                         } else {
-                            let bound_images = !draft.images.is_empty();
-                            restore_draft(view, draft, acknowledgement.is_some());
+                            self.restore_withdrawn_draft(view, draft);
                             if let Some(acknowledgement) = acknowledgement {
-                                self.withdrawal_images |= bound_images;
                                 self.restored_withdrawal = Some(WithdrawalAcknowledgement {
                                     draft: acknowledgement,
                                     submission: None,
@@ -1045,10 +1110,8 @@ impl Conversation {
         }
         send(&encoded)?;
         let draft = view.draft_message(text);
-        self.withdrawal_images = false;
-        view.editor.take();
-        view.history_index = None;
-        self.submissions.insert(id, draft);
+        let origin = self.take_submitted_origin(view);
+        self.submissions.insert(id, (draft, origin));
         self.compaction_request = Some(id);
         self.set_compaction_status(view);
         Ok(true)
@@ -1304,8 +1367,7 @@ impl Conversation {
             }
             (draft, None)
         };
-        self.withdrawal_images |= !draft.images.is_empty();
-        restore_draft(view, draft, true);
+        self.restore_withdrawn_draft(view, draft);
         self.restored_withdrawal = Some(WithdrawalAcknowledgement {
             draft: identity,
             submission,
@@ -1328,11 +1390,13 @@ impl Conversation {
         self.deferred_restorations = DeferredRestorations::default();
         // A withdrawn input belongs to its source conversation. Once sent or
         // cleared, a later ordinary draft can follow the user into the fork.
-        let bound_images = std::mem::take(&mut self.withdrawal_images);
-        if view.editor.has_session_bound_text() || (bound_images && !view.draft_images.is_empty()) {
-            view.editor = Editor::default();
-            view.draft_images.clear();
-        } else if self.restored_withdrawal.is_some() {
+        let had_bound_text = view.editor.discard_session_bound_text();
+        self.draft_image_origins.truncate(view.draft_images.len());
+        let had_bound_images = self.draft_image_origins.contains(&true);
+        let mut origins = std::mem::take(&mut self.draft_image_origins).into_iter();
+        view.draft_images
+            .retain(|_| !origins.next().unwrap_or(false));
+        if had_bound_text || had_bound_images || self.restored_withdrawal.is_some() {
             view.editor.forget_session_history();
         }
         self.restored_withdrawal = None;
@@ -1417,7 +1481,8 @@ impl Conversation {
 
     fn restore_deferred_drafts(&mut self, view: &mut View, drafts: Vec<DeferredDraft>) {
         if !drafts.is_empty() {
-            self.deferred_restorations.restore(view, drafts);
+            self.deferred_restorations
+                .restore(view, &mut self.draft_image_origins, drafts);
         }
         if self.deferred_drafts.is_empty() {
             self.deferred_restorations
@@ -1670,10 +1735,10 @@ impl Conversation {
                     }
                     let operation = *operation;
                     let mut text = recovery.texts.join(DRAFT_SEPARATOR);
+                    let recovered_text_len = text.len();
                     if !text.is_empty() && !view.editor.text.is_empty() {
                         text.push_str(DRAFT_SEPARATOR);
                     }
-                    let prefix_len = text.len();
                     text.push_str(&view.editor.text);
                     let images = recovery.images.iter().chain(&view.draft_images);
                     // The placeholder UUID occupies the same bytes as a new request ID.
@@ -1695,11 +1760,9 @@ impl Conversation {
                         }
                         return;
                     }
-                    if prefix_len != 0 {
-                        view.editor.prepend_draft(&text[..prefix_len], 0);
-                    }
-                    recovery.images.append(&mut view.draft_images);
-                    view.draft_images = recovery.images;
+                    let mut draft = view.draft_message(&text[..recovered_text_len]);
+                    draft.images = recovery.images;
+                    self.restore_draft(view, draft, DraftOrigin::default());
                     self.recovered_submissions.extend(recovery.fetched);
                     if recovery
                         .inventory
@@ -2109,10 +2172,7 @@ impl Conversation {
         }
         send(&encoded)?;
         let input = view.draft_message(text);
-        self.withdrawal_images = false;
-        view.editor.take();
-        view.history_index = None;
-        view.draft_images.clear();
+        let origin = self.take_submitted_origin(view);
         self.deferred_restorations = DeferredRestorations::default();
         if let Some(operation) = deferred {
             self.deferred_drafts.push(DeferredDraft {
@@ -2123,12 +2183,67 @@ impl Conversation {
                 acknowledged: false,
                 follow_up,
                 message: input,
+                origin,
             });
             self.next_deferred_order += 1;
         } else {
-            self.submissions.insert(id, input);
+            self.submissions.insert(id, (input, origin));
         }
         Ok(())
+    }
+
+    fn take_submitted_origin(&mut self, view: &mut View) -> DraftOrigin {
+        self.draft_image_origins.truncate(view.draft_images.len());
+        let origin = DraftOrigin {
+            text: view.editor.session_bound_ranges().to_vec(),
+            images: std::mem::take(&mut self.draft_image_origins),
+        };
+        view.editor.take();
+        if origin.has_withdrawn_content() {
+            // An accepted withdrawal cannot be resent using the editor's undo history.
+            // Until the RPC responds, the pending submission owns the original draft.
+            view.editor.forget_sent_withdrawal();
+        }
+        view.history_index = None;
+        view.draft_images.clear();
+        origin
+    }
+
+    fn restore_withdrawn_draft(&mut self, view: &mut View, draft: pi_rs::QueuedMessage) {
+        let origin = DraftOrigin::withdrawn(&draft);
+        self.restore_draft(view, draft, origin);
+    }
+
+    fn restore_draft(
+        &mut self,
+        view: &mut View,
+        mut draft: pi_rs::QueuedMessage,
+        mut origin: DraftOrigin,
+    ) {
+        let restores_withdrawal = origin.has_withdrawn_content();
+        let text = &mut draft.input.content;
+        if !text.is_empty() {
+            if !view.editor.text.is_empty() {
+                let start = text.len();
+                let bound_separator = covers_text(&origin.text, start)
+                    || covers_text(view.editor.session_bound_ranges(), view.editor.text.len());
+                text.push_str(DRAFT_SEPARATOR);
+                if bound_separator {
+                    origin.text.push(start..text.len());
+                }
+            }
+            view.editor.prepend_draft(text, &origin.text);
+        }
+        if restores_withdrawal {
+            // Undo can edit the recovered draft, but cannot undo taking ownership of it.
+            view.editor.clear_undo_history();
+        }
+        prepend_draft_images(
+            view,
+            &mut self.draft_image_origins,
+            draft.images,
+            origin.images,
+        );
     }
 
     fn encode_draft_request<'a>(
@@ -2824,17 +2939,28 @@ fn show_oversized_draft_edit_hint(view: &mut View) {
     }
 }
 
-fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage, withdrawn: bool) {
-    let text = &mut input.input.content;
-    if !text.is_empty() {
-        let withdrawn_len = if withdrawn { text.len() } else { 0 };
-        if !view.editor.text.is_empty() {
-            text.push_str(DRAFT_SEPARATOR);
-        }
-        view.editor.prepend_draft(text, withdrawn_len);
+fn covers_text(ranges: &[Range<usize>], len: usize) -> bool {
+    len != 0 && ranges.iter().map(|range| range.len()).sum::<usize>() == len
+}
+
+fn mark_separator_origin(editor: &mut Editor, offset: usize, len: usize) {
+    if len != 0 {
+        editor.mark_session_bound(offset, std::slice::from_ref(&(0..len)));
     }
-    input.images.append(&mut view.draft_images);
-    view.draft_images = input.images;
+}
+
+fn prepend_draft_images(
+    view: &mut View,
+    current_origins: &mut Vec<bool>,
+    mut images: Vec<pi_rs::ImageContent>,
+    mut origins: Vec<bool>,
+) {
+    origins.resize(images.len(), false);
+    current_origins.truncate(view.draft_images.len());
+    origins.append(current_origins);
+    images.append(&mut view.draft_images);
+    view.draft_images = images;
+    *current_origins = origins;
 }
 
 #[cfg(any(unix, windows))]
@@ -3153,14 +3279,16 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     if view.draft_editor_action(action, key)
                         || view.editor_vertical_action(action)
                     {
-                        conversation.withdrawal_images &= !view.draft_images.is_empty();
+                        conversation
+                            .draft_image_origins
+                            .truncate(view.draft_images.len());
                         continue;
                     }
                     match action {
                         "app.exit" => return Ok(()),
                         "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
-                            conversation.withdrawal_images = false;
+                            conversation.draft_image_origins.clear();
                             view.editor.take();
                             view.draft_images.clear();
                         }
@@ -3940,6 +4068,7 @@ for line in sys.stdin:
                 acknowledged: false,
                 follow_up: false,
                 message,
+                origin: DraftOrigin::default(),
             }],
             ..Default::default()
         };
@@ -3997,6 +4126,7 @@ for line in sys.stdin:
             acknowledged: false,
             follow_up: false,
             message: View::default().draft_message(text),
+            origin: DraftOrigin::default(),
         }
     }
 
@@ -4022,8 +4152,9 @@ for line in sys.stdin:
             };
             view.draft_images.push(image("later"));
             let mut restorations = DeferredRestorations::default();
+            let mut origins = Vec::new();
             view.editor.replace(newer.into());
-            restorations.restore(&mut view, vec![draft(2, "B")]);
+            restorations.restore(&mut view, &mut origins, vec![draft(2, "B")]);
             view.editor.cursor = 1;
             view.editor.insert(edit);
             let edit_cursor = view.editor.cursor;
@@ -4037,11 +4168,11 @@ for line in sys.stdin:
             } else {
                 format!("\n\n{newer}{newer_edit}")
             };
-            restorations.restore(&mut view, vec![draft(1, "A")]);
+            restorations.restore(&mut view, &mut origins, vec![draft(1, "A")]);
             assert_eq!(view.editor.text, format!("A\n\nB{edit}{tail}"));
             assert_eq!(view.editor.cursor, "A\n\nB".len() + edit.len());
             view.editor.cursor = "A\n\nB ".len();
-            restorations.restore(&mut view, vec![draft(3, "C")]);
+            restorations.restore(&mut view, &mut origins, vec![draft(3, "C")]);
             assert_eq!(view.editor.text, format!("A\n\nB{edit}\n\nC{tail}"));
             assert_eq!(view.editor.cursor, "A\n\nB ".len());
             assert_eq!(
@@ -4056,8 +4187,9 @@ for line in sys.stdin:
         let mut view = View::default();
         view.editor.replace("next".into());
         let mut restorations = DeferredRestorations::default();
+        let mut origins = Vec::new();
         let draft = restoration_draft;
-        restorations.restore(&mut view, vec![draft(2, "B")]);
+        restorations.restore(&mut view, &mut origins, vec![draft(2, "B")]);
         view.editor.cursor = 1;
         let paste = "\n\n重複する段落\n".repeat(12);
         view.editor.paste(&paste);
@@ -4065,7 +4197,7 @@ for line in sys.stdin:
         view.editor.insert(" edit");
         view.editor.cursor -= "edit".len();
 
-        restorations.restore(&mut view, vec![draft(3, "C"), draft(1, "A")]);
+        restorations.restore(&mut view, &mut origins, vec![draft(3, "C"), draft(1, "A")]);
         assert_eq!(view.editor.text, format!("A\n\nB{paste}\n\nC\n\nnext edit"));
         assert_eq!(view.editor.cursor, view.editor.text.len() - "edit".len());
         let (rows, _, _) = view.editor.visible_rows(80, 40);
@@ -4079,13 +4211,14 @@ for line in sys.stdin:
         let mut view = View::default();
         view.editor.replace("next".into());
         let mut restorations = DeferredRestorations::default();
+        let mut origins = Vec::new();
         let draft = restoration_draft;
-        restorations.restore(&mut view, vec![draft(2, "B")]);
+        restorations.restore(&mut view, &mut origins, vec![draft(2, "B")]);
         view.editor.cursor = 1;
         view.editor.delete();
         assert_eq!(view.editor.text, "B\nnext");
 
-        restorations.restore(&mut view, vec![draft(3, "C"), draft(1, "A")]);
+        restorations.restore(&mut view, &mut origins, vec![draft(3, "C"), draft(1, "A")]);
         assert_eq!(view.editor.text, "A\n\nC\n\nB\nnext");
         assert_eq!(view.editor.cursor, "A\n\nC\n\nB".len());
     }
@@ -4620,12 +4753,17 @@ for line in sys.stdin:
 
         reply["id"] = start(&mut c, &mut view);
         view.editor.replace("new unsent draft".into());
+        view.editor.paste(" pasted while waiting");
+        assert!(view.editor.action("tui.editor.undo"));
         c.event(&mut view, &mut args, reply.clone());
         let restored =
             "ordinary steering\n\noriginal deferred text\n\nordinary follow-up\n\nnew unsent draft";
         assert_eq!(view.editor.text, restored);
         assert_eq!(view.draft_images[0].data, "YWJj");
         assert_eq!(view.draft_images[0].mime_type, "image/jpeg");
+        assert!(view.editor.action("tui.editor.undo"));
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images.len(), 1);
 
         let first = Uuid::new_v4();
         let leaf = Uuid::new_v4();
@@ -4704,13 +4842,161 @@ for line in sys.stdin:
                 "data":{"sessionId":child,"messages":[]}}),
         );
         assert_eq!(view.session_name, Some(child.to_string()));
-        assert!(view.editor.text.is_empty());
+        assert_eq!(view.editor.text, "new unsent draft");
         assert!(view.draft_images.is_empty());
         assert!(c.restored_withdrawal.is_none());
         view.editor.action("tui.editor.undo");
-        assert!(view.editor.text.is_empty());
-        c.submit(&mut view, false, |_| panic!("the child draft must be empty"))
+        assert_eq!(view.editor.text, "new unsent draft");
+    }
+
+    #[test]
+    fn withdrawn_text_and_images_keep_their_origin_after_a_rejected_resubmission() {
+        for deferred in [false, true] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let session = Uuid::new_v4();
+            let operation = Uuid::new_v4();
+            let mut c = Conversation {
+                session_id: Some(session.to_string()),
+                ..Default::default()
+            };
+            let mut view = View::default();
+            let image = |data: &str| pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: data.into(),
+            };
+            let (withdrawn, original, later) = (image("YWJj"), image("ZGVm"), image("Z2hp"));
+            view.editor.replace("original draft".into());
+            view.draft_images.push(original.clone());
+
+            // The plain clear_queue reply has no recovery acknowledgement.
+            c.dequeue(&mut view, |request| {
+                assert_eq!(request, json!({"type":"clear_queue","includeContent":true}));
+                Ok(())
+            })
             .unwrap();
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"clear_queue","success":true,"data":{
+                    "inputs":[{"inputMode":"steer","content":[
+                        {"type":"text","text":"withdrawn"},
+                        {"type":"image","mimeType":"image/png","data":withdrawn.data}
+                    ]}]
+                }}),
+            );
+            assert_eq!(view.editor.text, "withdrawn\n\noriginal draft");
+            assert_eq!(view.draft_images, [withdrawn.clone(), original.clone()]);
+
+            if deferred {
+                c.compaction_operation = Some(operation);
+                c.deferred_compaction_operation = Some(operation);
+            }
+            let mut sent = Value::Null;
+            c.submit(&mut view, false, |bytes| {
+                sent = serde_json::from_slice(bytes).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sent["message"], "withdrawn\n\noriginal draft");
+            assert_eq!(sent["images"].as_array().unwrap().len(), 2);
+            assert!(view.editor.action("tui.editor.undo"));
+            assert!(view.editor.text.is_empty());
+            assert!(view.draft_images.is_empty());
+            c.submit(&mut view, false, |_| {
+                panic!("the pending draft can only be sent once")
+            })
+            .unwrap();
+            view.editor.paste("later draft");
+            view.draft_images.push(later.clone());
+
+            let mut reply = json!({"type":"response","command":sent["type"],"id":sent["id"],
+                "success":false,"error":"rejected"});
+            if deferred {
+                reply["data"] = json!({"disposition":"rejected","operationId":operation,
+                    "submissionId":sent["submissionId"]});
+            }
+            c.event(&mut view, &mut args, reply);
+            let restored = "withdrawn\n\noriginal draft\n\nlater draft";
+            assert_eq!(view.editor.text, restored);
+            assert_eq!(
+                view.draft_images,
+                [withdrawn, original.clone(), later.clone()]
+            );
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, restored);
+
+            let pasted = "\n\n追記の段落".repeat(12);
+            view.editor.paste(&pasted);
+            assert_eq!(view.editor.text, format!("{restored}{pasted}"));
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, restored);
+            view.editor.paste(&pasted);
+
+            if deferred {
+                c.event(
+                    &mut view,
+                    &mut args,
+                    json!({"type":"durable_compaction_end",
+                    "operationId":operation,"status":"Aborted"}),
+                );
+            }
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response",
+                "command":"fork_at_entry","success":false,"error":"fork refused"}),
+            );
+            assert_eq!(view.editor.text, format!("{restored}{pasted}"));
+            assert_eq!(view.draft_images.len(), 3);
+
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response",
+                "command":"fork_at_entry","success":true,
+                "data":{"sessionId":Uuid::new_v4(),"messages":[]}}),
+            );
+            let kept = format!("original draft\n\nlater draft{pasted}");
+            assert_eq!(view.editor.text, kept);
+            assert_eq!(view.draft_images, [original, later]);
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, kept);
+        }
+    }
+
+    #[test]
+    fn successful_withdrawal_submission_leaves_no_draft_in_undo_history() {
+        for withdrawn in [false, true] {
+            let mut c = Conversation::default();
+            let mut view = View::default();
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            if withdrawn {
+                let draft = view.draft_message("one message");
+                c.restore_withdrawn_draft(&mut view, draft);
+            } else {
+                view.editor.replace("one message".into());
+            }
+            let mut id = Value::Null;
+            c.submit(&mut view, false, |bytes| {
+                id = serde_json::from_slice::<Value>(bytes).unwrap()["id"].clone();
+                Ok(())
+            })
+            .unwrap();
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"prompt",
+                "id":id,"success":true,"data":{"disposition":"started"}}),
+            );
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, if withdrawn { "" } else { "one message" });
+            if withdrawn {
+                c.submit(&mut view, false, |_| {
+                    panic!("undo must not make a second request")
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -4886,6 +5172,9 @@ for line in sys.stdin:
         );
         assert!(view.editor.text.is_empty());
         assert_eq!(view.draft_images.len(), 2);
+        assert!(view.editor.action("tui.editor.undo"));
+        assert!(view.editor.text.is_empty());
+        assert_eq!(view.draft_images.len(), 2);
         assert!(matches!(view.lines.last(), Some(Entry::Notice(text))
             if text.contains("Backspace") && text.contains("last image")));
 
@@ -4918,7 +5207,7 @@ for line in sys.stdin:
         assert_eq!(sent["message"], "");
         assert_eq!(sent["images"], json!([legacy["images"][0]]));
         assert!(view.draft_images.is_empty());
-        assert!(!c.withdrawal_images);
+        assert!(c.draft_image_origins.is_empty());
         view.editor.replace("later draft".into());
         c.finish_draft_fork(&mut view);
         assert_eq!(view.editor.text, "later draft");
@@ -4930,7 +5219,8 @@ for line in sys.stdin:
     fn fork_distinguishes_undone_withdrawals_from_later_drafts() {
         let mut c = Conversation::default();
         let mut view = View::default();
-        view.editor.prepend_draft("withdrawn", "withdrawn".len());
+        view.editor
+            .prepend_draft("withdrawn", std::slice::from_ref(&(0.."withdrawn".len())));
         view.editor.take();
         assert!(!view.editor.has_session_bound_text());
         view.editor.action("tui.editor.undo");
@@ -4940,7 +5230,7 @@ for line in sys.stdin:
         view.editor.action("tui.editor.undo");
         assert!(view.editor.text.is_empty());
 
-        c.withdrawal_images = true;
+        c.draft_image_origins = vec![true];
         view.draft_images.push(pi_rs::ImageContent {
             mime_type: "image/png".into(),
             data: "YWJj".into(),
@@ -5118,7 +5408,7 @@ for line in sys.stdin:
             json!({"type":"response","command":"fork_at_entry","success":true,
                 "data":{"sessionId":Uuid::new_v4(),"messages":[]}}),
         );
-        assert!(view.editor.text.is_empty());
+        assert_eq!(view.editor.text, "detached");
     }
 
     #[test]
@@ -5480,7 +5770,7 @@ for line in sys.stdin:
                 input("same","NA=="), input("same","NQ==")
             ]
         });
-        restore_draft(&mut view, queue_draft(&data, Vec::new()));
+        Conversation::default().restore_withdrawn_draft(&mut view, queue_draft(&data, Vec::new()));
         assert_eq!(view.editor.text, "first\n\nsame\n\nlater\n\nsame\n\ndraft");
         let images = |v: &View| {
             v.draft_images
@@ -5493,7 +5783,7 @@ for line in sys.stdin:
         // An incomplete match must not discard any original payload.
         data["steering"][2] = json!("unknown");
         let mut view = View::default();
-        restore_draft(&mut view, queue_draft(&data, Vec::new()));
+        Conversation::default().restore_withdrawn_draft(&mut view, queue_draft(&data, Vec::new()));
         assert_eq!(view.editor.text, "later\n\nfirst\n\nsame\n\nsame");
         assert_eq!(images(&view), ["MQ==", "Mg==", "Mw==", "NA==", "NQ=="]);
     }
@@ -6618,8 +6908,10 @@ for line in sys.stdin:
         assert_eq!(view.editor.text, "original draft");
         assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
         view.editor.take();
-        view.editor
-            .prepend_draft("existing draft", "existing draft".len());
+        view.editor.prepend_draft(
+            "existing draft",
+            std::slice::from_ref(&(0.."existing draft".len())),
+        );
         conversation.withdrawal_ack_pending = true;
         conversation.event(&mut view, &mut args, response);
         assert!(view.editor.has_session_bound_text());
@@ -6840,7 +7132,7 @@ for line in sys.stdin:
             ]}),
             Vec::new(),
         );
-        restore_draft(&mut view, draft);
+        Conversation::default().restore_withdrawn_draft(&mut view, draft);
         assert_eq!(view.editor.text, "steer\n\nfollow-up\n\ndraft");
         let images: Vec<_> = view
             .draft_images
@@ -6902,7 +7194,7 @@ for line in sys.stdin:
         let id = Uuid::new_v4();
         conversation
             .submissions
-            .insert(id, view.draft_message("rejected"));
+            .insert(id, (view.draft_message("rejected"), DraftOrigin::default()));
         view.editor.replace("later".into());
         conversation.event(
             &mut view,
