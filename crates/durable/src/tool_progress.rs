@@ -211,7 +211,7 @@ fn encode_completed(partial: &Option<Value>) -> Result<Vec<u8>, Error> {
 
 use pi_rs_core::{
     CancellationToken, CustomEntry, CustomEntryRecord, CustomMessage, CustomMessageDelivery,
-    ExtensionResult, Outcome, ToolHost, ToolSpec, UiRequest, UiResponse,
+    ExtensionResult, ExtensionUserMessage, Outcome, ToolHost, ToolSpec, UiRequest, UiResponse,
 };
 use std::sync::{
     Arc,
@@ -288,12 +288,26 @@ impl ToolHost for ProgressHost {
     ) -> ExtensionResult<()> {
         self.inner.send_message(message, delivery).await
     }
+    fn supports_user_messages(&self) -> bool {
+        self.inner.supports_user_messages()
+    }
+    async fn send_user_message(&self, message: ExtensionUserMessage) -> ExtensionResult<()> {
+        self.inner.send_user_message(message).await
+    }
     fn supports_custom_entries(&self) -> bool {
         self.inner.supports_custom_entries()
     }
     fn close_custom_entry_scope(&self) {
         self.inner.close_custom_entry_scope();
     }
+    fn supports_usage_records(&self) -> bool {
+        self.inner.supports_usage_records()
+    }
+
+    async fn append_usage(&self, record: pi_rs_core::UsageRecord) -> ExtensionResult<()> {
+        self.inner.append_usage(record).await
+    }
+
     async fn append_entry(&self, entry: CustomEntry) -> ExtensionResult<()> {
         self.inner.append_entry(entry).await
     }
@@ -385,6 +399,7 @@ mod tests {
     }
     struct ExtensionHost {
         closed: Arc<AtomicBool>,
+        user_messages: Arc<std::sync::Mutex<Vec<Value>>>,
     }
 
     #[async_trait::async_trait]
@@ -399,6 +414,7 @@ mod tests {
             (extension == "example").then(|| {
                 Arc::new(Self {
                     closed: self.closed.clone(),
+                    user_messages: self.user_messages.clone(),
                 }) as Arc<dyn ToolHost>
             })
         }
@@ -407,6 +423,20 @@ mod tests {
         }
         fn close_custom_entry_scope(&self) {
             self.closed.store(true, Ordering::Release);
+        }
+        fn supports_user_messages(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+        }
+        async fn send_user_message(
+            &self,
+            message: pi_rs_core::ExtensionUserMessage,
+        ) -> ExtensionResult<()> {
+            if !self.supports_user_messages() {
+                return Err("extension callback has finished".into());
+            }
+            let message = serde_json::to_value(message).map_err(|error| error.to_string())?;
+            self.user_messages.lock().unwrap().push(message);
+            Ok(())
         }
         async fn call(&self, _: &str, _: Value) -> Outcome {
             panic!("wrapped cancellation-aware calls must reach the matching host method")
@@ -454,9 +484,11 @@ mod tests {
     #[tokio::test]
     async fn progress_wrapper_preserves_host_capabilities_and_extension_scope() {
         let sink = Arc::new(CountingSink::default());
+        let user_messages = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (host, scope) = scoped_host(
             Arc::new(ExtensionHost {
                 closed: Arc::new(AtomicBool::new(false)),
+                user_messages: user_messages.clone(),
             }),
             sink.clone(),
         );
@@ -464,8 +496,32 @@ mod tests {
         let child = host.for_extension("example").unwrap();
         assert_eq!(child.callback_scope_owner(), Some(Uuid::from_u128(7)));
         assert!(child.supports_custom_entries());
+        assert!(host.supports_user_messages());
+        assert!(child.supports_user_messages());
+        let input = json!({
+            "content": [
+                {"type":"text", "text":"queued while the tool reports progress"},
+                {"type":"image", "mimeType":"image/png", "data":"YQ=="}
+            ],
+            "deliverAs":"followUp"
+        });
+        child
+            .send_user_message(serde_json::from_value(input.clone()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            user_messages.lock().unwrap().as_slice(),
+            std::slice::from_ref(&input)
+        );
         child.close_custom_entry_scope();
         assert!(!host.supports_custom_entries());
+        assert!(!host.supports_user_messages());
+        let error = child
+            .send_user_message(serde_json::from_value(input).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "extension callback has finished");
+        assert_eq!(user_messages.lock().unwrap().len(), 1);
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();

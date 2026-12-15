@@ -244,10 +244,28 @@ fn clean(changes: &mut [Change]) {
         dedupe(changes, keep, del, ins, None);
     }
 }
-pub(super) fn diff(old_text: &str, new_text: &str, deadline: Instant) -> Option<Vec<Change>> {
+pub(super) fn diff_lines<'a>(
+    old_text: &'a str,
+    new_text: &str,
+    deadline: Instant,
+) -> Option<(&'a str, Vec<Change>)> {
     if old_text.len().saturating_add(new_text.len()) > 131_072 {
         return None;
     }
+
+    // A leading insertion can consume the old line's indent during whitespace deduplication.
+    let indent_len = old_text
+        .chars()
+        .zip(new_text.chars())
+        .take_while(|&(old, new)| old == new && ws(old))
+        .map(|(old, _)| old.len_utf8())
+        .sum();
+    let (indent, old_body) = old_text.split_at(indent_len);
+    let changes = diff_words(old_body, &new_text[indent_len..], deadline)?;
+    Some((indent, changes))
+}
+
+fn diff_words(old_text: &str, new_text: &str, deadline: Instant) -> Option<Vec<Change>> {
     let old = tokenize(old_text, deadline)?;
     let new = tokenize(new_text, deadline)?;
     let components = diff_sequence::align(
@@ -311,19 +329,20 @@ mod tests {
             ("", "b", &[(I, "b")]),
         ];
         for (old, new, expected) in cases {
-            let actual = diff(old, new, Instant::now() + Duration::from_secs(1)).unwrap();
+            let actual = diff_words(old, new, Instant::now() + Duration::from_secs(1)).unwrap();
             let actual: Vec<_> = actual.iter().map(|c| (c.tag, c.text.as_str())).collect();
             assert_eq!(&actual, expected, "{old:?} -> {new:?}");
         }
     }
     #[test]
     fn deadline_and_input_limits_fall_back() {
-        assert!(diff("a", "b", Instant::now()).is_none());
+        assert!(diff_lines("a", "b", Instant::now()).is_none());
+        let indent = " ".repeat(65_536);
         assert!(
-            diff(
-                &"a".repeat(131_073),
-                "b",
-                Instant::now() + Duration::from_secs(1)
+            diff_lines(
+                &format!("{indent}a"),
+                &format!("{indent}b"),
+                Instant::now() + Duration::from_secs(1),
             )
             .is_none()
         );

@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pi_rs::{Error, Result, Session};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::{Cli, Command};
 
@@ -131,11 +132,19 @@ pub(super) fn open_bound_session(args: &Cli) -> Result<Session> {
 }
 
 pub(super) fn open_bound_session_at(args: &Cli, path: &Path) -> Result<Session> {
+    open_bound_session_at_with_id(args, path, None)
+}
+
+pub(super) fn open_bound_session_at_with_id(
+    args: &Cli,
+    path: &Path,
+    expected_id: Option<Uuid>,
+) -> Result<Session> {
     let (path, workspace) = args
         .bound_resume_paths(path)
         .ok_or_else(|| Error::Config("terminal resume journal has no bound workspace".into()))?;
     require_journal_path(path)?;
-    let session = Session::open_existing(path)?;
+    let session = Session::open_existing_with_id(path, expected_id)?;
     check_workspace(&session, workspace)?;
     Ok(session)
 }
