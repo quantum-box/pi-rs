@@ -1597,6 +1597,7 @@ struct PreparedMcpRefresh {
 struct PendingMcpConnections<'a> {
     catalog: &'a LiveMcpCatalog,
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
+    startups: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
 }
 
 impl PendingMcpConnections<'_> {
@@ -1612,6 +1613,9 @@ impl PendingMcpConnections<'_> {
 
 impl Drop for PendingMcpConnections<'_> {
     fn drop(&mut self) {
+        for (name, attempt) in std::mem::take(&mut self.startups) {
+            self.catalog.close_startup_in_background(name, attempt);
+        }
         for server in self.servers.drain(..) {
             self.catalog.close_in_background(server);
         }
@@ -1713,15 +1717,23 @@ impl LiveMcpCatalog {
         let mut startups = self.startups.lock().expect("MCP startups");
         startups.failed.remove(name);
         startups.deferred_polls.remove(name);
-        if let Some(mut attempt) = startups.pending.remove(name) {
-            let task = attempt.cancel();
-            self.spawn_close_task(name.into(), async move {
-                let _ = task.await;
-                if let Some(Ok(server)) = attempt.result() {
-                    server.close().await;
-                }
-            });
+        if let Some(attempt) = startups.pending.remove(name) {
+            self.close_startup_in_background(name.into(), attempt);
         }
+    }
+
+    fn close_startup_in_background(
+        &self,
+        name: String,
+        mut attempt: mcp_config::BackgroundDiscovery,
+    ) {
+        let task = attempt.cancel();
+        self.spawn_close_task(name, async move {
+            let _ = task.await;
+            if let Some(Ok(server)) = attempt.result() {
+                server.close().await;
+            }
+        });
     }
 
     async fn wait_for_first_model(&self, budget: Duration) {
@@ -1806,6 +1818,7 @@ impl LiveMcpCatalog {
         let mut ready = PendingMcpConnections {
             catalog: self,
             servers: self.take_ready_startups(current, namespace),
+            startups: Default::default(),
         };
         // Codemode can adopt an attempt without updating the turn's dispatch registry.
         let newer_startup_catalog =
@@ -2409,6 +2422,8 @@ impl LiveMcpCatalog {
             let mut pending = PendingMcpConnections {
                 catalog: self,
                 servers: added.connected,
+                // A cancelled refresh can drop these attempts during the first-model wait.
+                startups: added.background,
             };
             let deadline = {
                 let startups = self.startups.lock().expect("MCP startups");
@@ -2416,8 +2431,8 @@ impl LiveMcpCatalog {
             };
             if let Some(deadline) = deadline {
                 let ready = futures_util::future::join_all(
-                    added
-                        .background
+                    pending
+                        .startups
                         .values()
                         .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
                 );
@@ -2425,7 +2440,7 @@ impl LiveMcpCatalog {
             }
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
-                for (name, attempt) in added.background {
+                for (name, attempt) in std::mem::take(&mut pending.startups) {
                     startups.failed.remove(&name);
                     startups.pending.insert(name, attempt);
                 }

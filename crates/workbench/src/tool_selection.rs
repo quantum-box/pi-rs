@@ -21,6 +21,7 @@ pub struct Selection {
     allow: Option<Vec<regex::Regex>>,
     exclude: Vec<regex::Regex>,
     mcp_names: BTreeMap<String, String>,
+    mcp_modifiers: Vec<String>,
     removed: BTreeSet<String>,
     no_tools: bool,
     no_builtin: bool,
@@ -83,8 +84,20 @@ impl Selection {
         } else {
             None
         };
+        // Apply signed entries in their original order once discovery supplies
+        // the mapping. An exact +published can undo a previous -long and vice versa.
+        let mcp_modifiers = defaults
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .chain(entries.iter().flatten().map(String::as_str))
+            .filter(|entry| entry.starts_with("+mcp__") || entry.starts_with("-mcp__"))
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
             active,
+            mcp_modifiers,
             allow,
             removed,
             exclude: patterns(
@@ -111,9 +124,21 @@ impl Selection {
         self.allow.is_none() || self.mcp_selected
     }
     pub fn register_mcp_aliases<'a>(&mut self, aliases: impl Iterator<Item = (&'a str, &'a str)>) {
-        self.mcp_names.extend(
-            aliases.map(|(published, logical)| (published.to_owned(), logical.to_owned())),
-        );
+        for (published, logical) in aliases {
+            self.mcp_names.insert(published.to_owned(), logical.to_owned());
+            if let Some(entry) = self.mcp_modifiers.iter().rev().find(|entry| {
+                let key = &entry[1..];
+                key == published || key == logical
+            }) {
+                if entry.starts_with('-') {
+                    self.removed.insert(published.to_owned());
+                    self.active.remove(published);
+                } else {
+                    self.removed.remove(published);
+                    self.active.insert(published.to_owned());
+                }
+            }
+        }
     }
     fn matches(&self, patterns: &[regex::Regex], name: &str) -> bool {
         let logical = self.mcp_names.get(name);
@@ -237,6 +262,22 @@ mod tests {
             selection.register_mcp_aliases([(registered.as_str(), logical.as_str())].into_iter());
             assert!(!selection.includes(&registered));
             assert!(!selection.callable(&registered));
+        }
+    }
+    #[test]
+    fn shortened_mcp_modifiers_follow_cli_order_across_both_spellings() {
+        let logical = format!("mcp__{}__read_resource", "s".repeat(54));
+        let registered = format!("mcp__{}_5ef8d296", "s".repeat(50));
+        for (changes, expected) in [
+            (format!("-{logical}"), false),
+            (format!("+{registered},-{logical}"), false),
+            (format!("-{logical},+{registered}"), true),
+            (format!("-{registered},+{logical}"), true),
+        ] {
+            let args = Cli::try_parse_from(["pi", &format!("--tools={changes}")]).unwrap();
+            let mut selection = Selection::new(&args).unwrap();
+            selection.register_mcp_aliases([(registered.as_str(), logical.as_str())].into_iter());
+            assert_eq!(selection.includes(&registered), expected, "{changes}");
         }
     }
     #[test]

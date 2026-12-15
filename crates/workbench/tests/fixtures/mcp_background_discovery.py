@@ -1256,8 +1256,11 @@ def check_startup_auth_notice(cli):
                     worker.reader.join()
 
 
-def check_enable_while_closing_discovery(cli):
+def check_replace_after_discovery(cli, scenario):
+    list_error = scenario != "enable-while-closing-discovery"
+    reconnect = scenario == "reconnect-after-discovery-failure"
     listing_started = threading.Event()
+    release_listing_error = threading.Event()
     listing_closed = threading.Event()
     deleting = threading.Event()
     release_delete = threading.Event()
@@ -1283,7 +1286,8 @@ def check_enable_while_closing_discovery(cli):
             session = self.headers.get("Mcp-Session-Id")
             assert session in ("fixture-1", "fixture-2"), session
             if session == "fixture-1":
-                assert listing_closed.wait(2), "the initial tools/list request was still open"
+                if not list_error:
+                    assert listing_closed.wait(2), "the initial tools/list request was still open"
                 deleting.set()
                 assert release_delete.wait(4), "session cleanup response was never released"
                 deleted.set()
@@ -1309,9 +1313,17 @@ def check_enable_while_closing_discovery(cli):
                 self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result}, session)
             elif method == "tools/list":
                 if session == "fixture-1":
+                    listing_started.set()
+                    if list_error:
+                        assert release_listing_error.wait(4), "tools/list error was never released"
+                        self.reply(200, {
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {"code": -32000, "message": FAILURE_CANARY},
+                        })
+                        return
                     # Withhold the first listing until the client closes the POST.
                     self.connection.settimeout(15)
-                    listing_started.set()
                     try:
                         if self.connection.recv(1) == b"":
                             listing_closed.set()
@@ -1362,21 +1374,37 @@ def check_enable_while_closing_discovery(cli):
                         assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
                         assert listing_started.wait(3), "the first session did not begin tools/list"
 
-                        worker.reply(detail, "toggle")
-                        detail = worker.dialog(title)
-                        assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
-                        assert deleting.wait(3), "disabling did not start session cleanup"
+                        if list_error:
+                            release_listing_error.set()
+                            assert deleting.wait(3), "tools/list failure did not start session cleanup"
 
-                        worker.reply(detail, "toggle")
-                        detail = worker.dialog(title)
-                        assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
-                        assert not premature_initialize.wait(0.5), (
-                            "initialize arrived before the previous session was deleted"
-                        )
-                        assert not deleted.is_set(), "the fixture released DELETE too early"
-                        release_delete.set()
+                        if reconnect:
+                            worker.assert_dialog_stays_open(detail)
+                            assert not deleted.is_set(), "the fixture released DELETE too early"
+                            release_delete.set()
+                            detail = worker.dialog(title, previous=detail)
+                            assert_failure_detail(detail)
+                            assert any(action["value"] == "reconnect" for action in detail["actions"])
+                            worker.reply(detail, "reconnect")
+                            detail = worker.dialog(title)
+                            while "Status · connecting" in json.dumps(detail, ensure_ascii=False):
+                                detail = worker.dialog(title, previous=detail)
+                        else:
+                            worker.reply(detail, "toggle")
+                            detail = worker.dialog(title)
+                            assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                            assert deleting.wait(3), "disabling did not start session cleanup"
 
-                        detail = worker.dialog(title, previous=detail)
+                            worker.reply(detail, "toggle")
+                            detail = worker.dialog(title)
+                            assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                            assert not premature_initialize.wait(0.5), (
+                                "initialize arrived before the previous session was deleted"
+                            )
+                            assert not deleted.is_set(), "the fixture released DELETE too early"
+                            release_delete.set()
+                            detail = worker.dialog(title, previous=detail)
+
                         screen = json.dumps(detail, ensure_ascii=False)
                         assert "Status · connected" in screen and "Tools · 1" in screen, detail
                         assert deleted.is_set() and not premature_initialize.is_set()
@@ -1387,6 +1415,7 @@ def check_enable_while_closing_discovery(cli):
                         process.stdin.close()
                         assert process.wait(timeout=5) == 0
                     finally:
+                        release_listing_error.set()
                         release_delete.set()
                         if process.poll() is None:
                             process.kill()
@@ -1737,8 +1766,12 @@ if __name__ == "__main__":
             check(cli, "search")
             check(cli, "search", "deferred")
             check(cli, "failed")
-        elif scenario == "enable-while-closing-discovery":
-            check_enable_while_closing_discovery(cli)
+        elif scenario in (
+            "enable-while-closing-discovery",
+            "enable-while-closing-after-discovery-failure",
+            "reconnect-after-discovery-failure",
+        ):
+            check_replace_after_discovery(cli, scenario)
         elif scenario.startswith("manager-enable-"):
             check_manager_enable(cli, scenario)
         elif scenario in (

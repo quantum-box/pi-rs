@@ -1889,7 +1889,8 @@ The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
 Enable and Reconnect start connections in the background. A replacement
-connection waits for cleanup of the same server's previous session. Users
+connection waits for cleanup of the same server's previous session. The manager
+shows a background HTTP tool discovery failure after session cleanup. Users
 can inspect or manage other servers during the wait and connection. The
 manager shows the connection progress and the latest failure. Exposure
 changes saved in the manager apply to the pending connection. The catalog checks the current
@@ -2913,7 +2914,10 @@ The CLI, TUI and RPC use the native default read/shell/edit/write selection.
 `defaultTools` control advertised and executable tools. Allowlist patterns,
 exact `+name`/`-name` changes, MCP namespace selection and exclusions are
 supported. `--tools` and `--exclude-tools` match both the published MCP name and the
-unshortened name, including server-wide patterns such as `mcp__<server>__*`.
+unshortened name for tools over 64 characters, including server-wide patterns
+such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
+specified. For shorter names that collide across servers or extensions, only
+the published spelling selects the tool.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
