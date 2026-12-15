@@ -1224,11 +1224,7 @@ impl McpExtension {
         let mut updated = Arc::clone(self);
         for index in order {
             let tool = &self.tools[index];
-            let owner = (
-                self.server_name.clone(),
-                tool.remote_name.clone(),
-                tool.resource,
-            );
+            let owner = tool.owner();
             let name = if let Some(name) = names
                 .assigned
                 .get(&owner)
@@ -1278,6 +1274,18 @@ impl McpExtension {
     /// Whether the running HTTP connection uses saved MCP OAuth credentials.
     pub fn uses_oauth(&self) -> bool {
         self.connection.identity().oauth_generation.is_some()
+    }
+
+    /// Registered tool names and their original members for model result projection.
+    #[doc(hidden)]
+    pub fn model_content_tools(&self) -> impl Iterator<Item = (&str, &str, bool)> + '_ {
+        self.tools.iter().map(|tool| {
+            (
+                tool.spec.name.as_str(),
+                tool.remote_name.as_str(),
+                tool.resource && tool.remote_name == "read_resource",
+            )
+        })
     }
 
     /// Whether the server advertised the resources capability at discovery.
@@ -1784,6 +1792,14 @@ fn scope_tokens(required: &str) -> Option<Vec<String>> {
 }
 
 impl McpTool {
+    fn owner(&self) -> (String, String, bool) {
+        (
+            self.connection.name.clone(),
+            self.remote_name.clone(),
+            self.resource,
+        )
+    }
+
     async fn invoke_call(
         &self,
         arguments: Value,
@@ -2545,6 +2561,30 @@ pub struct McpToolNames {
     // synthesized resource/prompt operations from tools offered by a server.
     assigned: BTreeMap<(String, String, bool), String>,
     reserved: BTreeSet<String>,
+}
+
+impl McpToolNames {
+    /// Reserve literal short names across the whole unpublished startup catalog.
+    /// When two tools have the same literal name, the first server keeps it.
+    #[doc(hidden)]
+    pub fn reserve_startup_short_names<'a>(
+        &mut self,
+        servers: impl IntoIterator<Item = &'a McpExtension>,
+        is_registered: impl Fn(&str) -> bool,
+    ) {
+        for server in servers {
+            let prefix = server.connection.tool_namespace();
+            for tool in &server.tools {
+                let literal = format!("{prefix}__{}", normalize(&tool.remote_name));
+                if tool.spec.name == literal
+                    && !is_registered(&literal)
+                    && self.reserved.insert(literal.clone())
+                {
+                    self.assigned.insert(tool.owner(), literal);
+                }
+            }
+        }
+    }
 }
 
 fn mcp_tool_names<'a>(

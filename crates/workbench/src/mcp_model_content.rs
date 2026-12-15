@@ -107,17 +107,41 @@ impl FileReaders {
     }
 }
 
-pub(super) fn project_tool_results(request: &mut ModelRequest) {
+#[derive(Clone, Copy)]
+struct ToolOrigin<'a> {
+    server: &'a str,
+    member: &'a str,
+    resource_read: bool,
+}
+
+pub(super) fn project_tool_results<'a>(
+    request: &mut ModelRequest,
+    registered: impl IntoIterator<Item = (&'a str, &'a str, &'a str, bool)>,
+) {
     let files = FileReaders::from_request(request);
-    let readable = request
+    let owners: BTreeMap<_, _> = registered
+        .into_iter()
+        .map(|(name, server, member, resource_read)| {
+            (
+                name,
+                ToolOrigin {
+                    server,
+                    member,
+                    resource_read,
+                },
+            )
+        })
+        .collect();
+    let readable: BTreeMap<_, _> = request
         .tools
         .iter()
-        .filter(|spec| spec.description == pi_rs_workbench::mcp::READ_RESOURCE_DESCRIPTION)
         .filter_map(|spec| {
-            let (prefix, name) = spec.name.rsplit_once("__")?;
-            is_resource_read(name).then_some((prefix, spec.name.as_str()))
+            let owner = owners.get(spec.name.as_str())?;
+            owner
+                .resource_read
+                .then_some((owner.server, spec.name.as_str()))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect();
     let mut calls = BTreeMap::new();
     for message in &mut request.messages {
         match message {
@@ -132,23 +156,24 @@ pub(super) fn project_tool_results(request: &mut ModelRequest) {
                 is_structured,
                 ..
             } if *is_structured != Some(false) => {
-                let Some((prefix, tool)) = calls
-                    .remove(call_id.as_str())
-                    .and_then(|name| mcp_tool_name(name, &readable))
+                let Some(name) = calls.remove(call_id.as_str()) else {
+                    continue;
+                };
+                let Some(owner) = owners
+                    .get(name)
+                    .copied()
+                    .or_else(|| historical_tool_origin(name, is_structured.is_none()))
                 else {
                     continue;
                 };
-                let Some(server) = prefix.strip_prefix("mcp__") else {
-                    continue;
-                };
-                let read_tool = readable.get(prefix).copied();
+                let read_tool = readable.get(owner.server).copied();
                 if let Some((text, structured)) =
-                    project_result_with_files(content, server, tool, read_tool, files)
+                    project_result_with_files(content, owner, read_tool, files)
                 {
                     *content = text;
                     *is_structured = Some(structured);
                 } else if is_structured.is_none()
-                    && is_resource_read(tool)
+                    && owner.resource_read
                     && serde_json::from_str::<Value>(content)
                         .is_ok_and(|value| value["data"]["contents"].is_array())
                 {
@@ -161,24 +186,28 @@ pub(super) fn project_tool_results(request: &mut ModelRequest) {
     }
 }
 
-fn mcp_tool_name<'a>(name: &'a str, readable: &BTreeMap<&str, &str>) -> Option<(&'a str, &'a str)> {
-    for (separator, _) in name.rmatch_indices("__") {
-        let (prefix, suffix) = name.split_at(separator);
-        if readable.contains_key(prefix) {
-            return Some((prefix, &suffix[2..]));
-        }
-    }
-    if let Some((separator, _)) = name
-        .rmatch_indices("__")
-        .find(|(index, _)| is_resource_read(&name[index + 2..]))
+fn historical_tool_origin(name: &str, legacy_result: bool) -> Option<ToolOrigin<'_>> {
+    let name = name.strip_prefix("mcp__")?;
+    // Only pre-provenance results can use the legacy resource spelling.
+    if legacy_result
+        && let Some((server, member)) = name.rsplit_once("__")
+        && is_legacy_resource_read(member)
     {
-        return Some((&name[..separator], &name[separator + 2..]));
+        return Some(ToolOrigin {
+            server,
+            member,
+            resource_read: true,
+        });
     }
-    let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
-    Some((&name[..5 + server.len()], tool))
+    let (server, member) = name.split_once("__")?;
+    Some(ToolOrigin {
+        server,
+        member,
+        resource_read: false,
+    })
 }
 
-fn is_resource_read(name: &str) -> bool {
+fn is_legacy_resource_read(name: &str) -> bool {
     let Some(mut suffix) = name.strip_prefix("read_resource") else {
         return false;
     };
@@ -197,8 +226,11 @@ fn project_result(
 ) -> Option<(String, bool)> {
     project_result_with_files(
         content,
-        server,
-        tool,
+        ToolOrigin {
+            server,
+            member: tool,
+            resource_read: tool == "read_resource",
+        },
         read_tool,
         FileReaders {
             read: true,
@@ -209,14 +241,13 @@ fn project_result(
 
 fn project_result_with_files(
     content: &str,
-    server: &str,
-    tool: &str,
+    owner: ToolOrigin<'_>,
     read_tool: Option<&str>,
     files: FileReaders,
 ) -> Option<(String, bool)> {
     let value: Value = serde_json::from_str(content).ok()?;
     let response = value.get("data")?;
-    let mut projected = if is_resource_read(tool)
+    let mut projected = if owner.resource_read
         && let Some(resources) = response["contents"].as_array()
     {
         resources
@@ -233,14 +264,25 @@ fn project_result_with_files(
             > 1;
         blocks
             .iter()
-            .map(|block| project_block(block, server, read_tool, multiple_resources, files.shell))
+            .map(|block| {
+                project_block(
+                    block,
+                    owner.server,
+                    read_tool,
+                    multiple_resources,
+                    files.shell,
+                )
+            })
             .collect()
     };
     if response["isError"] == true {
         // Some provider tool-result formats have no separate error field.
         projected.insert(
             0,
-            text(format!("MCP tool {server}/{tool} returned an error")),
+            text(format!(
+                "MCP tool {}/{} returned an error",
+                owner.server, owner.member
+            )),
         );
     }
     let distinct_data = response.get("structuredContent").filter(|data| {
@@ -621,7 +663,16 @@ mod tests {
             });
         }
         let original = request.clone();
-        project_tool_results(&mut request);
+        let registered = [
+            (
+                "mcp__fixture__read_resource_resource",
+                "fixture",
+                "read_resource",
+                true,
+            ),
+            ("mcp__fixture__fetch__notes", "fixture", "fetch__notes", false),
+        ];
+        project_tool_results(&mut request, registered);
         assert_eq!(request.messages[2], original.messages[2]);
         assert_eq!(request.messages[1], Message::Tool {
             call_id: "mcp".into(),
@@ -630,8 +681,45 @@ mod tests {
             is_structured: Some(false),
         });
         let once = request.messages.clone();
-        project_tool_results(&mut request);
+        project_tool_results(&mut request, registered);
         assert_eq!(once, request.messages);
+    }
+
+    #[test]
+    fn remote_tool_cannot_pass_as_the_synthetic_resource_read() {
+        let name = "mcp__fixture__read_resource";
+        let content = tool_content(json!({
+            "contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]
+        }));
+        let mut request = ModelRequest {
+            model: "fixture".into(),
+            max_output_tokens: 1,
+            tools: vec![ToolSpec {
+                name: name.into(),
+                description: pi_rs_workbench::mcp::READ_RESOURCE_DESCRIPTION.into(),
+                parameters: json!({"type":"object"}),
+            }],
+            messages: vec![
+                Message::Assistant {
+                    content: String::new(),
+                    replay: None,
+                    calls: vec![ToolCall {
+                        id: "read".into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "read".into(),
+                    content,
+                    is_error: false,
+                    is_structured: Some(true),
+                },
+            ],
+        };
+        let original = request.messages.clone();
+        project_tool_results(&mut request, [(name, "fixture", "read_resource", false)]);
+        assert_eq!(request.messages, original);
     }
 
     #[test]
@@ -688,7 +776,7 @@ mod tests {
                 },
             ],
         };
-        project_tool_results(&mut request);
+        project_tool_results(&mut request, []);
         assert_eq!(
             request.messages[1],
             Message::Tool {
@@ -702,10 +790,11 @@ mod tests {
 
     #[test]
     fn mcp_model_content_compacts_large_structured_data_and_recognizes_historical_reads() {
-        assert_eq!(
-            mcp_tool_name("mcp__foo__bar__read_resource_resource", &BTreeMap::new()),
-            Some(("mcp__foo__bar", "read_resource_resource"))
-        );
+        let owner =
+            historical_tool_origin("mcp__foo__bar__read_resource_resource", true).unwrap();
+        assert_eq!(owner.server, "foo__bar");
+        assert_eq!(owner.member, "read_resource_resource");
+        assert!(owner.resource_read);
         let data =
             json!({"large":("a".repeat(MAX_MODEL_CONTENT_BYTES - 4096)), "array": vec![0; 1000]});
         let original = tool_content(json!({
@@ -849,8 +938,11 @@ mod tests {
         for read in [false, true] {
             let output = project_result_with_files(
                 &original,
-                "fixture",
-                "get",
+                ToolOrigin {
+                    server: "fixture",
+                    member: "get",
+                    resource_read: false,
+                },
                 None,
                 FileReaders { read, shell: false },
             );
@@ -860,8 +952,11 @@ mod tests {
         let original = tool_content(json!({"content":[{"type":"text","text":short_lines}]}));
         let (output, _) = project_result_with_files(
             &original,
-            "fixture",
-            "get",
+            ToolOrigin {
+                server: "fixture",
+                member: "get",
+                resource_read: false,
+            },
             None,
             FileReaders {
                 read: true,
@@ -877,8 +972,12 @@ mod tests {
         let limit = pi_rs_workbench::coding::READ_PAGE_BYTES;
         let body = format!("{}\r\nlast line", "x".repeat(limit));
         let original = tool_content(json!({"content":[{"type":"text","text":body}]}));
-        let project =
-            |readers| project_result_with_files(&original, "fixture", "get", None, readers);
+        let owner = ToolOrigin {
+            server: "fixture",
+            member: "get",
+            resource_read: false,
+        };
+        let project = |readers| project_result_with_files(&original, owner, None, readers);
         assert_eq!(
             project(FileReaders {
                 read: true,

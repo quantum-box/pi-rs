@@ -41,9 +41,14 @@ async fn reply_to_mcp(
     let result = match request["method"].as_str() {
         Some("initialize") => {
             initialized.lock().unwrap().push(path.clone());
+            let capabilities = if path == "/image-resource" {
+                json!({"tools":{},"resources":{}})
+            } else {
+                json!({"tools":{}})
+            };
             Some(json!({
                 "protocolVersion":request["params"]["protocolVersion"],
-                "capabilities":{"tools":{}},
+                "capabilities":capabilities,
                 "serverInfo":{"name":"fixture","version":"1"}
             }))
         }
@@ -63,6 +68,14 @@ async fn reply_to_mcp(
             } {
                 tools.push(json!({"name":name,"inputSchema":{"type":"object"}}));
             }
+            let collision = match path.as_str() {
+                "/docs" => Some(format!("v2__{}", "a".repeat(60))),
+                "/docs-v2" => Some(format!("{}_35d47bf0", "a".repeat(40))),
+                _ => None,
+            };
+            if let Some(name) = collision {
+                tools.push(json!({"name":name,"inputSchema":{"type":"object"}}));
+            }
             if path == "/schemas" {
                 tools.extend([
                     json!({"name":"late","inputSchema":schema}),
@@ -76,6 +89,12 @@ async fn reply_to_mcp(
                 );
             }
             Some(json!({"tools":tools}))
+        }
+        Some("resources/read") if path == "/image-resource" => {
+            assert_eq!(request["params"]["uri"], "mock://image");
+            Some(json!({
+                "contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]
+            }))
         }
         Some("tools/call") => {
             initialized.lock().unwrap().push(format!("{path}:call"));
@@ -360,6 +379,230 @@ async fn live_mcp_catalog_keeps_tool_names_with_their_owners_across_servers() {
             "mcp-docs__v2"
         );
         catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_projects_images_from_a_shortened_resource_tool_name() {
+    use pi_rs::{ImageContent, Message, ModelRequest, ToolCall, ToolContext};
+
+    const READ_TOOL: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image-resource", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let scenario = async {
+        let server_name = "s".repeat(54);
+        let config = serde_json::from_value(json!({
+            "url":url,"oauth":false,"exposure":"direct"
+        }))
+        .unwrap();
+        let server = Arc::new(
+            McpExtension::connect(&server_name, &config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let mut registry = Registry::default();
+        let mut names = McpToolNames::default();
+        let server = assign_mcp_tool_names(&registry, &mut names, &server);
+        registry.register(server.clone()).unwrap();
+        let read = server
+            .tools()
+            .into_iter()
+            .find(|tool| tool.spec().name == READ_TOOL)
+            .unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+        args.workspace = workspace.path().into();
+        let catalog = LiveMcpCatalog {
+            args,
+            builtin_tool_search: false,
+            resources: Default::default(),
+            configured_namespaces: Default::default(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                installed_ids: [server.id().to_owned()].into(),
+                servers: vec![server],
+                declarations: Default::default(),
+                names,
+            }),
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        };
+
+        let arguments = json!({"uri":"mock://image"});
+        let outcome = read
+            .invoke(
+                arguments.clone(),
+                ToolContext {
+                    operation_id: uuid::Uuid::new_v4(),
+                    cancellation: CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!outcome.is_error(), "{outcome:?}");
+        let raw = outcome.tool_content();
+        let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(response["data"]["contents"][0]["blob"], "YQ==");
+
+        let mut request = ModelRequest {
+            model: "fixture".into(),
+            max_output_tokens: 1,
+            tools: vec![read.spec()],
+            messages: vec![
+                Message::Assistant {
+                    content: String::new(),
+                    replay: None,
+                    calls: vec![ToolCall {
+                        id: "read".into(),
+                        name: READ_TOOL.into(),
+                        arguments: arguments.to_string(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "read".into(),
+                    content: raw,
+                    is_error: false,
+                    is_structured: Some(outcome.is_structured()),
+                },
+            ],
+        };
+        catalog.project_model_results(&mut request);
+        let Message::Tool {
+            content,
+            is_structured,
+            ..
+        } = &request.messages[1]
+        else {
+            panic!("expected resource read result");
+        };
+        assert_eq!(*is_structured, Some(true));
+        assert_eq!(
+            pi_rs::extract_tool_images(content.clone()).1,
+            [ImageContent {
+                data: "YQ==".into(),
+                mime_type: "image/png".into(),
+            }]
+        );
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names() {
+    let short = format!("{}_35d47bf0", "a".repeat(40));
+    let shared = format!("mcp__docs__v2__{short}");
+    let long_alias = format!("mcp__docs__v2__{}_ba0652cd", "a".repeat(40));
+    let short_alias = format!("mcp__docs__v2__{}_626ac1d2", "a".repeat(40));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let scenario = async {
+        let mut servers = Vec::new();
+        for (name, path) in [("docs", "docs"), ("docs__v2", "docs-v2")] {
+            let config = serde_json::from_value(json!({
+                "url": format!("{url}/{path}"), "oauth": false, "exposure": "deferred"
+            }))
+            .unwrap();
+            servers.push(Arc::new(
+                McpExtension::connect(name, &config, workspace.path())
+                    .await
+                    .unwrap(),
+            ));
+        }
+        for server in &servers {
+            assert!(server.tools().iter().any(|tool| tool.spec().name == shared));
+        }
+        for configured_count in [1, 2] {
+            let mut startup = servers.clone();
+            let (configured, declared) = startup.split_at_mut(configured_count);
+            let (mut registry, mut names) = compose_startup_extensions(
+                Vec::new(),
+                &Default::default(),
+                true,
+                configured,
+                declared,
+            )
+            .unwrap();
+            for server in declared {
+                registry.register(server.clone()).unwrap();
+            }
+            assert_eq!(
+                registry.registered_tool(&shared).unwrap().extension_id,
+                "mcp-docs__v2"
+            );
+            assert_eq!(
+                registry.registered_tool(&long_alias).unwrap().extension_id,
+                "mcp-docs"
+            );
+            assert!(
+                startup[0]
+                    .deferred_tools()
+                    .iter()
+                    .any(|tool| tool.name == long_alias)
+            );
+            // Both servers have an ordinary tool that sanitizes to this name.
+            // There is only one exact spelling to keep.
+            assert_eq!(
+                registry
+                    .registered_tool("mcp__docs__v2__search")
+                    .unwrap()
+                    .extension_id,
+                "mcp-docs"
+            );
+            assert_eq!(
+                registry
+                    .registered_tool("mcp__docs__v2__search_2c9336d2")
+                    .unwrap()
+                    .extension_id,
+                "mcp-docs__v2"
+            );
+
+            let refreshed = Arc::new(servers[0].with_exposure("direct".into()));
+            let refreshed = assign_mcp_tool_names(&registry, &mut names, &refreshed);
+            assert!(registry.replace(refreshed).unwrap());
+            assert_eq!(
+                registry.registered_tool(&long_alias).unwrap().extension_id,
+                "mcp-docs"
+            );
+        }
+
+        let (mut registry, mut names) = compose_startup_extensions(
+            Vec::new(),
+            &Default::default(),
+            true,
+            &mut [servers[0].clone()],
+            &mut [],
+        )
+        .unwrap();
+        let late = assign_mcp_tool_names(&registry, &mut names, &servers[1]);
+        registry.register(late).unwrap();
+        assert_eq!(
+            registry.registered_tool(&shared).unwrap().extension_id,
+            "mcp-docs"
+        );
+        assert_eq!(
+            registry.registered_tool(&short_alias).unwrap().extension_id,
+            "mcp-docs__v2"
+        );
+        assert!(registry.try_unregister("mcp-docs").unwrap());
+        let reconnected = assign_mcp_tool_names(&registry, &mut names, &servers[0]);
+        registry.register(reconnected).unwrap();
+        assert_eq!(
+            registry.registered_tool(&shared).unwrap().extension_id,
+            "mcp-docs"
+        );
+
+        for server in servers {
+            server.close().await;
+        }
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();
