@@ -2173,7 +2173,17 @@ Kitty and iTerm2 terminals display supported images inline.
 
 `edit` accepts both batch and legacy single replacements, emits a unified diff,
 and serializes cooperating file mutations across processes. The Windows coding
-profile selects PowerShell. Windows CI exercises PowerShell output, timeout and descendant-process cleanup.
+profile selects PowerShell. Local PowerShell launches default
+`POWERSHELL_TELEMETRY_OPTOUT` to `1` after the spawn hook. An existing value,
+including an empty string, is preserved. This default does not affect Bash
+or injected remote backends. Windows CI exercises PowerShell output, timeout
+and descendant-process cleanup.
+
+On Windows, each shell configuration reuses an absolute Bash or PowerShell
+path while the file exists. A missing executable triggers a new lookup.
+Cloned tools share the lookup, with separate results for the two shells.
+Relative `shellPath` values still resolve against each launch directory.
+Unix shell resolution is unchanged.
 
 `grep` and `find` run off the async executor and observe cancellation during
 directory traversal. `grep` also checks cancellation between file reads, even
