@@ -33,6 +33,7 @@ use pi_rs_core::{
     ToolSpec, UsageReport,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -2014,6 +2015,65 @@ fn record_tool_result(
     Ok(())
 }
 
+/// Match block results by occurrence ID. For legacy text in this observation,
+/// only pair new operation metadata with a complete batch of matching calls.
+fn session_observation_tool_errors(
+    messages: &[SessionMessageEntry],
+    previous: &[Value],
+    results: &[Value],
+) -> HashMap<Uuid, bool> {
+    let prior: HashSet<_> = previous
+        .iter()
+        .filter_map(|result| result["operation_id"].as_str())
+        .collect();
+    let mut block_status = HashMap::<(Uuid, &str), Option<bool>>::new();
+    let mut new_text_status = HashMap::<&str, Vec<bool>>::new();
+    for result in results {
+        let (Some(call), Some(status)) = (result["call_id"].as_str(), result["is_error"].as_bool())
+        else {
+            continue;
+        };
+        if let Some(block) = result["content_block_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+        {
+            block_status
+                .entry((block, call))
+                .and_modify(|old| *old = None)
+                .or_insert(Some(status));
+        } else if result["content_block_id"].is_null()
+            && result["operation_id"]
+                .as_str()
+                .is_some_and(|id| !prior.contains(id))
+        {
+            new_text_status.entry(call).or_default().push(status);
+        }
+    }
+    let mut errors = HashMap::new();
+    let mut text_ids = HashMap::<&str, Vec<Uuid>>::new();
+    for entry in messages {
+        let Message::Tool { call_id, .. } = &entry.message else {
+            continue;
+        };
+        let id = entry.history.id;
+        if entry.blocks.is_some() {
+            if let Some(Some(status)) = block_status.get(&(id, call_id.as_str())) {
+                errors.insert(id, *status);
+            }
+        } else {
+            text_ids.entry(call_id).or_default().push(id);
+        }
+    }
+    for (call, ids) in text_ids {
+        if let Some(statuses) = new_text_status.remove(call)
+            && statuses.len() == ids.len()
+        {
+            errors.extend(ids.into_iter().zip(statuses));
+        }
+    }
+    errors
+}
+
 /// Resolve statuses only when one committed occurrence can be proved. Unknown
 /// legacy statuses remain absent; ambiguous reused IDs never acquire a guess.
 fn tool_error_bindings(c: &Conversation) -> Result<std::collections::BTreeMap<usize, bool>, Error> {
@@ -3476,6 +3536,14 @@ pub struct SessionMessageEntry {
     pub blocks: Option<Vec<serde_json::Value>>,
     /// Posted as part of a context replacement instead of an ordinary append.
     pub context_replacement: bool,
+    /// The summary and first retained identity for a recorded compaction.
+    pub compaction: Option<SessionCompaction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCompaction {
+    pub summary: String,
+    pub first_kept_entry_id: Option<Uuid>,
 }
 
 pub struct SessionMessagePage {
@@ -11803,6 +11871,50 @@ impl Harness {
         Ok(tree)
     }
 
+    /// Read result statuses at their original observations, even when the
+    /// active conversation no longer contains those entries after compaction.
+    fn session_tree_tool_errors(&self, tree: &SessionTree) -> Result<HashMap<Uuid, bool>, Error> {
+        let mut visited = HashSet::new();
+        let mut errors = HashMap::new();
+        for node in &tree.entries {
+            let SessionEntry::Message(entry) = &node.entry else {
+                continue;
+            };
+            let history = &entry.history;
+            if !matches!(&entry.message, Message::Tool { .. })
+                || !visited.insert((history.origin, history.commit))
+            {
+                continue;
+            }
+            let record = self.session_observation(history.origin, history.commit)?;
+            let Some(results) = record.value.get("tool_results").and_then(Value::as_array) else {
+                continue;
+            };
+            if results.is_empty() {
+                continue;
+            }
+            let messages = self.session_messages_from_record(history.origin, &record)?;
+            let needs_previous = messages.iter().any(|entry| {
+                entry.blocks.is_none() && matches!(entry.message, Message::Tool { .. })
+            });
+            let previous = if needs_previous && history.commit > 1 {
+                self.session_observation(history.origin, history.commit - 1)?
+                    .value
+            } else {
+                Value::Null
+            };
+            let previous = previous
+                .get("tool_results")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            errors.extend(session_observation_tool_errors(
+                &messages, previous, results,
+            ));
+        }
+        Ok(errors)
+    }
+
     /// Resolve the active bookmarks in this captured session history.
     pub fn session_labels(
         &self,
@@ -12407,6 +12519,9 @@ impl Harness {
                 let histories = change
                     .compacted_histories()?
                     .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                let Message::User { content } = &messages[*system_end] else {
+                    return Err(crate::fork::Error::InvalidSnapshot.into());
+                };
                 vec![SessionMessageEntry {
                     history: histories[*system_end]
                         .clone()
@@ -12414,6 +12529,15 @@ impl Harness {
                     message: messages[*system_end].clone(),
                     blocks: blocks_for(*summary_id),
                     context_replacement: true,
+                    compaction: Some(SessionCompaction {
+                        summary: crate::compact::summary_text(content)
+                            .unwrap_or(content)
+                            .to_owned(),
+                        first_kept_entry_id: histories
+                            .get(system_end + 1)
+                            .and_then(Option::as_ref)
+                            .map(|history| history.id),
+                    }),
                 }]
             } else {
                 let (messages, base, metadata) = change.parts()?;
@@ -12438,6 +12562,7 @@ impl Harness {
                         message,
                         blocks: blocks_for(id),
                         context_replacement: base,
+                        compaction: None,
                     })
                     .collect()
             };
@@ -28364,6 +28489,17 @@ impl Scheduler {
     }
     pub fn session_tree(&self, capture: &SessionEntryCursor) -> Result<SessionTree, Error> {
         self.harness.session_tree(capture)
+    }
+
+    /// The history tree and statuses for its uniquely matched tool results.
+    #[doc(hidden)]
+    pub fn session_tree_with_tool_errors(
+        &self,
+        capture: &SessionEntryCursor,
+    ) -> Result<(SessionTree, HashMap<Uuid, bool>), Error> {
+        let tree = self.harness.session_tree(capture)?;
+        let errors = self.harness.session_tree_tool_errors(&tree)?;
+        Ok((tree, errors))
     }
 
     pub fn session_entries(
