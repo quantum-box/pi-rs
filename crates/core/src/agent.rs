@@ -440,7 +440,6 @@ where
 pub(crate) async fn prepare_starting_images(
     session: &mut Session,
     prompt: crate::before_agent_start::ImagePrompt,
-    cancel: Option<&CancellationToken>,
     observer: &mut Observer<'_>,
 ) -> Result<crate::before_agent_start::ImagePrompt> {
     let Ok(prepare) = USER_IMAGE_PREPARER.try_with(Arc::clone) else {
@@ -460,20 +459,12 @@ pub(crate) async fn prepare_starting_images(
     } else {
         None
     };
-    let prepare = prepare(
+    let (text, images) = prepare(
         prompt.text,
         prompt.images,
         UserImagePreparation::Initial(selection),
-    );
-    let (text, images) = if let Some(cancel) = cancel {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            result = prepare => result,
-        }
-    } else {
-        prepare.await
-    }?;
+    )
+    .await?;
     Ok(crate::before_agent_start::ImagePrompt { text, images })
 }
 
@@ -1202,7 +1193,7 @@ impl<'agent> Agent<'agent> {
             let event = match source {
                 ImagePromptSource::Interrupted(prompt) => {
                     // Finalize the admitted input without starting message hooks after abort.
-                    let prompt = prepare_starting_images(session, prompt, None, observer).await?;
+                    let prompt = prepare_starting_images(session, prompt, observer).await?;
                     Session::user_input_event(prompt.text, prompt.images, Some(run_id))?
                 }
                 ImagePromptSource::Prepared(source) => {

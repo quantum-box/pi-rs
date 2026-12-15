@@ -7034,8 +7034,10 @@ The saved hook results and prepared input are reused on resume. A later switch
 during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. Cancelling during
 `before_agent_start` prepares the admitted images for the selected model and
-records the result. Cancelling during `agent_start` records the prepared input
-or retains the direct RPC attachment already in the transcript. For these
+records the result. Cancelling during image preparation takes effect after the
+prepared input is saved and before the first turn request. Cancelling during
+`agent_start` records the prepared input or retains the direct RPC attachment
+already in the transcript. For these
 cancelled image prompts, RPC emits
 `agent_start` and `turn_start` before the user message notifications, then sends
 `agent_end` and `agent_settled` before acknowledging the abort. Workbench omits

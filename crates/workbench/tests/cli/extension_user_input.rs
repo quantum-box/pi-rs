@@ -209,7 +209,8 @@ elif kind == 'command_effects':
         data = base64.b64encode(gate.with_name('wide.png').read_bytes()).decode()
     else:
         data = png
-    content = [{'type':'text','text':label}, {'type':'image','mimeType':'image/png','data':data}]
+    content = [] if 'image-only' in label else [{'type':'text','text':label}]
+    content.append({'type':'image','mimeType':'image/png','data':data})
     result = {'actions':[{'type':'send_user_message','message':{'content':content}}]}
 elif kind == 'before_agent_start' or (kind == 'lifecycle' and request['event']['type'] == 'agent_start'):
     phase = 'before_agent_start' if kind == 'before_agent_start' else 'agent_start'
@@ -272,7 +273,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 "data: [DONE]\n\n",
             );
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            (requests.len() == 3).then(|| std::mem::take(&mut requests))
+            (requests.len() == 4).then(|| std::mem::take(&mut requests))
         })
     });
 
@@ -340,11 +341,18 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         ("cancel-direct", Some("agent_start"), true, false),
         ("cancel-keep", Some("agent_start"), false, false),
         ("normal-keep", None, false, false),
-        ("cancel-omit", Some("agent_start"), false, true),
+        ("cancel-image-only-omit", Some("agent_start"), false, true),
         ("normal-omit", None, false, true),
+        ("cancel-image-only-wide", Some("agent_start"), false, false),
+        ("normal-image-only", None, false, false),
     ] {
         let aborted = abort_at.is_some();
         let plain = label == "text-after-cancel";
+        let text = if label.contains("image-only") {
+            ""
+        } else {
+            label
+        };
         if let Some(phase) = abort_at {
             std::fs::write(&gate, phase).unwrap();
         }
@@ -467,13 +475,13 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 content[0]["text"]
                     .as_str()
                     .unwrap()
-                    .starts_with(&format!("{label}\n\n[Image omitted: "))
+                    .starts_with(&format!("{text}\n\n[Image omitted: "))
             );
             assert_eq!(content.as_array().unwrap().len(), 1);
         } else {
             assert_eq!(inputs[0]["type"], "user_with_images");
             assert_eq!(content.as_array().unwrap().len(), 2);
-            assert_eq!(content[0]["text"], label);
+            assert_eq!(content[0]["text"], text);
             assert_eq!(content[1]["type"], "image");
             assert_eq!(content[1]["mimeType"], "image/png");
             assert_eq!(content[1]["data"], inputs[0]["images"][0]["data"]);
