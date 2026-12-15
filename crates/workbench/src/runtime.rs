@@ -1284,7 +1284,10 @@ impl LiveMcpCatalog {
     }
 
     pub(super) fn project_model_results(&self, request: &mut pi_rs::ModelRequest) {
-        let servers = self.servers();
+        let (servers, names) = {
+            let state = self.state.lock().expect("MCP catalog");
+            (state.servers.clone(), state.names.clone())
+        };
         let tools = servers.iter().flat_map(|server| {
             server
                 .model_content_tools()
@@ -1292,7 +1295,7 @@ impl LiveMcpCatalog {
                     (name, server.server_name.as_str(), member, resource_read)
                 })
         });
-        super::mcp_model_content::project_tool_results(request, tools);
+        super::mcp_model_content::project_tool_results(request, tools, &names);
     }
 
     // Cleanup keeps ownership after a model deadline or refresh cancellation.

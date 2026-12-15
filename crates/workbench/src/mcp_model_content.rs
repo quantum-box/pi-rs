@@ -11,6 +11,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use pi_rs::{ImageContent, Message, ModelRequest};
+use pi_rs_workbench::mcp::McpToolNames;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -117,6 +118,7 @@ struct ToolOrigin<'a> {
 pub(super) fn project_tool_results<'a>(
     request: &mut ModelRequest,
     registered: impl IntoIterator<Item = (&'a str, &'a str, &'a str, bool)>,
+    assigned: &McpToolNames,
 ) {
     let files = FileReaders::from_request(request);
     let owners: BTreeMap<_, _> = registered
@@ -142,19 +144,6 @@ pub(super) fn project_tool_results<'a>(
                 .then_some((owner.server, spec.name.as_str()))
         })
         .collect();
-    // A removed tool may still have links in a journal. Keep all known
-    // namespaces here, including those whose reader is not exposed.
-    let mut namespaces = BTreeMap::new();
-    for server in owners
-        .values()
-        .map(|owner| owner.server)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        namespaces
-            .entry(pi_rs_workbench::mcp::McpToolNames::server_prefix(server))
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(server));
-    }
     let mut calls = BTreeMap::new();
     for message in &mut request.messages {
         match message {
@@ -179,10 +168,20 @@ pub(super) fn project_tool_results<'a>(
                     continue;
                 };
                 let name = call.name.as_str();
-                let current = owners.get(name).copied();
-                let Some(mut owner) = current.or_else(|| {
-                    historical_tool_origin(name, *is_structured, response, &namespaces)
-                }) else {
+                let known = if let Some(&origin) = owners.get(name) {
+                    Some(origin)
+                } else {
+                    assigned
+                        .model_content_owner(name)
+                        .map(|(server, member, resource_read)| ToolOrigin {
+                            server,
+                            member,
+                            resource_read,
+                        })
+                };
+                let Some(mut owner) =
+                    known.or_else(|| historical_tool_origin(name, *is_structured, response))
+                else {
                     continue;
                 };
                 // The current catalog can reuse a former resources/read name
@@ -196,20 +195,11 @@ pub(super) fn project_tool_results<'a>(
                 {
                     owner.resource_read = true;
                 }
-                let read_tool = if current.is_some() {
-                    readable.get(owner.server)
-                } else {
-                    // Never offer a reader if several raw names share a prefix.
-                    namespaces
-                        .get(owner.server)
-                        .copied()
-                        .flatten()
-                        .and_then(|server| {
-                            owner.server = server;
-                            readable.get(server)
-                        })
-                }
-                .copied();
+                // A name parsed from a journal is enough to render a link,
+                // but only a catalog assignment can identify its reader.
+                let read_tool = known
+                    .and_then(|origin| readable.get(origin.server))
+                    .copied();
                 if let Some((text, structured)) =
                     project_result_with_files(response, owner, read_tool, files)
                 {
@@ -239,7 +229,6 @@ fn historical_tool_origin<'a>(
     name: &'a str,
     is_structured: Option<bool>,
     response: &Value,
-    namespaces: &BTreeMap<String, Option<&str>>,
 ) -> Option<ToolOrigin<'a>> {
     let name = name.strip_prefix("mcp__")?;
     let qualified = name.rsplit_once("__");
@@ -256,18 +245,11 @@ fn historical_tool_origin<'a>(
             resource_read: true,
         });
     }
-    // A shortened identifier need not contain the separator. Embedded
-    // resources can still be projected from a recorded tools/call result.
-    // Scan every boundary, even where underscores overlap, as a
-    // registered server or member can begin or end in an underscore.
-    let known = name.char_indices().rev().find_map(|(i, _)| {
-        let (prefix, rest) = name.split_at(i);
-        let member = rest.strip_prefix("__")?;
-        namespaces.contains_key(prefix).then_some((prefix, member))
-    });
-    let (server, member) = known.or_else(|| name.split_once("__")).or_else(|| {
-        (is_structured == Some(true) && response["content"].is_array()).then_some((name, "tool"))
-    })?;
+    // Shortening can remove the separator. Still project the recorded
+    // content, but use these names only as display labels.
+    let (server, member) = name
+        .split_once("__")
+        .or_else(|| response["content"].is_array().then_some((name, "tool")))?;
     Some(ToolOrigin {
         server,
         member,
@@ -744,7 +726,7 @@ mod tests {
                 false,
             ),
         ];
-        project_tool_results(&mut request, registered);
+        project_tool_results(&mut request, registered, &McpToolNames::default());
         assert_eq!(request.messages[2], original.messages[2]);
         assert_eq!(request.messages[1], Message::Tool {
             call_id: "mcp".into(),
@@ -753,12 +735,12 @@ mod tests {
             is_structured: Some(false),
         });
         let once = request.messages.clone();
-        project_tool_results(&mut request, registered);
+        project_tool_results(&mut request, registered, &McpToolNames::default());
         assert_eq!(once, request.messages);
     }
 
     #[test]
-    fn mcp_model_content_routes_historical_links_to_the_longest_known_namespace() {
+    fn mcp_model_content_omits_reader_when_historical_assignment_is_missing() {
         let lookup = "mcp__docs__v2__lookup";
         let short = "mcp__docs__read_resource";
         let long = "mcp__docs__v2__read_resource";
@@ -786,10 +768,11 @@ mod tests {
                 Message::Tool {
                     call_id: "link".into(),
                     content: tool_content(json!({
+                        "server":"docs",
                         "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}]
                     })),
                     is_error: false,
-                    is_structured: Some(true),
+                    is_structured: None,
                 },
             ],
         };
@@ -798,20 +781,17 @@ mod tests {
             (long, "docs__v2", "read_resource", true),
         ];
         let project = |mut request: ModelRequest, registered: Vec<(&str, &str, &str, bool)>| {
-            project_tool_results(&mut request, registered);
+            project_tool_results(&mut request, registered, &McpToolNames::default());
             let Message::Tool { content, .. } = &request.messages[1] else {
                 unreachable!()
             };
             assert!(content.contains("mock://notes"));
             content.clone()
         };
-        let text = project(original.clone(), readers.to_vec());
-        assert!(
-            text.contains(r#"Read it with mcp__docs__v2__read_resource (server "docs__v2")"#),
-            "{text}"
-        );
+        let link = r#"[Resource mock://notes "Notes"]"#;
+        assert_eq!(project(original.clone(), readers.to_vec()), link);
+        assert_eq!(project(original.clone(), vec![readers[0]]), link);
 
-        // An exact registration takes precedence over any prefix inference.
         let mut exact = readers.to_vec();
         exact.push((lookup, "docs", "v2__lookup", false));
         assert!(
@@ -819,16 +799,16 @@ mod tests {
                 .contains(r#"Read it with mcp__docs__read_resource (server "docs")"#)
         );
 
-        // A normalized namespace retains its original server label. Two
-        // servers with the same normalized prefix are ambiguous in a journal.
-        let mut normalized = vec![readers[0], (long, "docs--v2", "read_resource", true)];
+        let normalized = vec![
+            readers[0],
+            (long, "docs--v2", "read_resource", true),
+            (lookup, "docs--v2", "lookup", false),
+        ];
         assert!(project(original.clone(), normalized.clone()).contains(r#"(server "docs--v2")"#));
-        normalized.push(("mcp__docs__v2__other", "docs__v2", "other", false));
-        assert!(!project(original.clone(), normalized).contains("Read it with"));
 
-        // A filtered-out reader must never send the model to the shorter server.
+        // Losing the exact reader must leave the URI visible without a hint.
         original.tools.pop();
-        assert!(!project(original, readers.to_vec()).contains("Read it with"));
+        assert_eq!(project(original, normalized), link);
     }
 
     #[test]
@@ -864,7 +844,11 @@ mod tests {
             ],
         };
         let original = request.messages.clone();
-        project_tool_results(&mut request, [(name, "fixture", "read_resource", false)]);
+        project_tool_results(
+            &mut request,
+            [(name, "fixture", "read_resource", false)],
+            &McpToolNames::default(),
+        );
         assert_eq!(request.messages, original);
     }
 
@@ -922,7 +906,7 @@ mod tests {
                 },
             ],
         };
-        project_tool_results(&mut request, []);
+        project_tool_results(&mut request, [], &McpToolNames::default());
         assert_eq!(
             request.messages[1],
             Message::Tool {
@@ -1017,7 +1001,7 @@ mod tests {
             // A newly registered tool may own an old public name. Its kind
             // does not describe the result already saved in the journal.
             let current = reused.then_some((name, "docs", "read_resource", embedded));
-            project_tool_results(&mut request, current);
+            project_tool_results(&mut request, current, &McpToolNames::default());
             let Some(Message::Tool {
                 content,
                 is_structured: Some(true),

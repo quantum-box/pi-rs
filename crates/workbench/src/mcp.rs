@@ -1232,7 +1232,7 @@ impl McpExtension {
             {
                 name.clone()
             } else {
-                let taken = |name: &str| names.reserved.contains(name) || is_registered(name);
+                let taken = |name: &str| names.reserved.contains_key(name) || is_registered(name);
                 let name = if taken(&tool.spec.name) {
                     shortened_mcp_tool_name(&self.server_name, &tool.remote_name, |candidate| {
                         taken(candidate) || preferred.contains(candidate)
@@ -1240,8 +1240,7 @@ impl McpExtension {
                 } else {
                     tool.spec.name.clone()
                 };
-                names.reserved.insert(name.clone());
-                names.assigned.insert(owner, name.clone());
+                names.assign(owner, name.clone());
                 name
             };
             if name != tool.spec.name {
@@ -1792,7 +1791,7 @@ fn scope_tokens(required: &str) -> Option<Vec<String>> {
 }
 
 impl McpTool {
-    fn owner(&self) -> (String, String, bool) {
+    fn owner(&self) -> McpToolOwner {
         (
             self.connection.name.clone(),
             self.remote_name.clone(),
@@ -2553,14 +2552,17 @@ fn normalize(name: &str) -> String {
 const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
+type McpToolOwner = (String, String, bool);
+
 /// Registered names remain reserved across catalog refreshes and reconnects.
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct McpToolNames {
     // Identity includes the original server and member and distinguishes
     // synthesized resource/prompt operations from tools offered by a server.
-    assigned: BTreeMap<(String, String, bool), String>,
-    reserved: BTreeSet<String>,
+    assigned: BTreeMap<McpToolOwner, String>,
+    // Keep the owner even if a later registration assigns it a different name.
+    reserved: BTreeMap<String, McpToolOwner>,
 }
 
 impl McpToolNames {
@@ -2568,6 +2570,18 @@ impl McpToolNames {
     #[doc(hidden)]
     pub fn server_prefix(server: &str) -> String {
         normalize(server)
+    }
+
+    /// Resolve an exact published name, including aliases and removed members.
+    #[doc(hidden)]
+    pub fn model_content_owner(&self, name: &str) -> Option<(&str, &str, bool)> {
+        let (server, member, auxiliary) = self.reserved.get(name)?;
+        Some((server, member, *auxiliary && member == "read_resource"))
+    }
+
+    fn assign(&mut self, owner: McpToolOwner, name: String) {
+        self.assigned.insert(owner.clone(), name.clone());
+        self.reserved.insert(name, owner);
     }
 
     /// Reserve literal short names across the whole unpublished startup catalog.
@@ -2584,9 +2598,9 @@ impl McpToolNames {
                 let literal = format!("{prefix}__{}", normalize(&tool.remote_name));
                 if tool.spec.name == literal
                     && !is_registered(&literal)
-                    && self.reserved.insert(literal.clone())
+                    && !self.reserved.contains_key(&literal)
                 {
-                    self.assigned.insert(tool.owner(), literal);
+                    self.assign(tool.owner(), literal);
                 }
             }
         }
