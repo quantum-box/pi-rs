@@ -2337,7 +2337,8 @@ fn compose_startup_extensions(
     extensions.extend(
         configured
             .iter()
-            .map(|server| -> Arc<dyn Extension> { server.clone() }),
+            .cloned()
+            .map(|server| -> Arc<dyn Extension> { server }),
     );
     let registry = Registry::compose_with_mcp_declarations(extensions, disabled, mcp_enabled)?;
     Ok((registry, names))
