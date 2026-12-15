@@ -20,10 +20,14 @@ mod cli_attachment_sniff;
 pub mod coding;
 pub mod coding_factories;
 mod coding_paths;
+#[doc(hidden)]
+pub use coding_paths::resolve as resolve_local_path;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use coding_paths::windows_shell_path;
-pub use coding_paths::{normalize_plain as normalize_path, normalize_session_directory};
+pub use coding_paths::{
+    normalize_plain as normalize_path, normalize_session_directory, resolve_session_workspace,
+};
 #[doc(hidden)]
 pub mod diff_sequence;
 pub mod extension_resources;

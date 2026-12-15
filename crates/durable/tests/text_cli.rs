@@ -301,6 +301,7 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     }));
     assert_eq!(rpc_frames[0]["id"], "status");
     assert_eq!(rpc_frames[0]["data"]["sessionId"], id);
+    assert_eq!(rpc_frames[0]["data"]["durableAbortRestore"], 1);
     assert_eq!(rpc_frames[1]["id"], "history");
     assert_eq!(
         rpc_frames[1]["data"]["messages"].as_array().unwrap().len(),
@@ -376,6 +377,12 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         r#"{{"type":"prompt","id":"cancel-test","message":"cancel this request"}}"#
     )
     .unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image_data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let queued_image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let mut sent_abort = false;
     let mut ended = false;
@@ -392,12 +399,31 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
                 "partial before abort"
             );
             sent_abort = true;
-            writeln!(stdin, r#"{{"type":"abort","id":"cancel"}}"#).unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                json!({"type":"follow_up","id":"held","message":"held input","images":[queued_image]})
+            )
+            .unwrap();
+        } else if frame["id"] == "held" {
+            assert_eq!(frame["data"]["disposition"], "queued");
+            writeln!(
+                stdin,
+                r#"{{"type":"abort","id":"cancel","restoreQueue":true}}"#
+            )
+            .unwrap();
+            writeln!(stdin, r#"{{"type":"get_state","id":"after-cancel"}}"#).unwrap();
         } else if frame["id"] == "cancel" {
             assert!(ended, "abort must respond after the active turn ends");
             assert_eq!(frame["success"], true);
-            finish_first_tx.send(()).unwrap();
+            assert_eq!(frame["data"]["followUp"], json!(["held input"]));
+            assert_eq!(frame["data"]["inputs"][0]["inputMode"], "followUp");
+            assert_eq!(frame["data"]["inputs"][0]["content"][1], queued_image);
             acknowledged = true;
+        } else if frame["id"] == "after-cancel" {
+            assert!(acknowledged);
+            assert_eq!(frame["data"]["pendingMessageCount"], 0);
+            finish_first_tx.send(()).unwrap();
             writeln!(
                 stdin,
                 r#"{{"type":"get_last_assistant_text","id":"after-abort"}}"#
@@ -721,6 +747,11 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(staged[5]["data"]["isStreaming"], false);
     assert_eq!(staged[5]["data"]["pendingMessageCount"], 2);
 
+    let plain_abort = rpc_batch(&[json!({"type":"abort","id":"plain-abort"})]);
+    assert_eq!(plain_abort.len(), 1);
+    assert_eq!(plain_abort[0]["id"], "plain-abort");
+    assert_eq!(plain_abort[0]["success"], true);
+    assert!(plain_abort[0].get("data").is_none());
     let reopened = rpc_batch(&[json!({"type":"get_state"})]);
     assert_eq!(reopened.len(), 1, "reopen must not emit model events");
     assert_eq!(reopened[0]["data"]["pendingMessageCount"], 2);
@@ -1120,6 +1151,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
         &[
             json!({"type":"get_messages"}),
             json!({"type":"get_entries"}),
+            json!({"type":"get_tree"}),
         ],
     ));
     assert!(
@@ -1146,10 +1178,30 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
         failed_result["durableOutcome"],
         events[failed]["durableOutcome"]
     );
+    let entries = reopened[1]["data"]["entries"].as_array().unwrap();
+    let roots = reopened[2]["data"]["tree"].as_array().unwrap();
+    let mut pending: Vec<_> = roots.iter().rev().collect();
+    let mut tree_entries = Vec::new();
+    while let Some(node) = pending.pop() {
+        tree_entries.push(&node["entry"]);
+        pending.extend(node["children"].as_array().unwrap().iter().rev());
+    }
+    for collection in [entries.iter().collect::<Vec<_>>(), tree_entries] {
+        for (id, expected) in [("fixture-call", false), ("missing-call", true)] {
+            let message = collection
+                .iter()
+                .map(|entry| &entry["message"])
+                .find(|message| message["toolCallId"] == id)
+                .unwrap_or_else(|| panic!("tool {id} missing from RPC history"));
+            assert_eq!(
+                message["isError"], expected,
+                "history status for {id}: {message}"
+            );
+        }
+    }
     let wrong_workspace = rpc(other.path(), &["--conversation", id], &[]);
     assert!(!wrong_workspace.status.success());
     assert!(String::from_utf8_lossy(&wrong_workspace.stderr).contains("coding tools workspace"));
-    let entries = reopened[1]["data"]["entries"].as_array().unwrap();
     let first_prompt = entries
         .iter()
         .find(|entry| entry["message"]["role"] == "user")
@@ -1434,6 +1486,34 @@ fn exercise_tool_events_across_compaction(reused: bool) {
         }
         events.push(event);
     };
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"get_entries","id":"all-history"})
+    )
+    .unwrap();
+    let all_history = loop {
+        let event = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("session entries after compaction");
+        if event["type"] == "response" && event["id"] == "all-history" {
+            break event;
+        }
+        events.push(event);
+    };
+    let history_errors: Vec<_> = all_history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["message"])
+        .filter(|message| message["role"] == "toolResult")
+        .map(|message| message["isError"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        history_errors,
+        [false, true],
+        "tool history after compaction when IDs repeat={reused}"
+    );
     drop(stdin);
     let status = child.wait().unwrap();
     reader.join().unwrap();

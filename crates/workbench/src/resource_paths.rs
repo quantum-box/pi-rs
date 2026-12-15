@@ -1,4 +1,5 @@
 //! Resource discovery keeps user and trusted-project paths in their own scopes.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use pi_rs::{Error, Result};
@@ -59,7 +60,7 @@ pub(super) fn project_protection_roots(
             {
                 continue;
             }
-            let path = absolute(project, entry);
+            let path = configured_path(project, entry, kind);
             let path = if kind == Kind::Skill {
                 normalize_resource_path(&path)
             } else {
@@ -91,6 +92,11 @@ fn executable(path: &Path) -> bool {
 }
 fn has_pattern(value: &str) -> bool {
     value.contains(['*', '?', '[', '{'])
+}
+fn is_patterned(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
+    })
 }
 fn pattern_before_parent(path: &Path) -> bool {
     let mut patterned = false;
@@ -218,7 +224,14 @@ pub fn resolve(
             append(&mut paths, vec![path]);
             continue;
         }
-        append(&mut paths, expand(&path, kind, true, warnings)?);
+        let mut found = expand(&path, kind, true, warnings)?;
+        if kind == Kind::Theme {
+            for path in &mut found {
+                *path = path.canonicalize()?;
+            }
+            found.sort_unstable();
+        }
+        append(&mut paths, found);
     }
     if kind.disabled(args) {
         return Ok(paths);
@@ -240,6 +253,8 @@ pub fn resolve(
         layers.push((project, Vec::new()));
     }
     let mut seen_prompts = Vec::new();
+    // An excluded theme still wins against aliases from lower-priority sources.
+    let mut seen_themes = HashSet::new();
     for (layer_index, (base, entries)) in layers.into_iter().enumerate().rev() {
         let base = base.canonicalize().unwrap_or(base);
         let entries: Vec<_> = entries
@@ -260,7 +275,7 @@ pub fn resolve(
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
-            let path = absolute(&base, entry);
+            let path = configured_path(&base, entry, kind);
             if !skill_file_is_markdown(kind, &path, warnings) {
                 continue;
             }
@@ -268,7 +283,24 @@ pub fn resolve(
             if found.is_empty() && !path.exists() {
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
-            configured.extend(found);
+            if kind == Kind::Theme {
+                // Match settings against the discovered spelling. Use the real
+                // path for precedence and pass it to the theme loader.
+                let mut themes = found
+                    .into_iter()
+                    .map(|path| Ok((path.canonicalize()?, path)))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                themes.sort_unstable();
+                for (resolved, path) in themes {
+                    if seen_themes.insert(resolved.clone())
+                        && (patterns.is_empty() || packages::selected(&path, &base, &patterns))
+                    {
+                        configured.push(resolved);
+                    }
+                }
+            } else {
+                configured.extend(found);
+            }
         }
         if kind == Kind::Prompt {
             configured.retain(|path| {
@@ -277,7 +309,7 @@ pub fn resolve(
                 seen_prompts.len() != previous
                     && (patterns.is_empty() || packages::selected(path, &base, &patterns))
             });
-        } else if !patterns.is_empty() {
+        } else if kind != Kind::Theme && !patterns.is_empty() {
             configured.retain(|path| packages::selected(path, &base, &patterns));
         }
         append(&mut paths, configured);
@@ -314,7 +346,8 @@ pub fn resolve(
                         return false;
                     }
                 }
-                packages::selected(path, &scope, &overrides)
+                (kind != Kind::Theme || seen_themes.insert(path_key(path)))
+                    && packages::selected(path, &scope, &overrides)
             });
             append(&mut paths, discovered);
         }
@@ -323,13 +356,26 @@ pub fn resolve(
         &mut paths,
         packaged
             .iter()
-            .filter(|path| path.is_file())
+            .filter(|path| {
+                path.is_file() && (kind != Kind::Theme || !seen_themes.contains(&path_key(path)))
+            })
             .cloned()
             .collect(),
     );
     append(&mut paths, additional_prompts);
     Ok(paths)
 }
+
+pub(super) fn resolve_themes(
+    args: &Cli,
+    packaged: &[PathBuf],
+    transient: Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<PathBuf>> {
+    let explicit: Vec<_> = args.themes.iter().cloned().chain(transient).collect();
+    resolve(args, Kind::Theme, packaged, &explicit, warnings)
+}
+
 pub(super) fn project_agent_skills(workspace: &Path) -> Vec<(PathBuf, PathBuf)> {
     let user_agents = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -403,14 +449,15 @@ fn auto_resources(root: &Path, kind: Kind, warnings: &mut Vec<String>) -> Result
 }
 fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
     for path in additions {
-        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if !paths
-            .iter()
-            .any(|existing| existing.canonicalize().unwrap_or_else(|_| existing.clone()) == key)
-        {
+        let key = path_key(&path);
+        if !paths.iter().any(|existing| path_key(existing) == key) {
             paths.push(path);
         }
     }
+}
+
+pub(super) fn path_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 fn absolute(base: &Path, value: &str) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
@@ -425,6 +472,50 @@ fn absolute(base: &Path, value: &str) -> PathBuf {
         join_resource_path(base, &path)
     }
 }
+fn configured_path(base: &Path, entry: &str, kind: Kind) -> PathBuf {
+    let path = absolute(base, entry);
+    if kind != Kind::Theme {
+        return path;
+    }
+    let normalized = normalize_resource_path(&path);
+    // A surviving bracket or brace pattern can still expand after removing
+    // "..". Use the same literal precedence as expand() for those names.
+    let glob = entry.contains(['*', '?']) || (is_patterned(&normalized) && !normalized.exists());
+    if unresolved_pattern_before_parent(&path, glob) {
+        path
+    } else {
+        normalized
+    }
+}
+
+fn unresolved_pattern_before_parent(path: &Path, glob: bool) -> bool {
+    use std::path::Component;
+
+    let mut components = path.components();
+    if components
+        .rfind(|part| *part == Component::ParentDir)
+        .is_none()
+    {
+        return false;
+    }
+    // Resolve explicit names lexically, before following symlinks. A
+    // wildcard search can only descend through an actual directory.
+    components.as_path().ancestors().any(|prefix| {
+        if !prefix
+            .file_name()
+            .is_some_and(|name| has_pattern(&name.to_string_lossy()))
+        {
+            return false;
+        }
+        let prefix = normalize_resource_path(prefix);
+        if glob {
+            !prefix.is_dir()
+        } else {
+            !prefix.exists()
+        }
+    })
+}
+
 fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
     // `PathBuf::push` normalizes `..` on Windows verbatim bases. Keep glob
     // components intact until the pattern has been expanded.
@@ -459,9 +550,7 @@ fn expand(
     } else {
         path
     };
-    let patterned = path.components().any(|component| {
-        matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-    });
+    let patterned = is_patterned(path);
     let literal_exists = !wildcard_parent_path(path) && path.exists();
     if literal_exists || !patterned {
         return collect(path, kind, required, warnings);
@@ -533,11 +622,13 @@ fn collect_matching(
     matcher: Option<&globset::GlobMatcher>,
 ) -> Result<Vec<PathBuf>> {
     if path.is_file() {
-        return Ok(vec![if matches!(kind, Kind::Prompt | Kind::Skill) {
-            path.to_owned()
-        } else {
-            path.canonicalize()?
-        }]);
+        return Ok(vec![
+            if matches!(kind, Kind::Prompt | Kind::Skill | Kind::Theme) {
+                path.to_owned()
+            } else {
+                path.canonicalize()?
+            },
+        ]);
     }
     if !path.is_dir() {
         return if required {
@@ -597,7 +688,7 @@ fn collect_matching(
             && kind.accepts(entry.path())
             && matches_pattern(entry.path(), path, matcher)
         {
-            files.push(if kind == Kind::Prompt {
+            files.push(if matches!(kind, Kind::Prompt | Kind::Theme) {
                 entry.into_path()
             } else {
                 entry.path().canonicalize()?

@@ -1,4 +1,4 @@
-// Run with: node browser-fetch.cjs <wasm-bindgen web output dir> <Chrome executable>
+// Run with: node browser-fetch.cjs <wasm-bindgen web output dir> <Chrome executable | --manual>
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,7 +8,9 @@ const { once } = require('node:events');
 (async () => {
   const dir = process.argv[2];
   const chrome = process.argv[3];
-  if (!dir || !chrome) throw Error('expected bindings directory and Chrome path');
+  if (!dir || !chrome) throw Error('expected bindings directory and Chrome path or --manual');
+  const manual = chrome === '--manual';
+  const outcome = Promise.withResolvers();
   let redirects = 0;
   let cookieSeen = false;
   let sameOriginCookieSeen = false;
@@ -22,7 +24,13 @@ const { once } = require('node:events');
     if (req.url === '/redirect') { res.writeHead(302, { Location: '/redirect-target' }).end(); return; }
     if (req.url === '/redirect-target') { redirects++; res.end(); return; }
     if (req.url === '/ok' && req.headers.cookie) cookieSeen = true;
-    if (req.url === '/slow-read') { res.writeHead(200); res.write('a'); setTimeout(() => res.end('late'), 1000); return; }
+    if (req.url === '/slow-read') {
+      // A browser can buffer an untyped response until EOF to determine its type.
+      // Flush one byte and keep the next read pending until the client aborts.
+      res.writeHead(200, {'content-type': 'application/octet-stream'});
+      res.write('a');
+      return;
+    }
     if (req.url === '/wait') { setTimeout(() => res.end('late'), 1000); return; }
     if (req.url === '/fail') { res.writeHead(403).end('private body'); return; }
     res.writeHead(200); res.write('a'); setTimeout(() => res.end('b'), 30);
@@ -44,12 +52,31 @@ try {
   const cors = new BrowserFetch(base + '/no-cors', '', {}); await reject(cors.open(), 'fetch failed'); cors.free();
   const redirect = new BrowserFetch(base + '/redirect', '', {authorization:'Bearer private'}); await reject(redirect.open(), 'fetch failed'); redirect.free();
   const fail = new BrowserFetch(base + '/fail', '', {}); await reject(fail.open(), 'HTTP status 403'); fail.free();
-  const reading = new BrowserFetch(base + '/slow-read', '', {}); await reading.open(); await reading.read(); const next = reading.read(); setTimeout(() => reading.cancel(), 20); await reject(next, 'cancelled'); reading.free();
+  const reading = new BrowserFetch(base + '/slow-read', '', {});
+  await reading.open();
+  const first = await reading.read();
+  assert(new TextDecoder().decode(first) === 'a', 'missing initial stream byte');
+  const next = reading.read();
+  setTimeout(() => reading.cancel(), 20);
+  await reject(next, 'cancelled');
+  reading.free();
   const slow = new BrowserFetch(base + '/wait', '', {}); const p = slow.open(); setTimeout(() => slow.cancel(), 20); await reject(p, 'cancelled'); slow.free();
   document.body.textContent = 'PASS';
 } catch(e) { document.body.textContent = 'FAIL ' + String(e) + ' ' + (e.stack || ''); }
+await fetch('/outcome', {method:'POST', body:document.body.textContent});
 </script></body>`;
   const site = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/outcome') {
+      if (req.headers.origin !== siteOrigin) { res.writeHead(403).end(); return; }
+      let result = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => {
+        result += chunk;
+        if (result.length > 65536) req.destroy();
+      });
+      req.on('end', () => res.writeHead(204).end(() => outcome.resolve(result)));
+      return;
+    }
     if (req.url === '/same') { sameOriginCookieSeen = !!req.headers.cookie; res.end('ok'); return; }
     if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.end(html); return; }
     const name = path.basename(req.url);
@@ -58,39 +85,41 @@ try {
     res.end(fs.readFileSync(path.join(dir, name)));
   });
   site.listen(0, '127.0.0.1'); await once(site, 'listening');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-browser-fetch-'));
+  const siteOrigin = `http://127.0.0.1:${site.address().port}`;
+  const profile = manual ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'pi-browser-fetch-'));
+  let child, closed, timer;
+  let stderr = '';
   try {
-    const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'];
-    // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
-    if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
-    const child = spawn(chrome, args, {stdio:['ignore','ignore','pipe']});
-    let stderr = '';
-    const endpoint = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error('Chrome debugging endpoint timeout')), 10000);
-      child.stderr.on('data', chunk => {
-        stderr += chunk;
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) { clearTimeout(timer); resolve(match[1]); }
-      });
-      child.on('exit', () => { clearTimeout(timer); reject(Error('Chrome exited: ' + stderr)); });
-    });
-    try {
-      const socket = new WebSocket(endpoint); await once(socket, 'open');
-      let next = 0; const pending = new Map();
-      socket.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.id && pending.has(message.id)) { const {resolve, reject} = pending.get(message.id); pending.delete(message.id); message.error ? reject(Error(message.error.message)) : resolve(message.result); } });
-      const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => { const id = ++next; pending.set(id, {resolve, reject}); socket.send(JSON.stringify({id, method, params, sessionId})); });
-      const target = await send('Target.createTarget', {url: `http://127.0.0.1:${site.address().port}/`});
-      const {sessionId} = await send('Target.attachToTarget', {targetId:target.targetId, flatten:true});
-      let text = ''; const deadline = Date.now() + 15000;
-      while (Date.now() < deadline) {
-        const response = await send('Runtime.evaluate', {expression:'document.body?.textContent || ""', returnByValue:true}, sessionId);
-        text = response.result.value || '';
-        if (text === 'PASS' || text.startsWith('FAIL ')) break;
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      socket.close();
-      if (text !== 'PASS' || redirects !== 0 || cookieSeen || sameOriginCookieSeen) throw Error(`browser failed: ${text} redirects=${redirects} cookieSeen=${cookieSeen} sameOriginCookieSeen=${sameOriginCookieSeen}`);
-    } finally { child.kill('SIGKILL'); await once(child, 'close'); }
-    console.log('browser-fetch Chrome integration passed (including CORS)');
-  } finally { api.closeAllConnections(); site.closeAllConnections(); api.close(); site.close(); fs.rmSync(profile, {recursive:true, force:true}); }
+    if (manual) {
+      console.log(`Open the Fetch test in your browser: ${siteOrigin}/`);
+    } else {
+      const args = ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, siteOrigin + '/'];
+      // GitHub-hosted Ubuntu runners cannot create Chrome's user namespace sandbox.
+      if (process.env.PI_FETCH_CHROME_NO_SANDBOX === '1') args.unshift('--no-sandbox');
+      child = spawn(chrome, args, {stdio:['ignore','ignore','pipe']});
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+      closed = new Promise(resolve => child.once('close', resolve));
+      child.once('error', outcome.reject);
+      child.once('exit', () => outcome.reject(Error('Chrome exited: ' + stderr)));
+    }
+    timer = setTimeout(() => outcome.reject(Error('No Fetch test result: ' + stderr)), manual ? 120000 : 30000);
+    const text = await outcome.promise;
+    if (text !== 'PASS' || redirects !== 0 || cookieSeen || sameOriginCookieSeen) {
+      throw Error(`browser failed: ${text} redirects=${redirects} cookieSeen=${cookieSeen} sameOriginCookieSeen=${sameOriginCookieSeen}`);
+    }
+    console.log(`browser-fetch ${manual ? 'manual-browser' : 'Chrome'} integration passed (including CORS)`);
+  } finally {
+    clearTimeout(timer);
+    if (child) {
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      child.kill('SIGTERM');
+      try { await closed; } finally { clearTimeout(killTimer); }
+    }
+    api.closeAllConnections();
+    site.closeAllConnections();
+    api.close();
+    site.close();
+    if (profile) fs.rmSync(profile, {recursive:true, force:true});
+  }
 })().catch(e => { console.error(e); process.exitCode = 1; });
