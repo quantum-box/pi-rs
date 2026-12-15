@@ -995,7 +995,10 @@ mod tests {
     async fn an_unresolved_alias_cannot_shadow_another_owners_original_name() {
         let mut host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
         Arc::get_mut(&mut host).unwrap().renames = BTreeMap::from([
-            ("mcp__docs", ("v2__update_01234567", "mcp__docs__v2__update")),
+            (
+                "mcp__docs",
+                ("v2__update_01234567", "mcp__docs__v2__update"),
+            ),
             (
                 "mcp__docs__v2",
                 ("update_01234567_89abcdef", "mcp__docs__v2__update_01234567"),
@@ -1102,10 +1105,10 @@ mod tests {
         ];
         for (lookup, discovery_waits) in cases {
             let mut host = Late::with_servers(&["docs", "docs__v2"]);
-            Arc::get_mut(&mut host)
-                .unwrap()
-                .renames
-                .insert("mcp__docs", ("v2__update_01234567", "mcp__docs__v2__update"));
+            Arc::get_mut(&mut host).unwrap().renames.insert(
+                "mcp__docs",
+                ("v2__update_01234567", "mcp__docs__v2__update"),
+            );
             host.run(&format!(
                 r#"
                 const key = "mcp__docs__v2__update";
@@ -1139,10 +1142,10 @@ mod tests {
     #[tokio::test]
     async fn a_startup_listing_binds_an_arrived_tool_with_a_pending_competitor() {
         let mut host = Late::with_servers(&["docs", "docs__v2"]);
-        Arc::get_mut(&mut host)
-            .unwrap()
-            .renames
-            .insert("mcp__docs", ("v2__update_01234567", "mcp__docs__v2__update"));
+        Arc::get_mut(&mut host).unwrap().renames.insert(
+            "mcp__docs",
+            ("v2__update_01234567", "mcp__docs__v2__update"),
+        );
         host.run(r#"await tools.read({arrive: "mcp__docs__v2"});"#)
             .await;
         host.run(
