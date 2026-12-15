@@ -4077,7 +4077,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 Explicit skill, prompt, theme and executable-extension paths accept glob and
 brace patterns. Matching directories contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
-with exact paths and exclusion overrides. CLI selections still load when their
+with exact paths and exclusion overrides. Configured theme paths resolve dot
+components before following symlinks. Overrides match the resulting alias path,
+and theme precedence uses the real path. CLI selections still load when their
 automatic discovery is disabled.
 
 A CLI fixture combines a relative workspace, `--project`, explicit skill and
@@ -5999,6 +6001,60 @@ Both defaults can be changed in `/settings`. The native `all` view includes
 journal bookkeeping. A PTY fixture exercised all three interrupt settings,
 filter shortcuts and settings persistence, and the existing branch navigation
 fixture verified folding, label editing, checkout and terminal restoration.
+
+### Standalone package resource picker
+
+`pi config` opens the terminal picker for configured package resources in the
+active agent profile. It groups resources by package and kind, including
+disabled resources. Typing filters the list by name, package, kind, or path.
+When packages share a resource file, including through symbolic links, the picker
+shows the declaration that wins at startup. Theme edits apply to every path in
+that package that resolves to the selected theme. A disabled top-level theme
+still takes precedence over lower-priority aliases. The picker uses the configured
+theme in startup resource order and the configured selection keys. Space or
+Enter writes an individual package filter immediately. Escape or Ctrl+C closes
+the picker. Upstream uses a fixed minimum list height. The native compact view
+puts the package on each resource row. The selected row carries its package
+context at every height. The picker asks for a resize or a narrower search
+when clipped labels would make an edit ambiguous.
+
+With project trust, Tab switches scope and `pi config --local` starts in
+project scope. Project overrides cycle through inherited, load, and unload.
+The cycle uses the first remaining declaration in startup order after removing
+the individual override. This includes other project packages and directly
+registered global extensions. The selected resource keeps focus by kind and
+resolved path when its winning package changes and it still matches the search. A project
+delta uses the last matching pattern, including a glob after an exact selector.
+The picker shows the resulting load state and identifies when a project filter
+applies to the package as a whole. Upstream also loads resources using the last
+match in a delta, while its picker derives the override marker from exact
+entries. Autoloading declarations use
+the include, exclude, force-include, and force-exclude stages in both hosts.
+Returning to inherited removes the individual override. An empty override-only
+project entry is removed unless it shadows an earlier declaration of the same
+source. An empty allowlist remains the inherited baseline
+for individual resources in that declaration, keeping siblings and future
+resources disabled when the last exact override is removed. Upstream can remove
+the filter property in that case, enabling the other resources. `--approve` and
+`--no-approve` apply to this invocation and leave the saved trust decision alone.
+
+The native picker inspects local directories and installed package caches.
+Package installation and updates remain explicit operations. The picker opens
+before session or model setup and requires terminal stdin and stdout.
+Standalone resource paths are managed through settings. The picker follows
+native package manifest and executable rules, including theme-only discovery
+from explicit Pi `package.json` resource lists. Single-file native extensions
+bypass package filters, as direct local files do upstream. An earlier package
+declaration can still claim that path. Global mode writes the active profile's
+`packages` array. Project mode writes the approved workspace's
+`.pi/settings.json` package filters. The picker refuses to save through a symbolic link at
+`settings.json` or its lock path and displays an error. Upstream writes
+through a linked settings file. Filters for Cargo-built extensions use the
+native exact selectors `+cargo-bin:<filename>` and `-cargo-bin:<filename>`,
+which remain valid across installation generations, including when a local
+package contains the active profile's cache.
+[Pi config entry point](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/package-manager-cli.ts#L971-L1053)
+· [Pi resource selector](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/components/config-selector.ts)
 
 ### Offline startup and native package update checkpoint
 
