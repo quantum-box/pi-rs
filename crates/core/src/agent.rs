@@ -1479,9 +1479,38 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
+        self.apply_queued_input_batch(session, false, cancel, observer)
+            .await
+    }
+
+    /// Deliver the first queued batch for an RPC continuation, prioritizing steering.
+    pub async fn apply_rpc_queued_inputs(
+        &self,
+        session: &mut Session,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
+        self.apply_queued_input_batch(session, true, cancel, observer)
+            .await
+    }
+
+    async fn apply_queued_input_batch(
+        &self,
+        session: &mut Session,
+        prefer_steering: bool,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
         ensure_queued_inputs_can_apply(session)?;
         if !cancel.is_cancelled() && crate::extension_boundary::has_activity_queue(session) {
             self.check_next_request_budget(session, None)?;
+        }
+        if prefer_steering
+            && self
+                .deliver_inputs(session, false, cancel, observer)
+                .await?
+        {
+            return Ok(true);
         }
         self.deliver_inputs(session, true, cancel, observer).await
     }
@@ -3359,12 +3388,9 @@ impl<'agent> Agent<'agent> {
             .map(|(id, _)| id)
             .collect();
         // A host or an interrupted preparation may already have delivered this batch.
-        // A scheduled retry and an aborted threshold summary can open a new request
-        // boundary while keeping earlier inputs in the conversation.
-        let queue_boundary = scheduled_retry.as_ref().map_or(0, |retry| {
-            threshold_abort_checkpoint(&session.branch(), run_id)
-                .map_or(retry.marker_id, |abort| retry.marker_id.max(abort.id))
-        });
+        // A scheduled retry opens a new boundary while keeping earlier inputs in
+        // the conversation.
+        let queue_boundary = scheduled_retry.as_ref().map_or(0, |retry| retry.marker_id);
         let mut inputs_delivered =
             resuming && has_unanswered_queue_delivery(session, &current_entries, queue_boundary);
         let mut allow_followups = scheduled_retry.is_none()
@@ -3521,6 +3547,7 @@ impl<'agent> Agent<'agent> {
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
+        let mut queued_continuation = None;
         // A saved length reply without tool calls can finish the turn without
         // another model request. Keep charging its output against this run.
         while next_request_index < self.limits.model_requests
@@ -3591,6 +3618,18 @@ impl<'agent> Agent<'agent> {
                 model_name,
                 limits: limits.clone(),
             };
+            // Recheck the queue because a clear can withdraw the next turn's input.
+            if let Some((answer, requested)) = queued_continuation.take()
+                && !crate::extension_boundary::has_activity_queue(session)
+                && !crate::extension_boundary::turn_continuation_is_runnable(
+                    session, requested, observer,
+                )
+            {
+                active
+                    .compact_silent_overflow(session, run_id, &states, cancel, observer, followups)
+                    .await?;
+                return Ok(DriveReply::Advanced(answer));
+            }
             let request_limit = self.limits.request_limit(&active.limits);
             let remaining_output = self.limits.remaining_output(&active.limits, budget);
             // A recorded provider overflow survives process interruption. The
@@ -3986,6 +4025,8 @@ impl<'agent> Agent<'agent> {
                         };
                         drop(retry_wait);
                         waited?;
+                        inputs_delivered = false;
+                        allow_followups = false;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -4066,6 +4107,8 @@ impl<'agent> Agent<'agent> {
                         };
                         drop(retry_wait);
                         waited?;
+                        inputs_delivered = false;
+                        allow_followups = false;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -4224,9 +4267,6 @@ impl<'agent> Agent<'agent> {
                                 budget =
                                     budget.saturating_sub(spent.min(u64::from(u32::MAX)) as u32);
                                 states = session.extension_states();
-                                if retry_attempt > 0 {
-                                    inputs_delivered = false;
-                                }
                                 route_after_compaction = route.clone();
                                 continue;
                             }
@@ -4575,6 +4615,7 @@ impl<'agent> Agent<'agent> {
 
             if let Some(answer) = answer {
                 if crate::extension_boundary::has_activity_queue(session) {
+                    queued_continuation = Some((answer, requested));
                     continue;
                 }
                 let current_agent = Agent {
@@ -18752,6 +18793,104 @@ mod tree_tests {
     }
 
     #[tokio::test]
+    async fn clearing_followup_during_catalog_refresh_skips_the_queued_turn() {
+        #[derive(Default)]
+        struct RefreshGate {
+            calls: AtomicUsize,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RegistryRefresher for RefreshGate {
+            async fn refresh(&self, _: &Registry) -> Result<Option<crate::RegistryUpdate>> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(None)
+            }
+        }
+
+        let followup = |content: &str| {
+            QueuedMessage::from(crate::QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::FollowUp,
+                content: content.into(),
+            })
+        };
+        for replacement in [None, Some("replacement follow-up")] {
+            let gate = Arc::new(RefreshGate::default());
+            let mut registry = Registry::default();
+            registry.set_refresher(gate.clone());
+            let model = LateCommandModel {
+                hold_first_response: true,
+                ..Default::default()
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let cancel = CancellationToken::new();
+            let (sender, mut inputs) = mpsc::channel(2);
+            let withdrawn = followup("withdrawn follow-up");
+            let mut observer = |_: Notification<'_>| {};
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        Uuid::new_v4(),
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        model.first_response_started.notified().await;
+                        sender
+                            .send(AgentInput::Message(withdrawn.clone()))
+                            .await
+                            .unwrap();
+                        model.release_first_response.notify_one();
+
+                        gate.entered.notified().await;
+                        let (reply, cleared) = oneshot::channel();
+                        sender.send(AgentInput::ClearQueue { reply }).await.unwrap();
+                        if let Some(text) = replacement {
+                            sender
+                                .send(AgentInput::Message(followup(text)))
+                                .await
+                                .unwrap();
+                        }
+                        // The owner drains the submitted controls after the refresh.
+                        gate.release.notify_one();
+                        assert_eq!(cleared.await.unwrap().unwrap(), [withdrawn]);
+                    }
+                )
+            })
+            .await
+            .expect("the run should settle after the catalog refresh");
+
+            assert_eq!(result.unwrap(), "answer");
+            assert!(session.queued_inputs().is_empty());
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), if replacement.is_some() { 2 } else { 1 });
+            if let Some(text) = replacement {
+                assert!(requests[1].messages.contains(&Message::User {
+                    content: text.into(),
+                }));
+                assert!(!requests[1].messages.contains(&Message::User {
+                    content: "withdrawn follow-up".into(),
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rpc_post_response_queue_poll_preserves_accepted_input_when_budget_is_spent() {
         use crate::CustomMessageDelivery;
 
@@ -19295,6 +19434,197 @@ mod tree_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn retry_delivers_one_new_steering_batch_before_resending() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum FailureAt {
+            Context,
+            ToolDispatch,
+            Response,
+        }
+
+        struct RetryModel {
+            failure_at: FailureAt,
+            attempts: Mutex<Vec<Vec<String>>>,
+            model: LateCommandModel,
+        }
+
+        impl RetryModel {
+            fn attempt(&self, stage: FailureAt, request: &ModelRequest) -> Result<()> {
+                if stage == self.failure_at {
+                    let mut attempts = self.attempts.lock().unwrap();
+                    attempts.push(
+                        request
+                            .messages
+                            .iter()
+                            .filter_map(|message| match message {
+                                Message::User { content } => Some(content.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                    if attempts.len() == 1 {
+                        return Err(Error::RetryableModel(format!("fixture failure: {stage:?}")));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Model for RetryModel {
+            async fn prepare_context_with_tool_transcript<'a>(
+                &'a self,
+                request: &ModelRequest,
+                _: &[crate::ToolTranscriptChange],
+            ) -> Result<Option<Arc<dyn Model + 'a>>> {
+                self.attempt(FailureAt::Context, request)?;
+                Ok(None)
+            }
+
+            async fn prepare_tool_dispatch<'a>(
+                &'a self,
+                request: &ModelRequest,
+                _: &[crate::ToolDeclaration],
+                _: &crate::ToolDispatchContext,
+            ) -> Result<Option<Box<dyn crate::PreparedToolDispatch + 'a>>> {
+                self.attempt(FailureAt::ToolDispatch, request)?;
+                Ok(None)
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                self.attempt(FailureAt::Response, &request)?;
+                self.model.stream(request).await
+            }
+        }
+
+        struct PreferredConstraint;
+        impl crate::Extension for PreferredConstraint {
+            fn id(&self) -> &str {
+                "preferred-constraint"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(Self)]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for PreferredConstraint {
+            fn spec(&self) -> crate::ToolSpec {
+                crate::Tool::spec(&ArgumentTool)
+            }
+
+            fn constrained_sampling(&self) -> Option<crate::ToolConstraint> {
+                Some(crate::ToolConstraint::JsonSchema {
+                    strict: crate::StrictToolPolicy::Prefer,
+                })
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("the fixture returns text")
+            }
+        }
+
+        for failure_at in [
+            FailureAt::Context,
+            FailureAt::ToolDispatch,
+            FailureAt::Response,
+        ] {
+            let model = RetryModel {
+                failure_at,
+                attempts: Default::default(),
+                model: LateCommandModel::default(),
+            };
+            let mut registry = Registry::default();
+            registry.register(Arc::new(PreferredConstraint)).unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session.retry_control().configure(crate::RetrySettings {
+                max_retries: 1,
+                ..crate::RetrySettings::pi_defaults()
+            });
+            session
+                .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+                .unwrap();
+            queue_message(
+                &mut session,
+                crate::QueuedInput::from("first steering".to_owned()).into(),
+                &mut |_| {},
+            )
+            .unwrap();
+            let (sender, mut inputs) = mpsc::channel(3);
+            let mut observe = |event: Notification<'_>| {
+                if matches!(
+                    event,
+                    Notification::Retry(crate::RetryEvent::Start { attempt: 1, .. })
+                ) {
+                    for (kind, content) in [
+                        (InputKind::FollowUp, "follow-up"),
+                        (InputKind::Steer, "second steering"),
+                        (InputKind::Steer, "third steering"),
+                    ] {
+                        let input = crate::QueuedInput {
+                            id: Uuid::new_v4(),
+                            kind,
+                            content: content.into(),
+                        };
+                        assert!(sender.try_send(AgentInput::Message(input.into())).is_ok());
+                    }
+                }
+            };
+            assert_eq!(
+                agent
+                    .run_correlated(
+                        &mut session,
+                        Uuid::new_v4(),
+                        Some("prompt".into()),
+                        &mut inputs,
+                        &CancellationToken::new(),
+                        &mut observe,
+                    )
+                    .await
+                    .unwrap(),
+                "answer",
+                "{failure_at:?}"
+            );
+
+            let attempts = model.attempts.lock().unwrap();
+            let messages: Vec<Vec<&str>> = attempts
+                .iter()
+                .map(|attempt| attempt.iter().map(String::as_str).collect())
+                .collect();
+            assert_eq!(
+                messages,
+                [
+                    vec!["prompt", "first steering"],
+                    vec!["prompt", "first steering", "second steering"],
+                    vec![
+                        "prompt",
+                        "first steering",
+                        "second steering",
+                        "third steering",
+                    ],
+                    vec![
+                        "prompt",
+                        "first steering",
+                        "second steering",
+                        "third steering",
+                        "follow-up",
+                    ],
+                ],
+                "{failure_at:?}"
+            );
+            assert!(session.queued_inputs().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn rpc_queued_resume_uses_the_batch_already_in_the_journal() {
         let model = LateCommandModel::default();
@@ -19323,7 +19653,12 @@ mod tree_tests {
             kind: InputKind::Steer,
             content: "queued text".into(),
         });
-        for message in [&first, &second] {
+        let follow_up = QueuedMessage::from(crate::QueuedInput {
+            id: Uuid::new_v4(),
+            kind: InputKind::FollowUp,
+            content: "follow-up queued first".into(),
+        });
+        for message in [&follow_up, &first, &second] {
             queue_message(&mut session, message.clone(), &mut |_| {}).unwrap();
         }
         let cancel = CancellationToken::new();
@@ -19349,21 +19684,33 @@ mod tree_tests {
             ));
             assert!(matches!(
                 limited
-                    .apply_queued_inputs_with_lifecycle(&mut session, &cancel, &mut |_| {})
+                    .apply_rpc_queued_inputs(&mut session, &cancel, &mut |_| {})
                     .await,
                 Err(Error::Budget)
             ));
-            assert_eq!(session.queued_inputs(), [first.clone(), second.clone()]);
+            assert_eq!(
+                session.queued_inputs(),
+                [follow_up.clone(), first.clone(), second.clone()]
+            );
         }
+
+        let mut sdk = Session::from_records(session.records().to_vec()).unwrap();
+        assert!(
+            agent
+                .apply_queued_inputs_with_lifecycle(&mut sdk, &cancel, &mut |_| {})
+                .await
+                .unwrap()
+        );
+        assert_eq!(sdk.queued_inputs(), [second.clone()]);
 
         assert!(
             agent
-                .apply_queued_inputs_with_lifecycle(&mut session, &cancel, &mut |_| {})
+                .apply_rpc_queued_inputs(&mut session, &cancel, &mut |_| {})
                 .await
                 .unwrap()
         );
         let mut session = Session::from_records(session.records().to_vec()).unwrap();
-        assert_eq!(session.queued_inputs(), [second.clone()]);
+        assert_eq!(session.queued_inputs(), [follow_up.clone(), second.clone()]);
         let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
         assert_eq!(
             agent
@@ -19380,7 +19727,7 @@ mod tree_tests {
             "answer"
         );
         let requests = model.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         let first = Message::UserWithImages {
             content: first.input.content,
             images: first.images,
@@ -19388,9 +19735,15 @@ mod tree_tests {
         let second = Message::User {
             content: second.input.content,
         };
+        let follow_up = Message::User {
+            content: follow_up.input.content,
+        };
         assert!(requests[0].messages.contains(&first));
         assert!(!requests[0].messages.contains(&second));
+        assert!(!requests[0].messages.contains(&follow_up));
         assert!(requests[1].messages.contains(&second));
+        assert!(!requests[1].messages.contains(&follow_up));
+        assert!(requests[2].messages.contains(&follow_up));
         assert!(session.queued_inputs().is_empty());
     }
 

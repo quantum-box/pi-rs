@@ -499,6 +499,17 @@ fn failed_settings_write_reports_error_but_preserves_applied_cache() {
 #[cfg(unix)]
 #[test]
 fn shutdown_drains_mode_behind_gated_hook_while_abort_is_serviced() {
+    shutdown_with_input_blocking_mode(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_starts_input_grace_while_mode_waits_for_gated_hook() {
+    shutdown_with_input_blocking_mode(false);
+}
+
+#[cfg(unix)]
+fn shutdown_with_input_blocking_mode(release_hook: bool) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("hook.py");
@@ -512,7 +523,10 @@ if r['type']=='describe':
 elif r['type']=='input':
     root=os.environ['PI_RS_HOME']
     open(os.path.join(root,'hook-entered'),'w').close()
-    while not os.path.exists(os.path.join(root,'hook-release')): time.sleep(0.01)
+    deadline = time.monotonic() + 30
+    while not os.path.exists(os.path.join(root,'hook-release')) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert os.path.exists(os.path.join(root,'hook-release')), 'input gate timed out'
     result={'action':'handled'}
 else: result=None
 print(json.dumps({'version':1,'response':{'Ok':result}}))
@@ -520,72 +534,78 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(dir.path())
-        .env("PI_RS_HOME", dir.path())
-        .args([
-            "--no-session",
-            "--no-trust",
-            "--no-mcp",
-            "--mode",
-            "rpc",
-            "--extension",
-        ])
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let input = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (send, events) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            if let Ok(event) = serde_json::from_str(&line)
-                && send.send(event).is_err()
-            {
-                break;
-            }
-        }
-    });
-    let mut rpc = Rpc {
-        child,
-        input: Some(input),
-        events,
-    };
+    let mut rpc = Rpc::start_with_args(
+        dir.path(),
+        &["--offline", "--extension", script.to_str().unwrap()],
+    );
     rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !dir.path().join("hook-entered").exists() {
-        assert!(Instant::now() < deadline, "hook did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_callback_file(
+        dir.path(),
+        "input hook",
+        "hook-entered",
+        Duration::from_secs(20),
+    );
     rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    let shutdown_sent = Instant::now();
     rpc.send(json!({"type":"shutdown","id":"stop"}));
     rpc.send(json!({"type":"abort","id":"abort"}));
+    let deadline = shutdown_sent + Duration::from_secs(12);
+    let mut replies = Vec::new();
+    let mut abort_seen = false;
     loop {
-        let event = rpc.next();
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| {
+                panic!("shutdown did not drain input and mode: {error}; {replies:?}")
+            });
+        if event["type"] != "response" {
+            continue;
+        }
         if event["id"] == "abort" {
             assert_eq!(event["success"], true, "{event}");
-            break;
-        }
-    }
-    std::fs::write(dir.path().join("hook-release"), "").unwrap();
-    let mut seen = Vec::new();
-    loop {
-        let event = rpc.next();
-        if event["type"] == "response" {
-            assert_eq!(event["success"], true, "{event}");
-            seen.push(event["id"].as_str().unwrap_or_default().to_owned());
-            if event["id"] == "stop" {
-                break;
+            abort_seen = true;
+            if release_hook {
+                std::fs::write(dir.path().join("hook-release"), "").unwrap();
             }
+        } else if event["id"] == "stop" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        } else {
+            if !release_hook {
+                assert!(shutdown_sent.elapsed() >= Duration::from_secs(5), "{event}");
+            }
+            replies.push(event);
         }
     }
-    assert_eq!(seen, ["steer", "mode", "stop"]);
+    assert!(abort_seen);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    if release_hook {
+        assert_eq!(replies[0]["id"], "steer");
+        assert_eq!(replies[1]["id"], "mode");
+        assert!(
+            replies.iter().all(|reply| reply["success"] == true),
+            "{replies:?}"
+        );
+    } else {
+        for (id, error) in [
+            (
+                "steer",
+                "input worker exited before acknowledging the request",
+            ),
+            (
+                "mode",
+                "mode worker exited before acknowledging the request",
+            ),
+        ] {
+            let reply = replies
+                .iter()
+                .find(|reply| reply["id"] == id)
+                .unwrap_or_else(|| panic!("missing {id} reply: {replies:?}"));
+            assert_eq!(reply["success"], false, "{reply}");
+            assert_eq!(reply["error"], error, "{reply}");
+        }
+    }
 }
 
 #[test]
@@ -1789,6 +1809,7 @@ fn command_boundary_fixture(
     root: &std::path::Path,
     hook: &str,
     gate_queue_resume: bool,
+    expected_requests: usize,
 ) -> (Rpc, mpsc::Receiver<Value>, std::thread::JoinHandle<()>) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1867,18 +1888,20 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let listener = loopback_model(root);
     let (send_request, requests) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (socket, request) = read_loopback_request(&listener);
-        write_loopback_response(
-            socket,
-            "200 OK",
-            "text/event-stream",
-            concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
-                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n",
-            ),
-        );
-        send_request.send(request).unwrap();
+        for _ in 0..expected_requests {
+            let (socket, request) = read_loopback_request(&listener);
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            );
+            send_request.send(request).unwrap();
+        }
     });
     let journal = root.join("session.jsonl");
     let rpc = Rpc::start_with_gate(
@@ -1912,7 +1935,8 @@ fn rpc_resumes_follow_up_after_input_hook_handles_initial_prompt() {
     {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", false);
+        let (mut rpc, requests, server) =
+            command_boundary_fixture(root, "handled_prompt", false, 1);
         rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
         wait_for_callback_file(
             root,
@@ -2019,7 +2043,8 @@ fn explicit_queued_input_does_not_resume_a_handled_prompt() {
     for (command, queue) in [("steer", "steering"), ("follow_up", "followUp")] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", false);
+        let (mut rpc, requests, server) =
+            command_boundary_fixture(root, "handled_prompt", false, 1);
 
         rpc.send(json!({"type":command,"id":"explicit","message":"follow-up"}));
         wait_for_callback_file(root, command, "follow-up-started", Duration::from_secs(20));
@@ -2094,7 +2119,7 @@ fn clearing_a_concurrent_prompt_does_not_start_a_new_follow_up() {
 fn clear_concurrent_prompt(concurrent_hook_finishes_first: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", true);
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", true, 1);
     rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
     wait_for_callback_file(
         root,
@@ -2194,7 +2219,7 @@ fn rpc_opted_in_input_is_journaled_during_before_agent_start() {
 
 #[cfg(unix)]
 #[test]
-fn rpc_abort_during_before_agent_start_resumes_accepted_steering() {
+fn rpc_abort_during_before_agent_start_resumes_steering_before_follow_up() {
     rpc_startup_steering(true);
 }
 
@@ -2204,7 +2229,12 @@ fn rpc_startup_steering(abort: bool) {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "before_agent_start", false);
+    let (mut rpc, requests, server) =
+        command_boundary_fixture(root, "before_agent_start", false, if abort { 2 } else { 1 });
+    if abort {
+        rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"one-at-a-time"}));
+        assert_eq!(rpc.response("mode")["success"], true);
+    }
     rpc.send(json!({"type":"prompt","id":"start","message":"initial prompt"}));
     wait_for_callback_file(
         root,
@@ -2212,6 +2242,11 @@ fn rpc_startup_steering(abort: bool) {
         "hook-started",
         Duration::from_secs(20),
     );
+
+    if abort {
+        rpc.send(json!({"type":"follow_up","id":"follow","message":"startup follow-up"}));
+        assert_eq!(rpc.response("follow")["data"]["disposition"], "queued");
+    }
 
     // Make the opted-in command the first prompt after startup, with no RPC
     // round trip to give the controller time to consume worker stdout.
@@ -2276,6 +2311,19 @@ fn rpc_startup_steering(abort: bool) {
     let messages = request["messages"].to_string();
     assert_eq!(messages.matches("startup steering").count(), 1, "{request}");
     assert_eq!(messages.contains("initial prompt"), !abort, "{request}");
+    assert!(!messages.contains("startup follow-up"), "{request}");
+    if abort {
+        let request = requests
+            .recv_timeout(Duration::from_secs(20))
+            .expect("follow-up did not reach the model after steering");
+        let messages = request["messages"].to_string();
+        assert_eq!(
+            messages.matches("startup follow-up").count(),
+            1,
+            "{request}"
+        );
+        assert!(!messages.contains("initial prompt"), "{request}");
+    }
     while rpc.next()["type"] != "agent_settled" {}
     assert!(!root.join("ordinary-called").exists());
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
@@ -2323,7 +2371,7 @@ fn rpc_active_command_does_not_execute_during_terminal_agent_end() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "agent_end", false);
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "agent_end", false, 1);
     rpc.send(json!({"type":"prompt","id":"start","message":"finish the model turn"}));
     assert_eq!(rpc.response("start")["data"]["disposition"], "started");
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -2365,7 +2413,7 @@ fn shutdown_keeps_a_trigger_from_agent_end_pending() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rpc, requests, server) = command_boundary_fixture(root, "shutdown_trigger", false);
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "shutdown_trigger", false, 1);
     rpc.send(json!({"type":"prompt","id":"start","message":"finish the model turn"}));
     assert_eq!(rpc.response("start")["data"]["disposition"], "started");
     requests.recv_timeout(Duration::from_secs(20)).unwrap();

@@ -887,9 +887,10 @@ responses can precede those writes' responses. The rejected changes do not take
 effect, and a client may retry after pending writes finish. Pi's handler forwards
 the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
-while abort and extension UI responses remain available. Pi's JSONL reader
-dispatches lines without waiting for earlier command handlers; it does not
-promise FIFO ordering for all RPC responses.
+while abort and extension UI responses remain available. If pending input
+holds up mode application, the five-second input grace starts when RPC accepts
+shutdown. Pi's JSONL reader dispatches lines without waiting for earlier
+command handlers and does not promise FIFO ordering for all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
@@ -937,17 +938,20 @@ extension migration fails. If abort or shutdown arrives during extension
 migration after RPC acknowledges a prompt as started, the conversation retains
 one copy of the prompt with any message lifecycle edits applied.
 
-When resuming queued text and image prompts together, RPC emits each
-message's start and end in queue order after `agent_start`, with one
-`turn_start` for the group. Both kinds of messages appear in `agent_end`.
+When resuming queued prompts, RPC delivers one steering batch if steering
+is pending, or one follow-up batch otherwise. RPC emits each message's start
+and end in queue order after `agent_start`, with one `turn_start` for the
+batch. Text and image messages both appear in `agent_end`.
 If cancellation precedes the start of a resumed run, RPC delivers the
 messages already committed to the session before `agent_settled`.
 Steering accepted during the final input drain continues the current run
 while another model request has both a request slot and an output allowance.
 The usual post-response queue check also delivers follow-ups while both
-budgets permit another request. If either budget is exhausted, steering and
-follow-up input stay queued for the next run. Follow-ups accepted during the
-final input drain also stay queued for the next run.
+budgets permit another request. The agent rechecks pending inputs after the
+next tool catalog refresh, so `clear_queue` can still withdraw a follow-up
+before delivery. If either budget is exhausted, steering and follow-up input
+stay queued for the next run. Follow-ups accepted during the final input
+drain also stay queued for the next run.
 Cancelling a resume after its first message commits still lets the next
 queued input resume. An explicit abort during prompt preparation can resume
 newly accepted steering without retrying the interrupted prompt. Shutdown
@@ -997,8 +1001,9 @@ or shutdown cancels a pending session switch.
 RPC forwards buffered replies and reports missing replies as errors before
 acknowledging shutdown. This includes accepted `clear_queue` requests, even
 with duplicate or omitted request IDs. The normal worker shutdown deadline
-still applies. When replacing a session, RPC forwards usage recorded by
-the outgoing shutdown hook before the successful transition reply.
+still applies. When replacing a session, RPC forwards the outgoing session's
+buffered `entry_appended` events in commit order, including usage recorded by
+its shutdown hook, before the successful transition reply.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
@@ -2653,9 +2658,11 @@ a saved length-limited response before compaction. Measured and estimated
 usage still count. After a recorded optional threshold compaction skip,
 SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
-in the same run before the resend. Resume polls steering at the retry request
-boundary, preserving one-at-a-time delivery. Summary requests still count
-toward the run's request and output limits. An older physical-model skip
+in the same run before the resend. Each automatic retry of model preparation
+or a provider response can accept one steering batch and leaves follow-ups
+queued. A retry resumed from the journal reuses any batch already delivered
+for that retry. Summary requests still count toward the run's request and
+output limits. An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary
 between a validated response retry marker and the skip. This covers a
 cancelled completion or a retryable completion with partial text and no

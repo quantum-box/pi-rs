@@ -952,7 +952,10 @@ impl Worker {
             .extensions
             .iter()
             .any(|extension| !super::resource_paths::named_extension(extension));
-        Ok(explicit || !super::resources::Resources::load(args)?.extensions.is_empty())
+        Ok(explicit
+            || !super::resources::Resources::load(args)?
+                .extensions
+                .is_empty())
     }
 
     pub(super) fn transition_rpc(
@@ -1155,15 +1158,8 @@ impl Worker {
         let fallback = Self::settings_for(slot, args).cloned();
         let mut retiring = slot.take().expect("active worker");
         if replacing_session && args.mode == Some(super::OutputMode::Rpc) {
-            // Publish usage while clients are still on the outgoing session.
-            let is_usage = |event: &Value| {
-                event["type"] == "entry_appended" && event["entry"]["type"] == "usage"
-            };
-            let shutdown_events = retiring.finish().filter(is_usage);
-            for event in pending_events
-                .extract_if(.., |event| is_usage(event))
-                .chain(shutdown_events)
-            {
+            // Publish the outgoing session's entries in commit order.
+            for event in rpc_replacement_entries(&mut pending_events, retiring.finish()) {
                 super::rpc::emit(event)?;
             }
         }
@@ -1307,6 +1303,17 @@ pub(super) fn session_queue_mode(args: &Cli, kind: pi_rs::InputKind) -> Result<p
         },
     )
 }
+
+fn rpc_replacement_entries<'a>(
+    pending: &'a mut Vec<Value>,
+    shutdown: impl Iterator<Item = Value> + 'a,
+) -> impl Iterator<Item = Value> + 'a {
+    let is_entry = |event: &Value| event["type"] == "entry_appended";
+    pending
+        .extract_if(.., is_entry)
+        .chain(shutdown.filter(is_entry))
+}
+
 fn prepare_images(args: &Cli, request: &mut Value) -> Result<()> {
     let Some(profile) = args.model_image_resize() else {
         return Ok(());
@@ -1460,6 +1467,22 @@ fn terminate_after_grace(child: &mut Child, barrier: &std::fs::File, deadline: I
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rpc_replacement_preserves_buffered_entry_commit_order() {
+        use super::{json, rpc_replacement_entries};
+
+        let custom = json!({"type":"entry_appended","entry":{"type":"custom","id":"1"}});
+        let usage = json!({"type":"entry_appended","entry":{"type":"usage","id":"2"}});
+        let shutdown_usage = json!({"type":"entry_appended","entry":{"type":"usage","id":"3"}});
+        let buffered_warning = json!({"type":"warning","message":"transition warning"});
+        let mut pending = vec![custom.clone(), buffered_warning.clone(), usage.clone()];
+        let outgoing: Vec<_> =
+            rpc_replacement_entries(&mut pending, [shutdown_usage.clone()].into_iter()).collect();
+
+        assert_eq!(outgoing, [custom, usage, shutdown_usage]);
+        assert_eq!(pending, [buffered_warning]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn worker_theme_identity_preserves_distinct_non_utf8_arguments() {

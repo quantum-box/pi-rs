@@ -5181,25 +5181,39 @@ import json, os, socket, sys
 duplex = '--pi-rs-extension-v1' not in sys.argv
 frame = json.loads(sys.stdin.readline()) if duplex else None
 request = frame['request'] if duplex else json.load(sys.stdin)
+mixed_entries = os.environ.get('PI_RS_TEST_MIXED_TRANSITION_ENTRIES') == '1'
+
+def append_usage(note):
+    assert frame['has_usage_records']
+    usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+             'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+    record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
+    print(json.dumps({'type':'append_usage','record':record}),flush=True)
+    assert json.loads(sys.stdin.readline()) == {'Ok':None}
+
 if request['type'] == 'describe':
-    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True, 'lifecycle_host_calls':True, 'session_transition_hook':True}
+    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[],
+              'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True,
+              'lifecycle_host_calls':True, 'session_transition_hook':True,
+              'transition_hook_host_calls':mixed_entries}
 elif request['type'] == 'before_session_transition':
     target = request['event'].get('target_session_file') or ''
     result = os.path.basename(target) == 'blocked-switch.jsonl'
+    if mixed_entries and not result:
+        assert frame['has_custom_entries']
+        print(json.dumps({'type':'append_entry','entry':{'customType':'before-switch','data':{'marker':1}}}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+        append_usage('session_before_switch')
 elif request['type'] == 'lifecycle':
     if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
         with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
             assert gate.recv(1) == b'R'
     note = request['event']['type']
     if note in ('thinking_level_select', 'model_select', 'session_shutdown'):
-        assert frame['has_usage_records']
-        usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
-                 'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
-        record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
+        usage_note = note
         if note == 'session_shutdown' and request['event']['reason'] == 'resume':
-            record['note'] = 'session_shutdown:resume'
-        print(json.dumps({'type':'append_usage','record':record}),flush=True)
-        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+            usage_note = 'session_shutdown:resume'
+        append_usage(usage_note)
         with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
             log.write(json.dumps(request['event']) + '\n')
     result = None
@@ -7861,7 +7875,7 @@ fn rpc_workspace_switch_defers_thinking_levels_and_orders_session_commands() {
 
 #[cfg(unix)]
 #[test]
-fn rpc_switch_session_forwards_outgoing_shutdown_usage_before_reply() {
+fn rpc_switch_session_forwards_outgoing_entries_in_commit_order_before_reply() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.jsonl");
     let blocked = root.path().join("blocked-switch.jsonl");
@@ -7881,6 +7895,7 @@ fn rpc_switch_session_forwards_outgoing_shutdown_usage_before_reply() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path())
+        .env("PI_RS_TEST_MIXED_TRANSITION_ENTRIES", "1")
         .arg("--session")
         .arg(&source)
         .args([
@@ -7941,29 +7956,42 @@ fn rpc_switch_session_forwards_outgoing_shutdown_usage_before_reply() {
     let source_entries = pi_rs::pi_session::entries::project_entries(&source_session)
         .unwrap()
         .0;
-    let source_usage: Vec<_> = source_entries
+    let is_transition_entry = |entry: &Value| {
+        (entry["type"] == "custom" && entry["customType"] == "before-switch")
+            || (entry["type"] == "usage"
+                && matches!(
+                    entry["note"].as_str(),
+                    Some("session_before_switch" | "session_shutdown:resume")
+                ))
+    };
+    let committed: Vec<_> = source_entries
         .iter()
-        .filter(|entry| entry["type"] == "usage")
+        .filter(|entry| is_transition_entry(entry))
         .collect();
-    assert_eq!(source_usage.len(), 1, "{source_usage:?}");
-    assert_eq!(source_usage[0]["note"], "session_shutdown:resume");
+    assert_eq!(committed.len(), 3, "{source_entries:?}");
+    assert_eq!(committed[0]["customType"], "before-switch");
+    assert_eq!(committed[1]["note"], "session_before_switch");
+    assert_eq!(committed[2]["note"], "session_shutdown:resume");
 
-    let resume_usage: Vec<_> = events
+    let outgoing: Vec<_> = events
         .iter()
         .enumerate()
         .filter(|(_, event)| {
-            event["type"] == "entry_appended"
-                && event["entry"]["type"] == "usage"
-                && event["entry"]["note"] == "session_shutdown:resume"
+            event["type"] == "entry_appended" && is_transition_entry(&event["entry"])
         })
+        .map(|(index, event)| (index, &event["entry"]))
         .collect();
-    assert_eq!(resume_usage.len(), 1, "{events:?}");
-    let (usage_index, usage_event) = resume_usage[0];
-    assert!(
-        blocked_index < usage_index && usage_index < switch_index,
+    assert_eq!(
+        outgoing.iter().map(|(_, entry)| *entry).collect::<Vec<_>>(),
+        committed,
         "{events:?}"
     );
-    assert_eq!(&usage_event["entry"], source_usage[0]);
+    assert!(
+        outgoing
+            .iter()
+            .all(|(index, _)| blocked_index < *index && *index < switch_index),
+        "{events:?}"
+    );
 
     let (_, target_reply) = reply("entries");
     assert_eq!(target_reply["success"], true, "{target_reply}");
@@ -7972,7 +8000,7 @@ fn rpc_switch_session_forwards_outgoing_shutdown_usage_before_reply() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|entry| entry["type"] != "usage"),
+            .all(|entry| !is_transition_entry(entry)),
         "{target_reply}"
     );
 }
