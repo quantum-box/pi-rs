@@ -55,6 +55,16 @@ fn codemode_keeps_embedded_server_names_intact_after_late_discovery() {
 }
 
 #[test]
+fn codemode_late_discovery_selects_shortened_tools_by_logical_name() {
+    run_fixture("codemode-short-name-selected");
+}
+
+#[test]
+fn codemode_late_discovery_excludes_shortened_tools_by_logical_namespace() {
+    run_fixture("codemode-short-name-excluded");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }

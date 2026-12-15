@@ -376,6 +376,68 @@ return (await docs.hello({})).content[0].text;
                         process.communicate()
 
 
+def check_codemode_pending_short_name(cli, exclude):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        server = "s" * 54
+        namespace = f"mcp__{server}"
+        logical = f"{namespace}__hello"
+        digest = hashlib.sha256(server.encode() + b"\0hello").hexdigest()[:8]
+        published = f"{logical[:55]}_{digest}"
+        configure(root, mode="list", server_name=server)
+
+        check = (
+            'if (hits.length) throw Error(JSON.stringify(hits));\nreturn "hello excluded";'
+            if exclude else f'''
+if (hits.length !== 1 || hits[0].name !== {json.dumps(published)}) throw Error(JSON.stringify(hits));
+return (await tools[hits[0].name]({{}})).content[0].text;
+'''
+        )
+        calls = [("codemode", {"code": f'''
+const namespace = {json.dumps(namespace)};
+const pending = searchTools("fixture greeting", {{namespace}});
+const before = await Promise.race([
+    pending.then(() => {{ throw Error("scoped search finished before tools/list was released"); }}),
+    api({{query: "fixture greeting"}}),
+]);
+if (!before.includes("still connecting: " + namespace)) throw Error(before);
+await tools.write({{path: "release", content: "requested from QuickJS"}});
+const hits = await pending;
+{check}
+'''})]
+        selection = (
+            ["--exclude-tools", f"{namespace}__*"] if exclude
+            else ["--tools", f"codemode,write,{logical}"]
+        )
+        with model_fixture(root, calls, stdio_gates=[root / "gated"]) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + selection + [
+                "--no-session", "-p", "Give a short fixture answer",
+            ]
+            try:
+                process = subprocess.run(
+                    args, cwd=root, env=subprocess_env(), capture_output=True, text=True,
+                    timeout=15,
+                )
+                assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                    process.stdout, process.stderr,
+                )
+                assert len(requests) == 2, requests
+                (first_released, first), (second_released, second) = requests
+                assert not first_released and second_released, requests
+                assert "codemode" in offered(first) and published not in offered(first), first
+                assert_script_results(second, 0, [
+                    "hello excluded" if exclude else "late MCP greeting",
+                ])
+                assert (root / "release").read_text() == "requested from QuickJS"
+                if exclude:
+                    assert not (root / "called").exists()
+                else:
+                    assert (root / "called").read_text().splitlines() == ["hello"]
+            finally:
+                (root / "release").touch()
+
+
 def check_foreground_deadline(cli):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1686,6 +1748,8 @@ if __name__ == "__main__":
             check_codemode_pending(cli, scenario)
         elif scenario == "foreground-deadline":
             check_foreground_deadline(cli)
+        elif scenario in ("codemode-short-name-selected", "codemode-short-name-excluded"):
+            check_codemode_pending_short_name(cli, scenario == "codemode-short-name-excluded")
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):

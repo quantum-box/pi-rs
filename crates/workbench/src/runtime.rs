@@ -1887,8 +1887,9 @@ impl LiveMcpCatalog {
                     .register(server.clone())
                     .map_err(|error| error.to_string())?;
             }
-            let selection = super::tool_selection::Selection::new(&self.args)
+            let mut selection = super::tool_selection::Selection::new(&self.args)
                 .map_err(|error| error.to_string())?;
+            selection.register_mcp_aliases(server.tool_selection_aliases());
             registry.retain_tools(|tool| {
                 current.has_tool(&tool.name) || selection.callable(&tool.name)
             });
