@@ -10008,8 +10008,12 @@ the remaining skills continue loading. The check uses the supplied filename
 before following symlinks, matching Pi.
 Missing explicit skill paths also warn and leave other resources available.
 Unmatched explicit glob patterns remain errors as a native extension.
-For missing paths, glob metacharacters outside the working-directory prefix are
-interpreted as patterns; this preserves native glob precedence for ambiguous paths.
+Literal lookup resolves parent segments lexically. A parent segment can erase
+a component with glob metacharacters outside the working-directory prefix only
+if that component names an existing directory at its resolved location.
+Otherwise the original spelling goes to native glob matching. Metacharacters
+that survive normalization still fall back to glob matching if no literal path
+exists.
 
 ### Google Generative AI constrained tools
 

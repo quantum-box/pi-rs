@@ -116,42 +116,25 @@ fn executable(path: &Path) -> bool {
 fn has_pattern(value: &str) -> bool {
     value.contains(['*', '?', '[', '{'])
 }
-fn parent_removes_pattern(path: &Path) -> bool {
+fn parent_removes_pattern(path: &Path, mut is_glob: impl FnMut(&Path) -> bool) -> bool {
     use std::path::Component;
 
-    let mut components = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(name) => components.push(has_pattern(&name.to_string_lossy())),
-            Component::ParentDir => {
-                if components.pop() == Some(true) {
+    let mut components = path.components();
+    let mut parents = 0;
+    loop {
+        let prefix = components.as_path();
+        match components.next_back() {
+            Some(Component::ParentDir) => parents += 1,
+            Some(Component::Normal(name)) if parents > 0 => {
+                parents -= 1;
+                if has_pattern(&name.to_string_lossy()) && is_glob(prefix) {
                     return true;
                 }
             }
-            _ => {}
+            Some(_) => {}
+            None => return false,
         }
     }
-    false
-}
-// Windows may collapse a patterned component followed by `..` during a
-// metadata check. Test the literal prefix first, preserving real bracket names.
-fn wildcard_parent_path(path: &Path) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
-    let mut prefix = PathBuf::new();
-    let mut patterned = false;
-    for component in path.components() {
-        if matches!(component, std::path::Component::ParentDir) && patterned && !prefix.exists() {
-            return true;
-        }
-        if matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-        {
-            patterned = true;
-        }
-        prefix.push(component.as_os_str());
-    }
-    false
 }
 pub fn skill_path(args: &Cli, value: &str) -> Option<PathBuf> {
     let workspace = args
@@ -519,19 +502,16 @@ struct InputPaths {
 impl InputPaths {
     fn select(self, base: &Path, literal: PathBuf) -> (PathBuf, bool) {
         if let Some(pattern) = self.pattern {
-            // A missing glob component must survive a following parent segment.
-            // Probe the original spelling when that segment would erase a glob.
-            let relative = self
-                .literal_spelling
-                .strip_prefix(base)
-                .unwrap_or(&self.literal_spelling);
-            let exists = if parent_removes_pattern(relative) {
-                !wildcard_parent_path(&self.literal_spelling)
-                    && (cfg!(windows) || self.literal_spelling.exists())
-            } else {
-                literal.exists()
-            };
-            if !exists {
+            // Resolve the prefix of each erased component with metacharacters
+            // before probing it. Earlier ordinary `..` segments may cancel
+            // nonexistent directories, leaving a real literal directory here.
+            let spelling = &self.literal_spelling;
+            let based_here = spelling.starts_with(base);
+            let removes_glob = parent_removes_pattern(spelling, |prefix| {
+                (!based_here || !base.starts_with(prefix))
+                    && !normalize_resource_path(prefix).is_dir()
+            });
+            if removes_glob || (path_has_pattern(base, &literal) && !literal.exists()) {
                 return (pattern, true);
             }
         }
@@ -733,7 +713,7 @@ fn expand_glob(
     Ok(found)
 }
 fn normalize_skill_pattern(kind: Kind, path: &Path) -> PathBuf {
-    if kind == Kind::Skill && !parent_removes_pattern(path) {
+    if kind == Kind::Skill && !parent_removes_pattern(path, |_| true) {
         normalize_resource_path(path)
     } else {
         path.to_owned()
@@ -1172,6 +1152,54 @@ mod glob_tests {
             assert_eq!(files, [root.join(expected)]);
         }
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn explicit_skill_paths_distinguish_literal_directories_from_erased_globs() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join("literal[1]")).unwrap();
+        std::fs::create_dir(workspace.join("demo")).unwrap();
+        let skill = workspace.join("demo/SKILL.md");
+        std::fs::write(&skill, "---\nname: demo\ndescription: Fixture\n---\n").unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+
+        for input in [
+            "missing/../literal[1]/../demo/SKILL.md",
+            "literal[1]/missing/../../demo/SKILL.md",
+            "demo*/SKILL.md",
+        ] {
+            let mut warnings = Vec::new();
+            let paths = resolve(
+                &args,
+                Kind::Skill,
+                &[],
+                &[ExplicitPath::Cli(input.into())],
+                &mut warnings,
+            )
+            .unwrap();
+            assert_eq!(paths.as_slice(), std::slice::from_ref(&skill), "{input}");
+            assert!(warnings.is_empty(), "{input}: {warnings:?}");
+        }
+
+        for input in [
+            "missing/../absent[1]/../demo/SKILL.md",
+            "no-match-*/../demo/SKILL.md",
+            "missing/../literal[1]/../no-match-*/../demo/SKILL.md",
+        ] {
+            let error = resolve(
+                &args,
+                Kind::Skill,
+                &[],
+                &[ExplicitPath::Cli(input.into())],
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("matched no files"), "{input}: {error}");
+        }
     }
 
     #[test]
