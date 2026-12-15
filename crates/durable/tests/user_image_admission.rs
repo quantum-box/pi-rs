@@ -804,6 +804,7 @@ enum ImageHostCompletion {
     Success,
     ToolFailure,
     HostError,
+    WithChild { image_first: bool },
 }
 
 struct ImageHostTool {
@@ -866,12 +867,29 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
                 data: Some(json!(null)),
             }),
         };
-        tokio::try_join!(
-            host.submit_fitted_user_blocks(request()),
-            host.submit_fitted_user_blocks(request())
-        )?;
+        match self.completion {
+            ImageHostCompletion::WithChild { image_first } => {
+                if image_first {
+                    host.submit_fitted_user_blocks(request()).await?;
+                    host.start_child("child", "image_host_child", json!({}))
+                        .await?;
+                } else {
+                    host.start_child("child", "image_host_child", json!({}))
+                        .await?;
+                    host.submit_fitted_user_blocks(request()).await?;
+                }
+            }
+            _ => {
+                tokio::try_join!(
+                    host.submit_fitted_user_blocks(request()),
+                    host.submit_fitted_user_blocks(request())
+                )?;
+            }
+        }
         let outcome = match self.completion {
-            ImageHostCompletion::Success => Outcome::Succeeded("staged".into()),
+            ImageHostCompletion::Success | ImageHostCompletion::WithChild { .. } => {
+                Outcome::Succeeded("staged".into())
+            }
             ImageHostCompletion::ToolFailure => Outcome::Failed(IMAGE_HOST_FAILURE.into()),
             ImageHostCompletion::HostError => return Err(IMAGE_HOST_FAILURE.into()),
         };
@@ -1610,6 +1628,148 @@ async fn checkpointable_tool_error_result_commits_images_but_execution_error_rol
                 assert_eq!(binding.entry.kind, "app.host-image");
                 assert_eq!(binding.entry.data, Some(json!(null)));
             }
+        }
+    }
+}
+
+struct ImageHostChild;
+
+#[async_trait]
+impl pi_rs_core::Tool for ImageHostChild {
+    fn spec(&self) -> pi_rs_core::ToolSpec {
+        pi_rs_core::ToolSpec {
+            name: "image_host_child".into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+
+    async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> Outcome {
+        unreachable!()
+    }
+}
+
+#[async_trait]
+impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostChild {
+    async fn execute_durable(
+        &self,
+        _: Value,
+        _: pi_rs_core::ToolContext,
+        _: pi_rs_durable::async_task_tool::DurableToolResume,
+        _: &dyn pi_rs_durable::async_task_tool::DurableTaskHost,
+    ) -> Result<pi_rs_durable::async_task_tool::DurableToolStep, String> {
+        Ok(pi_rs_durable::async_task_tool::DurableToolStep::Complete(
+            Outcome::Succeeded("child completed".into()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step() {
+    use pi_rs_durable::async_task_tool::{
+        ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
+    };
+    use pi_rs_durable::runtime::Scheduler;
+    use pi_rs_durable::task::{TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+
+    for image_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let processor = Arc::new(Processor::default());
+        let mut registry = Registry::default();
+        let child = register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            Arc::new(ImageHostChild),
+            "image-host-child-v1",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+        .unwrap();
+        let mut opts = options();
+        opts.tools.push(child.register());
+        let parent = register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            Arc::new(ImageHostTool {
+                admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                completion: ImageHostCompletion::WithChild { image_first },
+                target: Arc::default(),
+                entered: Arc::default(),
+            }),
+            "image-host-v1",
+            1,
+            vec![child],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+        .unwrap();
+        opts.tools.push(parent.register());
+        let adapter = Arc::new(ImageHostAdapter {
+            calls: 0.into(),
+            inner: Adapter::default(),
+        });
+        let mut scheduler =
+            Scheduler::open_with_provider_adapter(&path, opts, Default::default(), adapter)
+                .unwrap();
+        let driver = scheduler.start_tasks(registry).unwrap();
+        let owner = scheduler.create_conversation(config("first")).unwrap();
+        scheduler.select_provider_adapter(owner, true).unwrap();
+
+        scheduler.submit(owner, None, "start".into()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), scheduler.wait(owner))
+            .await
+            .expect("tool must settle")
+            .unwrap();
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+
+        let reopened = Harness::open_paused(&path, options()).unwrap();
+        let state = reopened.conversation(owner).unwrap();
+        let inputs: Vec<_> = state
+            .submissions
+            .iter()
+            .filter(|input| input.request_id.as_deref() == Some("image-from-tool"))
+            .collect();
+        let store = durable_store::Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store).list().unwrap();
+        let parent = tasks
+            .iter()
+            .find(|record| record.task.owner() == &TaskOwner::Conversation(owner))
+            .expect("parent task must be recorded");
+        if image_first {
+            assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+            assert_eq!(inputs.len(), 1);
+            let blocks = inputs[0].input_blocks.as_ref().unwrap();
+            let binding = inputs[0].input_entry.as_ref().unwrap();
+            assert_eq!(blocks.blocks[0]["data"], "bmV3");
+            assert_eq!(binding.message_id, blocks.message_id);
+            assert_eq!(binding.entry.kind, "app.host-image");
+            assert_eq!(binding.entry.data, Some(json!(null)));
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(
+                parent.task.state(),
+                &TaskState::Succeeded(
+                    serde_json::to_value(Outcome::Succeeded("staged".into())).unwrap()
+                )
+            );
+            let child = tasks
+                .iter()
+                .find(|record| record.task.owner() == &TaskOwner::Task(parent.task.id()))
+                .expect("child must be committed with the image");
+            assert_eq!(
+                child.task.state(),
+                &TaskState::Succeeded(
+                    serde_json::to_value(Outcome::Succeeded("child completed".into())).unwrap()
+                )
+            );
+        } else {
+            assert!(processor.0.lock().unwrap().is_empty());
+            assert!(inputs.is_empty());
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(
+                parent.task.state(),
+                &TaskState::Failed(pi_rs_durable::document::Error::ReadAfterWrite.to_string())
+            );
         }
     }
 }

@@ -8766,6 +8766,12 @@ them, using the active model. Loopback checks covered a raw RPC prompt,
 a follow-up queued during streaming, the journaled resized bytes, and
 rejection of invalid image data before any model request.
 
+A checkpointable tool can commit fitted image input and a new child in the
+same task step by awaiting `submit_fitted_user_blocks` before `start_child`.
+Staging the child first yields `ReadAfterWrite` before image processing. If the
+tool propagates the error, the step discards the staged child. This ordering
+matches [Pi's admission-before-table-write rule](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/durable/src/harness/submissions.ts#L75-L87).
+
 ### Chat Completions prompt cache keys
 
 Chat Completions models honor `promptCacheKeyMode`: `enabled` uses the
