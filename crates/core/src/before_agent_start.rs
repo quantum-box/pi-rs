@@ -500,8 +500,14 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     let attempted_compaction = if compaction_start.is_none() && cfg!(not(target_family = "wasm")) {
         match Box::pin(agent.compact_before_start(session, run_id, cancel, observer, inputs)).await
         {
-            Err(Error::Cancelled) => {
-                return cancel_preflight(agent, session, run_id, image_prompt, observer).await;
+            // A hard summary budget error can take precedence over a run-wide abort.
+            Err(error)
+                if matches!(error, Error::Cancelled)
+                    || (matches!(error, Error::Budget) && cancel.is_cancelled()) =>
+            {
+                preserve_interrupted_image_prompt(agent, session, run_id, image_prompt, observer)
+                    .await?;
+                return Err(error);
             }
             result => result?,
         }
@@ -633,7 +639,8 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
         crate::agent::queue_inputs(session, inputs, observer)?;
     }
     if cancel.is_cancelled() {
-        return cancel_preflight(agent, session, run_id, image_prompt, observer).await;
+        preserve_interrupted_image_prompt(agent, session, run_id, image_prompt, observer).await?;
+        return Err(Error::Cancelled);
     }
     plan.system_prompt_sections = edits.into_iter().collect();
     plan.prepares_image_prompt = image_prompt.is_some();
@@ -648,7 +655,7 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     Ok(())
 }
 
-async fn cancel_preflight(
+async fn preserve_interrupted_image_prompt(
     agent: &Agent<'_>,
     session: &mut Session,
     run_id: Uuid,
@@ -664,7 +671,7 @@ async fn cancel_preflight(
         ))
         .await?;
     }
-    Err(Error::Cancelled)
+    Ok(())
 }
 
 async fn prepare_image_prompt<T: Into<AgentInput>>(
@@ -1352,6 +1359,11 @@ mod tests {
                 );
                 self.0.lock().unwrap().push("settle measured summary");
             }
+            if matches!(self.1, SummaryOutcome::AllowanceOverrun)
+                && matches!(usage, crate::UsageReport::Measured { usage } if usage.output_tokens == 17)
+            {
+                self.0.lock().unwrap().push("settle summary overrun");
+            }
             if *usage == crate::UsageReport::Unconfirmed {
                 self.0.lock().unwrap().push("settle unconfirmed summary");
                 if matches!(self.1, SummaryOutcome::SettlementIo) {
@@ -1800,40 +1812,98 @@ mod tests {
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("session.jsonl");
-            seed_compaction_history(&mut Session::open(&path).unwrap(), false);
+            let mut journal = Session::open(&path).unwrap();
+            seed_compaction_history(&mut journal, false);
             let trace = Arc::new(CompactionTrace(Mutex::default(), summary));
-            let mut sdk = compaction_builder(&trace)
-                .limits(crate::Limits {
+            let mut registry = Registry::default();
+            registry.register(trace.clone()).unwrap();
+            let agent = Agent {
+                registry: &registry,
+                model: trace.as_ref(),
+                model_name: "fixture",
+                system_prompt: "base prompt",
+                limits: crate::Limits {
                     output_tokens_per_run: 32,
                     ..compaction_limits()
-                })
-                .extension(trace.clone())
-                .unwrap()
-                .open(path)
-                .unwrap();
-            let controls = sdk.controls();
-            let mut cancelled_after_summary = false;
-            let result = sdk.prompt_with_observer("new question", &mut |event| {
-                if cancel_on_finish
-                    && matches!(event, Notification::Committed(record) if matches!(
-                        record.event, Event::ModelFinished { usage: crate::UsageReport::Measured { usage }, .. }
-                            if usage.output_tokens == 17
-                    ))
-                {
-                    cancelled_after_summary = true;
-                    controls.abort();
-                }
-            }).await;
-            assert_eq!(cancelled_after_summary, cancel_on_finish);
+                },
+            };
+            let run_id = Uuid::new_v4();
+            let image = crate::ImageContent {
+                data: "AA==".into(),
+                mime_type: "image/png".into(),
+            };
+            let cancel = CancellationToken::new();
+            let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+            let result = agent
+                .run_correlated_with_start_and_images(
+                    &mut journal,
+                    run_id,
+                    Some("new question".into()),
+                    vec![image.clone()],
+                    &mut inputs,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |event| {
+                        if cancel_on_finish
+                            && matches!(
+                                event,
+                                crate::AgentEvent::Notification(Notification::Committed(record))
+                                    if matches!(
+                                        record.event,
+                                        Event::ModelFinished {
+                                            usage: crate::UsageReport::Measured { usage },
+                                            ..
+                                        } if usage.output_tokens == 17
+                                    )
+                            )
+                        {
+                            cancel.cancel();
+                        }
+                    },
+                )
+                .await;
+            assert_eq!(cancel.is_cancelled(), cancel_on_finish);
+            drop(journal);
+
+            let journal = Session::open(&path).unwrap();
+            assert_eq!(journal.pending_before_agent_start_run(), None);
             let seen = trace.0.lock().unwrap();
-            if matches!(summary, SummaryOutcome::AllowanceOverrun) {
+            let overrun = matches!(summary, SummaryOutcome::AllowanceOverrun);
+            if overrun {
                 assert!(matches!(result, Err(Error::Budget)), "{result:?}");
-                assert_eq!(*seen, ["before compaction", "summary request"]);
-                let journal = sdk.journal().unwrap();
-                assert!(journal.records().iter().any(|record| matches!(
-                    record.event, Event::ModelFinished { usage: crate::UsageReport::Measured { usage }, .. }
-                        if usage.output_tokens == 17
-                )));
+                assert_eq!(
+                    *seen,
+                    [
+                        "before compaction",
+                        "summary request",
+                        "settle summary overrun"
+                    ]
+                );
+                let requests: Vec<_> = journal
+                    .records()
+                    .iter()
+                    .filter_map(|record| match record.event {
+                        Event::ModelRequested {
+                            max_output_tokens, ..
+                        } => Some(max_output_tokens),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(requests, [16]);
+                let settled = journal.records().iter().filter(|record| {
+                    matches!(
+                        record.event,
+                        Event::ModelFinished { usage: crate::UsageReport::Measured { usage }, .. }
+                            if usage.output_tokens == 17
+                    )
+                });
+                assert_eq!(settled.count(), 1);
+                assert!(
+                    !journal
+                        .records()
+                        .iter()
+                        .any(|record| matches!(record.event, Event::Compacted { .. }))
+                );
                 assert!(matches!(
                     journal.records().last().unwrap().event,
                     Event::Run {
@@ -1847,6 +1917,27 @@ mod tests {
                     *seen,
                     ["before compaction", "before_agent_start", "turn request"]
                 );
+            }
+            let accepted: Vec<_> = journal
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id: Some(id),
+                    } if *id == run_id => Some((content.as_str(), images.as_slice())),
+                    Event::User {
+                        content,
+                        input_id: Some(id),
+                    } if *id == run_id => Some((content.as_str(), &[][..])),
+                    _ => None,
+                })
+                .collect();
+            if !overrun || cancel_on_finish {
+                assert_eq!(accepted, [("new question", std::slice::from_ref(&image))]);
+            } else {
+                assert!(accepted.is_empty());
             }
         }
     }
@@ -1937,17 +2028,34 @@ mod tests {
                 system_prompt: "base prompt",
                 limits: compaction_limits(),
             };
-            let (_sender, mut inputs) = mpsc::channel::<String>(1);
+            let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+            let run_id = Uuid::new_v4();
             let result = agent
-                .run(
+                .run_correlated_with_start_and_images(
                     &mut session,
+                    run_id,
                     Some("new question".into()),
+                    vec![crate::ImageContent {
+                        data: "AA==".into(),
+                        mime_type: "image/png".into(),
+                    }],
                     &mut inputs,
                     &cancel,
+                    &mut |_| panic!("preflight journal failure started a turn"),
                     &mut |_| {},
                 )
                 .await;
             assert_eq!(cancel.is_cancelled(), cancel_during_write);
+            assert!(
+                original_image_prompt(&session, &session.branch(), run_id)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(!session.records().iter().any(|record| matches!(
+                record.event,
+                Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                    if id == run_id
+            )));
             assert!(
                 matches!(&result, Err(Error::Io(error)) if error.to_string() == "compaction callback journal failure"),
                 "cancel={cancel_during_write}, after-turn queue={queued_after_turn}: {result:?}"
