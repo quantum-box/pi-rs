@@ -1888,11 +1888,14 @@ Model prompts and the open MCP manager reflect connecting and failed attempts.
 The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
-Reconnect runs in the background. The manager shows the connection progress
-and the latest failure. Exposure changes saved in the manager apply to an
-in-flight reconnect. The catalog checks the current configuration before
-adopting the connection. Disabling a pending server also removes it from the
-model's catalog. Native gives the outstanding catalog up to ten seconds
+Enable and Reconnect start connections in the background. Users can inspect
+or manage other servers while the connection opens. The manager shows the
+connection progress and the latest failure. Exposure changes saved in the
+manager apply to the pending connection. The catalog checks the current
+configuration before adopting the connection. Disabling a pending server
+cancels its connection attempt and removes it from the model's catalog.
+
+Native gives the outstanding catalog up to ten seconds
 (capped by the model timeout) after argument preparation and authorization for
 `tool_search` or a script host that needs a complete catalog. Blank search
 queries skip this wait, using the query after extension changes. When discovery
@@ -3247,11 +3250,11 @@ image policy. Saved resource reads and tools with embedded image resources
 retain their images after a server is removed or a public name changes owner.
 This also applies to shortened names. For a reused name, a saved resource
 request with a URI and a matching resource response shape take precedence
-over the current tool kind. Resource links use the exact registered owner.
-For a tool removed from the catalog, the longest known server prefix wins.
-If its reader is hidden or the prefix is ambiguous, the link omits the
-read command. The model still receives distinct structured content alongside
-text blocks. When a local shell tool is available, embedded non-image binary
+over the current tool kind. Resource links use the server assigned to the
+exact public tool name, even after that tool disappears from the live catalog.
+If the assignment is unavailable or the server's reader is hidden, the link
+omits the read command. The model still receives distinct structured content
+alongside text blocks. When a local shell tool is available, embedded non-image binary
 resources can be saved to private temporary files. Text beyond 20 KiB shows
 its beginning and end with a link to the full text when an available local
 tool can read it. Output remains inline when a file cannot be used. Repeated

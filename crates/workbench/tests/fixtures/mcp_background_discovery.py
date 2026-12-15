@@ -1045,6 +1045,106 @@ def check_manager(cli, scenario):
                     worker.reader.join()
 
 
+def check_manager_enable(cli, scenario):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="deferred", mode="list", ready=True)
+        config = root / "mcp.json"
+        value = json.loads(config.read_text())
+        value["mcpServers"]["slow"]["enabled"] = False
+        config.write_text(json.dumps(value))
+        with model_fixture(root) as (endpoint, requests, _, _, _), (root / "stderr").open("w+") as log:
+            args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=log, text=True,
+            ) as process:
+                worker = Worker(process)
+                try:
+                    worker.expect("backend_ready")
+                    worker.send(type="mcp_status", inspect=True)
+                    listing = worker.dialog("MCP servers")
+                    while not any("ready · connected · 1 tool" in item for item in listing["options"]):
+                        listing = worker.dialog("MCP servers", previous=listing)
+                    title = "MCP server · slow"
+                    worker.reply(listing, "slow")
+                    detail = worker.dialog(title)
+                    assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                    assert not (root / "gated").exists()
+                    worker.reply(detail, "toggle")
+                    wait_for(root / "gated", 5)
+                    pid = int((root / "pid").read_text())
+                    detail = worker.dialog(title)
+                    assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+
+                    # Inspect a different server while the enabled server still owes tools/list.
+                    worker.reply(detail, "back")
+                    listing = worker.dialog("MCP servers")
+                    assert any("slow · connecting · 0 tools" in item for item in listing["options"]), listing
+                    worker.reply(listing, "ready")
+                    ready = worker.dialog("MCP server · ready")
+                    assert "Status · connected" in json.dumps(ready, ensure_ascii=False), ready
+                    worker.reply(ready, "back")
+                    worker.reply(worker.dialog("MCP servers"), "slow")
+                    detail = worker.dialog(title)
+
+                    worker.reply(detail, "exposure")
+                    exposure = worker.dialog("Exposure of slow")
+                    direct = next(item for item in exposure["options"] if item.startswith("direct ·"))
+                    worker.reply(exposure, direct)
+                    detail = worker.dialog(title)
+                    screen = json.dumps(detail, ensure_ascii=False)
+                    assert "Status · connecting" in screen and "Exposure · direct" in screen, detail
+
+                    if scenario == "manager-enable-disable":
+                        worker.reply(detail, "toggle")
+                        detail = worker.dialog(title)
+                        screen = json.dumps(detail, ensure_ascii=False)
+                        assert "Status · disabled" in screen and "Tools · 0" in screen, detail
+                        assert not (root / "release").exists()
+                        assert json.loads(config.read_text())["mcpServers"]["slow"]["enabled"] is False
+                        assert_stopped(pid, time.monotonic() + 3)
+                        (root / "release").touch()
+                    else:
+                        if scenario == "manager-enable-stale-transport":
+                            value = json.loads(config.read_text())
+                            value["mcpServers"]["slow"]["args"][-1] = "ready"
+                            config.write_text(json.dumps(value))
+                        (root / "release").touch()
+                        detail = worker.dialog(title, previous=detail)
+                        screen = json.dumps(detail, ensure_ascii=False)
+                        if scenario == "manager-enable-stale-transport":
+                            assert "Status · failed" in screen and "Tools · 0" in screen, detail
+                            assert "MCP connection setup failed. Check the server configuration." in screen, detail
+                            assert_stopped(pid, time.monotonic() + 3)
+                        else:
+                            assert "Status · connected" in screen and "Tools · 1" in screen, detail
+                            assert "Exposure · direct" in screen, detail
+                            assert int((root / "pid").read_text()) == pid
+
+                    worker.reply(detail, "back")
+                    listing = worker.dialog("MCP servers")
+                    if scenario == "manager-enable-disable":
+                        assert any("slow · disabled · 0 tools" in item for item in listing["options"]), listing
+                    worker.reply(listing, None)
+                    assert worker.expect("agent_settled")["success"]
+                    worker.send(type="prompt", content="Give a short fixture answer")
+                    assert worker.expect("agent_settled")["success"]
+                    assert len(requests) == 1, requests
+                    request = requests[0][1]
+                    assert ("mcp__slow__hello" in offered(request)) == (
+                        scenario == "manager-enable-exposure"
+                    ), request
+                    process.stdin.close()
+                    assert process.wait(timeout=5) == 0
+                finally:
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    worker.reader.join()
+
+
 def check_startup_auth_notice(cli):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1357,6 +1457,8 @@ if __name__ == "__main__":
             check(cli, "search")
             check(cli, "search", "deferred")
             check(cli, "failed")
+        elif scenario.startswith("manager-enable-"):
+            check_manager_enable(cli, scenario)
         elif scenario in (
             "codemode-unscoped", "codemode-named-api", "codemode-named-call",
             "codemode-next-script", "codemode-arrived", "codemode-embedded-server",

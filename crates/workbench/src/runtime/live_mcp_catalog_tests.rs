@@ -41,7 +41,7 @@ async fn reply_to_mcp(
     let result = match request["method"].as_str() {
         Some("initialize") => {
             initialized.lock().unwrap().push(path.clone());
-            let capabilities = if path == "/image-resource" {
+            let capabilities = if path == "/image-resource" || path.starts_with("/link-") {
                 json!({"tools":{},"resources":{}})
             } else {
                 json!({"tools":{}})
@@ -66,6 +66,15 @@ async fn reply_to_mcp(
                 "/docs-v2" => Some("search"),
                 _ => None,
             } {
+                tools.push(json!({"name":name,"inputSchema":{"type":"object"}}));
+            }
+            if !changes.hide_old.load(Ordering::SeqCst)
+                && let Some(name) = match path.as_str() {
+                    "/link-docs" => Some("v2__lookup"),
+                    "/link-lookup" => Some("lookup"),
+                    _ => None,
+                }
+            {
                 tools.push(json!({"name":name,"inputSchema":{"type":"object"}}));
             }
             let collision = match path.as_str() {
@@ -96,6 +105,9 @@ async fn reply_to_mcp(
                 "contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]
             }))
         }
+        Some("tools/call") if path.starts_with("/link-") => Some(json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}]
+        })),
         Some("tools/call") => {
             initialized.lock().unwrap().push(format!("{path}:call"));
             Some(json!({
@@ -1748,6 +1760,158 @@ async fn live_mcp_catalog_search_waits_for_query_normalized_by_extension() {
     catalog.close().await;
     peer.abort();
     assert_eq!(answer.unwrap().unwrap(), "done");
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_projects_links_using_removed_tool_assignments() {
+    use pi_rs::{Message, ModelRequest, RegistryRefresher as _, ToolCall, ToolContext};
+
+    struct Owner;
+    impl Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let changes = Arc::new(FixtureChanges::default());
+    let peer = serve_mcp_fixture(listener, Default::default(), changes.clone());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+
+    let long_server = format!("docs--{}", "x".repeat(48));
+    let shortened = format!("mcp__docs__{}_6485a6d8", "x".repeat(44));
+    let scenario = async {
+        for (owner, path, other, lookup) in [
+            ("docs", "link-docs", "docs__v2", "mcp__docs__v2__lookup"),
+            ("docs__v2", "link-lookup", "docs", "mcp__docs__v2__lookup"),
+            ("docs--v2", "link-lookup", "docs", "mcp__docs__v2__lookup"),
+            (long_server.as_str(), "link-lookup", "docs", shortened.as_str()),
+        ] {
+            changes.hide_old.store(false, Ordering::SeqCst);
+            let catalog = LiveMcpCatalog {
+                args: args.clone(),
+                builtin_tool_search: false,
+                resources: Default::default(),
+                configured_namespaces: Default::default(),
+                state: std::sync::Mutex::new(McpCatalogState {
+                    servers: Vec::new(),
+                    declarations: Default::default(),
+                    installed_ids: Default::default(),
+                }),
+                startups: Default::default(),
+                allow_background: false,
+                refresh: tokio::sync::Mutex::new(()),
+                closing: Default::default(),
+            };
+            let mut registry = Registry::default();
+            registry.register(Arc::new(Owner)).unwrap();
+            for (name, path) in [(owner, path), (other, "link-reader")] {
+                registry
+                    .register_mcp_server(
+                        "fixture-owner",
+                        pi_rs::McpServerDeclaration {
+                            name: name.into(),
+                            config: json!({
+                                "url":format!("{url}/{path}"),"oauth":false,"exposure":"direct"
+                            }),
+                        },
+                    )
+                    .unwrap();
+            }
+            let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+            assert!(registry.has_tool(lookup));
+            let tool = catalog
+                .servers()
+                .into_iter()
+                .find(|entry| entry.server_name == owner)
+                .unwrap()
+                .tools()
+                .into_iter()
+                .find(|tool| tool.spec().name == lookup)
+                .unwrap();
+            let outcome = tool
+                .invoke(
+                    json!({}),
+                    ToolContext {
+                        operation_id: uuid::Uuid::new_v4(),
+                        cancellation: CancellationToken::new(),
+                    },
+                )
+                .await;
+            assert!(!outcome.is_error(), "{outcome:?}");
+            let source = vec![
+                Message::Assistant {
+                    content: String::new(),
+                    replay: None,
+                    calls: vec![ToolCall {
+                        id: "link".into(),
+                        name: lookup.into(),
+                        arguments: "{}".into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "link".into(),
+                    content: outcome.tool_content(),
+                    is_error: false,
+                    is_structured: Some(outcome.is_structured()),
+                },
+            ];
+
+            changes.hide_old.store(true, Ordering::SeqCst);
+            let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+            assert!(!registry.has_tool(lookup));
+            let read_tool = |server: &str| {
+                catalog
+                    .servers()
+                    .into_iter()
+                    .find(|entry| entry.server_name == server)
+                    .unwrap()
+                    .tools()
+                    .into_iter()
+                    .map(|tool| tool.spec())
+                    .find(|spec| {
+                        spec.description == pi_rs_workbench::mcp::READ_RESOURCE_DESCRIPTION
+                    })
+                    .unwrap()
+            };
+            let reader = read_tool(owner);
+            let other_reader = read_tool(other);
+            assert!(registry.has_tool(&reader.name));
+            assert!(registry.has_tool(&other_reader.name));
+
+            let project = |tools| {
+                let mut request = ModelRequest {
+                    model: "fixture".into(),
+                    max_output_tokens: 1,
+                    tools,
+                    messages: source.clone(),
+                };
+                catalog.project_model_results(&mut request);
+                let Message::Tool { content, .. } = request.messages.pop().unwrap() else {
+                    panic!("expected projected link");
+                };
+                content
+            };
+            assert_eq!(
+                project(vec![reader.clone(), other_reader.clone()]),
+                format!(
+                    r#"[Resource mock://notes "Notes". Read it with {} (server "{owner}")]"#,
+                    reader.name
+                ),
+            );
+            assert_eq!(
+                project(vec![other_reader]),
+                r#"[Resource mock://notes "Notes"]"#
+            );
+            catalog.close().await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
 }
 
 #[tokio::test]

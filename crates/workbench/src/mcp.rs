@@ -2546,10 +2546,20 @@ const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
 impl McpToolNameOwners {
-    /// Match recorded names with the same normalization used at registration.
+    /// Resolve an exact published name, including aliases and removed members.
     #[doc(hidden)]
-    pub fn server_prefix(server: &str) -> String {
-        normalize(server)
+    pub fn model_content_owner(&self, name: &str) -> Option<(&str, &str, bool)> {
+        let owner = self.reserved.get(name)?;
+        Some((
+            &owner.server,
+            &owner.remote_name,
+            owner.auxiliary && owner.remote_name == "read_resource",
+        ))
+    }
+
+    fn assign(&mut self, owner: McpToolOwner, name: String) {
+        self.names.insert(owner.clone(), name.clone());
+        self.reserved.insert(name, owner);
     }
 
     /// Reserve literal names before assigning aliases in the unpublished startup catalog.
@@ -2566,10 +2576,10 @@ impl McpToolNameOwners {
                 let literal = format!("{prefix}__{}", normalize(&tool.remote_name));
                 if tool.spec.name == literal
                     && !occupied(&literal)
-                    && self.reserved.insert(literal.clone())
+                    && !self.reserved.contains_key(&literal)
                 {
                     let owner = McpToolOwner::new(&server.server_name, tool);
-                    self.names.insert(owner, literal);
+                    self.assign(owner, literal);
                 }
             }
         }
@@ -2654,7 +2664,7 @@ fn mcp_auxiliary_tool_name(
 #[derive(Clone, Default)]
 pub struct McpToolNameOwners {
     names: BTreeMap<McpToolOwner, String>,
-    reserved: BTreeSet<String>,
+    reserved: BTreeMap<String, McpToolOwner>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2698,7 +2708,7 @@ impl McpToolNameOwners {
                     continue;
                 }
                 previous.clone()
-            } else if self.reserved.contains(&tool.spec.name) || occupied(&tool.spec.name) {
+            } else if self.reserved.contains_key(&tool.spec.name) || occupied(&tool.spec.name) {
                 let used = used.get_or_insert_with(|| {
                     let prefix = format!("{}__", server.connection.tool_namespace());
                     let mut names: BTreeSet<_> =
@@ -2710,7 +2720,7 @@ impl McpToolNameOwners {
                 });
                 let name =
                     shortened_mcp_tool_name(&server.server_name, &tool.remote_name, |candidate| {
-                        self.reserved.contains(candidate)
+                        self.reserved.contains_key(candidate)
                             || used.contains(candidate)
                             || occupied(candidate)
                     });
@@ -2742,8 +2752,7 @@ impl McpToolNameOwners {
     pub fn remember(&mut self, server: &McpExtension) {
         for tool in &server.tools {
             let owner = McpToolOwner::new(&server.server_name, tool);
-            self.names.insert(owner, tool.spec.name.clone());
-            self.reserved.insert(tool.spec.name.clone());
+            self.assign(owner, tool.spec.name.clone());
         }
     }
 }

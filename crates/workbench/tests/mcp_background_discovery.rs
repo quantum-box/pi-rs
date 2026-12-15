@@ -196,3 +196,18 @@ fn mcp_reconnect_applies_exposure_saved_while_connecting() {
 fn mcp_reconnect_discards_changed_transport_after_exposure_edit() {
     run_fixture("manager-reconnect-stale-transport");
 }
+
+#[test]
+fn mcp_manager_stays_usable_while_enabling_a_server_and_applies_exposure_edits() {
+    run_fixture("manager-enable-exposure");
+}
+
+#[test]
+fn mcp_manager_discards_an_enable_attempt_after_a_transport_edit() {
+    run_fixture("manager-enable-stale-transport");
+}
+
+#[test]
+fn mcp_manager_can_disable_a_server_while_enabling_it() {
+    run_fixture("manager-enable-disable");
+}
